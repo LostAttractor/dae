@@ -22,7 +22,7 @@ Enter the development environment with `direnv` or `nix-shell` at the repository
 
 ## Web
 
-Run `make -C web test` with Chromium installed after frontend changes to check API type consistency, TypeScript, the dev server, and frontend tests.
+During iteration, select checks for the affected behavior from [Browser checks](../../../web/README.md#browser-checks); for example, `TEST_FILTER='traffic chart' pnpm --dir web test`. Skip Web tests for unrelated changes. CI runs the full `make -C web test`; run it once locally with `TEST_FILTER` unset when finishing cross-cutting changes or when coverage is unclear, not after each edit.
 
 ## Nix
 

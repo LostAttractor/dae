@@ -7,7 +7,6 @@ make test
 make test SURGE_RUNTIME=nodejs
 make client-test
 make config-parser-check
-make -C web test
 ```
 
 Surge 的 worker 测试需要 delegated cgroup v2 memory；普通终端未获委派时，将上述 `make test` 放到临时 systemd 单元中运行，测试本身仍使用当前用户：
@@ -21,12 +20,16 @@ sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
 
 Node 后端在末尾追加 `SURGE_RUNTIME=nodejs`。临时单元退出后自动回收，不修改现有服务配置。
 
+日常迭代先测受影响的 Go 包；需要跨包回归时可用 `make test TEST_ARGS=-short`，跳过耗时的 Linux TCP 定时测试。改动直连 TCP、重传或套接字选项时用完整测试：零窗口回归需要真实连接跨过旧的 30 秒超时。除非要强制重新执行，否则不加 `-count=1`，让 Go 复用已通过的结果。`-short` 不改变上述 cgroup 委派要求。
+
 根测试覆盖核心、`pkg/outbound`、配置解析器和全部自有插件，包括 DNS cache、Surge 与 router 的组合用例。`make test` 同时检查协议库和宿主的依赖方向；`make client-test` 检查无 CGO 的 API/CLI 边界。第三方 fork 保持独立模块，使用单独的测试命令：
 
 ```sh
 go test -race github.com/buke/quickjs-go/...
 (cd third_party/quic-go && GOWORK=off go test -race . ./http3)
 ```
+
+Web 开发按[改动范围选测](../../../web/README.md#browser-checks)，不在每轮编辑后跑全量。例如，从仓库根目录运行 `TEST_FILTER='traffic chart' pnpm --dir web test` 只跑名称含该片段的浏览器用例。CI 保留全量 `make -C web test`；涉及共享状态、会话权限、构建依赖、浏览器测试框架或影响范围不明时，在本地收尾时取消 `TEST_FILTER`，跑一次全量。
 
 Web 测试使用本地最小夹具和已安装的 Chromium；可用 `CHROMIUM` 指定浏览器路径，`openssl` 和 NSS `certutil` 须位于 PATH。证书测试使用临时 HOME、浏览器配置和 NSS 信任库，不修改现有信任设置；不使用忽略 TLS 错误的启动参数。额外的 `pnpm --dir web run test:certificate` 需要 Go 工具链，单独运行生产 Go API、CSP 与浏览器请求函数的集成检查，覆盖安装 CA、未安装 CA、手动接受 HTTPS 警告，以及 HTTP/HTTPS 页面。除 IPv4/IPv6 回环地址外，存在私有 IPv4 网卡时也从该地址测试普通 LAN HTTP；没有该网卡时明确报告跳过。普通 Go 测试不替代需要 root 的 `make ebpf-test`。
 

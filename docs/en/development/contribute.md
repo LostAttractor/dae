@@ -19,14 +19,20 @@ Go module and release version. Include contract changes and their consumers in
 the same pull request. Copy `plugins.cfg.example` to a local `plugins.cfg` and
 uncomment the optional plugin entries to test the full selection with `make test`.
 Repeat with `SURGE_RUNTIME=nodejs` for the Node backend.
+During iteration, test the affected Go packages first. For a broader pass,
+`make test TEST_ARGS=-short` skips long Linux TCP timer tests. Use the full
+run for changes to direct TCP, retransmission or socket options: the zero-window
+regression needs a real connection to survive the former 30-second timeout.
+Leave off `-count=1` unless a fresh execution is needed, so Go can reuse passing results.
 `make client-test` checks lightweight client dependencies. See the
 [build guide](../user-guide/build-by-yourself.md) for parser generation,
 third-party forks and external plugin workspaces.
 
 For documentation changes, run `pnpm install --frozen-lockfile`,
 `pnpm run test-doc-tools`, `pnpm run markdown-lint` and
-`pnpm run check-broken-link` from the repository root. For frontend changes,
-run `make -C web test` with Chromium installed. Both use the root pnpm lockfile;
+`pnpm run check-broken-link` from the repository root. During frontend
+iteration, [select checks for the affected behavior](../../../web/README.md#browser-checks);
+CI runs the full `make -C web test`. Both use the root pnpm lockfile;
 commit manifest and lockfile changes together when changing dependencies.
 
 For DNS registry tests and direct activity benchmarks, see the [testing and
