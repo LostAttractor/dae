@@ -37,7 +37,7 @@ including matched build conditions and loss-aware latency interpretation.
 
 ## Pinned kernel state
 
-Persistent state includes `tcp_flow_map` (LRU hash, 40-byte key and 24-byte value)
+Persistent state includes `tcp_flow_map` (LRU hash, 40-byte key and 32-byte value)
 and its atomic gate array (4-byte key, 8-byte value). `socket_owner_map` uses socket-local storage with a 4-byte
 key and 20-byte value; `daemon_identity_map` and `fallback_sequence_map` each use
 a 4-byte key and 8-byte value.
@@ -48,9 +48,10 @@ Reload within a process shares the Runtime's maps.
 
 Pinned bytes and meanings are an explicit contract. TCP flow properties store
 `route_epoch`, `mark`, `fallback`, and `syn_seq` at offsets 0, 8, 12, and 16.
-The u32 at offset 20 is `explicit_direct`; `routing_result` uses the byte at
-offset 31 for the same evidence. Their sizes remain 24 and 40 bytes. Zero means
-unknown, so an old zero-padding value cannot prove direct routing in `STOPPING`.
+The u32 `explicit_direct` at offset 20 stores only explicit-direct evidence.
+The byte at offset 24 stores the traffic observation origin independently.
+`routing_result` uses the byte at offset 31 for explicit-direct evidence.
+A zero `explicit_direct` cannot prove direct routing in `STOPPING`.
 Fallback zero is not tied to a revocable generation, but does not prove explicit
 direct routing; one is always invalid, and other values name unique group grants.
 There is no special `PERMANENT` token. The pinned issuance counter never reuses tokens. Socket owner values keep `pid` at offset 0 and
@@ -114,7 +115,7 @@ coverage of every old capture hook before releasing guards.
 
 TCP setup uses a short-lived handoff followed by the real accepted socket.
 SOCKHASH is optional acceleration; full or failed registration falls back to proxy
-network-namespace socket lookup. The 24-byte LRU `tcp_flow_map` stores only native
+network-namespace socket lookup. The LRU `tcp_flow_map` stores only native
 properties, not a proxy admission ledger or FIN/ACK state machine. There is no TCP
 timer takeover. Successful replacement follows ordinary restart semantics:
 unknown non-SYN packets are native in `ONLINE`, not permanently rejected.

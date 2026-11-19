@@ -15,6 +15,9 @@ func TestStatusWireRoundTrip(t *testing.T) {
 	want := benchmarkStatus()
 	want.Uptime = time.Hour + 234*time.Nanosecond
 	want.DirectFallbackConnections = 1<<53 + 1
+	want.KernelDirect = &TrafficStats{UploadBytes: 1<<53 + 1, DownloadBytes: 200, History: TrafficHistory{
+		UploadBytesPerSecond: []uint64{25, 0}, DownloadBytesPerSecond: []uint64{40, 0}, IncompleteSamples: []bool{false, true},
+	}}
 	want.Groups[0].Nodes[0].InitialCheckDone = true
 	want.Groups[0].Nodes[0].Availability.LastFailureDuration = time.Second
 	want.Groups[0].Nodes[0].Dormant = true
@@ -40,7 +43,7 @@ func TestStatusWireRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"last":30000000`, `"last_failure_duration":1000000000`, `"schema":17`, `"uptime":3600000000234`, `"scope":"kernel"`, `"on_full":"evict"`, `"error":"read map: permission denied"`, `"plugins":`, `"direct_fallback_connections":9007199254740993`, `"alert":{"level":"degraded","message":"Domain history is incomplete"}`} {
+	for _, field := range []string{`"last":30000000`, `"last_failure_duration":1000000000`, `"schema":18`, `"uptime":3600000000234`, `"scope":"kernel"`, `"on_full":"evict"`, `"error":"read map: permission denied"`, `"plugins":`, `"direct_fallback_connections":9007199254740993`, `"kernel_direct":{"upload_bytes":9007199254740993,`, `"alert":{"level":"degraded","message":"Domain history is incomplete"}`} {
 		if !strings.Contains(string(payload), field) {
 			t.Fatalf("wire representation missing %s", field)
 		}
@@ -81,6 +84,9 @@ func TestStatusWireRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.Plugins, want.Plugins) || !reflect.DeepEqual(got.CompiledPlugins, want.CompiledPlugins) || got.BufferMemory != want.BufferMemory {
 		t.Fatal("plugin envelope or process statistics changed after round trip")
+	}
+	if !reflect.DeepEqual(got.KernelDirect, want.KernelDirect) {
+		t.Fatal("kernel traffic or sample coverage changed after round trip")
 	}
 	if !reflect.DeepEqual(got.Tables, want.Tables) || strings.Count(string(payload), `"error":`) != 1 || strings.Count(string(payload), `"alert":`) != 1 {
 		t.Fatal("table usage, availability or optional error changed after round trip")

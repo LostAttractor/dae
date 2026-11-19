@@ -69,7 +69,7 @@ func TestBuiltinStatusOmitsZeroFallbackAndBlockHealth(t *testing.T) {
 	if got := out.String(); got != "\ndirect: 0 active · 0 total\n\nblock: 0 active · 0 total\n" {
 		t.Fatalf("unexpected builtin summary: %q", got)
 	}
-	if got := renderRecentGroups(snapshot.Groups); got != "" {
+	if got := renderRecentGroups(snapshot.Groups, snapshot.Stats); got != "" {
 		t.Fatalf("builtins gained an empty health table: %q", got)
 	}
 	snapshot.DirectFallbackConnections = 7

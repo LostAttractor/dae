@@ -3406,28 +3406,28 @@ int testsetup_tcp_unowned_packets_pass(struct __sk_buff *skb)
 	/* Flows that predate the datapath or lost their entry keep running. */
 	skb->mark = 0x42;
 	if (tcp_handshake_gate(&key) ||
-	    tcp_packet_action(skb, &key, &tcp, 4) != TCP_PACKET_NATIVE || skb->mark != 0x42 ||
+	    tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x42 ||
 	    bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
-	if (save_tcp_flow(&key, &result, 0, &tcp) ||
-	    tcp_packet_action(skb, &key, &tcp, 4) != TCP_PACKET_NATIVE || skb->mark != 0x55)
+	if (save_tcp_flow(&key, &result, 0, &tcp, 0) ||
+	    tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55)
 		goto out;
 	/* A changed device policy ends the flow through the listener. */
-	if (tcp_packet_action(skb, &key, &tcp, 5) != TCP_PACKET_PROXY)
+	if (tcp_packet_action(skb, &key, &tcp, 5, 0) != TCP_PACKET_PROXY)
 		goto out;
 	/* The sender's RST follows its flow, then later packets are unowned. */
 	tcp.rst = 1;
-	if (tcp_packet_action(skb, &key, &tcp, 4) != TCP_PACKET_NATIVE || skb->mark != 0x55 ||
+	if (tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55 ||
 	    bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
 	tcp.rst = 0;
 	skb->mark = 0x42;
-	if (tcp_packet_action(skb, &key, &tcp, 4) != TCP_PACKET_NATIVE || skb->mark != 0x42)
+	if (tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x42)
 		goto out;
 	/* Only routed SYNs change properties: a SYN-ACK follows the tuple's flow. */
 	tcp.syn = 1;
-	if (save_tcp_flow(&key, &result, 0, &tcp) ||
-	    tcp_packet_action(skb, &key, &tcp, 4) != TCP_PACKET_NATIVE || skb->mark != 0x55 ||
+	if (save_tcp_flow(&key, &result, 0, &tcp, 0) ||
+	    tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55 ||
 	    !bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
 	ret = TCX_NEXT;
@@ -3464,23 +3464,23 @@ int testsetup_tcp_new_syn_replaces_flow(struct __sk_buff *skb)
 
 	if (!gate)
 		return ret;
-	if (save_tcp_flow(&key, &result, 0, &tcp) ||
-	    tcp_packet_action(skb, &key, &tcp, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55)
+	if (save_tcp_flow(&key, &result, 0, &tcp, 0) ||
+	    tcp_packet_action(skb, &key, &tcp, 0, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55)
 		goto out;
 	tcp.seq = bpf_htonl(22);
-	if (tcp_packet_action(skb, &key, &tcp, 0) != TCP_PACKET_ROUTE ||
+	if (tcp_packet_action(skb, &key, &tcp, 0, 0) != TCP_PACKET_ROUTE ||
 	    bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
 	result.outbound = OUTBOUND_USER_DEFINED_MIN;
 	if (publish_handoff(&key, &result, NULL, bpf_htonl(22)) ||
-	    tcp_packet_action(skb, &key, &tcp, 0) != TCP_PACKET_PROXY)
+	    tcp_packet_action(skb, &key, &tcp, 0, 0) != TCP_PACKET_PROXY)
 		goto out;
 	tcp.syn = 0;
 	tcp.ack = 1;
-	if (tcp_packet_action(skb, &key, &tcp, 0) != TCP_PACKET_PROXY)
+	if (tcp_packet_action(skb, &key, &tcp, 0, 0) != TCP_PACKET_PROXY)
 		goto out;
 	tcp.syn = 1;
-	if (tcp_packet_action(skb, &key, &tcp, 0) != TCP_PACKET_PROXY ||
+	if (tcp_packet_action(skb, &key, &tcp, 0, 0) != TCP_PACKET_PROXY ||
 	    bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
 	ret = TCX_NEXT;

@@ -53,9 +53,10 @@ connections that predate the datapath and late segments after dae's socket has
 gone.
 
 `tcp_flow_map` is a bounded LRU of the properties of kernel-forwarded
-connections, fixed by their SYN's routing decision. Its 24-byte `tcp_flow_state`
+connections, fixed by their SYN's routing decision. Its 32-byte `tcp_flow_state`
 contains the device-policy version, mark, fallback token, and the SYN's sequence
-number. Only a SYN that dae routes creates or replaces an entry, including for
+number, plus separate explicit-direct and traffic observation fields. Only a SYN
+that dae routes creates or replaces an entry, including for
 ordinary unmarked direct connections, whose entry spares later packets the socket
 lookup. The sender's RST is forwarded with the saved mark and then removes the
 entry.

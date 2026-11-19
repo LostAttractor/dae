@@ -23,6 +23,7 @@ Unix 示例：`curl --unix-socket /var/run/dae.sock http://unix/metrics`。插�
 
 `dae_process_connections_total{network}` 和 `dae_process_traffic_bytes_total{network,direction}`
 保留进程生命周期累计值，与全局 status 的总量共用数据源。明细回收不会减少这些总量。
+进程流量包含观察到的内核直连 TCP/UDP 有效载荷，进程连接数仍只统计用户态连接。
 `dae_group_connections_total{outbound,network}` 和 `dae_group_traffic_bytes_total{outbound,network,direction}`
 按出站组名称在进程生命周期内累计，包含已回收路径的总量，与 status 的组总量共用数据源；节点替换不会减少组总量。
 组从配置中移除后序列消失，再次加入时从原累计值继续，包括移除期间排空的连接。

@@ -110,7 +110,7 @@ func TestRoutingTupleMapLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	var result bpfRoutingResult
-	if size := unsafe.Sizeof(result); size != 40 || spec.Maps["routing_tuples_map"].ValueSize != 64 || spec.Maps["tcp_flow_map"].ValueSize != 24 || unsafe.Sizeof(bpfTcpFlowState{}) != 24 {
+	if size := unsafe.Sizeof(result); size != 40 || spec.Maps["routing_tuples_map"].ValueSize != 64 || spec.Maps["tcp_flow_map"].ValueSize != 32 || unsafe.Sizeof(bpfTcpFlowState{}) != 32 {
 		t.Fatalf("routing layouts: result=%d handoff=%d flow=%d", size, spec.Maps["routing_tuples_map"].ValueSize, spec.Maps["tcp_flow_map"].ValueSize)
 	}
 	if spec.Maps["udp_routing_scratch_map"] != nil {
@@ -210,6 +210,31 @@ func TestDomainRoutingMapSpec(t *testing.T) {
 	}
 	if m.KeySize != 16 || m.ValueSize != uint32(unsafe.Sizeof(bpfDomainRouting{})) {
 		t.Fatalf("domain_routing_map layout = key %d, value %d; want 16, %d", m.KeySize, m.ValueSize, unsafe.Sizeof(bpfDomainRouting{}))
+	}
+}
+
+func TestTCPFlowMapLayoutsAreIncompatible(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("loading eBPF maps requires privileges")
+	}
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := spec.Maps["tcp_flow_map"]
+	current.MaxEntries, current.Pinning = 4, ebpf.PinNone
+	legacy := current.Copy()
+	legacy.ValueSize, legacy.Value = 24, nil
+	for _, layouts := range [][2]*ebpf.MapSpec{{legacy, current}, {current, legacy}} {
+		m, err := ebpf.NewMap(layouts[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = layouts[1].Compatible(m)
+		m.Close()
+		if !errors.Is(err, ebpf.ErrMapIncompatible) {
+			t.Fatalf("%d-byte layout accepted a %d-byte map: %v", layouts[1].ValueSize, layouts[0].ValueSize, err)
+		}
 	}
 }
 

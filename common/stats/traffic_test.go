@@ -88,6 +88,51 @@ func TestStoreSamplesConnectionAndKeepsExactTotals(t *testing.T) {
 	}
 }
 
+func TestKernelTrafficSharesSamplerWithoutAddingConnectionsOrPaths(t *testing.T) {
+	start := time.Now()
+	store := newStoreAt(start)
+	path := trafficTestPath("proxy")
+	conn := store.OpenConnection(path, false)
+	t.Cleanup(func() { _ = conn.Close() })
+	conn.RecordUpload(250)
+	if snapshot := store.TrafficSnapshot(); snapshot.KernelDirect != nil {
+		t.Fatal("unavailable kernel counters reported as measured")
+	}
+	kernel := [common.NetworkTypeCount]api.TrafficCounters{
+		common.NetworkTCP4: {UploadBytes: 500, DownloadBytes: 100},
+		common.NetworkUDP6: {DownloadBytes: 900},
+	}
+	store.sampleTrafficAt(start.Add(5*time.Second), &kernel)
+	conn.RecordUpload(250)
+	store.sampleAt(start.Add(10 * time.Second)) // Missing kernel sample does not reset lifetime totals.
+	kernel[common.NetworkTCP4].UploadBytes += 200
+	store.sampleTrafficAt(start.Add(15*time.Second), &kernel)
+	if direct := store.TrafficSnapshot().KernelDirect; direct.UploadBytes != 700 {
+		t.Fatalf("baseline read did not restore cumulative bytes: %+v", direct)
+	}
+	kernel[common.NetworkTCP4].UploadBytes += 150
+	store.sampleTrafficAt(start.Add(20*time.Second), &kernel)
+	snapshot := store.TrafficSnapshot()
+	direct, tcp := snapshot.KernelDirect, snapshot.Networks[common.NetworkTCP4]
+	missing := []bool{false, true, true, false}
+	if direct.UploadBytes != 850 || direct.DownloadBytes != 1000 ||
+		!reflect.DeepEqual(direct.History.IncompleteSamples, missing) ||
+		!reflect.DeepEqual(direct.History.UploadBytesPerSecond, []uint64{100, 0, 0, 30}) ||
+		!reflect.DeepEqual(direct.History.DownloadBytesPerSecond, []uint64{200, 0, 0, 0}) {
+		t.Fatalf("bad kernel totals or window alignment: %+v", direct)
+	}
+	if tcp.UploadBytes != 1350 || tcp.DownloadBytes != 100 || tcp.ActiveConnections != 1 || tcp.TotalConnections != 1 ||
+		!reflect.DeepEqual(tcp.History.IncompleteSamples, missing) ||
+		!reflect.DeepEqual(tcp.History.UploadBytesPerSecond, []uint64{150, 50, 0, 30}) ||
+		snapshot.Networks[common.NetworkUDP6].TotalConnections != 0 {
+		t.Fatalf("kernel traffic was lost, double-counted, or treated as connections: %+v", snapshot.Networks)
+	}
+	if group := snapshot.GroupTotals()[path.Outbound][path.Network]; group.UploadBytes != 500 || group.DownloadBytes != 0 ||
+		len(group.History.IncompleteSamples) != 0 || !reflect.DeepEqual(group.History.UploadBytesPerSecond, []uint64{50, 50, 0, 0}) {
+		t.Fatalf("kernel traffic leaked into userspace groups: %+v", group)
+	}
+}
+
 func TestStoreHistoryKeepsLastMinute(t *testing.T) {
 	path := trafficTestPath(t.Name())
 	windowStart := time.Now()

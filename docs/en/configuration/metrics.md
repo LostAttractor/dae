@@ -24,6 +24,8 @@ For Unix use `curl --unix-socket /var/run/dae.sock http://unix/metrics`. Plugin 
 `dae_process_connections_total{network}` and `dae_process_traffic_bytes_total{network,direction}`
 retain process-lifetime totals from the same source as global status. Retiring
 detailed counters does not reduce these totals.
+Process traffic includes observed kernel-direct TCP/UDP payload; process
+connection counts still cover userspace only.
 `dae_group_connections_total{outbound,network}` and `dae_group_traffic_bytes_total{outbound,network,direction}`
 accumulate by outbound group name for the process lifetime, including retired
 paths, and share the totals shown by status. Replacing nodes does not reduce them.

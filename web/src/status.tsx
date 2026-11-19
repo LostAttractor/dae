@@ -177,7 +177,7 @@ function Status({ device, global, hasGlobal, visible }: { device: ScopeState<Dev
           <ScopeStatus state={global} scope="global" visible={visible && hasGlobal && (wide || scope === "global")} labelledBy={!wide ? "global-tab" : undefined} />
         </div>
       </div>
-      <p className="traffic-note mt-4 text-xs text-kumo-subtle">Userspace upstream traffic only. Kernel-direct traffic and local responses are not counted.</p>
+      <p className="traffic-note mt-4 text-xs text-kumo-subtle">{hasGlobal ? "All devices includes observed kernel-direct traffic. " : ""}This device counts userspace upstream traffic only.</p>
     </LayerCard.Primary>
   </LayerCard>;
 }

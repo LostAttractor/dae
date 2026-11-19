@@ -31,6 +31,9 @@ func TestRetirementPreservesProcessTotalsAndCurrentPaths(t *testing.T) {
 		store.RecordError(path)
 	}
 	connection := store.OpenConnection(live, false)
+	ungrouped := store.OpenConnection(Path{Network: common.NetworkUDP6}, false)
+	ungrouped.RecordDownload(13)
+	ungrouped.Close()
 	store.RecordError(failed)
 	for range api.TrafficHistorySampleCount + 1 {
 		now = now.Add(api.TrafficHistoryInterval)
@@ -43,6 +46,9 @@ func TestRetirementPreservesProcessTotalsAndCurrentPaths(t *testing.T) {
 	totals := snapshot.Networks[common.NetworkTCP4]
 	if totals.TotalConnections != 3 || totals.ActiveConnections != 1 || totals.UploadBytes != 200 || totals.DownloadBytes != 400 || snapshot.DirectFallbackConnections != 2 {
 		t.Fatalf("retirement lost totals: %+v", snapshot)
+	}
+	if totals := snapshot.Networks[common.NetworkUDP6]; totals.TotalConnections != 1 || totals.ActiveConnections != 0 || totals.DownloadBytes != 13 {
+		t.Fatalf("retirement lost process traffic outside groups: %+v", totals)
 	}
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(store)
@@ -130,7 +136,19 @@ func TestRetirementConcurrentWithAdmissionAndSnapshots(t *testing.T) {
 	for range 100 {
 		now = now.Add(api.TrafficHistoryInterval)
 		store.sampleAt(now)
-		store.TrafficSnapshot()
+		snapshot := store.snapshot(false)
+		var total api.PathStats
+		for _, path := range snapshot.Paths {
+			AddPathStats(&total, path)
+		}
+		for _, networks := range snapshot.RetiredGroups {
+			AddPathStats(&total, networks[common.NetworkTCP4])
+		}
+		if got := snapshot.Networks[common.NetworkTCP4]; got.ActiveConnections != total.ActiveConnections ||
+			got.TotalConnections != total.TotalConnections || got.TrafficCounters != total.TrafficCounters {
+			t.Errorf("process counters diverged from the same path snapshot: process=%+v paths=%+v", got, total)
+			break
+		}
 		store.Reconcile(nil, nil)
 	}
 	workers.Wait()

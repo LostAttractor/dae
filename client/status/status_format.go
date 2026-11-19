@@ -406,12 +406,16 @@ func trafficSpeedColor(bytesPerSecond uint64) text.Color {
 	}
 }
 
-func trafficSparkline(values []uint64, scale uint64) string {
+func trafficSparkline(values []uint64, scale uint64, incomplete []bool) string {
 	var line strings.Builder
 	if padding := max(api.TrafficHistorySampleCount-len(values), 0); padding > 0 {
 		line.WriteString(colorize(strings.Repeat(".", padding), text.FgHiBlack))
 	}
-	for _, value := range values {
+	for i, value := range values {
+		if i < len(incomplete) && incomplete[i] {
+			line.WriteString(colorize(".", text.FgHiBlack))
+			continue
+		}
 		level := 0
 		if value > 0 && scale > 0 {
 			level = 1 + int(float64(value)*6/float64(scale))

@@ -112,7 +112,7 @@ func TestNodeTablesKeepHealthSeparateFromTraffic(t *testing.T) {
 				for _, width := range []int{0, 40, 80, 160} {
 					withStatusTerminalWidth(t, width)
 					var out strings.Builder
-					printGroupStatus(&out, group, verbose)
+					printGroupStatus(&out, group, api.PathStats{}, verbose)
 					_, rendered, found := strings.Cut(out.String(), "Paths of target 'proxy':\n")
 					if !found {
 						t.Fatalf("node table missing:\n%s", out.String())

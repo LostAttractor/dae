@@ -43,7 +43,7 @@ LAN/WAN 捕获接口列表及其解析出的实际 ifindex/角色集合必须相
 
 退出 tracepoint 注销真实退出的 daemon 身份，但不覆盖 `STOPPING`。普通停止先设置 `OFFLINE`，在关闭业务后卸载入口；进程替换则先设置 `STOPPING`，保留防护直到新运行时就绪。Block 拒绝 proxy、DNS/MITM capture、fallback、无法确认的报文和非首分片，只放行可证明的 explicit direct、必要控制协议，以及正式 daemon 和临时预检 PID 的受限豁免。合法 ARP、ICMP 等非捕获控制协议不等于报文解析失败。普通异常退出仍按 `unexpected_exit_behavior` 的 bypass/block 策略处理；panic 跳过正常清理，不全局改成 fail-closed。
 
-明确直连证据存入 `routing_result` 偏移 31 的 byte 和 `tcp_flow_state` 偏移 20 的 u32 `explicit_direct`，结构大小仍为 40/24 字节。零表示 unknown，旧 padding 为零的记录不能在 `STOPPING` 中证明 direct。fallback 0 只表示不受代次撤销，不等于 explicit direct；1 始终无效，其余为唯一发行令牌，没有 `PERMANENT` 特殊 token，持久发行序号不复用。
+明确直连证据存入 `routing_result` 偏移 31 的 byte 和 `tcp_flow_state` 偏移 20 的 u32 `explicit_direct`；偏移 24 的字节单独记录流量观察来源。结构大小分别为 40 和 32 字节。`explicit_direct` 为 0 时，记录不能在 `STOPPING` 中证明 direct。fallback 0 只表示不受代次撤销，不等于 explicit direct；1 始终无效，其余为唯一发行令牌，没有 `PERMANENT` 特殊 token，持久发行序号不复用。
 
 ## 交接状态
 
@@ -66,7 +66,7 @@ Block 前失败会清理预检进程并保留旧服务；若已暂停 API，则�
 
 阻断期间捕获流量直接丢弃，不承诺排队或零丢包。已有明确直连在仅有旧 guard、且该 guard 仍持有有效证据时可能继续由内核处理；新旧 guard 使用私有 maps，直连证据不跨代共享。重叠期间新 guard 可以因缺少本代证据而阻断旧 guard 放行的流量，后置失败可能使暂停持续到成功恢复。因此不承诺直连不中断或暂停时长。成功替换后采用与普通 restart 相同的 TCP 语义，不保留永久的 unknown-ACK 拒绝模式：在 `ONLINE` 下，无 handoff、真实 proxy socket 或已保存属性的非 SYN 包归入 native。旧客户端可能未收到 RST，因此不能承诺成功后所有旧未知 ACK 永不放行。非首分片仅在 `STOPPING` 期间统一阻断；恢复 `ONLINE` 后继续由首分片执行路由检查，允许直连报文重组，仍拒绝无法代理的首分片。RST 在本机关闭时发出，不保证端到端送达。
 
-TCP 从短期路由 handoff 转交给真实 accepted socket；SOCKHASH 只是可选索引加速，容量满或登记失败时回退到 proxy netns socket lookup，不把索引失败当作拒绝连接。`tcp_flow_map` 是 24 字节值的 LRU，仅保存 native 的路由 epoch、mark、fallback、SYN 序号及 explicit-direct 属性，不是代理连接准入 HASH 或 FIN/ACK 状态机，也没有 TCP timer takeover。淘汰会丢失保存的属性，不等于关闭真实连接；代理连接生命周期由 socket 和现有用户态关闭流程负责。
+TCP 从短期路由 handoff 转交给真实 accepted socket；SOCKHASH 只是可选索引加速，容量满或登记失败时回退到 proxy netns socket lookup，不把索引失败当作拒绝连接。`tcp_flow_map` 是 32 字节值的 LRU，仅保存 native 的路由 epoch、mark、fallback、SYN 序号、明确直连证据及流量观察来源，不是代理连接准入 HASH 或 FIN/ACK 状态机，也没有 TCP timer takeover。淘汰会丢失保存的属性，不等于关闭真实连接；代理连接生命周期由 socket 和现有用户态关闭流程负责。
 
 旧映像的用户态连接和内存缓存不迁移。私有 map 也不迁移连接状态。持久化配置、选择器和客户端成员在新映像中恢复；指标随新映像重新计数。进程替换不等同于保持连接的配置 reload。
 

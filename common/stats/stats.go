@@ -22,18 +22,19 @@ type Store struct {
 
 	startedAt time.Time
 
-	pathsMu        sync.RWMutex
-	paths          map[Path]*pathCounters
-	currentNodes   map[string]NodeIdentity
-	currentGroups  map[string]struct{}
-	pathPeak       int
-	retiredGroups  map[string][common.NetworkTypeCount]api.PathStats
-	networks       [common.NetworkTypeCount]pathCounters
-	networkHistory [api.TrafficHistorySampleCount][common.NetworkTypeCount]trafficRate
-	directFallback atomic.Int64
-	samplePathsMu  sync.Mutex
-	samplePaths    map[*pathCounters]struct{}
-	samplePeak     int
+	pathsMu         sync.RWMutex
+	paths           map[Path]*pathCounters
+	currentNodes    map[string]NodeIdentity
+	currentGroups   map[string]struct{}
+	pathPeak        int
+	retiredGroups   map[string][common.NetworkTypeCount]api.PathStats
+	retiredNetworks [common.NetworkTypeCount]api.PathStats
+	networkHistory  [api.TrafficHistorySampleCount][common.NetworkTypeCount]trafficRate
+	kernelDirect    *kernelTraffic
+	directFallback  atomic.Int64
+	samplePathsMu   sync.Mutex
+	samplePaths     map[*pathCounters]struct{}
+	samplePeak      int
 
 	devicesMu  sync.RWMutex
 	devices    map[[6]byte]*Store

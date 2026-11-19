@@ -593,7 +593,7 @@ func TestTrafficAndNetworkColorsCoverTheirCells(t *testing.T) {
 	colorsEnabled = true
 	t.Cleanup(func() { colorsEnabled = previous })
 
-	traffic := trafficSparkline([]uint64{0, 1, 1_250_000, 12_500_000}, 12_500_000)
+	traffic := trafficSparkline([]uint64{0, 1, 1_250_000, 12_500_000}, 12_500_000, nil)
 	if !strings.Contains(traffic, "\x1b[90m▁") || !strings.Contains(traffic, "\x1b[32m▂") ||
 		!strings.Contains(traffic, "\x1b[33m▂") || !strings.Contains(traffic, "\x1b[31m█") {
 		t.Fatalf("traffic speed levels are not colored independently: %q", traffic)

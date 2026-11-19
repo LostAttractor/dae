@@ -83,7 +83,7 @@ func TestTrafficColumnsAlignAcrossScopes(t *testing.T) {
 			}
 			return text.StringWidthWithoutEscSequences(line[:position])
 		}
-		if column(lines[0], "MAX ↓") >= column(lines[0], "TOTAL ↑") || !strings.HasSuffix(lines[0], "TOTAL ↓") {
+		if column(lines[0], "MAX ↓") >= column(lines[0], "TOTAL ↑") || !strings.HasSuffix(lines[0], "TOTAL % ↑/↓") {
 			t.Fatalf("totals did not follow both rate columns:\n%s", got)
 		}
 		for _, tc := range []struct {
@@ -96,10 +96,11 @@ func TestTrafficColumnsAlignAcrossScopes(t *testing.T) {
 		}
 		var slashes []int
 		metricsStart := column(lines[0], "AVG")
+		metricsEnd := column(lines[0], "TOTAL ↑")
 		for i, line := range lines[:4] {
 			var current []int
 			for pos, r := range line {
-				if r == '/' && text.StringWidthWithoutEscSequences(line[:pos]) >= metricsStart {
+				if width := text.StringWidthWithoutEscSequences(line[:pos]); r == '/' && width >= metricsStart && width < metricsEnd {
 					current = append(current, text.StringWidthWithoutEscSequences(line[:pos]))
 				}
 			}
@@ -172,6 +173,49 @@ func TestTrafficIsOneSharedBottomTable(t *testing.T) {
 	}
 }
 
+func TestStatusSharesUseProcessTotalsAndMatchingSampleWindows(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 0)
+	snapshot := &api.StatusSnapshot{
+		Stats: api.PathStats{ActiveConnections: 10, TotalConnections: 80, UploadBytes: 1000, DownloadBytes: 2000,
+			History: api.TrafficHistory{UploadBytesPerSecond: []uint64{4, 0}, DownloadBytesPerSecond: []uint64{0, 4}}},
+		KernelDirect: &api.TrafficStats{UploadBytes: 500, DownloadBytes: 800,
+			History: api.TrafficHistory{UploadBytesPerSecond: []uint64{1, 0}, DownloadBytesPerSecond: []uint64{0, 3}}},
+		Groups: []api.GroupStatus{
+			{Name: "proxy", Stats: api.PathStats{ActiveConnections: 2, TotalConnections: 20, UploadBytes: 100, DownloadBytes: 200,
+				History: api.TrafficHistory{UploadBytesPerSecond: []uint64{1, 0}, DownloadBytesPerSecond: []uint64{0, 1}}}},
+			{Name: "direct", TargetKind: "builtin", Stats: api.PathStats{ActiveConnections: 1, TotalConnections: 10, UploadBytes: 400}},
+		},
+	}
+	var ordinary, recent strings.Builder
+	Print(&ordinary, snapshot, false)
+	PrintRecent(&recent, snapshot)
+	for _, example := range []struct {
+		output, header, up, down string
+	}{{ordinary.String(), "TOTAL % ↑/↓", "50.0%", "40.0%"}, {recent.String(), "1M % ↑/↓", "25.0%", "75.0%"}} {
+		if !strings.Contains(example.output, example.header) || !strings.Contains(example.output, "20.0%/25.0%") {
+			t.Fatalf("missing traffic or connection share:\n%s", example.output)
+		}
+		_, after, found := strings.Cut(example.output, "\nKernel direct")
+		line, _, _ := strings.Cut(after, "\n")
+		if !found || !strings.Contains(line, example.up) || !strings.Contains(line, example.down) {
+			t.Fatalf("missing kernel direct or wrong denominator:\n%s", example.output)
+		}
+	}
+	// Userspace sampled both windows; only the first has a matching kernel sample.
+	snapshot.Stats.History.IncompleteSamples = []bool{false, true}
+	snapshot.KernelDirect.History.IncompleteSamples = []bool{false, true}
+	got := renderTraffic(snapshot, trafficRecent)
+	_, after, _ := strings.Cut(got, "\nKernel direct")
+	line, _, _ := strings.Cut(after, "\n")
+	if !strings.Contains(line, "█.") {
+		t.Fatalf("missing sample did not leave a gap in the trend:\n%s", got)
+	}
+	if !strings.HasSuffix(strings.Join(strings.Fields(line), ""), "25.0%/-") {
+		t.Fatalf("the incomplete download window changed the shares:\n%s", got)
+	}
+}
+
 func TestTrafficDetailsFitActualWidth(t *testing.T) {
 	withoutStatusColors(t)
 	groups := []api.GroupStatus{recentTestGroup(), recentTestGroup()}
@@ -206,7 +250,7 @@ func TestTrafficDetailsFitActualWidth(t *testing.T) {
 			if !strings.Contains(plain, "..........▂▃") || !strings.Contains(plain, "..........▄█") {
 				t.Fatalf("compact table lost either graph:\n%s", compact)
 			}
-			if lines := strings.Split(compact, "\n"); len(lines) != len(groups)+2 || !strings.HasSuffix(lines[3], formatBytes(groups[1].Stats.DownloadBytes)) {
+			if lines := strings.Split(compact, "\n"); len(lines) != len(groups)+2 || !strings.Contains(lines[3], formatBytes(groups[1].Stats.DownloadBytes)) {
 				t.Fatalf("groups wrapped or absent history gained data:\n%s", compact)
 			}
 			for line := range strings.SplitSeq(compact, "\n") {

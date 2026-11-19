@@ -7,7 +7,7 @@ package api
 
 import "time"
 
-const StatusSchemaVersion = 17
+const StatusSchemaVersion = 18
 
 type NetworkValues[T any] [NetworkTypeCount]T
 
@@ -19,6 +19,7 @@ type StatusSnapshot struct {
 	Uptime                    time.Duration            `json:"uptime"` // Server-observed time since StartedAt, in nanoseconds.
 	LastReloadAt              time.Time                `json:"last_reload_at"`
 	Stats                     PathStats                `json:"stats"`
+	KernelDirect              *TrafficStats            `json:"kernel_direct,omitempty"`
 	DirectFallbackConnections int64                    `json:"direct_fallback_connections"`
 	Networks                  NetworkValues[PathStats] `json:"networks"`
 	Tables                    []TableUsage             `json:"tables"`

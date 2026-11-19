@@ -315,7 +315,7 @@ const httpServer = createServer(async (req, res) => {
       fixture.nextGlobalRead = null;
       const status = override?.status || (fixture.mode === "denied" ? 403 : loginRequired ? 401 : 200);
       const plugins = fixture.plugins.map(plugin => authenticated ? plugin : { ...plugin, details: undefined });
-      const snapshot = { schema: fixture.statusSchema ?? 17, buffer_memory: { limit: 67108864, used: 1048576, peak: 2097152, denied: 3 }, version: "test-daemon", started_at: "2026-10-01T00:00:00Z", uptime: 600e9, stats: { ...fixture.stats, active_connections: 20 }, direct_fallback_connections: 3, groups: structuredClone(fixture.groups), tables: fixture.tables, compiled_plugins: fixture.compiled_plugins, plugins };
+      const snapshot = { schema: fixture.statusSchema ?? 18, buffer_memory: { limit: 67108864, used: 1048576, peak: 2097152, denied: 3 }, version: "test-daemon", started_at: "2026-10-01T00:00:00Z", uptime: 600e9, stats: { ...fixture.stats, active_connections: 20 }, direct_fallback_connections: 3, groups: structuredClone(fixture.groups), tables: fixture.tables, compiled_plugins: fixture.compiled_plugins, plugins };
       override?.started.resolve();
       if (override?.release) await override.release.promise;
       return json(status === 200 ? snapshot : { error: "Global status unavailable" }, status);
@@ -1114,6 +1114,11 @@ try {
     await ready();
     await until('document.querySelectorAll("#device-traffic .recharts-line-dot").length === 2');
     assert.match(await js('document.querySelector("#device-traffic .traffic-metrics").textContent'), /Upload rate0 B\/sDownload rate0 B\/s/);
+    fixture.stats.history = { upload_bytes_per_second: [0, 9999], download_bytes_per_second: [0, 9999], incomplete_samples: [false, true] };
+    await js('document.querySelector("#refresh").click()');
+    await ready();
+    await until('document.querySelectorAll("#device-traffic .recharts-line-dot").length === 2');
+    assert.match(await js('document.querySelector("#device-traffic .traffic-metrics").textContent'), /Upload rate—Download rate—/);
     fixture.nextDeviceRead = { status: 403, started: deferred() };
     await js('document.querySelector("#refresh").click()');
     await ready();
@@ -2917,11 +2922,11 @@ try {
     assert.equal(await js(`${notices}.length`), 0, "warnings clear with the authoritative alert");
   });
 
-  await test("capacity tables reject the prior schema without server alerts", async () => {
-    fixture.statusSchema = 16;
+  await test("global status rejects the prior traffic schema", async () => {
+    fixture.statusSchema = 17;
     await page();
     assert.match(await js('document.querySelector("#global-status").textContent'), /Global update failed/);
-    fixture.statusSchema = 17;
+    fixture.statusSchema = 18;
     await js('document.querySelector("#refresh").click()');
     await until('!document.querySelector("#global-status").textContent.includes("Global update failed")');
   });

@@ -80,8 +80,8 @@ func recentSelections(group api.GroupStatus) []string {
 	return selections
 }
 
-func renderRecentGroups(groups []api.GroupStatus) string {
-	header := table.Row{"GROUP", "STATE", "24H", "1H", "SELECTED", "ACTIVE"}
+func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
+	header := table.Row{"GROUP", "STATE", "CONNS(A/T)", "24H", "1H", "SELECTED"}
 	rows := make([]table.Row, 0, len(groups))
 	for _, group := range groups {
 		if group.TargetKind == "builtin" {
@@ -99,8 +99,9 @@ func renderRecentGroups(groups []api.GroupStatus) string {
 		for i, selection := range selections {
 			selections[i] = truncateStatusCell(selection, 32)
 		}
-		row := table.Row{group.Name, formatGroupConnectivityState(group), ratio, history, strings.Join(selections, "; "),
-			fmt.Sprint(group.Stats.ActiveConnections)}
+		row := table.Row{group.Name, formatGroupConnectivityState(group),
+			fmt.Sprintf("%d/%d%s", group.Stats.ActiveConnections, group.Stats.TotalConnections, connectionShare(group.Stats, total)),
+			ratio, history, strings.Join(selections, "; ")}
 		rows = append(rows, row)
 	}
 	if len(rows) == 0 {
@@ -125,7 +126,7 @@ func PrintRecent(out io.Writer, snapshot *api.StatusSnapshot) {
 		"dae " + snapshot.Version,
 		colorize(strings.ToUpper(string(health)), color),
 		"up " + formatUptime(snapshot.Uptime),
-		fmt.Sprintf("%d active", snapshot.Stats.ActiveConnections),
+		fmt.Sprintf("%d active / %d total (userspace)", snapshot.Stats.ActiveConnections, snapshot.Stats.TotalConnections),
 	}
 	writeStatusLine(out, strings.Join(summary, "  "), width)
 	for _, reason := range reasons {
@@ -134,7 +135,7 @@ func PrintRecent(out io.Writer, snapshot *api.StatusSnapshot) {
 
 	printTables(out, snapshot.Tables, false)
 	printBuiltinStatus(out, snapshot, false)
-	if groups := renderRecentGroups(snapshot.Groups); groups != "" {
+	if groups := renderRecentGroups(snapshot.Groups, snapshot.Stats); groups != "" {
 		fmt.Fprintf(out, "\n%s\n", groups)
 	}
 	printTraffic(out, snapshot, trafficRecent)

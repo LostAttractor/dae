@@ -299,7 +299,7 @@ func TestTCPFlowStateOwnedByKernel(t *testing.T) {
 				fresh := slices.Clone(syn)
 				fresh[len(fresh)-13]++
 				verdict := ^uint32(0)
-				want := new(bpfTcpFlowState{Mark: next.mark, SynSeq: binary.NativeEndian.Uint32(fresh[len(fresh)-16:]), ExplicitDirect: 1})
+				want := new(bpfTcpFlowState{Mark: next.mark, SynSeq: binary.NativeEndian.Uint32(fresh[len(fresh)-16:]), ExplicitDirect: 1, TrafficOrigin: 2})
 				if next.capture {
 					verdict, want = 7, nil
 				}

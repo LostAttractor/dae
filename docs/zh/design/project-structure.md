@@ -151,7 +151,7 @@ policy 内的 `rules {}` 与出站规则共享过滤条件解析、别名和数�
 
 TCP 报文是否属于代理取决于 dae 是否拥有该 tuple：accept 前由交接项拥有，之后由 dae 网络命名空间里的已接受 socket 拥有。`tcp_proxy_socket_map` 只索引活动 socket，未命中时回查命名空间 socket 表，不额外缓存代理归属或维护过期时间。代理生命周期由 dae 路由的 SYN 开始、随 socket 结束：冷启动时没有代理连接，正常退出时全部 reset。无主报文按原生转发，保留自身 mark，包括早于 datapath 建立的连接及 dae 的 socket 消失后迟到的报文。
 
-`tcp_flow_map` 是内核直通连接属性的 LRU，属性由 SYN 的路由决定固定。24 字节的 `tcp_flow_state` 保存设备版本、mark、fallback 令牌和 SYN 序列号。只有 dae 路由的 SYN 会创建或替换条目，普通无 mark 的直通也有条目，使后续报文不必查 socket；发送方的 RST 按保存的 mark 转发后删除条目。令牌 0 表示不受 fallback 代次撤销约束，1 始终无效，其他值由用户态为组及网络类型的 fallback 代次分配。命中有效条目的报文打上保存的 mark；设备版本变更或 fallback 令牌被收回后条目失效，报文交给透明 TCP 栈，由监听 socket reset 连接，使其按当前策略重连，离线时丢弃。LRU 淘汰只丢掉连接的属性、不中断连接：连接按原生转发、使用报文自身 mark，fallback 结束时也不再被 reset。首个分片不能携带 mark，也不能拆分到代理路径，因此代理拥有、带 mark 或条目失效的分片都会丢弃。
+`tcp_flow_map` 是内核直通连接属性的 LRU，属性由 SYN 的路由决定固定。32 字节的 `tcp_flow_state` 保存设备版本、mark、fallback 令牌、SYN 序列号，以及各自独立的明确直连证据和流量观察来源。只有 dae 路由的 SYN 会创建或替换条目，普通无 mark 的直通也有条目，使后续报文不必查 socket；发送方的 RST 按保存的 mark 转发后删除条目。令牌 0 表示不受 fallback 代次撤销约束，1 始终无效，其他值由用户态为组及网络类型的 fallback 代次分配。命中有效条目的报文打上保存的 mark；设备版本变更或 fallback 令牌被收回后条目失效，报文交给透明 TCP 栈，由监听 socket reset 连接，使其按当前策略重连，离线时丢弃。LRU 淘汰只丢掉连接的属性、不中断连接：连接按原生转发、使用报文自身 mark，fallback 结束时也不再被 reset。首个分片不能携带 mark，也不能拆分到代理路径，因此代理拥有、带 mark 或条目失效的分片都会丢弃。
 
 新出站 SYN 选定新的路径，相同初始序列号的重传保留既有决定；选择代理会清除该 tuple 的旧条目。SYN-ACK 是对入站握手的应答：已有条目时沿用，从不创建条目。入站连接不需要条目。
 

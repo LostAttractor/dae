@@ -14,6 +14,21 @@ func formatConnCounts(value api.PathStats) clitable.Cell {
 	return clitable.Parts(fmt.Sprint(value.ActiveConnections), "/", fmt.Sprint(value.TotalConnections))
 }
 
+func formatShare(value, total float64) string {
+	if total <= 0 {
+		return "-"
+	}
+	return formatRatio(value / total)
+}
+
+func connectionShare(value, total api.PathStats) string {
+	if total.ActiveConnections == 0 && total.TotalConnections == 0 {
+		return ""
+	}
+	return " (" + formatShare(float64(value.ActiveConnections), float64(total.ActiveConnections)) + "/" +
+		formatShare(float64(value.TotalConnections), float64(total.TotalConnections)) + ")"
+}
+
 func availabilityCell(ratio float64, failed, total int64) clitable.Cell {
 	if total == 0 {
 		return clitable.Parts(formatRatio(ratio))

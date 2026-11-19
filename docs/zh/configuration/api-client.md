@@ -87,15 +87,17 @@ Go SDK 自建 transport，不依赖应用对 `http.DefaultTransport` 的修改�
 所有文本状态模式都在底部显示统一的 `Traffic` 表：
 
 ```text
-GROUP / DIALER                UPLOAD 1M     DOWNLOAD 1M   AVG /MAX ↑     AVG /MAX ↓     TOTAL ↑  TOTAL ↓
-ALL                           ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  7.21M    85.5M
-direct                        ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  63.5K    112K
-proxy_jp (total) [lightsail]  ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M    85.4M
+GROUP / DIALER                UPLOAD 1M     DOWNLOAD 1M   AVG /MAX ↑     AVG /MAX ↓     TOTAL ↑  TOTAL ↓  TOTAL % ↑/↓
+ALL                           ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  12.2M    128M     100.0%/100.0%
+Kernel direct                 ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  4.99M    42.5M     40.9%/33.2%
+direct (userspace)            ..........▁▁  ..........▁▁  0   /0bps      0   /0bps      63.5K    112K       0.5%/0.1%
+proxy_jp (total) [lightsail]   ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M    85.4M     58.6%/66.7%
 ```
 
 - 普通 status 显示有活动连接或累计有效载荷字节的 group，组内列出当前选中、有活动连接或累计字节的 dialer。`--recent` 只显示最近一分钟上传或下载样本非零的 group/dialer；仅有当前选择、活动连接或历史累计量不会保留该行。筛选后只有一个 dialer 时合并为 `group (total) [dialer]`，方括号只标记可见节点，数据仍是整组统计；多个时显示 `group (total)` 和缩进明细。同名但不同 ID 的 dialer 分开统计。`--verbose` 展开全部 group，并包含空闲 dialer。
-- 内置 direct 在各模式下都使用一行 `direct` 展示组级总量，不重复展开同名节点。
+- 内置 direct 使用一行 `direct (userspace)` 展示组级总量，不重复展开同名节点。
 - `ALL` 始终显示并使用全局统计；group 行（包括合并行）使用 API 的 group 统计，包含已退休路径。同一 dialer 在不同 group 中分别计量，各统计层级不应相加。`TOTAL ↑`、`TOTAL ↓` 是累计上传、下载的有效载荷字节数，跨 reload 保留，重启清零。
+- `Kernel direct` 已计入 `ALL`，不计入用户态 `direct` 组。`TOTAL % ↑/↓` 显示各行累计上传、下载占 `ALL` 的比例；`--recent` 只使用内核和用户态都采样完整的窗口计算 `1M % ↑/↓`。分母为零时显示 `-`。
 - `UPLOAD 1M`、`DOWNLOAD 1M` 使用最近十二个已完成的五秒吞吐样本，时间从左到右。同一行上下行共用高度尺度，各行分别缩放；没有历史时显示 `-`。
 - `AVG/MAX` 位于趋势图之后、`TOTAL ↑/↓` 之前，显示同一窗口内已有样本的平均和最大比特率。完整表格超出终端宽度时，普通和 recent 视图隐藏这两个速率列；`--verbose` 始终包含它们。剩余溢出从右缘截断。
 - `GROUP / DIALER` 标签列最多占 52 个显示列，超长以 `…` 省略，空间不足时省去方括号内的名称。名称内部的空白统一为空格，确保每个条目只占一行。
@@ -109,18 +111,15 @@ proxy_jp (total) [lightsail]  ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂
 ```text
 direct: 8 active · 120 total · Fallback Total 3
 
-GROUP     STATE  24H      1H            SELECTED              ACTIVE
-proxy_hk  UP     100.00%  [......++++]  香港 2                0
-proxy_jp  UP     100.00%  [......++++]  lightsail             108
-proxy_tw  UP     100.00%  [......++++]  台湾 3                0
-proxy_us  UP     100.00%  [......++++]  美国 1                0
-tor       UP     100.00%  [......++++]  tor                   0
+GROUP     STATE  CONNS(A/T)             24H      1H            SELECTED
+proxy_hk  UP     0/100 (0.0%/2.5%)      100.00%  [......++++]  香港 2
+proxy_jp  UP     108/3780 (93.1%/94.5%)  100.00%  [......++++]  lightsail
 ```
 
-- `ACTIVE` 显示组的活动连接数。fallback 是进程级的单一 direct 计数，不按节点、组或网络分别维护。它累计因无可用节点而回退到 direct 且在用户态成功建立的连接，不含内核直连转发的 fallback 流，跨 reload 保留，重启清零，不表示当前正在 fallback 的连接数。
+- `CONNS(A/T)` 显示组的活动和累计连接数，括号内分别为其占进程用户态连接总数的比例。fallback 是进程级的单一 direct 计数，不按节点、组或网络分别维护。它累计因无可用节点而回退到 direct 且在用户态成功建立的连接，不含内核直连转发的 fallback 流，跨 reload 保留，重启清零，不表示当前正在 fallback 的连接数。
 - `SELECTED` 按 `selected_node_ids` 显示当前选中的节点。紧凑视图只列出已确认支持或已经有选择的网络；没有当前选择的 `unknown` 和 `unsupported` IP 家族、协议均省略。所有显示的网络选中同一节点时只写节点名。只有选择不同才用 `ipv4:`、`ipv6:`、`tcp:`、`udp:` 或具体网络名区分，并用分号连接。已确认支持但没有当前选择时显示 `-`；所有网络都没有选择时也显示 `-`。`random` 表示逐连接随机选择，没有稳定的组级节点。已有连接可能仍使用先前选择的节点。
 - `STATE`、`24H`、`1H` 分列显示当前状态、时间加权可用率和十个六分钟连通性桶。表头和数据统一左对齐，百分比与历史图也保持各自固定的左侧起点。无颜色时 `+` / `x` / `.` 分别表示可用、不可用、未观察；彩色终端使用绿点、红点和灰色空心点。无连通性检查的组显示 `N/A`，可用率和历史显示 `-`。
-- 组名最多占 18 个显示列，每个节点选择最多占 32 个显示列，超长部分以 `…` 省略，支持中文和 ANSI 颜色。表头、组行和全局摘要超过终端宽度时直接截断右侧，不生成续行，右侧的部分节点或计数可能因此不可见。无法获取终端宽度时不做整行截断。
+- 组名最多占 18 个显示列，每个节点选择最多占 32 个显示列，超长部分以 `…` 省略，支持中文和 ANSI 颜色。表头、组行和全局摘要超过终端宽度时直接截断右侧，不生成续行，右侧的部分节点可能因此不可见。无法获取终端宽度时不做整行截断。
 
 ## Web 独立更新
 
@@ -325,7 +324,7 @@ JSON 修改请求要求 `X-Dae-API: 1`，SDK 自动携带；MITM 修改还要求
 
 ## 状态字段
 
-当前 `StatusSnapshot.schema` 为 `17`。顶层 `direct_fallback_connections` 是单一的 direct fallback 计数；`PathStats` 只包含活动/累计连接、流量总量及历史，不包含 fallback 字段。Prometheus 的 `dae_fallback_connections_total` 是一条无标签的进程级计数。`tables` 覆盖内核表和用户态资源池，提供 `scope`、`on_full` 和可选的 `error`、`alert`；`limit: 0` 表示无容量上限，非空 `error` 表示 `used` 不可用。域名表 `breakdown.gc` 是按时间回收的 pair 数量；内核 `candidates` 表示容量选择前的候选 IP 数量。顶层 `buffer_memory` 提供进程级 body buffer 内存预算，没有活动插件时仍提供。插件报告位于 `plugins[].details`；Surge 报告提供 `enabled` 与 `modules`，独立 Surge 命令按实例汇总这些报告。客户端忽略新增响应字段，拒绝不支持的 schema、null 响应、重复 JSON 键与类型错误；请求中的未知字段仍被拒绝。不兼容的状态结构调整必须增加 schema。状态端点为 `/api/status`。
+当前 `StatusSnapshot.schema` 为 `18`。顶层 `direct_fallback_connections` 是单一的 direct fallback 计数；`PathStats` 只包含活动/累计连接、流量总量及历史，不包含 fallback 字段。Prometheus 的 `dae_fallback_connections_total` 是一条无标签的进程级计数。`tables` 覆盖内核表和用户态资源池，提供 `scope`、`on_full` 和可选的 `error`、`alert`；`limit: 0` 表示无容量上限，非空 `error` 表示 `used` 不可用。域名表 `breakdown.gc` 是按时间回收的 pair 数量；内核 `candidates` 表示容量选择前的候选 IP 数量。顶层 `buffer_memory` 提供进程级 body buffer 内存预算，没有活动插件时仍提供。插件报告位于 `plugins[].details`；Surge 报告提供 `enabled` 与 `modules`，独立 Surge 命令按实例汇总这些报告。客户端忽略新增响应字段，拒绝不支持的 schema、null 响应、重复 JSON 键与类型错误；请求中的未知字段仍被拒绝。不兼容的状态结构调整必须增加 schema。状态端点为 `/api/status`。
 
 节点延迟统计只包含成功探测。自动组的 `selection` 提供本组角色（选中、监测、备用）、有效优先级、有符号评分、已验证的恢复时长和测量时间。CLI 在故障期间显示 `[degraded]`，首次恢复成功后显示 `[recover 5s/30s verified]`，进度仅在成功探测后推进。状态列同时显示正在验证、排队或恢复观察期间下次 recheck 的实际倒计时。节点 `dormant` 为真才表示物理休眠，最近一次观测未失败时在状态列显示一次，历史延迟附带样本年龄；故障节点改为显示 `unavailable` 和重试时间；备用路径仍可共享其他组的监测，`recovery` 报告实际检查与重试。详见[自动节点选择](outbound-selection.md)。
 
@@ -350,6 +349,8 @@ Registry 的 `used` 是域名–IP 配对数，`breakdown.domains`、`ips`、`ip
 时间戳采用 RFC 3339；Go 零时间 `0001-01-01T00:00:00Z` 表示尚未发生。状态内所有 duration 为整数纳秒；selector 的 `latency_ms` 单独采用毫秒。`up_ratio` 范围为 `0..1`，依据可观测时间加权；`seen=false` 表示尚无有效观察。
 
 流量总计为字节，`history.upload_bytes_per_second` / `download_bytes_per_second` 是每 5 秒完成一次的平均字节速率，按从旧到新排列，最多 12 项。启动不足一分钟时长度较短；两方向长度相同。计数器在守护进程重启后重置，重载保留。64 位计数在 JavaScript 中超过 `2^53-1` 时可能丢失精度；需要精确总量的客户端应使用支持大整数的 JSON 解析器。
+
+全局 `stats` 和 `networks` 的流量包含观察到的内核直连有效载荷；首次成功采样后，`kernel_direct` 单独给出这部分数据。这些历史的 `incomplete_samples` 标记内核数据不完整的窗口；采样恢复时会补齐累计字节，但不会补写缺失窗口的速率。内核计量统计由 dae 路由为直连的未分片 TCP/UDP 包，以及在原客户端的回程接口上匹配到的回包；TCP 重传按实际观察到的流量计入。不统计无法归因的流量、dae API 流量和本地生成的响应。连接数、组统计和设备状态仍使用用户态口径。
 
 启用连通检查的组，其 `availability.recent.states` 为过去一小时的 10 个桶，每桶 6 分钟，旧到新；桶内出现不可用则记为 `unavailable`，否则有可用观察为 `available`，没有观察为 `unknown`。未检查的组不展示这段历史。节点 ID 是 API 的不透明标识，不能用名称、数组索引或客户端自行计算的哈希代替。
 

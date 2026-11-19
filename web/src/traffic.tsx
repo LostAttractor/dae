@@ -26,17 +26,22 @@ export function TrafficPanel({ stats }: { stats: PathStats }) {
   const history = stats.history || {};
   const upload = (history.upload_bytes_per_second || []).slice(-sampleCount);
   const download = (history.download_bytes_per_second || []).slice(-sampleCount);
+  const incomplete = (history.incomplete_samples || []).slice(-sampleCount);
   // Missing history stays empty; the right edge is the latest completed sample.
-  const data = Array.from({ length: sampleCount }, (_, index) => ({
-    seconds: (index - sampleCount + 1) * sampleSeconds,
-    upload: upload[index - sampleCount + upload.length] ?? null,
-    download: download[index - sampleCount + download.length] ?? null,
-  }));
-  const hasSamples = upload.length > 0 || download.length > 0;
+  const data = Array.from({ length: sampleCount }, (_, index) => {
+    const missing = incomplete[index - sampleCount + incomplete.length];
+    return {
+      seconds: (index - sampleCount + 1) * sampleSeconds,
+      upload: missing ? null : upload[index - sampleCount + upload.length] ?? null,
+      download: missing ? null : download[index - sampleCount + download.length] ?? null,
+    };
+  });
+  const hasSamples = data.some(point => point.upload !== null || point.download !== null);
+  const latest = data.at(-1)!;
   const metrics = [
     ["Active connections", (stats.active_connections ?? 0).toLocaleString()],
-    ["Upload rate", upload.length ? rate(upload.at(-1)) : "—"],
-    ["Download rate", download.length ? rate(download.at(-1)) : "—"],
+    ["Upload rate", latest.upload === null ? "—" : rate(latest.upload)],
+    ["Download rate", latest.download === null ? "—" : rate(latest.download)],
   ];
   return <div className="traffic-panel">
     <dl className="traffic-metrics mt-2.5 mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-x-3 gap-y-2.5 tabular-nums">{metrics.map(([label, value]) => <div key={label}>
@@ -54,7 +59,7 @@ export function TrafficPanel({ stats }: { stats: PathStats }) {
           <Suspense fallback={<p className={empty} role="status">Loading traffic chart…</p>}>
             <TrafficChart data={data} />
           </Suspense>
-        </ChartBoundary> : <p className={empty} role="status">Waiting for the first traffic sample…</p>}
+        </ChartBoundary> : <p className={empty} role="status">{incomplete.length ? "No complete traffic samples." : "Waiting for the first traffic sample…"}</p>}
       </div>
       <p className="chart-caption mt-1.5 text-xs text-kumo-subtle">Recent minute · 5-second samples</p>
     </figure>

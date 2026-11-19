@@ -2054,18 +2054,21 @@ export interface components {
              */
             direct_fallback_connections: number;
             groups: components["schemas"]["GroupStatus"][];
+            /** @description Observed kernel-direct payload bytes, already included in stats and networks. Omitted before the first successful sample. Does not count connections. */
+            kernel_direct?: components["schemas"]["TrafficStats"];
             /** Format: date-time */
             last_reload_at: string;
-            /** @description Network order: tcp4, tcp6, udp4, udp6. */
+            /** @description Network order: tcp4, tcp6, udp4, udp6. Traffic includes observed kernel-direct payload; connection counts cover userspace only. */
             networks: components["schemas"]["PathStats"][];
             plugins?: components["schemas"]["PluginInstanceStatus"][];
             /**
              * Format: int64
              * @constant
              */
-            schema: 17;
+            schema: 18;
             /** Format: date-time */
             started_at: string;
+            /** @description Process totals. Traffic includes observed kernel-direct payload; connection counts cover userspace only. */
             stats: components["schemas"]["PathStats"];
             tables: components["schemas"]["TableUsage"][];
             /**
@@ -2152,8 +2155,17 @@ export interface components {
         TrafficHistory: {
             /** @description Oldest first; completed 5-second averages in bytes/second. Both directions have equal length, 0–12 samples. */
             download_bytes_per_second: number[];
+            /** @description Optional mask aligned with both rates, oldest first. True means the sample is incomplete and must not be used for rate comparisons. Omitted when all samples are complete. */
+            incomplete_samples?: boolean[];
             /** @description Oldest first; completed 5-second averages in bytes/second. Both directions have equal length, 0–12 samples. */
             upload_bytes_per_second: number[];
+        };
+        TrafficStats: {
+            /** @description Unsigned 64-bit count; JavaScript clients must account for integer precision above 2^53-1. */
+            download_bytes: number;
+            history: components["schemas"]["TrafficHistory"];
+            /** @description Unsigned 64-bit count; JavaScript clients must account for integer precision above 2^53-1. */
+            upload_bytes: number;
         };
     };
     responses: {

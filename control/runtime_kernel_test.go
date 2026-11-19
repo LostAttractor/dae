@@ -104,7 +104,7 @@ func TestRuntimeKernelGenerationIsolationAndLinkUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, pair := range [][2]*ebpf.Map{{old.TcpFlowMap, next.TcpFlowMap}, {old.TcpProxySocketMap, next.TcpProxySocketMap}, {old.RoutingTuplesMap, next.RoutingTuplesMap}, {old.UdpBindingsMap, next.UdpBindingsMap}, {old.ListenSocketMap, next.ListenSocketMap}, {old.DnsCookieMap, next.DnsCookieMap}, {old.DnsHandoffMap, next.DnsHandoffMap}, {old.DnsReplyMap, next.DnsReplyMap}} {
+		for _, pair := range [][2]*ebpf.Map{{old.TcpFlowMap, next.TcpFlowMap}, {old.DirectTrafficMap, next.DirectTrafficMap}, {old.TcpProxySocketMap, next.TcpProxySocketMap}, {old.RoutingTuplesMap, next.RoutingTuplesMap}, {old.UdpBindingsMap, next.UdpBindingsMap}, {old.ListenSocketMap, next.ListenSocketMap}, {old.DnsCookieMap, next.DnsCookieMap}, {old.DnsHandoffMap, next.DnsHandoffMap}, {old.DnsReplyMap, next.DnsReplyMap}} {
 			if mapID(pair[0]) != mapID(pair[1]) {
 				t.Fatal("generation lost Runtime connection state")
 			}

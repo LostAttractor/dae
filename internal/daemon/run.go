@@ -101,12 +101,6 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 	if err != nil {
 		return err
 	}
-	stopSampling, err := stats.DefaultStore.StartSampling()
-	if err != nil {
-		return fmt.Errorf("start traffic sampling: %w", err)
-	}
-	// Keep sampling through reloads and until all traffic producers have drained.
-	defer stopSampling()
 	var inheritedAPI *apiserver.Server
 	if incoming != nil {
 		inheritedAPI, err = incoming.takeManagement(conf.API, conf.Global.LanInterface)
@@ -128,6 +122,11 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 
 	started := time.Now()
 	datapath := control.NewRuntime()
+	stopSampling, err := stats.DefaultStore.StartSampling(datapath.KernelDirectTraffic)
+	if err != nil {
+		return fmt.Errorf("start traffic sampling: %w", err)
+	}
+	defer stopSampling()
 	defer func() {
 		if closeErr := datapath.Close(); closeErr != nil && !errors.Is(runErr, closeErr) {
 			runErr = errors.Join(runErr, closeErr)

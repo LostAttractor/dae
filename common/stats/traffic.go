@@ -38,6 +38,14 @@ type trafficRate struct {
 	DownloadBytesPerSecond uint64
 }
 
+type kernelTraffic struct {
+	counters [common.NetworkTypeCount]api.TrafficCounters
+	history  [api.TrafficHistorySampleCount]trafficRate
+	complete [api.TrafficHistorySampleCount]bool
+	ready    bool
+	baseline bool
+}
+
 type pathCounters struct {
 	path         Path
 	sampling     atomic.Bool
@@ -56,7 +64,6 @@ type pathCounters struct {
 type Connection struct {
 	store  *Store
 	stats  *pathCounters
-	totals *pathCounters
 	device *Connection
 
 	stateMu              sync.Mutex
@@ -94,17 +101,11 @@ func (s *Store) OpenConnection(path Path, directFallback bool) *Connection {
 		admitted.active.Add(1)
 		counters = admitted
 	})
-	var totals *pathCounters
-	if path.Network.Valid() {
-		totals = &s.networks[path.Network]
-		totals.total.Add(1)
-		totals.active.Add(1)
-	}
 	if directFallback {
 		s.directFallback.Add(1)
 	}
 	s.track(counters)
-	return &Connection{store: s, stats: counters, totals: totals}
+	return &Connection{store: s, stats: counters}
 }
 
 // DirectFallbackConnections counts no-connectivity fallbacks to direct
@@ -119,9 +120,6 @@ func (c *Connection) RecordUpload(bytes uint64) {
 		return
 	}
 	c.stats.upload.Add(bytes)
-	if c.totals != nil {
-		c.totals.upload.Add(bytes)
-	}
 	c.store.track(c.stats)
 	if c.device != nil {
 		c.device.RecordUpload(bytes)
@@ -133,9 +131,6 @@ func (c *Connection) RecordDownload(bytes uint64) {
 		return
 	}
 	c.stats.download.Add(bytes)
-	if c.totals != nil {
-		c.totals.download.Add(bytes)
-	}
 	c.store.track(c.stats)
 	if c.device != nil {
 		c.device.RecordDownload(bytes)
@@ -205,6 +200,10 @@ func bytesPerSecond(bytes uint64, elapsed time.Duration) uint64 {
 }
 
 func (s *Store) sampleAt(now time.Time) {
+	s.sampleTrafficAt(now, nil)
+}
+
+func (s *Store) sampleTrafficAt(now time.Time, kernel *[common.NetworkTypeCount]api.TrafficCounters) {
 	s.samplingMu.Lock()
 	defer s.samplingMu.Unlock()
 	elapsed := now.Sub(s.windowStartedAt)
@@ -270,6 +269,32 @@ func (s *Store) sampleAt(now time.Time) {
 			network.DownloadBytesPerSecond = addRate(network.DownloadBytesPerSecond, rate.DownloadBytesPerSecond)
 		}
 	}
+	if kernel != nil && s.kernelDirect == nil {
+		s.kernelDirect = new(kernelTraffic)
+	}
+	if direct := s.kernelDirect; direct != nil {
+		// A read after a gap restores totals, but cannot break the delta into windows.
+		complete := kernel != nil && (direct.baseline || s.completedSamples == 0)
+		direct.complete[slot] = complete
+		direct.history[slot] = trafficRate{}
+		if complete {
+			combined := &direct.history[slot]
+			for network, current := range *kernel {
+				last := direct.counters[network]
+				up := bytesPerSecond(current.UploadBytes-last.UploadBytes, elapsed)
+				down := bytesPerSecond(current.DownloadBytes-last.DownloadBytes, elapsed)
+				rate := &s.networkHistory[slot][network]
+				rate.UploadBytesPerSecond = addRate(rate.UploadBytesPerSecond, up)
+				rate.DownloadBytesPerSecond = addRate(rate.DownloadBytesPerSecond, down)
+				combined.UploadBytesPerSecond = addRate(combined.UploadBytesPerSecond, up)
+				combined.DownloadBytesPerSecond = addRate(combined.DownloadBytesPerSecond, down)
+			}
+		}
+		if kernel != nil {
+			direct.counters, direct.ready = *kernel, true
+		}
+		direct.baseline = kernel != nil
+	}
 	s.completedSamples++
 	s.retirePaths()
 	// Sample devices without excluding admission to known devices; only the
@@ -306,9 +331,6 @@ func (c *Connection) Close() error {
 	c.closed = true
 	c.stateMu.Unlock()
 	c.stats.active.Add(-1)
-	if c.totals != nil {
-		c.totals.active.Add(-1)
-	}
 	c.store.track(c.stats)
 	if c.device != nil {
 		return c.device.Close()
@@ -334,6 +356,7 @@ func (s *Store) pathHistoryLocked(path Path) api.TrafficHistory {
 type TrafficSnapshot struct {
 	Paths                     map[Path]api.PathStats
 	Networks                  [common.NetworkTypeCount]api.PathStats
+	KernelDirect              *api.TrafficStats
 	RetiredGroups             map[string][common.NetworkTypeCount]api.PathStats
 	Groups                    map[string]struct{} // Configured groups; device stores leave it nil to count all.
 	StartedAt                 time.Time
@@ -344,12 +367,58 @@ func (s *Store) snapshot(includeHistory bool) TrafficSnapshot {
 	s.samplingMu.RLock()
 	// Read fallbacks before connection totals, in reverse admission order.
 	snapshot := TrafficSnapshot{StartedAt: s.startedAt, DirectFallbackConnections: s.DirectFallbackConnections()}
-	for network := range s.networks {
-		snapshot.Networks[network] = s.networks[network].snapshot()
+	s.pathsMu.RLock()
+	snapshot.Networks = s.retiredNetworks
+	snapshot.Paths = make(map[Path]api.PathStats, len(s.paths))
+	snapshot.RetiredGroups = maps.Clone(s.retiredGroups)
+	// Reconcile replaces the set instead of mutating it.
+	snapshot.Groups = s.currentGroups
+	for path, counters := range s.paths {
+		pathStats := counters.snapshot()
+		// Process and group totals must include the same observation of every path.
+		if path.Network.Valid() {
+			AddPathStats(&snapshot.Networks[path.Network], pathStats)
+		}
 		if includeHistory {
-			count := int(min(s.completedSamples, api.TrafficHistorySampleCount))
-			history := api.TrafficHistory{UploadBytesPerSecond: make([]uint64, count), DownloadBytesPerSecond: make([]uint64, count)}
-			start := (s.completedSamples - uint64(count)) % api.TrafficHistorySampleCount
+			pathStats.History = s.pathHistoryLocked(path)
+		}
+		snapshot.Paths[path] = pathStats
+	}
+	s.pathsMu.RUnlock()
+
+	count := int(min(s.completedSamples, api.TrafficHistorySampleCount))
+	start := (s.completedSamples - uint64(count)) % api.TrafficHistorySampleCount
+	var incomplete []bool
+	if kernel := s.kernelDirect; kernel != nil && includeHistory {
+		for i := range count {
+			if !kernel.complete[(start+uint64(i))%api.TrafficHistorySampleCount] {
+				if incomplete == nil {
+					incomplete = make([]bool, count)
+				}
+				incomplete[i] = true
+			}
+		}
+	}
+	if kernel := s.kernelDirect; kernel != nil && kernel.ready {
+		direct := new(api.TrafficStats)
+		for network, counters := range kernel.counters {
+			direct.UploadBytes += counters.UploadBytes
+			direct.DownloadBytes += counters.DownloadBytes
+			snapshot.Networks[network].UploadBytes += counters.UploadBytes
+			snapshot.Networks[network].DownloadBytes += counters.DownloadBytes
+		}
+		if includeHistory {
+			direct.History = api.TrafficHistory{UploadBytesPerSecond: make([]uint64, count), DownloadBytesPerSecond: make([]uint64, count), IncompleteSamples: incomplete}
+			for i := range count {
+				rate := kernel.history[(start+uint64(i))%api.TrafficHistorySampleCount]
+				direct.History.UploadBytesPerSecond[i], direct.History.DownloadBytesPerSecond[i] = rate.UploadBytesPerSecond, rate.DownloadBytesPerSecond
+			}
+		}
+		snapshot.KernelDirect = direct
+	}
+	if includeHistory {
+		for network := range snapshot.Networks {
+			history := api.TrafficHistory{UploadBytesPerSecond: make([]uint64, count), DownloadBytesPerSecond: make([]uint64, count), IncompleteSamples: incomplete}
 			for i := range count {
 				rate := s.networkHistory[(start+uint64(i))%api.TrafficHistorySampleCount][network]
 				history.UploadBytesPerSecond[i], history.DownloadBytesPerSecond[i] = rate.UploadBytesPerSecond, rate.DownloadBytesPerSecond
@@ -357,19 +426,6 @@ func (s *Store) snapshot(includeHistory bool) TrafficSnapshot {
 			snapshot.Networks[network].History = history
 		}
 	}
-	s.pathsMu.RLock()
-	snapshot.Paths = make(map[Path]api.PathStats, len(s.paths))
-	snapshot.RetiredGroups = maps.Clone(s.retiredGroups)
-	// Reconcile replaces the set instead of mutating it.
-	snapshot.Groups = s.currentGroups
-	for path, counters := range s.paths {
-		pathStats := counters.snapshot()
-		if includeHistory {
-			pathStats.History = s.pathHistoryLocked(path)
-		}
-		snapshot.Paths[path] = pathStats
-	}
-	s.pathsMu.RUnlock()
 	s.samplingMu.RUnlock()
 	return snapshot
 }
@@ -414,6 +470,13 @@ func AddPathStats(dst *api.PathStats, other api.PathStats) {
 	dst.DownloadBytes += other.DownloadBytes
 	dst.History.UploadBytesPerSecond = addHistorySamples(dst.History.UploadBytesPerSecond, other.History.UploadBytesPerSecond)
 	dst.History.DownloadBytesPerSecond = addHistorySamples(dst.History.DownloadBytesPerSecond, other.History.DownloadBytesPerSecond)
+	if len(dst.History.IncompleteSamples) == 0 {
+		dst.History.IncompleteSamples = slices.Clone(other.History.IncompleteSamples)
+	} else {
+		for i, incomplete := range other.History.IncompleteSamples {
+			dst.History.IncompleteSamples[i] = dst.History.IncompleteSamples[i] || incomplete
+		}
+	}
 }
 
 func addHistorySamples(current, other []uint64) []uint64 {
@@ -481,16 +544,17 @@ func (s *Store) retirePaths() {
 			continue
 		}
 		delete(s.paths, path)
+		totals := counters.snapshot()
+		if path.Network.Valid() {
+			AddPathStats(&s.retiredNetworks[path.Network], totals)
+		}
 		// Kept per group name, including removed groups, which may return.
 		if path.InGroup() {
 			if s.retiredGroups == nil {
 				s.retiredGroups = make(map[string][common.NetworkTypeCount]api.PathStats)
 			}
 			networks := s.retiredGroups[path.Outbound]
-			totals := counters.snapshot()
-			networks[path.Network].TotalConnections += totals.TotalConnections
-			networks[path.Network].UploadBytes += totals.UploadBytes
-			networks[path.Network].DownloadBytes += totals.DownloadBytes
+			AddPathStats(&networks[path.Network], totals)
 			s.retiredGroups[path.Outbound] = networks
 		}
 		labels := pathLabelValues(path)

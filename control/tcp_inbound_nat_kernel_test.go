@@ -19,6 +19,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -39,6 +41,19 @@ func TestTCPInboundNativeNATKernel(t *testing.T) {
 		for _, mode := range []string{"local", "local-dnat", "forwarded-dnat", "bootstrap"} {
 			t.Run(fmt.Sprintf("%s/ipv6=%t", mode, ipv6), func(t *testing.T) {
 				testTCPInboundNativeNAT(t, nft, ipv6, mode)
+			})
+		}
+	}
+}
+
+func TestTCPOutboundNativeTrafficKernel(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("BPF and network namespace privileges required")
+	}
+	for _, ipv6 := range []bool{false, true} {
+		for _, mode := range []string{"outbound-local", "outbound-forwarded"} {
+			t.Run(fmt.Sprintf("%s/ipv6=%t", mode, ipv6), func(t *testing.T) {
+				testTCPInboundNativeNAT(t, "", ipv6, mode)
 			})
 		}
 	}
@@ -70,7 +85,9 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 	configureDatapathTestNamespace(t)
 	must(netns.Set(router))
 	serverNS := router
-	if mode == "forwarded-dnat" {
+	forwarded := mode == "forwarded-dnat" || mode == "outbound-forwarded"
+	outbound := strings.HasPrefix(mode, "outbound-")
+	if forwarded {
 		serverNS, err = netns.New()
 		must(err)
 		defer serverNS.Close()
@@ -113,7 +130,7 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 	wanLink := pair("tcp-wan", "tcp-client", clientNS, wan, clientIP)
 	var lanLink netlink.Link
 	listenIP := wan.Addr()
-	if mode == "forwarded-dnat" {
+	if forwarded {
 		lanLink = pair("tcp-lan", "tcp-server", serverNS, lan, serverIP)
 		listenIP = serverIP.Addr()
 		must(os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0))
@@ -132,7 +149,11 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 			spec.Programs[name] = full.Programs[name]
 		}
 	})
-	builder, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", "l4proto(tcp) -> proxy"))
+	route := "l4proto(tcp) -> proxy"
+	if outbound {
+		route = "l4proto(tcp) -> direct"
+	}
+	builder, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", route))
 	builder.bpf = state
 	must(builder.BuildKernspace())
 	must(collection.Maps["outbound_connectivity_map"].Update(bpfOutboundConnectivityQuery{Outbound: uint8(consts.OutboundUserDefinedMin), Ipversion: family, L4proto: unix.IPPROTO_TCP}, bpfOutboundConnectivity{State: outboundConnectivityAlive}, ebpf.UpdateAny))
@@ -150,7 +171,7 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 		attach(lanLink, "lan_egress_l2", ebpf.AttachTCXEgress)
 	}
 	listenerNS := serverNS
-	if mode == "bootstrap" {
+	if mode == "bootstrap" || outbound {
 		listenerNS, listenIP = clientNS, clientIP.Addr()
 	}
 	must(netns.Set(listenerNS))
@@ -161,10 +182,10 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 	must(listener.(*net.TCPListener).SetDeadline(deadline))
 	target := netip.AddrPortFrom(wan.Addr(), listener.Addr().(*net.TCPAddr).AddrPort().Port())
 	must(netns.Set(router))
-	if mode == "bootstrap" {
+	if mode == "bootstrap" || outbound {
 		target = netip.AddrPortFrom(clientIP.Addr(), target.Port())
 	}
-	if mode != "local" && mode != "bootstrap" {
+	if mode == "local-dnat" || mode == "forwarded-dnat" {
 		target = netip.AddrPortFrom(wan.Addr(), 43000)
 		rules := fmt.Sprintf("table %s dae_test {\n chain prerouting {\n  type nat hook prerouting priority dstnat; policy accept;\n  %s daddr %s tcp dport %d dnat to %s;\n }\n}\n", nftFamily, nftFamily, wan.Addr(), target.Port(), listener.Addr())
 		cmd := exec.Command(nft, "-f", "-")
@@ -222,6 +243,8 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 			t.Fatalf("unregistered dial: %v, want policy-induced timeout", err)
 		}
 		owner, dialer.Timeout = uint32(os.Getpid()), 0
+	} else if outbound {
+		must(netns.Set(serverNS))
 	} else {
 		must(netns.Set(clientNS))
 	}
@@ -238,7 +261,23 @@ func testTCPInboundNativeNAT(t *testing.T, nft string, ipv6 bool, mode string) {
 		if _, err := io.ReadFull(client, response[:]); err != nil || !bytes.Equal(response[:], payload) {
 			t.Fatalf("native TCP echo: got %q, error %v; want %q", response, err, payload)
 		}
-		setKernelOffline(t, collection, true)
+		if !outbound {
+			setKernelOffline(t, collection, true)
+		}
 	}
 	must(<-served)
+	r := &Runtime{current: &ControlPlane{}, shared: collection.Maps}
+	counters, err := r.KernelDirectTraffic()
+	must(err)
+	var want [common.NetworkTypeCount]api.TrafficCounters
+	if outbound {
+		index := common.NetworkTCP4
+		if ipv6 {
+			index = common.NetworkTCP6
+		}
+		want[index] = api.TrafficCounters{UploadBytes: 6, DownloadBytes: 6}
+	}
+	if counters == nil || *counters != want {
+		t.Fatalf("direct traffic = %v, want %v", counters, want)
+	}
 }

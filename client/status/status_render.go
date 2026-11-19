@@ -461,7 +461,7 @@ func RenderStartupNodes(groups []api.GroupStatus) string {
 	return strings.TrimSuffix(out.String(), "\n")
 }
 
-func printGroupStatus(out io.Writer, group api.GroupStatus, verbose bool) {
+func printGroupStatus(out io.Writer, group api.GroupStatus, total api.PathStats, verbose bool) {
 	fmt.Fprintf(out, "\nGroup '%s' [%s]\n", group.Name, groupStatusMetadata(group))
 	status := "no connectivity checks"
 	if group.ChecksConnectivity {
@@ -478,6 +478,8 @@ func printGroupStatus(out io.Writer, group api.GroupStatus, verbose bool) {
 		)
 	}
 	fmt.Fprintf(out, "Status: %s\n", status)
+	writeStatusLine(out, fmt.Sprintf("Connections: %d active / %d total%s", group.Stats.ActiveConnections,
+		group.Stats.TotalConnections, connectionShare(group.Stats, total)), getStatusTerminalWidth())
 	if !group.ChecksConnectivity {
 		printTable(out, table.Row{"NETWORK", "CONNS(A/T)"}, uncheckedNetworkRows(group))
 		return
@@ -538,7 +540,7 @@ func Print(out io.Writer, snapshot *api.StatusSnapshot, verbose bool) {
 		perNet[index] = fmt.Sprintf("%s %d", index.String(), snapshot.Networks[index].ActiveConnections)
 	}
 	fmt.Fprintf(out,
-		"Connections: %d active (%s), %d total",
+		"Connections (userspace): %d active (%s), %d total",
 		snapshot.Stats.ActiveConnections,
 		strings.Join(perNet, ", "),
 		snapshot.Stats.TotalConnections,
@@ -550,7 +552,7 @@ func Print(out io.Writer, snapshot *api.StatusSnapshot, verbose bool) {
 	printBuiltinStatus(out, snapshot, verbose)
 	for _, group := range snapshot.Groups {
 		if group.TargetKind != "builtin" {
-			printGroupStatus(out, group, verbose)
+			printGroupStatus(out, group, snapshot.Stats, verbose)
 		}
 	}
 	mode := trafficOrdinary
@@ -577,6 +579,7 @@ func printBuiltinStatus(out io.Writer, snapshot *api.StatusSnapshot, verbose boo
 		fmt.Fprintln(out)
 		line := fmt.Sprintf("%s: %d active · %d total", colorize(group.Name, text.Bold),
 			group.Stats.ActiveConnections, group.Stats.TotalConnections)
+		line += connectionShare(group.Stats, snapshot.Stats)
 		if group.Name == "direct" && snapshot.DirectFallbackConnections > 0 {
 			line += fmt.Sprintf(" · Fallback Total %d", snapshot.DirectFallbackConnections)
 		}

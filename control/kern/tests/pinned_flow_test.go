@@ -49,7 +49,7 @@ func TestPinnedTCPFlowEncoding(t *testing.T) {
 				binary.BigEndian.PutUint16(key[32:34], source.Port())
 				binary.BigEndian.PutUint16(key[34:36], destination.Port())
 				key[36] = unix.IPPROTO_TCP
-				var value [24]byte
+				var value [32]byte
 				binary.NativeEndian.PutUint32(value[8:12], test.mark)
 				binary.NativeEndian.PutUint32(value[12:16], test.fallback)
 				if err := obj.TcpFlowMap.Update(key, value, ebpf.UpdateAny); err != nil {

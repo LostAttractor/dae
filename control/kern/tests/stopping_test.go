@@ -246,8 +246,8 @@ func TestStoppingRequiresExplicitDirect(t *testing.T) {
 	packet[47] = 0x10
 	for _, stored := range []bool{false, true} {
 		if stored {
-			// An old pin's padding and zero fallback are not proof of explicit direct.
-			if err := obj.TcpFlowMap.Update(key, bpftestTcpFlowState{}, ebpf.UpdateAny); err != nil {
+			// A measured fallback is still not explicit direct.
+			if err := obj.TcpFlowMap.Update(key, bpftestTcpFlowState{TrafficOrigin: 1}, ebpf.UpdateAny); err != nil {
 				t.Fatal(err)
 			}
 		}

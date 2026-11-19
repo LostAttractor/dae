@@ -1216,6 +1216,25 @@
         ],
         "type": "object"
       },
+      "TrafficStats": {
+        "type": "object",
+        "required": ["upload_bytes", "download_bytes", "history"],
+        "properties": {
+          "upload_bytes": {
+            "description": "Unsigned 64-bit count; JavaScript clients must account for integer precision above 2^53-1.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "download_bytes": {
+            "description": "Unsigned 64-bit count; JavaScript clients must account for integer precision above 2^53-1.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "history": {
+            "$ref": "#/components/schemas/TrafficHistory"
+          }
+        }
+      },
       "SelectNodeRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1448,6 +1467,10 @@
             },
             "type": "array"
           },
+          "kernel_direct": {
+            "$ref": "#/components/schemas/TrafficStats",
+            "description": "Observed kernel-direct payload bytes, already included in stats and networks. Omitted before the first successful sample. Does not count connections."
+          },
           "last_reload_at": {
             "format": "date-time",
             "type": "string"
@@ -1459,7 +1482,7 @@
             "type": "array"
           },
           "networks": {
-            "description": "Network order: tcp4, tcp6, udp4, udp6.",
+            "description": "Network order: tcp4, tcp6, udp4, udp6. Traffic includes observed kernel-direct payload; connection counts cover userspace only.",
             "items": {
               "$ref": "#/components/schemas/PathStats"
             },
@@ -1468,7 +1491,7 @@
             "type": "array"
           },
           "schema": {
-            "const": 17,
+            "const": 18,
             "format": "int64",
             "type": "integer"
           },
@@ -1477,7 +1500,8 @@
             "type": "string"
           },
           "stats": {
-            "$ref": "#/components/schemas/PathStats"
+            "$ref": "#/components/schemas/PathStats",
+            "description": "Process totals. Traffic includes observed kernel-direct payload; connection counts cover userspace only."
           },
           "tables": {
             "items": {
@@ -1656,6 +1680,14 @@
       },
       "TrafficHistory": {
         "properties": {
+          "incomplete_samples": {
+            "description": "Optional mask aligned with both rates, oldest first. True means the sample is incomplete and must not be used for rate comparisons. Omitted when all samples are complete.",
+            "items": {
+              "type": "boolean"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
           "download_bytes_per_second": {
             "description": "Oldest first; completed 5-second averages in bytes/second. Both directions have equal length, 0–12 samples.",
             "items": {

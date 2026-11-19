@@ -47,15 +47,15 @@ func recentTestGroup() api.GroupStatus {
 func TestRecentGroupOverviewAndTrends(t *testing.T) {
 	withoutStatusColors(t)
 	withStatusTerminalWidth(t, 96)
-	got := renderRecentGroups([]api.GroupStatus{recentTestGroup()})
+	got := renderRecentGroups([]api.GroupStatus{recentTestGroup()}, api.PathStats{})
 	lines := strings.Split(got, "\n")
 	if len(lines) != 2 {
 		t.Fatalf("want a header and one single-line group row:\n%s", got)
 	}
-	if header := strings.Join(strings.Fields(lines[0]), " "); header != "GROUP STATE 24H 1H SELECTED ACTIVE" {
+	if header := strings.Join(strings.Fields(lines[0]), " "); header != "GROUP STATE CONNS(A/T) 24H 1H SELECTED" {
 		t.Fatalf("unclear column labels: %s", header)
 	}
-	if overview := strings.Join(strings.Fields(lines[1]), " "); overview != "proxy UP 99.92% [+.x.......] HK-01 31" {
+	if overview := strings.Join(strings.Fields(lines[1]), " "); overview != "proxy UP 31/0 99.92% [+.x.......] HK-01" {
 		t.Fatalf("selection or counters missing: %s", overview)
 	}
 	if text.StringWidthWithoutEscSequences(lines[1]) > 96 {
@@ -94,7 +94,7 @@ func TestRecentColumnsAlignAcrossGroups(t *testing.T) {
 	for _, color := range []bool{false, true} {
 		t.Run(fmt.Sprint("color=", color), func(t *testing.T) {
 			colorsEnabled = color
-			got := text.StripEscape(renderRecentGroups(groups))
+			got := text.StripEscape(renderRecentGroups(groups, api.PathStats{}))
 			lines := strings.Split(got, "\n")
 			if len(lines) != len(groups)+1 {
 				t.Fatalf("groups gained blank or continuation rows:\n%s", got)
@@ -117,9 +117,9 @@ func TestRecentColumnsAlignAcrossGroups(t *testing.T) {
 				if column(line, strings.LastIndex(line, groups[i].Nodes[0].Name)) != column(header, strings.Index(header, "SELECTED")) {
 					t.Fatalf("node names shifted between groups:\n%s", got)
 				}
-				active := fmt.Sprint(groups[i].Stats.ActiveConnections)
-				if strings.Contains(line, " / ") || !strings.HasSuffix(line, active) ||
-					column(line, strings.LastIndex(line, active)) != column(header, strings.Index(header, "ACTIVE")) {
+				counts := fmt.Sprintf("%d/%d", groups[i].Stats.ActiveConnections, groups[i].Stats.TotalConnections)
+				if strings.Contains(line, " / ") || !strings.Contains(line, counts+" ") ||
+					column(line, strings.LastIndex(line, counts)) != column(header, strings.Index(header, "CONNS(A/T)")) {
 					t.Fatalf("active counts shifted or gained fallback fields:\n%s", got)
 				}
 			}
@@ -150,7 +150,7 @@ func TestRecentSelections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			group := recentTestGroup()
 			group.SelectedNodeIDs, group.Policy = tc.ids, tc.policy
-			got := renderRecentGroups([]api.GroupStatus{group})
+			got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
 					t.Fatalf("missing route %q:\n%s", want, got)
@@ -164,7 +164,7 @@ func TestRecentSelections(t *testing.T) {
 	group := recentTestGroup()
 	group.Nodes[1].Name = group.Nodes[0].Name
 	group.SelectedNodeIDs = api.NetworkValues[string]{"hk", "sg", "hk", "sg"}
-	got := renderRecentGroups([]api.GroupStatus{group})
+	got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 	if !strings.Contains(got, "ipv4: HK-01") || !strings.Contains(got, "ipv6: HK-01") {
 		t.Fatalf("distinct nodes with the same name were merged:\n%s", got)
 	}
@@ -173,13 +173,13 @@ func TestRecentSelections(t *testing.T) {
 func TestRecentEmptyAndLongSelections(t *testing.T) {
 	withoutStatusColors(t)
 	withStatusTerminalWidth(t, 160)
-	if got := renderRecentGroups(nil); got != "" {
+	if got := renderRecentGroups(nil, api.PathStats{}); got != "" {
 		t.Fatalf("empty groups gained a table: %q", got)
 	}
 	group := recentTestGroup()
 	group.Nodes[0].Name = strings.Repeat("香港节点", 100)
 	group.SelectedNodeIDs = api.NetworkValues[string]{"hk", "sg", "hk", "sg"}
-	got := renderRecentGroups([]api.GroupStatus{group})
+	got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 	if !strings.Contains(got, "ipv6: SG-02") || !strings.Contains(got, "…") {
 		t.Fatalf("one long choice consumed a later choice:\n%s", got)
 	}
@@ -191,7 +191,7 @@ func TestRecentUncheckedAndUnobservedGroups(t *testing.T) {
 	group := api.GroupStatus{Name: "direct", TargetKind: "builtin", Stats: api.PathStats{ActiveConnections: 3},
 		SelectedNodeIDs: api.NetworkValues[string]{"direct", "direct", "direct", "direct"},
 		Nodes:           []api.NodeStatus{{ID: "direct", Name: "direct"}}}
-	got := renderRecentGroups([]api.GroupStatus{group})
+	got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 	if got != "" {
 		t.Fatalf("direct appeared in the connectivity table:\n%s", got)
 	}
@@ -200,8 +200,8 @@ func TestRecentUncheckedAndUnobservedGroups(t *testing.T) {
 	group.Health = api.GroupHealthWarning
 	group.Connectivity = api.GroupStateChecking
 	group.SelectedNodeIDs = api.NetworkValues[string]{}
-	got = renderRecentGroups([]api.GroupStatus{group})
-	if !strings.Contains(strings.Join(strings.Fields(got), " "), "CHECKING -") || strings.Contains(got, "99.92%") {
+	got = renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
+	if !strings.Contains(strings.Join(strings.Fields(got), " "), "CHECKING 31/0 -") || strings.Contains(got, "99.92%") {
 		t.Fatalf("unobserved group shows stale availability:\n%s", got)
 	}
 }
@@ -237,7 +237,7 @@ func TestRecentSelectionsOmitUnconfirmedNetworks(t *testing.T) {
 				if strings.Join(selections, "\n") != strings.Join(tc.want, "\n") {
 					t.Fatalf("unexpected network entries: got %q, want %q", selections, tc.want)
 				}
-				got := renderRecentGroups([]api.GroupStatus{group})
+				got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 				for network := range api.NetworkTypeCount {
 					if tc.mask&(1<<network) == 0 && strings.Contains(got, api.NetworkIndex(network).String()) {
 						t.Fatalf("unsupported network appears in output:\n%s", got)
@@ -256,7 +256,7 @@ func TestRecentSelectionsOmitUnconfirmedNetworks(t *testing.T) {
 	for i := range group.Nodes {
 		group.Nodes[i].Support = api.NetworkValues[api.NetworkSupportState]{api.NetworkSupportUnsupported, api.NetworkSupportUnknown, api.NetworkSupportUnsupported, api.NetworkSupportUnknown}
 	}
-	got := renderRecentGroups([]api.GroupStatus{group})
+	got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 	if !strings.Contains(got, "HK-01") || strings.Contains(got, "ipv4:") || strings.Contains(got, "ipv6:") {
 		t.Fatalf("unknown routes introduced placeholders or hid the live choice:\n%s", got)
 	}
@@ -269,7 +269,7 @@ func TestRecentGroupColors(t *testing.T) {
 	withStatusTerminalWidth(t, 80)
 	group := recentTestGroup()
 	group.Connectivity = api.GroupStateChecking
-	got := renderRecentGroups([]api.GroupStatus{group})
+	got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
 	for _, want := range []string{colorize("CHECKING", text.FgYellow), colorSelected("HK-01", true), "●", "○"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing colored state %q:\n%s", want, got)
@@ -306,8 +306,8 @@ func TestRecentNarrowLayoutClipsWithoutWrapping(t *testing.T) {
 				group.Name = strings.Repeat("香港出口", 8)
 				group.Nodes[0].Name = strings.Repeat("香港节点🇭🇰\n\t", 12)
 				group.SelectedNodeIDs = api.NetworkValues[string]{"hk", "sg", "hk", "sg"}
-				group.Stats.ActiveConnections = 1234567
-				got := renderRecentGroups([]api.GroupStatus{group})
+				group.Stats.ActiveConnections, group.Stats.TotalConnections = 12, 1200
+				got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{ActiveConnections: 24, TotalConnections: 4800})
 				if len(strings.Split(got, "\n")) != 2 {
 					t.Fatalf("narrow output expanded a group into multiple rows:\n%s", got)
 				}
@@ -317,6 +317,9 @@ func TestRecentNarrowLayoutClipsWithoutWrapping(t *testing.T) {
 					}
 				}
 				plain := text.StripEscape(got)
+				if width >= 80 && !strings.Contains(plain, "12/1200 (50.0%/25.0%)") {
+					t.Fatalf("selection hid the connection shares:\n%s", plain)
+				}
 				if !strings.Contains(plain, "…") {
 					t.Fatalf("long group name was not elided:\n%s", plain)
 				}

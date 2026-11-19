@@ -48,7 +48,7 @@ func (m *storeMetrics) collect(ch chan<- prometheus.Metric) {
 
 var (
 	processConnectionsDesc = prometheus.NewDesc("dae_process_connections_total", "Process-lifetime established connections, including retired paths.", []string{"network"}, nil)
-	processTrafficDesc     = prometheus.NewDesc("dae_process_traffic_bytes_total", "Process-lifetime payload bytes, including retired paths.", []string{"network", "direction"}, nil)
+	processTrafficDesc     = prometheus.NewDesc("dae_process_traffic_bytes_total", "Process-lifetime payload bytes, including retired paths and observed kernel direct traffic.", []string{"network", "direction"}, nil)
 	groupConnectionsDesc   = prometheus.NewDesc("dae_group_connections_total", "Established connections of a configured outbound group, including its retired paths.", []string{"outbound", "network"}, nil)
 	groupTrafficDesc       = prometheus.NewDesc("dae_group_traffic_bytes_total", "Payload bytes of a configured outbound group, including its retired paths.", []string{"outbound", "network", "direction"}, nil)
 	pathLabels             = []string{"id", "outbound", "subtag", "dialer", "network"}

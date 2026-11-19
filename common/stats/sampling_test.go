@@ -10,7 +10,38 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/common"
 )
+
+func TestKernelTrafficIsIncompleteUntilTwoAlignedReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newStoreAt(time.Now())
+		reads := 0
+		stop, err := store.StartSampling(func() (*[common.NetworkTypeCount]api.TrafficCounters, error) {
+			reads++
+			if reads == 1 {
+				return nil, nil
+			}
+			return &[common.NetworkTypeCount]api.TrafficCounters{{UploadBytes: uint64(10 * reads)}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+		for _, want := range [][]bool{{true}, {true, true}, {true, true, false}} {
+			time.Sleep(api.TrafficHistoryInterval)
+			synctest.Wait()
+			snapshot := store.TrafficSnapshot()
+			history := snapshot.Networks[common.NetworkTCP4].History
+			if !slices.Equal(history.IncompleteSamples, want) {
+				t.Fatalf("coverage = %v, want %v", history.IncompleteSamples, want)
+			}
+			if len(want) == 1 && snapshot.KernelDirect != nil {
+				t.Fatal("a kernel sample was reported before the first successful read")
+			}
+		}
+	})
+}
 
 func TestSamplingLifecyclePreservesTrafficAndDeviceHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -38,12 +69,12 @@ func TestSamplingLifecyclePreservesTrafficAndDeviceHistory(t *testing.T) {
 		synctest.Wait()
 		assertTraffic(1500)
 
-		stop, err := store.StartSampling()
+		stop, err := store.StartSampling(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer stop()
-		if duplicate, err := store.StartSampling(); err == nil {
+		if duplicate, err := store.StartSampling(nil); err == nil {
 			duplicate()
 			t.Fatal("duplicate sampler was accepted")
 		}
@@ -71,7 +102,7 @@ func TestSamplingLifecyclePreservesTrafficAndDeviceHistory(t *testing.T) {
 		synctest.Wait()
 		assertTraffic(2750, 100, 100)
 
-		restarted, err := store.StartSampling()
+		restarted, err := store.StartSampling(nil)
 		if err != nil {
 			t.Fatal(err)
 		}

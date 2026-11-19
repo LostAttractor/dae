@@ -18,6 +18,13 @@ type TrafficCounters struct {
 type TrafficHistory struct {
 	UploadBytesPerSecond   []uint64 `json:"upload_bytes_per_second"`
 	DownloadBytesPerSecond []uint64 `json:"download_bytes_per_second"`
+	IncompleteSamples      []bool   `json:"incomplete_samples,omitempty"` // Aligned with both directions; omitted when all are complete.
+}
+
+// TrafficStats describes traffic for which connection lifetimes are not tracked.
+type TrafficStats struct {
+	TrafficCounters
+	History TrafficHistory `json:"history"`
 }
 
 // PathStats contains cumulative counters and recent traffic history. Process

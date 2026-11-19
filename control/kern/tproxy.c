@@ -289,7 +289,22 @@ struct tcp_flow_state {
 	__u32 fallback;
 	__be32 syn_seq;
 	__u32 explicit_direct;
+	/* A distinct map value size rejects pins with the old layout. */
+	__u8 traffic_origin;
+	__u8 padding[7];
 };
+
+struct direct_traffic {
+	__u64 upload_bytes;
+	__u64 download_bytes;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct direct_traffic);
+	__uint(max_entries, 4); /* tcp4, tcp6, udp4, udp6 */
+} direct_traffic_map SEC(".maps");
 
 /* Bounded setup mailbox. TCP consumes its entry at accept; UDP snapshots it.
  * Unconsumed entries expire logically and are reclaimed by the LRU. pname is
@@ -301,7 +316,7 @@ struct routing_handoff {
 	__u8 pname[TASK_COMM_LEN];
 };
 
-_Static_assert(sizeof(struct tcp_flow_state) == 24, "TCP flow ABI size");
+_Static_assert(sizeof(struct tcp_flow_state) == 32, "TCP flow ABI size");
 _Static_assert(sizeof(struct outbound_connectivity) == 8, "outbound connectivity ABI size");
 _Static_assert(sizeof(struct routing_handoff) == 64, "routing handoff ABI size");
 
@@ -510,6 +525,7 @@ struct udp_conn_state {
 	// Mark as true if traffic go through wan ingress.
 	// For traffic from lan that go through wan ingress, dae parse them in lan egress
 	bool is_wan_ingress_direction;
+	__u8 traffic_origin;
 
 	struct bpf_timer timer;
 };
@@ -1557,9 +1573,41 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 	return candidate && *candidate && (*pid_pname)->pid == *candidate;
 }
 
+static __noinline void
+record_direct_traffic(__be16 protocol, __u8 l4proto, bool download, __u32 bytes)
+{
+	if (!bytes)
+		return;
+	__u32 key = (l4proto == IPPROTO_UDP ? 2 : 0) +
+		    (protocol == bpf_htons(ETH_P_IPV6));
+	struct direct_traffic *traffic = bpf_map_lookup_elem(&direct_traffic_map, &key);
+
+	if (!traffic)
+		return;
+	if (download)
+		traffic->download_bytes += bytes;
+	else
+		traffic->upload_bytes += bytes;
+}
+
+static __always_inline __u32 direct_payload_size(const struct __sk_buff *skb,
+						 const struct l4_hdr *l4h, __u8 l4proto,
+						 __u32 offset, __u32 packet_end)
+{
+	if (offset >= packet_end)
+		return 0;
+	__u32 bytes = packet_end - offset;
+
+	if (l4proto != IPPROTO_UDP || skb->gso_size)
+		return bytes;
+	__u32 udp_bytes = bpf_ntohs(l4h->udph.len) - sizeof(struct udphdr);
+
+	return udp_bytes <= bytes ? udp_bytes : 0;
+}
+
 static __always_inline int save_tcp_flow(struct tuples_key *key,
 					 const struct routing_result *result, __u32 fallback,
-					 const struct tcphdr *tcp)
+					 const struct tcphdr *tcp, __u8 traffic_origin)
 {
 	struct tcp_flow_state flow = {
 		.route_epoch = result->route_epoch,
@@ -1567,6 +1615,7 @@ static __always_inline int save_tcp_flow(struct tuples_key *key,
 		.fallback = fallback,
 		.syn_seq = tcp->seq,
 		.explicit_direct = !!(result->flow_flags & FLOW_EXPLICIT_DIRECT),
+		.traffic_origin = traffic_origin,
 	};
 
 	if (result->outbound != OUTBOUND_DIRECT || result->capture_flags)
@@ -1653,7 +1702,7 @@ enum tcp_packet_action {
  * All SYN, SYN-ACK and RST callers hold the tuple gate. */
 static __noinline int
 tcp_packet_action(struct __sk_buff *skb, struct tuples_key *key,
-		  const struct tcphdr *tcp, __u64 route_epoch)
+		  const struct tcphdr *tcp, __u64 route_epoch, __u32 payload_bytes)
 {
 	struct tcp_flow_state *saved = bpf_map_lookup_elem(&tcp_flow_map, key);
 	struct tcp_flow_state flow = {};
@@ -1670,6 +1719,9 @@ tcp_packet_action(struct __sk_buff *skb, struct tuples_key *key,
 			if (!valid)
 				return TCP_PACKET_PROXY;
 			skb->mark = flow.mark;
+			if (payload_bytes && flow.traffic_origin)
+				record_direct_traffic(skb->protocol, IPPROTO_TCP, false,
+						      payload_bytes);
 			return flow.explicit_direct || flow.fallback ?
 			       TCP_PACKET_NATIVE_SELECTED : TCP_PACKET_NATIVE;
 		}
@@ -1700,6 +1752,8 @@ tcp_packet_action(struct __sk_buff *skb, struct tuples_key *key,
 		skb->mark = flow.mark;
 		if (tcp->rst)
 			bpf_map_delete_elem(&tcp_flow_map, key);
+		else if (payload_bytes && flow.traffic_origin)
+			record_direct_traffic(skb->protocol, IPPROTO_TCP, false, payload_bytes);
 		return flow.explicit_direct || flow.fallback ?
 		       TCP_PACKET_NATIVE_SELECTED : TCP_PACKET_NATIVE;
 	}
@@ -1825,7 +1879,7 @@ static __always_inline int do_tproxy_first_fragment(
 	}
 
 	if (l4proto == IPPROTO_TCP) {
-		int action = tcp_packet_action(skb, &tuples->five, &l4h->tcph, route_epoch);
+		int action = tcp_packet_action(skb, &tuples->five, &l4h->tcph, route_epoch, 0);
 
 		/* Fragments can neither carry a mark nor split across proxy paths. */
 		if (action < 0 || action == TCP_PACKET_PROXY || skb->mark)
@@ -1892,7 +1946,7 @@ static __always_inline int do_tproxy_first_fragment(
 			    result->outbound != OUTBOUND_DIRECT)
 				return TCX_DROP;
 		} else {
-			if (save_tcp_flow(&tuples->five, result, fallback, &l4h->tcph))
+			if (save_tcp_flow(&tuples->five, result, fallback, &l4h->tcph, 0))
 				return TCX_DROP;
 			bpf_map_delete_elem(&routing_tuples_map, &tuples->five);
 		}
@@ -2014,9 +2068,12 @@ static __always_inline int do_tproxy_unfragmented(
 
 	struct tuples_key *routing_tuples_key = &tuples->five;
 	struct dns_handoff *dns = NULL;
+	struct udp_conn_state *udp = NULL;
+	__u8 traffic_origin = SOURCE_UNKNOWN;
 
 	if (l4proto == IPPROTO_TCP) {
-		int action = tcp_packet_action(skb, routing_tuples_key, &l4h->tcph, route_epoch);
+		int action = tcp_packet_action(skb, routing_tuples_key, &l4h->tcph, route_epoch,
+					       packet_end - offset);
 
 		if (action < 0)
 			return TCX_DROP;
@@ -2038,14 +2095,14 @@ static __always_inline int do_tproxy_unfragmented(
 
 	if (l4proto == IPPROTO_UDP) {
 		struct tuples_key *five = &tuples->five;
-		struct udp_conn_state *conn_state = touch_udp_conn_state(five);
 
-		if (!conn_state)
-			conn_state = new_udp_conn_state(five,
-							answers_inbound_udp(skb, is_wan, five));
-		if (!conn_state)
+		udp = touch_udp_conn_state(five);
+
+		if (!udp)
+			udp = new_udp_conn_state(five, answers_inbound_udp(skb, is_wan, five));
+		if (!udp)
 			return TCX_DROP;
-		if (conn_state->is_wan_ingress_direction) {
+		if (udp->is_wan_ingress_direction) {
 			// Replay (outbound) of an inbound flow
 			// => direct.
 			return TCX_NEXT;
@@ -2152,8 +2209,11 @@ selected:
 	if (routing_result->outbound == OUTBOUND_DIRECT && !routing_result->capture_flags) {
 		if (!fallback_live(fallback))
 			return TCX_DROP;
+		if (!api_destination && (routing_result->flow_flags & FLOW_OBSERVABLE_DIRECT))
+			traffic_origin = is_wan ? SOURCE_LOCAL : SOURCE_LAN;
 		if (l4proto == IPPROTO_TCP &&
-		    save_tcp_flow(routing_tuples_key, routing_result, fallback, &l4h->tcph))
+		    save_tcp_flow(routing_tuples_key, routing_result, fallback, &l4h->tcph,
+				  traffic_origin))
 			return TCX_DROP;
 		if (l4proto == IPPROTO_TCP)
 			bpf_map_delete_elem(&routing_tuples_map, routing_tuples_key);
@@ -2178,10 +2238,17 @@ control_plane:
 	if (prep_redirect_to_control_plane(skb, is_wan, link_h_len, tuples,
 					   ethh, dns))
 		return TCX_DROP;
+	if (udp && udp->traffic_origin)
+		udp->traffic_origin = SOURCE_UNKNOWN;
 	return bpf_redirect(PARAM.dae0_ifindex, 0);
 
 direct:
 	skb->mark = routing_result->mark;
+	if (udp && udp->traffic_origin != traffic_origin)
+		udp->traffic_origin = traffic_origin;
+	if (traffic_origin)
+		record_direct_traffic(protocol, l4proto, false,
+				      direct_payload_size(skb, l4h, l4proto, offset, packet_end));
 	if (!exempt && (routing_result->flow_flags & FLOW_OBSERVABLE_DIRECT))
 		observe_direct_domain(&tuples->five.dip);
 	return TCX_NEXT;
@@ -2270,6 +2337,19 @@ static __always_inline int do_reply_path(struct __sk_buff *skb, u32 link_h_len,
 		return TCX_DROP;
 	}
 
+	if (l4proto == IPPROTO_TCP && fragment_state == FRAGMENT_NONE &&
+	    offset < packet_end && skb->cb[0] != DAE_REPLY_MARK) {
+		struct tuples tuples;
+		struct tuples_key reversed;
+
+		get_tuples(skb, &tuples, &l3h, &l4h, l4proto);
+		copy_reversed_tuples(&tuples.five, &reversed);
+		struct tcp_flow_state *flow = bpf_map_lookup_elem(&tcp_flow_map, &reversed);
+
+		/* WAN ingress also sees forwarded downloads; count those only on LAN egress. */
+		if (flow && flow->traffic_origin == (wan ? SOURCE_LOCAL : SOURCE_LAN))
+			record_direct_traffic(skb->protocol, l4proto, true, packet_end - offset);
+	}
 	// Update UDP Conntrack
 	if (l4proto == IPPROTO_UDP) {
 		struct tuples tuples;
@@ -2300,8 +2380,16 @@ static __always_inline int do_reply_path(struct __sk_buff *skb, u32 link_h_len,
 				return TCX_DROP;
 			skb->cb[0] = 0;
 		}
-		if (touch_udp_conn_state(&reversed_tuples_key))
+		struct udp_conn_state *state = touch_udp_conn_state(&reversed_tuples_key);
+
+		if (state) {
+			if (!relayed && fragment_state == FRAGMENT_NONE &&
+			    state->traffic_origin == (wan ? SOURCE_LOCAL : SOURCE_LAN))
+				record_direct_traffic(skb->protocol, l4proto, true,
+						      direct_payload_size(skb, &l4h, l4proto,
+									  offset, packet_end));
 			return TCX_NEXT;
+		}
 		if (relayed && !new_udp_conn_state(&reversed_tuples_key, false))
 			return TCX_DROP;
 		if (!relayed && (!wan || udp_to_local_socket(skb, &tuples.five))) {

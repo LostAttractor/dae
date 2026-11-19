@@ -42,9 +42,9 @@ nix build -L --no-link --keep-going .#checks.x86_64-linux.{kernel-control-lts,ke
 
 ## 持久内核状态与阻断防护
 
-跨进程保留的 TCP 连接属性表为 `tcp_flow_map`（LRU hash，40 字节键、24 字节值），以及对应的原子门数组（4 字节键、8 字节值）。`socket_owner_map` 使用 socket-local storage（4 字节键、20 字节值），`daemon_identity_map` 保存显式登记的进程身份，`fallback_sequence_map` 保存单调发行序号（均为 4 字节键、8 字节值）。设备策略 outer/inner maps 同样保留设备版本。普通 restart 按表比较元数据，复用兼容的 canonical pins；替换不兼容的连接属性表会丢掉连接的 mark 和代次约束，但不中断连接。同进程 reload 使用 Runtime 的共享表。
+跨进程保留的 TCP 连接属性表为 `tcp_flow_map`（LRU hash，40 字节键、32 字节值），以及对应的原子门数组（4 字节键、8 字节值）。`socket_owner_map` 使用 socket-local storage（4 字节键、20 字节值），`daemon_identity_map` 保存显式登记的进程身份，`fallback_sequence_map` 保存单调发行序号（均为 4 字节键、8 字节值）。设备策略 outer/inner maps 同样保留设备版本。普通 restart 按表比较元数据，复用兼容的 canonical pins；替换不兼容的连接属性表会丢掉连接的 mark 和代次约束，但不中断连接。同进程 reload 使用 Runtime 的共享表。
 
-固定表的字节布局及含义是显式契约。TCP 连接属性的 `route_epoch`、`mark`、`fallback`、`syn_seq` 分别位于偏移 0、8、12、16，偏移 20 的 u32 为 `explicit_direct`，`routing_result` 偏移 31 的 byte 同样记录该证据，大小仍为 24/40 字节。零表示 unknown，旧 padding 为零不能在 `STOPPING` 中证明 direct。fallback 为 0 只表示不受代次撤销约束，不等于 explicit direct；1 始终无效，其余值为唯一的组代次令牌，没有 `PERMANENT` 特殊 token；持久发行序号不回卷、不重用。Socket 归属值的 `pid` 位于偏移 0，16 字节 `pname` 位于 4。运行时元数据比较不能识别相同大小的语义变化；`TestPinnedMapABI` 与固定字节夹具独立于生成类型检查布局。容量不匹配只替换对应表。
+固定表的字节布局及含义是显式契约。TCP 连接属性的 `route_epoch`、`mark`、`fallback`、`syn_seq` 分别位于偏移 0、8、12、16，偏移 20 的 u32 `explicit_direct` 与 `routing_result` 偏移 31 的字节记录明确直连证据；偏移 24 的字节单独记录流量观察来源。`explicit_direct` 为 0 时，记录不能在 `STOPPING` 中证明 direct。fallback 为 0 只表示不受代次撤销约束，不等于 explicit direct；1 始终无效，其余值为唯一的组代次令牌，没有 `PERMANENT` 特殊 token；持久发行序号不回卷、不重用。Socket 归属值的 `pid` 位于偏移 0，16 字节 `pname` 位于 4。运行时元数据比较不能识别相同大小的语义变化；`TestPinnedMapABI` 与固定字节夹具独立于生成类型检查布局。容量不匹配只替换对应表。
 
 `TestRemoveIncompatiblePinnedMaps` 验证选择性替换及保留表的 ID、内容；`TestPinnedTCPFlowEncoding` 验证直通 mark 和令牌边界。`TestPersistentKernelLifecycle` 在私有网络、mount、bpffs 和 `/run` 中启动自己的 helper 进程，验证同一真实 TCP 连接跨 SIGKILL、未上线即退出的重启与接管的转发，以及正常退出完整清理（含旧版本的 map pin）、身份撤销、版本恢复、异常退出后的新 UDP 转发、私有 timer map 替换和清理失败边界。NAT 测试使用自建命名空间和最小 nftables 规则，覆盖双栈本机、DNAT 到本机及 LAN 转发；握手并发测试验证新 SYN 与迟到 SYN-ACK 不会混用策略。测试不得接触宿主正在运行的 dae pins 或杀死非夹具进程。保留内核状态不保留用户态 relay socket；进程级 fallback 代次仍可能随冷重启结束。
 
@@ -64,7 +64,7 @@ nix build -L --no-link --keep-going .#checks.x86_64-linux.{kernel-control-lts,ke
 
 已有明确直连在仅有旧 guard、且该 guard 仍持有有效证据时可能继续；新旧私有 maps 不共享跨代 direct 证据，重叠 guard 允许暂停直连，后置失败可能使暂停持续到成功恢复。测试必须允许该暂停，同时继续拒绝捕获及不确定流量，不能要求直连不中断。
 
-TCP 使用短期 handoff，随后由真实 accepted socket 接收；SOCKHASH 只是可选索引，容量满或登记失败回退到 proxy netns socket lookup。24 字节值的 LRU `tcp_flow_map` 只记录 native 属性，不是代理准入账本或 FIN/ACK 状态机，没有 TCP timer takeover。成功替换与普通 restart 语义一致：`ONLINE` 下未知非 SYN 归为 native，不提供永久拒绝旧未知 ACK 的保证。
+TCP 使用短期 handoff，随后由真实 accepted socket 接收；SOCKHASH 只是可选索引，容量满或登记失败回退到 proxy netns socket lookup。LRU `tcp_flow_map` 只记录 native 属性，不是代理准入账本或 FIN/ACK 状态机，没有 TCP timer takeover。成功替换与普通 restart 语义一致：`ONLINE` 下未知非 SYN 归为 native，不提供永久拒绝旧未知 ACK 的保证。
 
 `TestReplacementGuardBundleKernel` 检查成组引用、重复 pin 身份校验、部分失败回滚和清理顺序；`TestGuardTimerMapReferences` 比较关闭 map FD 后仅保留程序引用与额外 pin 时的 UDP GC 行为。`TestReplacementGuardsKernel` 和 `TestFailedRecoveryDoesNotExpandGuardsKernel` 验证失去进程 FD 后仍阻断，以及失败恢复不会扩大后续必须覆盖的 hook 集合。`TestUDPRepliesReleaseRetiredTimerPrograms` 检查 UDP timer 回调退役，不引入 TCP timer 状态。测试使用隔离 maps、PID/网络/挂载 namespace 及私有 bpffs，不接触正在运行的 daemon 的 pins。
 

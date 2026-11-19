@@ -114,10 +114,11 @@ For `selector` groups, the API's `nodes` includes only selected, continuously mo
 All text status modes end with a shared `Traffic` table:
 
 ```text
-GROUP / DIALER                UPLOAD 1M     DOWNLOAD 1M   AVG /MAX ↑     AVG /MAX ↓     TOTAL ↑  TOTAL ↓
-ALL                           ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  7.21M    85.5M
-direct                        ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  63.5K    112K
-proxy_jp (total) [lightsail]  ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M    85.4M
+GROUP / DIALER                UPLOAD 1M     DOWNLOAD 1M   AVG /MAX ↑     AVG /MAX ↓     TOTAL ↑  TOTAL ↓  TOTAL % ↑/↓
+ALL                           ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  12.2M    128M     100.0%/100.0%
+Kernel direct                 ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  4.99M    42.5M     40.9%/33.2%
+direct (userspace)            ..........▁▁  ..........▁▁  0   /0bps      0   /0bps      63.5K    112K       0.5%/0.1%
+proxy_jp (total) [lightsail]   ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M    85.4M     58.6%/66.7%
 ```
 
 - Ordinary status shows groups with active connections or cumulative payload bytes,
@@ -129,12 +130,17 @@ proxy_jp (total) [lightsail]  ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂
   Multiple dialers give `group (total)` followed by indented rows. Distinct IDs
   remain separate even if their names match. `--verbose` expands all groups
   and includes idle dialers.
-  Built-in direct uses one `direct` row with its group totals in every mode.
+  Built-in direct uses one `direct (userspace)` row with its group totals.
 - `ALL` is always shown and uses daemon statistics; group rows, including collapsed
   rows, use group statistics from the API, including retired paths. Dialers are accounted for
   separately in each group. These aggregation levels should not be added together.
   `TOTAL ↑` and `TOTAL ↓` are cumulative payload bytes, preserved across reloads
   and reset on daemon restart.
+- `Kernel direct` is already included in `ALL`, not in the userspace `direct`
+  group. `TOTAL % ↑/↓` shows each row's upload/download share of `ALL`;
+  `--recent` shows `1M % ↑/↓` using only intervals with complete throughput
+  samples for both userspace and kernel traffic.
+  A zero denominator is shown as `-`.
 - `UPLOAD 1M` and `DOWNLOAD 1M` contain the twelve most recent completed five-second
   throughput samples, oldest first. Both directions share a scale within each
   row; rows scale independently. Missing history shows `-`.
@@ -161,15 +167,13 @@ For example, without color:
 ```text
 direct: 8 active · 120 total · Fallback Total 3
 
-GROUP     STATE  24H      1H            SELECTED              ACTIVE
-proxy_hk  UP     100.00%  [......++++]  Hong Kong 2           0
-proxy_jp  UP     100.00%  [......++++]  lightsail             108
-proxy_tw  UP     100.00%  [......++++]  Taiwan 3              0
-proxy_us  UP     100.00%  [......++++]  United States 1       0
-tor       UP     100.00%  [......++++]  tor                   0
+GROUP     STATE  CONNS(A/T)             24H      1H            SELECTED
+proxy_hk  UP     0/100 (0.0%/2.5%)      100.00%  [......++++]  Hong Kong 2
+proxy_jp  UP     108/3780 (93.1%/94.5%)  100.00%  [......++++]  lightsail
 ```
 
-- `ACTIVE` is the group's active connection count. Fallback is a single
+- `CONNS(A/T)` shows active and lifetime connections, with each share relative
+  to the corresponding daemon-wide userspace count. Fallback is a single
   process-lifetime direct counter, not a per-node, per-group or per-network metric.
   It counts no-connectivity fallback connections established in userspace, excluding
   fallback flows forwarded directly by eBPF, survives reloads and resets on restart; it is not the number currently using fallback.
@@ -192,7 +196,7 @@ tor       UP     100.00%  [......++++]  tor                   0
   32, with longer names elided using `…`, including CJK text and ANSI colors.
   Table headers, group rows and daemon summaries are clipped at the terminal's
   right edge instead of wrapping;
-  trailing selections or counters may therefore be partially hidden.
+  trailing selections may therefore be partially hidden.
   Without a known terminal width, lines are not clipped.
 
 ## Independently deployable Web assets
@@ -378,7 +382,7 @@ Proof GET allows only its initiating Origin. Ordinary metadata follows user auth
 
 ## Snapshot semantics and TUI integration
 
-The current status schema is `17`. Top-level `direct_fallback_connections` contains the single direct fallback counter; `PathStats` contains active/total connections, payload totals and history without fallback fields. Prometheus exports `dae_fallback_connections_total` as one unlabeled process counter. `tables` covers kernel tables and userspace resource pools with `scope`, `on_full` and optional `error` and `alert`; `limit: 0` means unlimited and a nonempty `error` makes `used` unavailable. Domain `breakdown.gc` counts time-collected pairs. Kernel `candidates` reports IPs eligible before capacity selection. The top-level `buffer_memory` object reports the process-wide body buffer budget even with no active plugins. Plugin state is carried in `plugins`; optional `details` contains the plugin-defined report. Surge reports contain `enabled` and `modules`, and the standalone Surge command combines these reports by instance. Clients tolerate additive response fields and reject unsupported schemas, null responses, duplicate keys and type errors. Unknown request fields are invalid. Breaking changes require a new schema version. The status endpoint is `/api/status`.
+The current status schema is `18`. Top-level `direct_fallback_connections` contains the single direct fallback counter; `PathStats` contains active/total connections, payload totals and history without fallback fields. Prometheus exports `dae_fallback_connections_total` as one unlabeled process counter. `tables` covers kernel tables and userspace resource pools with `scope`, `on_full` and optional `error` and `alert`; `limit: 0` means unlimited and a nonempty `error` makes `used` unavailable. Domain `breakdown.gc` counts time-collected pairs. Kernel `candidates` reports IPs eligible before capacity selection. The top-level `buffer_memory` object reports the process-wide body buffer budget even with no active plugins. Plugin state is carried in `plugins`; optional `details` contains the plugin-defined report. Surge reports contain `enabled` and `modules`, and the standalone Surge command combines these reports by instance. Clients tolerate additive response fields and reject unsupported schemas, null responses, duplicate keys and type errors. Unknown request fields are invalid. Breaking changes require a new schema version. The status endpoint is `/api/status`.
 
 Node latency statistics contain successful probes only. Automatic selection exposes `selection` with the group-local role (selected, monitoring or standby), effective priority, signed score, verified recovery duration and measurement time. Failed nodes show `[degraded]`; `[recover 5s/30s verified]` appears after the first recovery success and advances only on successful probes. The state column also shows active verification, queueing or the actual next recheck countdown during recovery observation. Node `dormant` denotes physical sleep. The state column shows it once, with historical latency age, unless the latest observation failed: a failed node shows `unavailable` with its retry time instead. Standby paths may share monitoring from other groups; `recovery` reports actual check/retry progress. See [outbound selection](outbound-selection.md).
 
@@ -396,6 +400,17 @@ Network arrays always contain four entries ordered `tcp4`, `tcp6`, `udp4`, `udp6
 Timestamps use RFC 3339, with Go's zero time indicating no observation. Durations are integer nanoseconds; selector `latency_ms` uses milliseconds. Top-level `uptime` is measured by the server from the same process statistics start as `started_at` and survives reloads. Display this duration rather than subtracting `started_at` from the client's clock. Availability ratios are time-weighted values from 0 to 1; `seen=false` means no valid observation.
 
 Traffic totals are bytes. Each traffic history contains up to 12 completed five-second byte/second averages, oldest first, with equal lengths for upload and download. Counters survive reloads and reset on process restart. JavaScript consumers needing exact 64-bit counters must account for precision above `2^53-1`.
+
+Global `stats` and `networks` traffic include observed kernel-direct payload.
+`kernel_direct` breaks out that subset after the first successful five-second
+sample. In these histories, `incomplete_samples` marks intervals without complete
+kernel data. A successful read after a gap restores cumulative bytes but does
+not make the affected rates complete. Kernel accounting covers
+unfragmented TCP/UDP packets routed direct by dae, including
+matching replies seen on the original client's return path, and counts TCP
+retransmissions as observed traffic. Untracked traffic, daemon API traffic and
+local responses are not included. Connection counts, group statistics and device
+status retain their userspace scope.
 
 Checked groups have ten six-minute history buckets over the last hour, oldest first. Each bucket records the worst observed state: unavailable, available, or unknown if unobserved. Unchecked groups have no connectivity history.
 

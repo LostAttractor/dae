@@ -234,6 +234,7 @@ func (c *ControlPlane) StatusSnapshot(version string) *api.StatusSnapshot {
 		StartedAt:                 traffic.StartedAt,
 		LastReloadAt:              stats.DefaultStore.LastReload(),
 		Stats:                     sumNetworkStats(traffic.Networks),
+		KernelDirect:              traffic.KernelDirect,
 		DirectFallbackConnections: traffic.DirectFallbackConnections,
 		Networks:                  api.NetworkValues[api.PathStats](traffic.Networks),
 		Tables:                    c.tableStatuses(),
