@@ -1,33 +1,28 @@
 ---
 name: dae-build-test
-description: Build and test dae, select first-party plugins and Surge runtimes for coverage, run Web/frontend tests, or regenerate the config parser after grammar changes.
+description: Build and test dae (Go, eBPF, plugins, Surge runtimes, Web, Nix, config parser).
 ---
 
 # dae Build and Test
 
-Enter the development environment with `direnv` or `nix-shell` at the repository root.
+## Build & eBPF
 
-## Build and eBPF
+- `make` builds `./dae` (Go, eBPF, Web); see `Makefile` for targets/vars. `make ebpf` initializes missing submodules.
+- After eBPF C changes: `make ebpf-lint`; `make ebpf-test-build` compiles kernel tests, `make ebpf-test` runs them (requires root).
 
-- `make` builds Go, eBPF, and Web assets into `./dae`. See the root `Makefile` for other targets and variables.
-- Run `git submodule update --init --recursive` if kernel headers are missing. `make ebpf` also initializes missing submodules.
-- Run `make ebpf-lint` after eBPF C changes. `make ebpf-test-build` only compiles tests; `make ebpf-test` runs kernel tests and requires root.
+## Go, Plugins & Runtimes
 
-## Go, Plugins, and Runtimes
-
-- Test affected Go packages first. For concurrency, connection, or resource lifecycle changes, also run their tests with `-race`, preserving required build tags and CGO settings.
-- For temporary plugin selections, create a config from `plugins.cfg.example` and pass `make test PLUGINS_CONFIG=/path/to/temp/plugins.cfg`. Enable the example's optional plugins to cover all first-party plugins.
-- Run `make test SURGE_RUNTIME=nodejs` to verify the Node backend without CGO. Pass `PLUGINS_CONFIG` too when using a temporary plugin selection.
-- Run `make check-boundaries` after package dependency or plugin boundary changes, and `make client-test` for API or client changes. `make test` already includes `check-boundaries`.
+- Test affected Go packages first; add `-race` (keeping required build tags/CGO) for concurrency, connection, or lifecycle changes.
+- Temporary plugin coverage: copy `plugins.cfg.example` (enable optional first-party plugins) and run `make test PLUGINS_CONFIG=/path/to/plugins.cfg`.
+- Node backend without CGO: `make test SURGE_RUNTIME=nodejs` (combine with `PLUGINS_CONFIG` if needed).
+- Run `make check-boundaries` on dependency/plugin boundary changes (included in `make test`) and `make client-test` on API/client changes.
 
 ## Web
 
-During iteration, select checks for the affected behavior from [Browser checks](../../../web/README.md#browser-checks); for example, `TEST_FILTER='traffic chart' pnpm --dir web test`. Skip Web tests for unrelated changes. CI runs the full `make -C web test`; run it once locally with `TEST_FILTER` unset when finishing cross-cutting changes or when coverage is unclear, not after each edit.
+- During iteration, filter affected [Browser checks](../../../web/README.md#browser-checks) (e.g. `TEST_FILTER='traffic chart' pnpm --dir web test`); skip for unrelated changes.
+- Run full `make -C web test` (unset `TEST_FILTER`) once when finishing cross-cutting or uncertain changes.
 
-## Nix
+## Nix & Config Parser
 
-Run `nix flake check` after changing `nix/`, `flake.nix`, `flake.lock`, the `Makefile`, or the build's tool requirements. It builds the flake package and runs the NixOS module VM test, which requires KVM. New files must be tracked by Git (`git add -N` suffices) before the flake can see them.
-
-## Config Parser
-
-After changing `pkg/config_parser/grammar/dae_config.g4`, run `make config-parser` and commit the generated code. Run `make config-parser-check` to verify grammar and generator version consistency.
+- After changing `nix/`, `flake.*`, `Makefile`, or build toolchains: `nix flake check` (requires KVM; track new files first with `git add -N`).
+- After changing `pkg/config_parser/grammar/dae_config.g4`: run `make config-parser` and commit generated files (`make config-parser-check` verifies consistency).

@@ -1,12 +1,12 @@
 ---
 name: dae-docs
-description: Write or review dae documentation, including design structure, developer guides, bilingual sync, and Surge module compatibility scope.
+description: Write or review dae docs (bilingual sync, design structure, developer guides, Surge scope).
 ---
 
 # dae Documentation
 
-- Keep `docs/zh` and `docs/en` counterparts in sync, writing each side in its own language; link to the existing side when a translation is missing. After doc changes, run the checks in `docs/en/development/contribute.md`.
-- Document current usage, behavior, and design; omit work logs and experiment summaries.
-- Limit Surge module compatibility docs to API support, behavior differences, and limitations. Omit external script test procedures and results.
-- Organize `docs/*/design` by project capabilities and architecture. Describe responsibilities, state models, constraints, and tradeoffs; do not structure or name docs around reviews, fix history, or ablation studies.
-- Put test procedures and performance measurement methods in developer docs.
+- Sync `docs/zh` and `docs/en` in their respective languages (link to the existing side if untranslated); run the doc checks in `docs/en/development/contribute.md`.
+- Document current usage, behavior, and design only; omit work logs and experiment summaries.
+- Keep Surge compatibility docs to API support, behavior differences, and limitations (no external script test procedures/results).
+- Organize `docs/*/design` by capability/architecture (responsibilities, state models, constraints, tradeoffs), not by reviews, fix history, or ablations.
+- Put test procedures and benchmarks in developer docs.
