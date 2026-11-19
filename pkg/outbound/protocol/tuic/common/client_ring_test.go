@@ -131,6 +131,7 @@ func TestClientRingUsesOnlyBidirectionalCapacity(t *testing.T) {
 		t.Fatalf("unidirectional limit blocked bidirectional stream: %v", err)
 	}
 	report(quic.StreamTypeBidi, 0)
+	defer report(quic.StreamTypeBidi, 2) // The fake peer returns its credit before ring.Close drains it.
 	report(quic.StreamTypeUni, 100)
 	if err := ring.Allocate(t.Context(), true, allocate); !IsCapacityError(err) || allocated != 1 {
 		t.Fatalf("unidirectional credit admitted bidirectional stream: err=%v allocations=%d", err, allocated)

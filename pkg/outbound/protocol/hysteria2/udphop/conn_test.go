@@ -3,13 +3,15 @@ package udphop
 import (
 	"context"
 	"errors"
-	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"net"
 	"os"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
 func testHopAddr() *UDPHopAddr {
@@ -221,34 +223,36 @@ func TestWriteDeadlineReachesWriterOnPreviousHop(t *testing.T) {
 }
 
 func TestCloseCancelsAndJoinsHopDial(t *testing.T) {
-	raw := newControlledConn()
-	started, returned := make(chan struct{}), make(chan struct{})
-	count := 0
-	conn, err := NewUDPHopPacketConn(context.Background(), testHopAddr(), 5*time.Second, func(ctx context.Context, _ net.Addr) (net.Conn, error) {
-		count++
-		if count == 1 {
-			return raw, nil
+	synctest.Test(t, func(t *testing.T) {
+		raw := newControlledConn()
+		started, returned := make(chan struct{}), make(chan struct{})
+		count := 0
+		conn, err := NewUDPHopPacketConn(t.Context(), testHopAddr(), 5*time.Second, func(ctx context.Context, _ net.Addr) (net.Conn, error) {
+			count++
+			if count == 1 {
+				return raw, nil
+			}
+			close(started)
+			<-ctx.Done()
+			close(returned)
+			return nil, ctx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		close(started)
-		<-ctx.Done()
-		close(returned)
-		return nil, ctx.Err()
+		defer conn.Close()
+		select {
+		case <-started:
+		case <-time.After(6 * time.Second):
+			t.Fatal("hop dial did not start")
+		}
+		closePromptly(t, conn)
+		select {
+		case <-returned:
+		default:
+			t.Fatal("Close returned before hop dial exited")
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	select {
-	case <-started:
-	case <-time.After(6 * time.Second):
-		t.Fatal("hop dial did not start")
-	}
-	closePromptly(t, conn)
-	select {
-	case <-returned:
-	default:
-		t.Fatal("Close returned before hop dial exited")
-	}
 }
 
 func TestICMPErrorFromHopPortKeepsConnection(t *testing.T) {
@@ -269,17 +273,16 @@ func TestICMPErrorFromHopPortKeepsConnection(t *testing.T) {
 	if _, err := conn.WriteTo([]byte("x"), nil); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
-	if _, err := conn.WriteTo([]byte("x"), nil); err != nil {
-		t.Fatalf("write after ICMP error: %v", err)
-	}
 	server, err := net.ListenUDP("udp", addr)
 	if err != nil {
 		t.Skipf("rebind %v: %v", addr, err)
 	}
 	defer server.Close()
-	if _, err := conn.WriteTo([]byte("y"), nil); err != nil {
-		t.Fatal(err)
+	// The one pending ICMP error may drop one write; the connection must still carry the next packet.
+	for range 2 {
+		if n, err := conn.WriteTo([]byte("y"), nil); n != 1 || err != nil {
+			t.Fatalf("write after ICMP error = %d, %v", n, err)
+		}
 	}
 	buf := make([]byte, 16)
 	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
