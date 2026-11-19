@@ -33,6 +33,10 @@ Each `node` entry must contain one share link. Compose proxy paths with group pa
 
   [DuckSoft URI Schema](https://github.com/XTLS/Xray-core/discussions/716)
 
+  - **Link parameter**: VLESS links accept the client-side `encryption` value produced by `xray vlessenc`: `mlkem768x25519plus` with `native`, `xorpub`, or `random`, and `1rtt` or `0rtt`. Omitting `encryption` or setting `none` disables VLESS Encryption. TLS and REALITY remain separate transport settings; links requiring REALITY `pqv` verification are rejected.
+  - **Handshake and 0-RTT**: The full handshake combines ephemeral ML-KEM-768 and X25519. For post-quantum authentication as well, choose Xray's ML-KEM-768 authentication option. With `0rtt`, the first connection still performs a full handshake; subsequent connections can resume with a node-local ticket. A rejected ticket fails that connection without replaying application data.
+  - **Vision direct mode (`flow=xtls-rprx-vision`)**: In direct mode, inner TLS records bypass VLESS AEAD and rely on the application's own TLS plus any outer transport security (`random` still masks record headers). Omit `flow` to keep VLESS Encryption on the entire stream. XUDP datagrams never switch to direct mode.
+
   REALITY `spx` crawler parameters accept a nonnegative integer or an ordered range. Limits are 4096 for `p` (padding bytes), 8 for `c` (concurrency) and `t` (requests per worker), 60000 for `i` (interval milliseconds), and 5000 for `r` (return delay milliseconds). Omitted values default to zero; malformed, duplicate, or out-of-range parameters reject node construction.
 
   Camouflage crawling runs at most one task per node and eight across the process. Each task lasts at most ten seconds and reads response bodies up to 1 MiB. Discovered paths live only for that task: at most 256 paths and 256 KiB in total, with a 4096-byte limit on each path and the initial `spx`. Completion, timeout, or node release closes the connection.

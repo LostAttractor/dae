@@ -23,12 +23,22 @@ outbound 仅提供客户端，使用 `net.Conn`、`net.PacketConn`、`DialContex
 | HTTP / WS | HTTP 代理使用 CONNECT，传输模式使用 PUT；WS 使用 HTTP/1.1 Upgrade |
 | VMess | 请求头仅 AEAD（`alterId=0`）；正文支持 `aes-128-gcm`、`chacha20-poly1305`，空值或 `auto` 按硬件选择；nonce 用尽终止流 |
 | VMess UDP | 普通模式按目标复用子流；packet-address 模式只接受 IP，固定域名目标在 DialContext 内按调用者 context 解析 |
-| VLESS / REALITY | VLESS encryption 仅空值或 `none`；REALITY 仅 VLESS+TCP |
+| VLESS / REALITY | `mlkem768x25519plus` 可单独使用或搭配 Vision，加密握手先于 VLESS 请求头；每节点最多保留一张恢复票据；REALITY 仅支持 VLESS+TCP，不支持 `pqv` |
 | SSR | 标准 `ssr://` Base64 URL 链接，协议与混淆名称使用小写 |
 | Trojan | 额外 SS 层仅加密，不插入 SOCKS 目标头；查询键使用 `allowInsecure`、`sni`、`serviceName` |
 | TUIC | 仅 v5；`reduce_rtt=1` 启用 0-RTT，也接受 sing-box 的 `zero_rtt_handshake`，导出为 `reduce_rtt` |
 | gRPC / Meek | gRPC 显式配置 TLS，未配置则为明文 H2；物理连接恢复由库管理；Meek 每次响应上限 1 MiB，POST 失败不重发 |
 
 未实现的加密、传输组合及 Hysteria2 obfs 参数明确报错。
+
+### VLESS Encryption 限制与互通验证
+
+单个 VLESS Encryption 配置串上限为 **32 KiB**、最多 **16** 个长期公钥、最多 **32** 段填充或间隔；总填充上限 **65553 字节**，总间隔上限 **60 秒**。
+
+可用本机 Xray 验证冷握手、票据恢复与 Vision 双向直通：
+
+```sh
+XRAY_BIN=$(command -v xray) go test -run TestXrayVLESSEncryption ./pkg/outbound/protocol/vless
+```
 
 回归使用本地加密对端及真实 TLS、HTTP/2、gRPC、QUIC 连接；Vision 的 REALITY 包装测试不代表 REALITY 服务端鉴权互通。验证命令见 [错误与恢复](relay-error-recovery.md#验证)。

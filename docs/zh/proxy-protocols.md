@@ -33,6 +33,10 @@
 
   [DuckSoft URI Schema](https://github.com/XTLS/Xray-core/discussions/716)
 
+  - **链接参数**：VLESS 链接的 `encryption` 可直接使用 `xray vlessenc` 输出的客户端值：支持 `mlkem768x25519plus` 的 `native`、`xorpub`、`random` 模式，以及 `1rtt`、`0rtt`。省略 `encryption` 或设为 `none` 时不启用 VLESS 加密。TLS 和 REALITY 属于独立传输配置；要求 REALITY `pqv` 验签的链接会被拒绝。
+  - **握手与 0-RTT**：完整握手结合临时 ML-KEM-768 与 X25519 密钥交换；若还需后量子身份认证，请选择 Xray 输出中的 ML-KEM-768 认证方案。`0rtt` 的首次连接仍执行完整握手，后续连接可使用节点本地票据恢复；若服务端拒绝票据，本次连接直接失败，不自动重放业务数据。
+  - **Vision 直通（`flow=xtls-rprx-vision`）**：进入直通后，内层 TLS 记录不再经过 VLESS AEAD，由应用自身 TLS 与外层传输加密保护（`random` 仍会变换记录头）。如需整条流全程由 VLESS 加密，请省略 `flow`。XUDP 数据报不会切换直通。
+
   REALITY `spx` 的爬取参数接受单个非负整数或升序范围；`p`（填充字节）上限 4096，`c`（并发）和 `t`（每个 worker 的请求数）上限 8，`i`（间隔毫秒）上限 60000，`r`（返回延迟毫秒）上限 5000。省略时为 0，格式错误、重复或越界参数会拒绝节点构建。
 
   回退爬取每个节点至多运行一个任务，全进程至多 8 个；每个任务最多运行 10 秒，响应体上限 1 MiB。发现的路径仅保留到本次任务结束，最多 256 条、合计 256 KiB，单条及初始 `spx` 上限 4096 字节。任务完成、超时或节点释放时关闭连接。
