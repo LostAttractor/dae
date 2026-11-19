@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
@@ -284,6 +285,42 @@ func TestRelayTCPCloseWriteFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelayTCPIdleInterruptsCloseWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		left, right := relayTestNewConn(), relayTestNewConn()
+		defer left.Close()
+		defer right.Close()
+		left.read = func([]byte) (int, error) { return 0, io.EOF }
+		entered := make(chan struct{})
+		upstream := relayCloseWriteConn{Conn: right, closeWrite: func() error {
+			close(entered)
+			<-right.closed
+			return relayTestCleanupError()
+		}}
+		monitor := new(tcpRelayMonitor)
+		defer monitor.close()
+		monitor.setTimeouts(tcpIdleTimeouts{established: time.Hour, halfClosed: time.Second})
+		traffic := stats.DefaultStore.OpenConnection(stats.Path{Dialer: t.Name()}, false)
+		defer traffic.Close()
+		relay := &tcpRelay{lConn: left, rConn: upstream, monitor: monitor}
+		done := make(chan error, 1)
+		go func() { done <- relay.copyTCP(traffic, time.Second) }()
+
+		<-entered
+		time.Sleep(time.Second)
+		monitor.sample()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("idle timeout did not interrupt CloseWrite")
+		}
+	})
 }
 
 type relayReadConn struct {

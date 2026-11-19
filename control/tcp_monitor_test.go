@@ -46,7 +46,7 @@ func TestTCPMonitorReportsUnansweredPayloadOnce(t *testing.T) {
 				t.Fatal("reported within the probe timeout")
 			}
 			if tc.upload {
-				p.firstUpload.Store(time.Now().Add(-consts.DefaultDialTimeout).UnixNano())
+				p.firstUpload.Store(tcpProgressTick(time.Now().Add(-consts.DefaultDialTimeout)))
 			}
 			m.sample()
 			m.sample()
@@ -116,6 +116,10 @@ func monitorTestProgress(t *testing.T, activity func()) (*tcpRelayMonitor, *tcpR
 	return m, p, path
 }
 
+func backdateTCPProgress(p *tcpRelayProgress, idle time.Duration) {
+	p.lastProgress.Store(tcpProgressTick(time.Now().Add(-idle)))
+}
+
 func TestTCPMonitorProgressFailureAndSettlement(t *testing.T) {
 	observed := 0
 	m, p, path := monitorTestProgress(t, func() { observed++ })
@@ -131,7 +135,7 @@ func TestTCPMonitorProgressFailureAndSettlement(t *testing.T) {
 	if observed != 1 {
 		t.Fatal("counter regression renewed activity")
 	}
-	p.touch(time.Now().Add(-2 * time.Second))
+	backdateTCPProgress(p, 2*time.Second)
 	readErr = errors.New("sampling failed")
 	m.sample()
 	select {
@@ -171,7 +175,7 @@ func TestTCPMonitorProgressFailureAndSettlement(t *testing.T) {
 
 func TestTCPMonitorTimeoutUpdatesExistingRelays(t *testing.T) {
 	m, p, _ := monitorTestProgress(t, nil)
-	p.touch(time.Now().Add(-2 * time.Second))
+	backdateTCPProgress(p, 2*time.Second)
 	m.sample()
 	m.setTimeouts(tcpIdleTimeouts{established: time.Hour, halfClosed: time.Hour})
 	if m.confirmIdle(p) {
@@ -186,7 +190,7 @@ func TestTCPMonitorTimeoutUpdatesExistingRelays(t *testing.T) {
 func TestTCPMonitorHalfClosedTimeout(t *testing.T) {
 	m, p, _ := monitorTestProgress(t, nil)
 	m.setTimeouts(tcpIdleTimeouts{established: time.Hour, halfClosed: time.Second})
-	p.touch(time.Now().Add(-2 * time.Second))
+	backdateTCPProgress(p, 2*time.Second)
 	if m.confirmIdle(p) {
 		t.Fatal("established relay used the half-closed timeout")
 	}
@@ -194,9 +198,20 @@ func TestTCPMonitorHalfClosedTimeout(t *testing.T) {
 	if m.confirmIdle(p) {
 		t.Fatal("half-close did not count as progress")
 	}
-	p.touch(time.Now().Add(-2 * time.Second))
+	backdateTCPProgress(p, 2*time.Second)
 	if !m.confirmIdle(p) {
 		t.Fatal("half-closed relay ignored its timeout")
+	}
+}
+
+func TestTCPMonitorProgressDoesNotMoveBackwards(t *testing.T) {
+	p := newTCPRelayProgress(nil)
+	older := time.Now().Add(-time.Second)
+	p.halfClose()
+	latest := p.lastProgress.Load()
+	p.touch(older)
+	if got := p.lastProgress.Load(); got != latest {
+		t.Fatalf("late progress moved the clock backwards: got %d, want %d", got, latest)
 	}
 }
 
@@ -223,7 +238,7 @@ func TestRuntimeRefreshTCPIdleTimeoutsUpdatesAllRelays(t *testing.T) {
 	}
 	defer func() { r.tcpMonitor.remove(fresh); _ = fresh.traffic.Close() }()
 	for _, p := range []*tcpRelayProgress{existing, fresh} {
-		p.touch(time.Now().Add(-want.established / 2))
+		backdateTCPProgress(p, want.established/2)
 		if r.tcpMonitor.confirmIdle(p) {
 			t.Fatal("relay retained the previous timeout after refresh")
 		}

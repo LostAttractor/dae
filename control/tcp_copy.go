@@ -66,10 +66,8 @@ func (p *tcpCopyPair) copy(index int) tcpCopyResult {
 	// Settle counters before FIN. Keep CloseWrite in the worker so an abort
 	// can interrupt it, just like a blocked read or write.
 	if outcome.err == nil && p.abortCause() == nil {
+		p.progress.halfClose()
 		outcome.needsDrain, outcome.err = dst.halfClose()
-		if outcome.err == nil {
-			p.progress.halfClose()
-		}
 	}
 	return outcome
 }

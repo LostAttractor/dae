@@ -19,6 +19,11 @@ import (
 // tcpMonitorInterval bounds how late native relays report payload progress.
 const tcpMonitorInterval = api.TrafficHistoryInterval
 
+var tcpProgressEpoch = time.Now()
+
+// Store monotonic offsets atomically; zero is reserved for no upload yet.
+func tcpProgressTick(now time.Time) int64 { return int64(now.Sub(tcpProgressEpoch)) + 1 }
+
 // tcpIdleTimeouts follow the startup namespace's conntrack policy. Kernel
 // keepalive detects unreachable peers; these limits reclaim relays whose peers
 // stay reachable but never finish, such as proxied streams behind a silent
@@ -67,14 +72,14 @@ type tcpProgressDirection struct {
 // copy retires its reader before FIN and settles the exact accepted-write count.
 type tcpRelayProgress struct {
 	traffic      *stats.Connection
-	lastProgress atomic.Int64 // UnixNano of the latest payload or half-close
+	lastProgress atomic.Int64 // tick of the latest payload or half-close
 	halfClosed   atomic.Bool
 	idle         chan struct{}
 
 	// Proxied relays report a peer that leaves the caller's payload unanswered.
 	// Set before registration; buffered copies only.
 	unanswered  func()
-	firstUpload atomic.Int64 // UnixNano of the first payload sent upstream
+	firstUpload atomic.Int64 // tick of the first payload sent upstream
 	answered    atomic.Bool
 
 	mu         sync.Mutex
@@ -86,11 +91,18 @@ type tcpRelayProgress struct {
 
 func newTCPRelayProgress(traffic *stats.Connection) *tcpRelayProgress {
 	p := &tcpRelayProgress{traffic: traffic, idle: make(chan struct{}, 1)}
-	p.touch(time.Now())
+	p.lastProgress.Store(tcpProgressTick(time.Now()))
 	return p
 }
 
-func (p *tcpRelayProgress) touch(now time.Time) { p.lastProgress.Store(now.UnixNano()) }
+func (p *tcpRelayProgress) touch(now time.Time) {
+	at := tcpProgressTick(now)
+	for last := p.lastProgress.Load(); at > last; last = p.lastProgress.Load() {
+		if p.lastProgress.CompareAndSwap(last, at) {
+			return
+		}
+	}
+}
 
 // record accounts one buffered write.
 func (p *tcpRelayProgress) record(index int, n uint64) {
@@ -98,7 +110,7 @@ func (p *tcpRelayProgress) record(index int, n uint64) {
 	if index == 0 {
 		p.traffic.RecordUpload(n)
 		if p.unanswered != nil && p.firstUpload.Load() == 0 {
-			p.firstUpload.CompareAndSwap(0, now.UnixNano())
+			p.firstUpload.CompareAndSwap(0, tcpProgressTick(now))
 		}
 	} else {
 		p.traffic.RecordDownload(n)
@@ -116,17 +128,18 @@ func (p *tcpRelayProgress) unansweredLocked(now time.Time) bool {
 	if p.unanswered == nil || p.reported || p.stopped || p.answered.Load() {
 		return false
 	}
-	if sent := p.firstUpload.Load(); sent == 0 || now.UnixNano()-sent < int64(consts.DefaultDialTimeout) {
+	if sent := p.firstUpload.Load(); sent == 0 || tcpProgressTick(now)-sent < int64(consts.DefaultDialTimeout) {
 		return false
 	}
 	p.reported = true
 	return true
 }
 
-// halfClose starts the half-closed timeout, like a FIN does for conntrack.
+// halfClose starts the shorter idle timeout at EOF, even if forwarding FIN blocks.
 func (p *tcpRelayProgress) halfClose() {
-	p.halfClosed.Store(true)
+	// Publish activity before the monitor can observe the shorter timeout.
 	p.touch(time.Now())
+	p.halfClosed.Store(true)
 }
 
 func (p *tcpRelayProgress) publishLocked(now time.Time, changed bool, err error) {
@@ -184,7 +197,7 @@ func (p *tcpRelayProgress) idleLocked(now time.Time, timeouts tcpIdleTimeouts) b
 	if p.halfClosed.Load() {
 		timeout = timeouts.halfClosed
 	}
-	return now.UnixNano()-p.lastProgress.Load() >= int64(timeout)
+	return tcpProgressTick(now)-p.lastProgress.Load() >= int64(timeout)
 }
 
 // Runtime owns one monitor across configuration generations. Registration starts
