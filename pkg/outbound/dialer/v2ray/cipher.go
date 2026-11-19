@@ -20,10 +20,7 @@ func getAutoCipher() string {
 // This client implements the two AEAD body ciphers, not none/zero bodies.
 func (s *V2Ray) dataCipher() (string, error) {
 	if s.Protocol == "vless" {
-		if s.Encryption != "" && s.Encryption != "none" {
-			return "", fmt.Errorf("%w: unsupported VLESS encryption %q", dialer.UnexpectedFieldErr, s.Encryption)
-		}
-		return "", nil
+		return s.Encryption, nil
 	}
 	if s.Aid != "" && s.Aid != "0" {
 		return "", fmt.Errorf("%w: VMess alterID must be 0 for AEAD request headers", dialer.UnexpectedFieldErr)

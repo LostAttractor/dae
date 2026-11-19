@@ -150,3 +150,28 @@ func TestVLESSWebSocketRejectsH2ALPN(t *testing.T) {
 		t.Fatalf("HTTP/2 ALPN accepted by HTTP/1.1 Upgrade client: %v", err)
 	}
 }
+
+func TestVLESSEncryptionLink(t *testing.T) {
+	const link = "vless://" + cipherTestID + "@127.0.0.1:9?"
+	enc := "mlkem768x25519plus.native.1rtt." + base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	for _, suffix := range []string{"encryption=%XX", "encryption=none&encryption=" + enc, "security=reality&pqv=required"} {
+		if _, _, err := NewV2Ray(link + suffix); err == nil {
+			t.Fatal("accepted malformed or unsupported security setting")
+		}
+	}
+	for _, flow := range []string{"", "xtls-rprx-vision"} {
+		b, prop, err := NewV2Ray(link + "type=raw&encryption=" + enc + "&flow=" + flow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := ParseVlessURL(prop.Link)
+		if err != nil || s.Encryption != enc || s.Net != "tcp" || s.Flow != flow {
+			t.Fatalf("round trip changed encryption, transport, or flow: %v", err)
+		}
+		layer, err := b.Build(&dialer.ExtraOption{}, dialer.NewUpstream(new(testParentDialer)))
+		if err != nil {
+			t.Fatalf("flow=%q: %v", flow, err)
+		}
+		layer.Close()
+	}
+}

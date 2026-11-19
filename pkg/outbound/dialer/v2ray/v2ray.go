@@ -16,6 +16,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/http"
+	"github.com/daeuniverse/dae/pkg/outbound/protocol/vless/encryption"
 	"github.com/daeuniverse/dae/pkg/outbound/transport/grpc"
 	"github.com/daeuniverse/dae/pkg/outbound/transport/httpupgrade"
 	"github.com/daeuniverse/dae/pkg/outbound/transport/meek"
@@ -75,6 +76,11 @@ func NewV2Ray(link string) (dialer.Builder, *dialer.Property, error) {
 	}
 	if _, err := s.dataCipher(); err != nil {
 		return nil, nil, err
+	}
+	if s.Protocol == "vless" {
+		if _, err := encryption.Parse(s.Encryption); err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", dialer.UnexpectedFieldErr, err)
+		}
 	}
 	return s, &dialer.Property{
 		Name:     s.Ps,
@@ -263,36 +269,43 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse VLESS proxy URL: %w", err.(*url.Error).Err)
 	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["encryption"]) > 1 || len(q["pqv"]) > 1 {
+		return nil, fmt.Errorf("%w: malformed VLESS query or duplicate security parameter", dialer.InvalidParameterErr)
+	}
+	if q.Get("pqv") != "" {
+		return nil, fmt.Errorf("%w: REALITY pqv verification is not implemented", dialer.UnexpectedFieldErr)
+	}
 	data = &V2Ray{
 		Ps:            u.Fragment,
 		Add:           u.Hostname(),
 		Port:          u.Port(),
 		ID:            u.User.String(),
-		Net:           u.Query().Get("type"),
-		Type:          u.Query().Get("headerType"),
-		Host:          u.Query().Get("host"),
-		SNI:           u.Query().Get("sni"),
-		Path:          u.Query().Get("path"),
-		TLS:           u.Query().Get("security"),
-		Flow:          u.Query().Get("flow"),
-		Encryption:    u.Query().Get("encryption"),
-		Alpn:          u.Query().Get("alpn"),
+		Net:           q.Get("type"),
+		Type:          q.Get("headerType"),
+		Host:          q.Get("host"),
+		SNI:           q.Get("sni"),
+		Path:          q.Get("path"),
+		TLS:           q.Get("security"),
+		Flow:          q.Get("flow"),
+		Encryption:    q.Get("encryption"),
+		Alpn:          q.Get("alpn"),
 		AllowInsecure: false,
-		Fingerprint:   u.Query().Get("fp"),
-		PublicKey:     u.Query().Get("pbk"),
-		ShortId:       u.Query().Get("sid"),
-		SpiderX:       u.Query().Get("spx"),
+		Fingerprint:   q.Get("fp"),
+		PublicKey:     q.Get("pbk"),
+		ShortId:       q.Get("sid"),
+		SpiderX:       q.Get("spx"),
 		V:             "2",
 		Protocol:      "vless",
 	}
-	if data.Net == "" {
+	if data.Net == "" || strings.EqualFold(data.Net, "raw") {
 		data.Net = "tcp"
 	}
 	if data.Net == "grpc" {
-		data.Path = u.Query().Get("serviceName")
+		data.Path = q.Get("serviceName")
 	}
 	if data.Net == "meek" {
-		data.Path = u.Query().Get("url")
+		data.Path = q.Get("url")
 	}
 	if data.Type == "" {
 		data.Type = "none"
@@ -374,6 +387,7 @@ func (s *V2Ray) ExportToURL() string {
 		common.SetValue(&query, "type", s.Net)
 		common.SetValue(&query, "security", s.TLS)
 		common.SetValue(&query, "encryption", s.Encryption)
+		common.SetValue(&query, "flow", s.Flow)
 		switch s.Net {
 		case "ws", "http", "h2", "httpupgrade":
 			common.SetValue(&query, "path", s.Path)
@@ -391,7 +405,6 @@ func (s *V2Ray) ExportToURL() string {
 		if s.TLS != "none" {
 			common.SetValue(&query, "sni", s.SNI)
 			common.SetValue(&query, "alpn", s.Alpn)
-			common.SetValue(&query, "flow", s.Flow)
 			common.SetValue(&query, "fp", s.Fingerprint)
 		}
 		if s.TLS == "reality" {
