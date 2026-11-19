@@ -16,11 +16,11 @@ type ruleSetCompiler[B any] struct {
 	kind      string
 	cache     map[routingRuleSetKey]B
 	compile   func([]*config_parser.RoutingRule, string) (B, error)
-	condition func(B, []*config_parser.Function, string) (B, error)
+	condition func(B, []*config_parser.Function, string, []config_parser.RuleSource) (B, error)
 	append    func(*B, B) error
 }
 
-func (c *routingCompiler) resolveRuleSet[B any](program ruleSetCompiler[B], name string, condition []*config_parser.Function) (B, error) {
+func (c *routingCompiler) resolveRuleSet[B any](program ruleSetCompiler[B], name string, condition []*config_parser.Function, sources []config_parser.RuleSource) (B, error) {
 	key := routingSetKey(name, condition)
 	if block, ok := program.cache[key]; ok {
 		return block, nil
@@ -34,9 +34,9 @@ func (c *routingCompiler) resolveRuleSet[B any](program ruleSetCompiler[B], name
 	if len(condition) == 0 {
 		block, err = c.resolveBlockStatements(program, set.Name, set.Statements)
 	} else {
-		block, err = c.resolveRuleSet(program, name, nil)
+		block, err = c.resolveRuleSet(program, name, nil, nil)
 		if err == nil {
-			block, err = program.condition(block, condition, name)
+			block, err = program.condition(block, condition, name, sources)
 		}
 	}
 	if err != nil {
@@ -77,7 +77,7 @@ func (c *routingCompiler) resolveBlockStatements[B any](program ruleSetCompiler[
 			if err := flush(); err != nil {
 				return block, err
 			}
-			called, err := c.resolveRuleSet(program, statement.Use, statement.Condition)
+			called, err := c.resolveRuleSet(program, statement.Use, statement.Condition, statement.Sources)
 			if err != nil {
 				return block, fmt.Errorf("%s block %q: %w", program.kind, name, err)
 			}

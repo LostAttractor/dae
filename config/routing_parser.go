@@ -142,7 +142,7 @@ func parseRoutingBlock(section *config_parser.Section, policy bool) (statements 
 					if param == nil || param.Key != "" || param.Val == "" || param.AndFunctions != nil || len(param.Annotation) != 0 {
 						return nil, nil, fmt.Errorf("conditional use requires nonempty positional rule_set names")
 					}
-					statements = append(statements, RoutingStatement{Kind: RoutingStatementUse, Use: param.Val, Condition: value.AndFunctions})
+					statements = append(statements, RoutingStatement{Kind: RoutingStatementUse, Use: param.Val, Condition: value.AndFunctions, Sources: value.Sources})
 				}
 				continue
 			}

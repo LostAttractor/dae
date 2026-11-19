@@ -126,6 +126,8 @@ type RoutingStatement struct {
 	Use  string
 	// Condition is ANDed with every rule reached by this use, including nested uses.
 	Condition []*config_parser.Function
+	// Sources retains source locations for conditional use statements.
+	Sources []config_parser.RuleSource
 }
 
 type RoutingRuleSet struct {

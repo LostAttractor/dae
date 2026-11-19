@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -23,6 +25,8 @@ import (
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/pkg/geodata"
+	"google.golang.org/protobuf/proto"
 )
 
 func diagnosticPlane(t *testing.T, rules, controls string) *ControlPlane {
@@ -608,4 +612,68 @@ func TestDiagnosticsHandoffAdmitsUnavailableFamilyWithServingPeer(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestDiagnosticsPreservesGeoRuleExpressionsAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	cnCIDRs := make([]*geodata.CIDR, 0, 500)
+	for i := range 500 {
+		cnCIDRs = append(cnCIDRs, &geodata.CIDR{Ip: []byte{198, 51, byte(i / 256), byte(i % 256)}, Prefix: 32})
+	}
+	privateCIDRs := []*geodata.CIDR{{Ip: []byte{10, 0, 0, 0}, Prefix: 8}, {Ip: []byte{192, 168, 0, 0}, Prefix: 16}}
+	geoIPBytes, err := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{
+		{CountryCode: "cn", Cidr: cnCIDRs},
+		{CountryCode: "private", Cidr: privateCIDRs},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geoip.dat"), geoIPBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cnDomains := make([]*geodata.Domain, 0, 500)
+	for i := range 500 {
+		cnDomains = append(cnDomains, &geodata.Domain{Type: geodata.Domain_RootDomain, Value: strings.Repeat("a", 1+(i%5)) + netip.AddrFrom4([4]byte{1, 2, byte(i / 256), byte(i % 256)}).String() + ".cn"})
+	}
+	geoSiteBytes, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{
+		{CountryCode: "cn", Domain: cnDomains},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), geoSiteBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	conf := parseStructuredTestConfig(t, `dip(geoip:private) -> direct
+dip(geoip:cn) -> direct
+domain(geosite:cn) -> direct
+fallback: block`)
+	prepared, err := prepareRoutingRules(t.Context(), &conf.Routing, []string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := diagnosticPreparedPlane(t, prepared)
+	response, err := c.Explain(t.Context(), diagnosticRequest(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Current.Steps) != 3 {
+		t.Fatalf("expected 3 steps (merged dip, domain, fallback), got %+v", response.Current.Steps)
+	}
+	dipStep := response.Current.Steps[0]
+	if dipStep.Expression != `dip(geoip: "private", geoip: "cn") -> direct` {
+		t.Fatalf("dip expression = %q, want readable geoip references", dipStep.Expression)
+	}
+	if len(dipStep.Conditions) != 1 || dipStep.Conditions[0].Expression != `dip(geoip: "private", geoip: "cn")` {
+		t.Fatalf("dip condition = %+v, want readable geoip references", dipStep.Conditions)
+	}
+	domainStep := response.Current.Steps[1]
+	if domainStep.Expression != `domain(geosite: "cn") -> direct` {
+		t.Fatalf("domain expression = %q, want readable geosite reference", domainStep.Expression)
+	}
+	fallbackStep := response.Current.Steps[2]
+	if fallbackStep.Expression != "fallback -> block" {
+		t.Fatalf("fallback expression = %q, want fallback -> block", fallbackStep.Expression)
+	}
 }

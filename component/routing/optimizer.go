@@ -87,6 +87,11 @@ func (o *MergeAndSortRulesOptimizer) Optimize(rules []*config_parser.RoutingRule
 			mergingRule.AndFunctions[0].Name == rules[i].AndFunctions[0].Name &&
 			mergingRule.AndFunctions[0].Not == rules[i].AndFunctions[0].Not &&
 			rules[i].Outbound.String(true, false, true) == mergingRule.Outbound.String(true, false, true) {
+			if len(mergingRule.AndFunctions[0].DisplayParams) != 0 || len(rules[i].AndFunctions[0].DisplayParams) != 0 {
+				mergedDisplay := slices.Clone(mergingRule.AndFunctions[0].DisplayParamList())
+				mergedDisplay = append(mergedDisplay, rules[i].AndFunctions[0].DisplayParamList()...)
+				mergingRule.AndFunctions[0].DisplayParams = mergedDisplay
+			}
 			mergingRule.AndFunctions[0].Params = append(mergingRule.AndFunctions[0].Params, rules[i].AndFunctions[0].Params...)
 			mergingRule.Sources = append(mergingRule.Sources, rules[i].Sources...)
 		} else {
@@ -142,6 +147,9 @@ func (o *DeduplicateParamsOptimizer) Optimize(rules []*config_parser.RoutingRule
 	for _, rule := range rules {
 		for _, f := range rule.AndFunctions {
 			f.Params = deduplicateParams(f.Params)
+			if len(f.DisplayParams) != 0 {
+				f.DisplayParams = deduplicateParams(f.DisplayParams)
+			}
 		}
 	}
 	return rules, nil
@@ -395,6 +403,16 @@ func (o *DatReaderOptimizer) Optimize(rules []*config_parser.RoutingRule) ([]*co
 	var err error
 	for _, rule := range rules {
 		for _, f := range rule.AndFunctions {
+			expanded := false
+			for _, param := range f.Params {
+				switch param.Key {
+				case "geosite", "geoip", "mmdb", "ext":
+					expanded = true
+				}
+			}
+			if expanded && len(f.DisplayParams) == 0 {
+				f.DisplayParams = slices.Clone(f.Params)
+			}
 			var newParams []*config_parser.Param
 			for _, param := range f.Params {
 				if err := o.contextErr(); err != nil {

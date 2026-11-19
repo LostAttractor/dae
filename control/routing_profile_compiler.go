@@ -181,7 +181,7 @@ func (c *routingCompiler) addProfile(id uint32, interfaceNames []string, policy 
 	if err != nil {
 		return fmt.Errorf("routing policy %q fallback: %w", policy.Name, err)
 	}
-	fallbackSpan, err := c.builder.addFallback(fallback)
+	fallbackSpan, err := c.builder.addFallback(fallback, policy.Fallback)
 	if err != nil {
 		return fmt.Errorf("routing policy %q fallback: %w", policy.Name, err)
 	}
@@ -219,7 +219,7 @@ func (c *routingCompiler) routingProgram() ruleSetCompiler[resolvedRoutingBlock]
 }
 
 func (c *routingCompiler) resolveSet(name string, condition []*config_parser.Function) (resolvedRoutingBlock, error) {
-	return c.resolveRuleSet(c.routingProgram(), name, condition)
+	return c.resolveRuleSet(c.routingProgram(), name, condition, nil)
 }
 
 func (c *routingCompiler) resolveStatements(name string, statements []config.RoutingStatement) (resolvedRoutingBlock, error) {

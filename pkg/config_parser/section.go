@@ -145,6 +145,16 @@ type Function struct {
 	Params []*Param
 	// Quoted distinguishes literal target names from reserved control names.
 	Quoted bool
+	// DisplayParams preserves unexpanded external-data references (geoip, geosite,
+	// mmdb, ext) after optimizers expand Params for execution.
+	DisplayParams []*Param
+}
+
+func (f *Function) DisplayParamList() []*Param {
+	if len(f.DisplayParams) != 0 {
+		return f.DisplayParams
+	}
+	return f.Params
 }
 
 func IsBareLiteral(s string) bool {
@@ -178,6 +188,52 @@ func (f *Function) String(compact bool, quoteVal bool, omitEmpty bool) string {
 			separator = ","
 		}
 		builder.WriteString(strings.Join(strParamList, separator))
+		builder.WriteString(")")
+	}
+	return builder.String()
+}
+
+// DisplayString formats a function for human-readable diagnostics, preferring
+// unexpanded DisplayParams and summarizing overly long literal parameter lists.
+func (f *Function) DisplayString(compact bool, quoteVal bool, omitEmpty bool, maxParams int) string {
+	params := f.DisplayParamList()
+	var builder strings.Builder
+	if f.Not {
+		builder.WriteString("!")
+	}
+	builder.WriteString(formatFunctionName(f.Name, f.Quoted))
+	if !(omitEmpty && len(params) == 0) {
+		builder.WriteString("(")
+		separator := ", "
+		if compact {
+			separator = ","
+		}
+		limit := len(params)
+		if maxParams > 0 && limit > maxParams {
+			limit = maxParams
+		}
+		const maxChars = 240
+		shown := 0
+		written := 0
+		for i := 0; i < limit; i++ {
+			item := params[i].String(compact, quoteVal)
+			if shown > 0 && maxParams > 0 && written+len(separator)+len(item) > maxChars {
+				break
+			}
+			if shown > 0 {
+				builder.WriteString(separator)
+				written += len(separator)
+			}
+			builder.WriteString(item)
+			written += len(item)
+			shown++
+		}
+		if remaining := len(params) - shown; remaining > 0 {
+			if shown > 0 {
+				builder.WriteString(separator)
+			}
+			builder.WriteString("+" + strconv.Itoa(remaining) + " more")
+		}
 		builder.WriteString(")")
 	}
 	return builder.String()
@@ -243,6 +299,28 @@ func (r *RoutingRule) String(replaceParamWithN bool, compact bool, quoteVal bool
 	and, arrow := " && ", " -> "
 	if compact {
 		and, arrow = "&&", "->"
+	}
+	return strings.Join(functions, and) + arrow + r.Outbound.String(compact, quoteVal, true)
+}
+
+// DisplayString formats a routing rule for human-readable diagnostics, using
+// unexpanded DisplayParams and avoiding empty left-hand sides on fallbacks.
+func (r *RoutingRule) DisplayString(compact bool, quoteVal bool, maxParams int) string {
+	arrow := " -> "
+	and := " && "
+	if compact {
+		and, arrow = "&&", "->"
+	}
+	if len(r.AndFunctions) == 0 {
+		out := r.Outbound.String(compact, quoteVal, true)
+		if r.Outbound.Name == "fallback" && !r.Outbound.Quoted {
+			return out
+		}
+		return "fallback" + arrow + out
+	}
+	functions := make([]string, 0, len(r.AndFunctions))
+	for _, function := range r.AndFunctions {
+		functions = append(functions, function.DisplayString(compact, quoteVal, false, maxParams))
 	}
 	return strings.Join(functions, and) + arrow + r.Outbound.String(compact, quoteVal, true)
 }

@@ -88,7 +88,7 @@ func PrepareMITMPlan(ctx context.Context, plan plugin.Plan, dirs []string) (Prep
 		if err != nil {
 			break
 		}
-		*rules, err = routing.ApplyRulesOptimizers(*rules, &routing.AliasOptimizer{}, reader, &routing.DeduplicateParamsOptimizer{})
+		*rules, err = routing.ApplyRulesOptimizers(*rules, &routing.AliasOptimizer{}, reader, &routing.MergeAndSortRulesOptimizer{}, &routing.DeduplicateParamsOptimizer{})
 	}
 	if err != nil {
 		return PreparedMITM{}, err

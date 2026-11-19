@@ -301,7 +301,7 @@ func (b *RoutingMatcherBuilder) parseFallback(fallback *config_parser.Function) 
 	return b.matchSet(consts.MatchType_Fallback, false, outbound)
 }
 
-func (b *RoutingMatcherBuilder) addFallback(fallback bpfMatchSet) (span routingSpan, err error) {
+func (b *RoutingMatcherBuilder) addFallback(fallback bpfMatchSet, raw *config_parser.Function) (span routingSpan, err error) {
 	if existing, ok := b.fallbackSpans[fallback]; ok {
 		return existing, nil
 	}
@@ -310,7 +310,11 @@ func (b *RoutingMatcherBuilder) addFallback(fallback bpfMatchSet) (span routingS
 	}
 	start := uint32(len(b.rules))
 	b.rules = append(b.rules, fallback)
-	b.rememberRule(start, &config_parser.RoutingRule{Outbound: config_parser.Function{Name: "fallback"}}, "fallback", "routing")
+	outbound := config_parser.Function{Name: "fallback"}
+	if raw != nil {
+		outbound = *raw
+	}
+	b.rememberRule(start, &config_parser.RoutingRule{Outbound: outbound}, "fallback", "routing")
 	span = routingSpan{Start: start, End: start + 1}
 	b.fallbackSpans[fallback] = span
 	return span, nil

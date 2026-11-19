@@ -28,14 +28,13 @@ type routingMatchMetadata struct {
 	client     string
 }
 
+const maxDiagnosticDisplayParams = 8
+
 func (b *RoutingMatcherBuilder) rememberMatch(index int, f *config_parser.Function) {
 	if b.matchMetadata == nil {
 		b.matchMetadata = make(map[uint32]routingMatchMetadata)
 	}
-	text := f.String(false, true, false)
-	if len(text) > 1024 {
-		text = fmt.Sprintf("%s(%d expanded values)", f.Name, len(f.Params))
-	}
+	text := f.DisplayString(false, true, false, maxDiagnosticDisplayParams)
 	meta := routingMatchMetadata{expression: text, function: f.Name}
 	if f.Name == "client" && len(f.Params) == 1 {
 		meta.client = f.Params[0].Val
@@ -51,10 +50,7 @@ func (b *RoutingMatcherBuilder) rememberRule(start uint32, rule *config_parser.R
 	for _, source := range rule.Sources {
 		meta.sources = append(meta.sources, api.DiagnosticSource{File: source.File, Line: source.Line, Column: source.Column, Expression: source.Expression})
 	}
-	meta.expression = rule.String(false, false, true)
-	if len(meta.expression) > 2048 {
-		meta.expression = rule.String(true, false, true)
-	}
+	meta.expression = rule.DisplayString(false, true, maxDiagnosticDisplayParams)
 	b.ruleMetadata[start] = meta
 }
 

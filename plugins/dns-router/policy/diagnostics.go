@@ -70,10 +70,7 @@ func explainAtoms(ctx context.Context, stage string, atoms []diagnosticAtom, sou
 		}
 		step := api.ExplainStep{ID: fmt.Sprintf("%s/%d", stage, start), Stage: stage, Expression: "fallback", Status: "evaluated", Match: "match", Reason: "predicate_match"}
 		if source := sources[start]; source != nil {
-			step.Expression = source.String(false, false, true)
-			if len(step.Expression) > 2048 {
-				step.Expression = source.String(true, false, true)
-			}
+			step.Expression = source.DisplayString(false, true, 8)
 			for _, origin := range source.Sources {
 				step.Sources = append(step.Sources, api.DiagnosticSource{File: origin.File, Line: origin.Line, Column: origin.Column, Expression: origin.Expression})
 			}

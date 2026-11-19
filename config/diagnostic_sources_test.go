@@ -9,6 +9,9 @@ import (
 )
 
 // Reformatting changes diagnostic file positions, not configuration semantics.
-var ignoreRuleSources = cmpopts.IgnoreFields(config_parser.RoutingRule{}, "Sources")
+var ignoreRuleSources = cmp.Options{
+	cmpopts.IgnoreFields(config_parser.RoutingRule{}, "Sources"),
+	cmpopts.IgnoreFields(RoutingStatement{}, "Sources"),
+}
 
 func sameConfiguration(a, b any) bool { return cmp.Equal(a, b, ignoreRuleSources) }

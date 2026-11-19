@@ -40,11 +40,12 @@ func TestRoutingBuilderEmitsTypedInstructions(t *testing.T) {
 			t.Fatalf("logical instruction %d retains routing effects or an unresolved action: %+v", i, set)
 		}
 	}
-	fallback, err := b.parseFallback(&config_parser.Function{Name: "direct", Params: []*config_parser.Param{{Key: "mark", Val: "11"}}})
+	fallbackFunc := &config_parser.Function{Name: "direct", Params: []*config_parser.Param{{Key: "mark", Val: "11"}}}
+	fallback, err := b.parseFallback(fallbackFunc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.addFallback(fallback); err != nil {
+	if _, err := b.addFallback(fallback, fallbackFunc); err != nil {
 		t.Fatal(err)
 	}
 	b.defaultProfileID = 1

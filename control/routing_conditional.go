@@ -12,7 +12,7 @@ import (
 
 // conditionalBlock prepends a condition that jumps past the body on a miss.
 // The body stays shared; only the entry depends on the use site's condition.
-func (b *RoutingMatcherBuilder) conditionalBlock(body resolvedRoutingBlock, condition []*config_parser.Function, name string) (resolvedRoutingBlock, error) {
+func (b *RoutingMatcherBuilder) conditionalBlock(body resolvedRoutingBlock, condition []*config_parser.Function, name string, sources []config_parser.RuleSource) (resolvedRoutingBlock, error) {
 	if len(condition) == 0 {
 		return body, nil
 	}
@@ -26,6 +26,7 @@ func (b *RoutingMatcherBuilder) conditionalBlock(body resolvedRoutingBlock, cond
 	b.rememberRule(start, &config_parser.RoutingRule{
 		AndFunctions: condition,
 		Outbound:     config_parser.Function{Name: "use", Params: []*config_parser.Param{{Val: name}}},
+		Sources:      sources,
 	}, name, "routing")
 	b.setConditionalJump(uint32(len(b.rules)-1), spanExecutionLen(body.spans))
 	var block resolvedRoutingBlock
