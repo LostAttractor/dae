@@ -95,7 +95,7 @@ func tlsPair(t *testing.T, kind string) (*Conn, *gotls.Conn, *rawCounter) {
 		u := carrier.(interface{ TLSConn() net.Conn }).TLSConn().(*utls.UConn)
 		carrier = &outtls.RealityUConn{UConn: u}
 	}
-	c, err := NewConn(carrier, bytes.Repeat([]byte{7}, 16))
+	c, err := NewConn(carrier, carrier, bytes.Repeat([]byte{7}, 16))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestTLSCarriersDrainToRawAndCloseWriteUsesActiveDirection(t *testing.T) {
 				if command, payload, err := readRecord(server, true); err != nil || command != commandPaddingContinue || len(payload) != 0 {
 					t.Fatalf("first frame=%d,%x,%v", command, payload, err)
 				}
-				app := []byte{23, 3, 3, 0, 3, 'a', 'b', 'c'}
+				app := append([]byte{23, 3, 3, 0, 17}, bytes.Repeat([]byte{1}, 17)...)
 				if _, err := c.Write(app); err != nil {
 					t.Fatal(err)
 				}
@@ -228,5 +228,62 @@ func TestXUDPPassesThroughVisionAndKeepsPacketBoundaries(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+type captureConn struct {
+	net.Conn
+	data  bytes.Buffer
+	limit int
+}
+
+func (c *captureConn) Write(b []byte) (int, error) {
+	if c.limit > 0 && len(b) > c.limit {
+		n, _ := c.data.Write(b[:c.limit])
+		return n, io.ErrShortWrite
+	}
+	return c.data.Write(b)
+}
+
+func TestDirectOnlyAfterCompleteWriteBatch(t *testing.T) {
+	overlay, raw := new(captureConn), new(captureConn)
+	c := &Conn{Conn: raw, overlay: overlay, writePadding: true, isTLS: true, enableXTLS: true}
+	app := append([]byte{23, 3, 3, 0, 17}, make([]byte, 17)...)
+	// The tail of a fragmented payload may itself look like a complete TLS record.
+	fragment := append([]byte{23, 3, 3, 0, 23, 0}, app...)
+	for i, p := range [][]byte{fragment[:6], fragment[6:]} {
+		if _, err := c.Write(p); err != nil {
+			t.Fatal(err)
+		}
+		cmd, got, err := readRecord(&overlay.data, i == 0)
+		if err != nil || cmd != commandPaddingContinue || !bytes.Equal(got, p) {
+			t.Fatalf("split %d: command=%d, err=%v", i, cmd, err)
+		}
+	}
+	batch := bytes.Repeat(app, 1600)
+	if _, err := c.Write(batch); err != nil {
+		t.Fatal(err)
+	}
+	for len(batch) > 0 {
+		n := min(len(batch), maxContent)
+		cmd, got, err := readRecord(&overlay.data, false)
+		if err != nil || !bytes.Equal(got, batch[:n]) || (cmd == commandPaddingDirect) != (n == len(batch)) {
+			t.Fatalf("batch: command=%d, err=%v", cmd, err)
+		}
+		batch = batch[n:]
+	}
+	if _, err := c.Write(app); err != nil || !bytes.Equal(raw.data.Bytes(), app) {
+		t.Fatal("did not switch after complete batch", err)
+	}
+}
+
+func TestPartialVisionWriteCountsOnlyPayload(t *testing.T) {
+	carrier := &captureConn{limit: 25}
+	c := &Conn{Conn: carrier, overlay: carrier, writePadding: true}
+	if n, err := c.Write(make([]byte, 32)); n != 4 || err != io.ErrShortWrite {
+		t.Fatalf("first write: %d %v", n, err)
+	}
+	if n, err := c.Write(make([]byte, 32)); n != 0 || err != io.ErrShortWrite || carrier.data.Len() != 25 {
+		t.Fatalf("retried failed frame: %d %v", n, err)
 	}
 }

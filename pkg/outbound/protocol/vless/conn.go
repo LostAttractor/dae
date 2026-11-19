@@ -31,12 +31,6 @@ type Conn struct {
 }
 
 func (c *Conn) DependencyLease() *netproxy.Lease { return netproxy.DependencyOf(c.Conn) }
-func (c *Conn) TLSConn() net.Conn {
-	if provider, ok := c.Conn.(interface{ TLSConn() net.Conn }); ok {
-		return provider.TLSConn()
-	}
-	return c.Conn
-}
 func (c *Conn) Read(p []byte) (int, error) {
 	if len(p) > 0 && c.readFlush {
 		if err := c.first.Flush(c.flush); err != nil {

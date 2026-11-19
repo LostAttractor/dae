@@ -15,16 +15,19 @@ import (
 
 var ErrNotTLS13 = errors.New("XTLS Vision requires a TLS 1.3 carrier")
 
-func NewConn(overlay net.Conn, userUUID []byte) (*Conn, error) {
+func NewConn(overlay, carrier net.Conn, userUUID []byte) (*Conn, error) {
 	if len(userUUID) != 16 {
 		return nil, fmt.Errorf("Vision requires a 16-byte UUID")
 	}
-	provider, ok := overlay.(interface{ TLSConn() net.Conn })
-	if !ok {
-		return nil, fmt.Errorf("Vision requires an explicit TLS carrier: %T", overlay)
+	c := &Conn{overlay: overlay, writePadding: true, readPadding: true, packetsToFilter: 6}
+	copy(c.uuid[:], userUUID)
+	if encrypted, ok := carrier.(interface{ VisionDirectConn() net.Conn }); ok {
+		c.Conn = encrypted.VisionDirectConn()
+		return c, nil
 	}
-	carrier := provider.TLSConn()
-	var raw net.Conn
+	if provider, ok := carrier.(interface{ TLSConn() net.Conn }); ok {
+		carrier = provider.TLSConn()
+	}
 	var t reflect.Type
 	var pointer unsafe.Pointer
 	switch conn := carrier.(type) {
@@ -32,14 +35,14 @@ func NewConn(overlay net.Conn, userUUID []byte) (*Conn, error) {
 		if conn.ConnectionState().Version != gotls.VersionTLS13 {
 			return nil, ErrNotTLS13
 		}
-		raw = conn.NetConn()
+		c.Conn = conn.NetConn()
 		t = reflect.TypeOf(conn).Elem()
 		pointer = unsafe.Pointer(conn)
 	case *utls.UConn:
 		if conn.ConnectionState().Version != utls.VersionTLS13 {
 			return nil, ErrNotTLS13
 		}
-		raw = conn.NetConn()
+		c.Conn = conn.NetConn()
 		t = reflect.TypeOf(conn.Conn).Elem()
 		pointer = unsafe.Pointer(conn.Conn)
 	default:
@@ -53,8 +56,6 @@ func NewConn(overlay net.Conn, userUUID []byte) (*Conn, error) {
 	if !okInput || !okRaw || input.Type != reflect.TypeOf(bytes.Reader{}) || rawInput.Type != reflect.TypeOf(bytes.Buffer{}) {
 		return nil, fmt.Errorf("unsupported Vision TLS input layout: %s", t)
 	}
-	c := &Conn{Conn: raw, overlay: overlay, writePadding: true, readPadding: true, packetsToFilter: 6}
-	copy(c.uuid[:], userUUID)
 	c.input = (*bytes.Reader)(unsafe.Add(pointer, input.Offset))
 	c.rawInput = (*bytes.Buffer)(unsafe.Add(pointer, rawInput.Offset))
 	return c, nil

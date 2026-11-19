@@ -10,6 +10,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/socks5"
+	"github.com/daeuniverse/dae/pkg/outbound/protocol/vless/encryption"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/vless/vision"
 )
 
@@ -21,6 +22,7 @@ type Dialer struct {
 	ParentDialer  netproxy.Dialer
 	address, flow string
 	key           []byte
+	encryption    *encryption.Client
 }
 
 func NewDialer(parent netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
@@ -39,7 +41,11 @@ func NewDialer(parent netproxy.Dialer, header protocol.Header) (netproxy.Dialer,
 	if flow != "" && flow != XRV {
 		return nil, fmt.Errorf("unsupported VLESS flow: %s", flow)
 	}
-	return &Dialer{ParentDialer: parent, address: header.ProxyAddress, flow: flow, key: key}, nil
+	enc, err := encryption.Parse(header.Cipher)
+	if err != nil {
+		return nil, err
+	}
+	return &Dialer{ParentDialer: parent, address: header.ProxyAddress, flow: flow, key: key, encryption: enc}, nil
 }
 func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
@@ -112,12 +118,18 @@ func (d *Dialer) open(ctx context.Context, network, address string) (net.Conn, e
 		_ = parent.Close()
 		return nil, lease.Cause()
 	}
+	if d.encryption != nil {
+		parent, err = d.encryption.Handshake(ctx, parent)
+		if err != nil {
+			return nil, fmt.Errorf("VLESS encryption handshake: %w", err)
+		}
+	}
 	// The request travels with the caller's first write; see Conn.
 	conn := &Conn{Conn: parent, request: bytes.Clone(header.Bytes()), readFlush: network == "tcp" && d.flow != XRV}
 	if d.flow != XRV {
 		return conn, nil
 	}
-	result, err := vision.NewConn(conn, d.key)
+	result, err := vision.NewConn(conn, parent, d.key)
 	if err != nil {
 		_ = parent.Close()
 		return nil, err

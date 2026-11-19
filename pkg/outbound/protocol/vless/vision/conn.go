@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
+	"github.com/daeuniverse/dae/pkg/outbound/protocol/vless/internal/tlsrecord"
 )
 
 const (
@@ -47,6 +48,7 @@ type Conn struct {
 	isTLS, enableXTLS         bool
 	remainingServerHello      uint16
 	cipher                    uint16
+	uplink                    tlsrecord.Cursor
 }
 
 func (c *Conn) DependencyLease() *netproxy.Lease { return netproxy.DependencyOf(c.overlay) }
@@ -87,7 +89,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if c.content > 0 {
 			n, err := c.overlay.Read(p[:min(len(p), c.content)])
 			c.content -= n
-			c.filterTLS(p[:n])
+			if !c.packet {
+				c.filterTLS(p[:n])
+			}
 			return n, err
 		}
 		if c.padding > 0 {
@@ -124,7 +128,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			c.readStarted = true
 		}
 		c.command = header[0]
-		if c.command > commandPaddingDirect {
+		if c.command > commandPaddingDirect || (c.packet && c.command == commandPaddingDirect) {
 			c.readErr = visionError("invalid padding command")
 			return 0, c.readErr
 		}
@@ -133,9 +137,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 		c.headerUsed = 0
 	}
 }
-func (c *Conn) write(p []byte) error {
+func (c *Conn) write(p []byte) (int, error) {
 	if c.writeErr != nil {
-		return c.writeErr
+		return 0, c.writeErr
 	}
 	writer := c.overlay
 	if c.writeDirect {
@@ -148,9 +152,9 @@ func (c *Conn) write(p []byte) error {
 	if err != nil {
 		c.writeErr = err
 	}
-	return err
+	return n, err
 }
-func (c *Conn) writeRecord(p []byte, command byte, isTLS bool) error {
+func (c *Conn) writeRecord(p []byte, command byte, isTLS bool) (int, error) {
 	padding := mathrand.IntN(256)
 	if len(p) < 900 && isTLS {
 		padding = mathrand.IntN(500) + 900 - len(p)
@@ -172,12 +176,12 @@ func (c *Conn) writeRecord(p []byte, command byte, isTLS bool) error {
 	binary.BigEndian.PutUint16(data[offset+3:], uint16(padding))
 	copy(data[prefix:], p)
 	rand.Read(data[prefix+len(p):])
-	err := c.write(data)
+	n, err := c.write(data)
 	if first {
 		c.first.Done(err)
 	}
 	if err != nil {
-		return err
+		return min(len(p), max(0, n-prefix)), err
 	}
 	if command != commandPaddingContinue {
 		c.writePadding = false
@@ -185,7 +189,7 @@ func (c *Conn) writeRecord(p []byte, command byte, isTLS bool) error {
 	if command == commandPaddingDirect {
 		c.writeDirect = true
 	}
-	return nil
+	return len(p), nil
 }
 func (c *Conn) Write(p []byte) (int, error) {
 	c.first.Lock()
@@ -196,31 +200,41 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, c.first.FlushLocked(c.flush)
 	}
+	if !c.writePadding {
+		return c.write(p)
+	}
+	final := commandPaddingContinue
+	isTLS := false
+	if c.packet {
+		if !c.first.Pending() {
+			final = commandPaddingEnd
+		}
+	} else {
+		var enabled bool
+		var left int
+		isTLS, enabled, left = c.filterTLS(p)
+		complete, err := c.uplink.Walk(p, nil, false)
+		if !c.first.Pending() {
+			switch {
+			case isTLS && enabled && complete:
+				final = commandPaddingDirect
+			case err != nil || (isTLS && complete) || (!enabled && left <= 1):
+				final = commandPaddingEnd
+			}
+		}
+	}
 	written := 0
 	for written < len(p) {
-		if !c.writePadding {
-			if err := c.write(p[written:]); err != nil {
-				return written, err
-			}
-			return len(p), nil
-		}
 		payload := p[written : written+min(maxContent, len(p)-written)]
-		isTLS, enabled, left := c.filterTLS(payload)
 		command := commandPaddingContinue
-		if !c.first.Pending() {
-			if !isTLS {
-				command = commandPaddingEnd
-			} else if bytes.HasPrefix(payload, []byte{23, 3, 3}) || left <= 0 {
-				command = commandPaddingEnd
-				if enabled {
-					command = commandPaddingDirect
-				}
-			}
+		if written+len(payload) == len(p) {
+			command = final
 		}
-		if err := c.writeRecord(payload, command, isTLS); err != nil {
+		n, err := c.writeRecord(payload, command, isTLS)
+		written += n
+		if err != nil {
 			return written, err
 		}
-		written += len(payload)
 	}
 	return written, nil
 }
@@ -229,7 +243,8 @@ func (c *Conn) Write(p []byte) (int, error) {
 // the client has no early data, so the overlay never sends the VLESS request
 // header alone. The caller holds first.
 func (c *Conn) flush() error {
-	return c.writeRecord(nil, commandPaddingContinue, true)
+	_, err := c.writeRecord(nil, commandPaddingContinue, true)
+	return err
 }
 func (c *Conn) CloseWrite() error {
 	c.first.Lock()
@@ -238,7 +253,7 @@ func (c *Conn) CloseWrite() error {
 		return c.writeErr
 	}
 	if c.writePadding {
-		if err := c.writeRecord(nil, commandPaddingEnd, false); err != nil {
+		if _, err := c.writeRecord(nil, commandPaddingEnd, false); err != nil {
 			return err
 		}
 	}
