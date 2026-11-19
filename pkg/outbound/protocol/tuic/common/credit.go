@@ -85,7 +85,8 @@ func (c *StreamCredit) Credit(streamType quic.StreamType) (current, highest int6
 // WaitReleased waits until bidirectional credit is back at its highest, ctx
 // ends or done is closed. Unidirectional streams carry best-effort packets
 // or stay open with the connection (authentication, HTTP/3 control), so
-// their credit is not awaited. quic-go returns credit as each stream ends.
+// their credit is not awaited. quic-go returns credit as each stream ends,
+// but a peer can also grant more concurrency. Credit is not proof of receipt.
 // Peers at QUIC's stream limit cannot return credit, and quinn returns it
 // in batches; missing credit still waits until ctx ends, since the peer
 // may not have received the last upload yet.
