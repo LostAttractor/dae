@@ -915,3 +915,36 @@ func TestDiagnosticsMergesPluginRulesAndExplainsCachedKernelDomain(t *testing.T)
 		t.Fatalf("expected 4 consecutive Surge biliapi block rules to merge into 1, got %d in %+v", biliSteps, resp.Current.Steps)
 	}
 }
+
+func TestDiagnosticsClientImpactExpandsConditionalUseBlocks(t *testing.T) {
+	conf := parseStructuredTestConfig(t, `rule_set {
+  steam_udp { dport(27015) -> direct }
+  steam {
+    domain(full: store.steampowered.com) -> direct
+    l4proto(udp) -> use(steam_udp)
+  }
+}
+!client(steam) -> use(steam)
+fallback: proxy`)
+	c := diagnosticPreparedPlane(t, preparedRules{routing: &conf.Routing})
+	impact, err := c.ClientImpact(t.Context(), "steam", api.ClientImpactRequest{Context: diagnosticRequest().Context, Joined: new(true)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(impact.Rules) != 4 {
+		t.Fatalf("expected use(steam) + 3 expanded child rules, got %d: %+v", len(impact.Rules), impact.Rules)
+	}
+	root, domainRule, nestedUse, udpRule := impact.Rules[0], impact.Rules[1], impact.Rules[2], impact.Rules[3]
+	if root.Action != "use" || root.Reason != "client_reference" || len(root.Conditions) != 1 || root.Conditions[0].Actual != "true" || root.Conditions[0].Expected != "false" {
+		t.Fatalf("unexpected root use step: %+v", root)
+	}
+	if domainRule.Parent != root.ID || domainRule.Reason != "client_block_rule" || domainRule.Outbound != "direct" {
+		t.Fatalf("unexpected direct child rule: %+v", domainRule)
+	}
+	if nestedUse.Parent != root.ID || nestedUse.Action != "use" || nestedUse.Reason != "client_block_rule" {
+		t.Fatalf("unexpected nested use step: %+v", nestedUse)
+	}
+	if udpRule.Parent != nestedUse.ID || udpRule.Reason != "client_block_rule" || udpRule.Outbound != "direct" {
+		t.Fatalf("unexpected deeply nested rule: %+v", udpRule)
+	}
+}

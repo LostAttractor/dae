@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/macaddr"
 )
 
@@ -133,42 +134,103 @@ func (c *ControlPlane) ClientImpact(ctx context.Context, name string, request ap
 			}
 		}
 	}
+	outboundNames := map[uint8]string{uint8(consts.OutboundDirect): "direct", uint8(consts.OutboundBlock): "block"}
+	for i, group := range c.outbounds {
+		outboundNames[uint8(i)] = group.Name
+	}
+	type impactBlock struct {
+		end      uint32
+		stepID   string
+		included bool
+	}
 	sharedRules := make(map[uint32]bool)
 	for _, profile := range m.profileInfo {
 		occurrence := 0
+		var blocks []impactBlock
+		var base uint32
 		for _, span := range profile.Spans {
+			spanBase := base
+			base += span.End - span.Start
 			for start := span.Start; start < span.End; {
+				position := spanBase + start - span.Start
+				for len(blocks) != 0 && position >= blocks[len(blocks)-1].end {
+					blocks = blocks[:len(blocks)-1]
+				}
+				var parent impactBlock
+				if len(blocks) != 0 {
+					parent = blocks[len(blocks)-1]
+				}
 				end := start
 				for end+1 < span.End && diagnosticAction(m.matches[end].Action) == "logical" {
 					end++
 				}
+				tail := m.matches[end]
+				httpAdmission := tail.Action == uint8(consts.MatchActionConditionalJump) && tail.Type == uint8(consts.MatchType_HTTPClient)
+				if tail.Action == uint8(consts.MatchActionFlowEnd) || tail.Action == uint8(consts.MatchActionMiss) {
+					occurrence++
+					start = end + 1
+					continue
+				}
 				related := false
 				var conditions []api.ExplainCondition
-				for i := start; i <= end; i++ {
-					if m.clientAt(i) != name {
-						continue
+				if !httpAdmission {
+					for i := start; i <= end; i++ {
+						if m.clientAt(i) != name {
+							continue
+						}
+						related = true
+						before, after := result.JoinedBefore, result.JoinedAfter
+						if m.matches[i].Flags&matchFlagNot != 0 {
+							before, after = !before, !after
+						}
+						conditions = append(conditions, api.ExplainCondition{Expression: m.matchMetadata[i].expression, Match: map[bool]string{true: "match", false: "miss"}[after], Status: "supplementary", Reason: "membership_change", Actual: fmt.Sprint(before), Expected: fmt.Sprint(after)})
 					}
-					related = true
-					before, after := result.JoinedBefore, result.JoinedAfter
-					if m.matches[i].Flags&matchFlagNot != 0 {
-						before, after = !before, !after
-					}
-					conditions = append(conditions, api.ExplainCondition{Expression: m.matchMetadata[i].expression, Match: map[bool]string{true: "match", false: "miss"}[after], Status: "supplementary", Reason: "membership_change", Actual: fmt.Sprint(before), Expected: fmt.Sprint(after)})
 				}
-				if related {
+				stepID := ""
+				if !httpAdmission && (related || parent.included) {
 					meta := m.ruleMetadata[start]
-					step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", profileName(profile), occurrence, start), Parent: profileName(profile), Policy: profileName(profile), Section: meta.section, Stage: "client_impact", Expression: meta.expression, Sources: meta.sources, Conditions: conditions, Status: "referenced", Match: "unknown", Reason: "client_reference", Action: diagnosticAction(m.matches[end].Action)}
-					if span.Global {
+					parentID := profileName(profile)
+					reason := "client_reference"
+					if parent.included && parent.stepID != "" {
+						parentID = parent.stepID
+					}
+					if !related {
+						reason = "client_block_rule"
+					}
+					expr := meta.expression
+					if expr == "" {
+						expr = diagnosticAction(tail.Action)
+					}
+					step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", profileName(profile), occurrence, start), Parent: parentID, Policy: profileName(profile), Section: meta.section, Stage: "client_impact", Expression: expr, Sources: meta.sources, Conditions: conditions, Status: "referenced", Match: "unknown", Reason: reason, Action: diagnosticAction(tail.Action)}
+					if tail.Action == uint8(consts.MatchActionRoute) {
+						step.Outbound, step.Mark = outboundNames[tail.Outbound], tail.Mark
+					}
+					emitted := true
+					if span.Global && !parent.included {
 						// System/plugin rules have global scope. Reused policy
 						// fragments retain each policy occurrence even when compiled once.
 						step.ID, step.Parent, step.Policy = fmt.Sprintf("shared/%d", start), "", ""
-						if !sharedRules[start] {
+						if sharedRules[start] {
+							emitted = false
+						} else {
 							result.Rules = append(result.Rules, step)
 							sharedRules[start] = true
 						}
 					} else {
 						result.Rules = append(result.Rules, step)
 					}
+					if emitted {
+						stepID = step.ID
+					}
+				}
+				if tail.Action == uint8(consts.MatchActionConditionalJump) {
+					blockStepID, blockIncluded := parent.stepID, parent.included
+					if !httpAdmission && (related || parent.included) && stepID != "" {
+						blockStepID, blockIncluded = stepID, true
+					}
+					blocks = append(blocks, impactBlock{
+						end: position + end - start + tail.Mark, stepID: blockStepID, included: blockIncluded,
+					})
 				}
 				occurrence++
 				start = end + 1
