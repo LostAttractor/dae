@@ -518,10 +518,14 @@ func (b *closeWaitsForRead) Close() error {
 func TestHTTPUpgradeHalfClose(t *testing.T) {
 	for _, observe := range []bool{false, true} {
 		for _, encrypted := range []bool{false, true} {
-			for _, first := range []string{"client", "upstream"} {
+			for _, first := range []string{"client", "upstream", "unsupported"} {
+				if first == "unsupported" && encrypted {
+					continue // TLS supplies its own close_notify.
+				}
 				t.Run(fmt.Sprintf("observe=%t/tls=%t/%s-first", observe, encrypted, first), func(t *testing.T) {
 					authority, roots := http3TestAuthority(t)
 					finished := make(chan error, 1)
+					clientFIN := make(chan struct{})
 					backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						c, rw, err := http.NewResponseController(w).Hijack()
 						if err != nil {
@@ -548,11 +552,20 @@ func TestHTTPUpgradeHalfClose(t *testing.T) {
 								return
 							}
 						}
-						body, err := io.ReadAll(rw)
+						var reader io.Reader = rw
+						if first == "unsupported" {
+							select {
+							case <-clientFIN:
+							case <-t.Context().Done():
+								return
+							}
+							reader = io.LimitReader(rw, int64(len("payload")))
+						}
+						body, err := io.ReadAll(reader)
 						if err == nil && string(body) != "payload" {
 							err = fmt.Errorf("upload=%q", body)
 						}
-						if err == nil && first == "client" {
+						if err == nil && first != "upstream" {
 							_, err = fmt.Fprintf(c, "ack:%s", body)
 						}
 						finished <- err
@@ -579,7 +592,11 @@ func TestHTTPUpgradeHalfClose(t *testing.T) {
 						protocol = "https"
 					}
 					client, _ := tcpDrainClient(t, h, roots, protocol, testUpstream(func(ctx context.Context, _, _ string) (net.Conn, error) {
-						return (&net.Dialer{}).DialContext(ctx, "tcp", backend.Listener.Addr().String())
+						conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", backend.Listener.Addr().String())
+						if err == nil && first == "unsupported" {
+							return &upgradeWithoutFIN{conn, clientFIN}, nil
+						}
+						return conn, err
 					}))
 					c, err := client.Transport.(*http.Transport).DialContext(t.Context(), "tcp", "example.com:80")
 					if err != nil {
@@ -613,7 +630,7 @@ func TestHTTPUpgradeHalfClose(t *testing.T) {
 					if err := netproxy.CloseWrite(c); err != nil {
 						t.Fatal(err)
 					}
-					if first == "client" {
+					if first != "upstream" {
 						body, err := io.ReadAll(reader)
 						if err != nil || string(body) != "ack:payload" {
 							t.Fatalf("trailing response=%q read=%v", body, err)
@@ -626,6 +643,42 @@ func TestHTTPUpgradeHalfClose(t *testing.T) {
 			}
 		}
 	}
+}
+
+type upgradeWithoutFIN struct {
+	net.Conn
+	attempted chan struct{}
+}
+
+func (c *upgradeWithoutFIN) CloseWrite() error {
+	close(c.attempted)
+	return errors.ErrUnsupported
+}
+
+func TestHTTPUpgradeBoundsBlockedDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		upstream, backend := net.Pipe()
+		clientWriter, client := net.Pipe()
+		defer client.Close()
+		defer upstream.Close()
+		u := &upgradeTunnel{upstream, t.Context(), make(chan struct{})}
+		go func() {
+			defer backend.Close()
+			_, _ = io.WriteString(backend, "tail")
+		}()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = io.Copy(clientWriter, u)
+		}()
+		synctest.Wait()
+		start := time.Now()
+		if err := u.CloseWrite(); err != errors.ErrUnsupported || time.Since(start) != netproxy.UnsupportedHalfCloseGrace {
+			t.Fatalf("blocked download: CloseWrite returned %v after %v", err, time.Since(start))
+		}
+		_ = clientWriter.Close()
+		<-done
+	})
 }
 
 func TestHTTP1UploadSurvivesUnusedConnectionFailure(t *testing.T) {

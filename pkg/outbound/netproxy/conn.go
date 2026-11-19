@@ -4,9 +4,13 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"time"
 )
 
 var UnsupportedTunnelTypeError = net.UnknownNetworkError("unsupported tunnel type")
+
+// UnsupportedHalfCloseGrace bounds reverse copying when an endpoint cannot send FIN.
+const UnsupportedHalfCloseGrace = 10 * time.Second
 
 // CloseWriter sends a write-side EOF while preserving reads. Implementations
 // that cannot half-close return errors.ErrUnsupported directly; wrapped or

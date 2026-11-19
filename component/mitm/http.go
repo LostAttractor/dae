@@ -181,6 +181,11 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 				return wire, nil
 			}),
 			ModifyResponse: func(response *http.Response) error {
+				if response.StatusCode == http.StatusSwitchingProtocols {
+					if tunnel, ok := response.Body.(io.ReadWriteCloser); ok {
+						response.Body = &upgradeTunnel{tunnel, ctx, make(chan struct{})}
+					}
+				}
 				if delivery == plugin.DeliveryStreaming {
 					proxy.FlushInterval = -1
 				}

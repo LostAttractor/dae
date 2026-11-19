@@ -53,7 +53,7 @@ func (r *tcpRelay) run() (err error) {
 	traffic := stats.DefaultStore.OpenDeviceConnection(r.statsPath, r.fallback, r.deviceMAC)
 	defer func() { err = errors.Join(err, traffic.Close()) }()
 
-	err = r.copyTCP(traffic, 10*time.Second)
+	err = r.copyTCP(traffic, netproxy.UnsupportedHalfCloseGrace)
 	reporter := r.dialer
 	if r.direct {
 		// Native io.Copy retains errno and direction but cannot reliably say
