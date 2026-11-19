@@ -88,4 +88,5 @@ require (
 replace (
 	github.com/buke/quickjs-go => ./third_party/quickjs-go
 	github.com/daeuniverse/quic-go => ./third_party/quic-go
+	github.com/libp2p/go-yamux/v5 => ./third_party/go-yamux
 )

@@ -11,7 +11,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	yamux "github.com/libp2p/go-yamux/v5"
@@ -130,8 +129,7 @@ func (s yamuxSession) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), netproxy.CloseLinger)
 	defer cancel()
 	writers := s.writers.list()
-	// Resets and GoAway wait for room in the queue; the session's end
-	// releases them.
+	// GoAway waits for room in the data queue; the session's end releases it.
 	go func() {
 		for _, stream := range writers {
 			_ = stream.Reset()
@@ -190,16 +188,14 @@ type yamuxStream struct {
 }
 
 func (s yamuxStream) CloseWrite() error {
+	err := s.Stream.CloseWrite()
 	s.writers.remove(s.Stream)
-	return s.Stream.CloseWrite()
+	return err
 }
 
 func (s yamuxStream) Close() error {
-	// Wake local readers; the stream is not read after Close.
-	_ = s.SetReadDeadline(time.Now())
-	err := s.CloseWrite()
-	// A no-op once both halves are closed.
-	time.AfterFunc(netproxy.CloseLinger, func() { _ = s.Reset() })
+	err := s.Stream.CloseWithLinger(netproxy.CloseLinger)
+	s.writers.remove(s.Stream)
 	return err
 }
 

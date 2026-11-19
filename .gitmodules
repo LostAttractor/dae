@@ -7,3 +7,7 @@
 [submodule "third_party/quic-go"]
 	path = third_party/quic-go
 	url = https://github.com/LostAttractor/quic-go.git
+[submodule "third_party/go-yamux"]
+	path = third_party/go-yamux
+	url = https://github.com/LostAttractor/go-yamux.git
+	branch = dae

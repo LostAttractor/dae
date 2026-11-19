@@ -274,10 +274,21 @@ func TestStalledStreamDoesNotBlockSession(t *testing.T) {
 // A closed stream must not leave a server blocked writing into it until the
 // session ends: it is reset unless the peer has closed by netproxy.CloseLinger.
 func TestYamuxClosedStreamReleasesServerWriter(t *testing.T) {
+	t.Run("close", func(t *testing.T) { testYamuxClosedStreamReleasesServerWriter(t, false) })
+	t.Run("after sent half-close", func(t *testing.T) { testYamuxClosedStreamReleasesServerWriter(t, true) })
+}
+
+func testYamuxClosedStreamReleasesServerWriter(t *testing.T, halfCloseFirst bool) {
 	synctest.Test(t, func(t *testing.T) {
 		released := make(chan struct{})
 		mux := newTestMux(t, ProtocolYAMux, func(_ muxRequest, stream net.Conn) {
 			defer close(released)
+			if halfCloseFirst {
+				if _, err := io.Copy(io.Discard, stream); err != nil {
+					t.Errorf("server receiving half-close: %v", err)
+					return
+				}
+			}
 			chunk := make([]byte, 32<<10)
 			for {
 				if _, err := stream.Write(chunk); err != nil {
@@ -292,8 +303,21 @@ func TestYamuxClosedStreamReleasesServerWriter(t *testing.T) {
 		if _, err := conn.Write([]byte{0}); err != nil {
 			t.Fatal(err)
 		}
+		if halfCloseFirst {
+			if err := netproxy.CloseWrite(conn); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if _, err := io.CopyN(io.Discard, conn, 1<<20); err != nil {
 			t.Fatal(err)
+		}
+		if halfCloseFirst {
+			time.Sleep(netproxy.CloseLinger + time.Second)
+			select {
+			case <-released:
+				t.Fatal("half-close reset the server writer")
+			default:
+			}
 		}
 		closed := time.Now()
 		_ = conn.Close()
@@ -304,6 +328,172 @@ func TestYamuxClosedStreamReleasesServerWriter(t *testing.T) {
 		}
 		if waited := time.Since(closed); waited > netproxy.CloseLinger {
 			t.Fatalf("server writer released %v after Close", waited)
+		}
+	})
+}
+
+type yamuxCloseTrace struct {
+	net.Conn
+	terminal chan uint16
+}
+
+const (
+	yamuxTestFIN = 1 << 2
+	yamuxTestRST = 1 << 3
+)
+
+func (c yamuxCloseTrace) Write(frame []byte) (int, error) {
+	n, err := c.Conn.Write(frame)
+	// Record FIN/RST for the first client stream after the peer took the frame.
+	if err == nil && n == 12 && frame[1] == 1 && binary.BigEndian.Uint32(frame[4:]) == 1 {
+		if flags := binary.BigEndian.Uint16(frame[2:]); flags&(yamuxTestFIN|yamuxTestRST) != 0 {
+			c.terminal <- flags
+		}
+	}
+	return n, err
+}
+
+func TestYamuxCloseOnFullSendQueue(t *testing.T) {
+	t.Run("close", func(t *testing.T) { testYamuxCloseOnFullSendQueue(t, false) })
+	t.Run("after queued half-close", func(t *testing.T) { testYamuxCloseOnFullSendQueue(t, true) })
+}
+
+func testYamuxCloseOnFullSendQueue(t *testing.T, halfCloseFirst bool) {
+	synctest.Test(t, func(t *testing.T) {
+		carrier, peer := net.Pipe()
+		defer peer.Close()
+		config := yamux.DefaultConfig()
+		config.LogOutput = io.Discard
+		config.EnableKeepAlive = false
+		config.MaxMessageSize = 1024
+		terminal := make(chan uint16, 2)
+		client, err := yamux.Client(yamuxCloseTrace{Conn: carrier, terminal: terminal}, config, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		s := yamuxSession{Session: client, writers: &streamWriters{streams: make(map[*yamux.Stream]struct{})}}
+		closing, err := s.OpenStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibling, err := s.OpenStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := closing.Write([]byte("accepted")); err != nil {
+			t.Fatal(err)
+		}
+		// No peer is reading yet. This write fits the stream window but fills
+		// the session queue; the next write for closing cannot be admitted.
+		const bulk = 128 << 10
+		written := make(chan error, 1)
+		go func() { _, err := sibling.Write(make([]byte, bulk)); written <- err }()
+		synctest.Wait()
+		pending := make(chan error, 1)
+		go func() { _, err := closing.Write([]byte("not admitted")); pending <- err }()
+		synctest.Wait()
+		select {
+		case err := <-pending:
+			t.Fatalf("write did not wait for queue space: %v", err)
+		default:
+		}
+		closed := make(chan error, 1)
+		go func() {
+			if halfCloseFirst {
+				if err := netproxy.CloseWrite(closing); err != nil {
+					closed <- err
+					return
+				}
+			}
+			closed <- closing.Close()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("Close waited for queue space")
+		}
+		select {
+		case err := <-pending:
+			if !errors.Is(err, yamux.ErrStreamClosed) {
+				t.Fatalf("blocked write after Close: %v", err)
+			}
+		default:
+			t.Fatal("Close did not wake the blocked write")
+		}
+		time.Sleep(netproxy.CloseLinger + time.Second)
+
+		server, err := yamux.Server(peer, config, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		closedPeer, err := server.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		siblingPeer, err := server.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flags := <-terminal; flags != yamuxTestFIN {
+			t.Fatalf("first close frame flags = %d, want FIN", flags)
+		}
+		synctest.Wait()
+		select {
+		case flags := <-terminal:
+			// Hashicorp yamux returns reset without reading buffered DATA after RST.
+			t.Fatalf("close frame %d followed the FIN before the peer could read the accepted tail", flags)
+		default:
+		}
+		if got, err := io.ReadAll(closedPeer); err != nil || string(got) != "accepted" {
+			t.Fatalf("closed stream delivered %q, %v", got, err)
+		}
+		if _, err := io.CopyN(io.Discard, siblingPeer, bulk); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-written; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sibling.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		var msg [4]byte
+		if _, err := io.ReadFull(siblingPeer, msg[:]); err != nil || string(msg[:]) != "ping" {
+			t.Fatalf("sibling upload = %q, %v", msg, err)
+		}
+		if _, err := siblingPeer.Write(msg[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(sibling, msg[:]); err != nil || string(msg[:]) != "ping" {
+			t.Fatalf("sibling download = %q, %v", msg, err)
+		}
+		time.Sleep(netproxy.CloseLinger - time.Nanosecond)
+		synctest.Wait()
+		select {
+		case flags := <-terminal:
+			t.Fatalf("close frame %d arrived before the peer's grace period elapsed", flags)
+		default:
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		select {
+		case flags := <-terminal:
+			if flags != yamuxTestRST {
+				t.Fatalf("second close frame flags = %d, want RST", flags)
+			}
+		default:
+			t.Fatal("no RST written after the peer grace period")
+		}
+		if got := client.NumStreams(); got != 1 {
+			t.Fatalf("after peer grace the client still has %d streams", got)
+		}
+		if _, err := closedPeer.Write([]byte("must reset")); !errors.Is(err, yamux.ErrStreamReset) {
+			t.Fatalf("closed peer write = %v, want RST", err)
 		}
 	})
 }
