@@ -23,6 +23,7 @@ export type ExplainRequest = Schema<"ExplainRequest">;
 export type ExplainResponse = Schema<"ExplainResponse">;
 export type ExplainResult = Schema<"ExplainResult">;
 export type ExplainStep = Schema<"ExplainStep">;
+export type ExplainCondition = Schema<"ExplainCondition">;
 export type ExplainDecision = Schema<"ExplainDecision">;
 export type DiagnosticField = Schema<"DiagnosticField">;
 export type DiagnosticFlow = Schema<"DiagnosticFlow">;

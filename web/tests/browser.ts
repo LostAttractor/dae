@@ -1974,6 +1974,80 @@ try {
     assert.match(await js(`document.querySelector(${JSON.stringify(shortRule + ' .trace-step-content')}).innerText`), /ingress interface is unknown/);
   });
 
+  await test("conditional use() rules expand by default in routing impact with transition status", async () => {
+    const previousImpact = fixture.impactRules;
+    await setDisclosure('.set-row[data-name="internal/work"] .set-details', false);
+    const ref = { stage: "client_impact", policy: "main", policy_match: "match" as const, section: "routing", status: "referenced", match: "unknown" };
+    fixture.impactRules = [
+      {
+        ...ref,
+        id: "main/0/0",
+        parent: "main",
+        action: "use",
+        reason: "client_reference",
+        expression: '!client("steam") -> use("steam")',
+        conditions: [{ expression: '!client("steam")', actual: "true", expected: "false", match: "miss", status: "supplementary", reason: "membership_change" }],
+      },
+      {
+        ...ref,
+        id: "main/1/1",
+        parent: "main/0/0",
+        action: "route",
+        outbound: "direct",
+        reason: "client_block_rule",
+        expression: 'domain(geosite: "steam") -> direct',
+      },
+      {
+        ...ref,
+        id: "main/2/2",
+        parent: "main/0/0",
+        action: "use",
+        reason: "client_block_rule",
+        expression: 'l4proto("udp") -> use("steam_udp")',
+      },
+      {
+        ...ref,
+        id: "main/3/3",
+        parent: "main/2/2",
+        action: "route",
+        outbound: "direct",
+        reason: "client_block_rule",
+        expression: 'dport("27015") -> direct',
+      },
+    ];
+    await setDisclosure('.set-row[data-name="internal/work"] .set-details', true);
+    await until('document.querySelectorAll(".impact-content .trace-use-node").length === 2');
+    // Expanded by default: all 4 rules (outer use + 2 direct children + nested child) are visible immediately.
+    assert.equal(await js('document.querySelectorAll(".impact-content .trace-step").length'), 4);
+    assert.equal(await js('document.querySelector(".impact-content .trace-use-node").dataset.transition'), "deactivating");
+    assert.match(await js('document.querySelector(".impact-content .trace-use-header").textContent'), /Active → Skipped.*Rule set steam/);
+    assert.match(await js('document.querySelector(".impact-content .trace-use-children").textContent'), /domain\(geosite: "steam"\) -> direct/);
+    assert.match(await js('document.querySelector(".impact-content .trace-use-children").textContent'), /dport\("27015"\) -> direct/);
+    for (const scheme of ["light", "dark"]) {
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+      for (const width of [1280, 320]) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
+        await js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+        assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `expanded use() block fits at ${width}px (${scheme})`);
+        if (width === 1280) {
+          await readableText(".impact-content .trace-use-header > span > :first-child, .impact-content .trace-step-badges > :first-child");
+        }
+        if (process.env.SCREENSHOT_DIR && (width === 1280 || scheme === "dark")) {
+          const rect = await js<{ x: number; y: number; width: number; height: number }>('(() => { const r = document.querySelector(".impact-content").getBoundingClientRect(); return {x:r.x + scrollX, y:r.y + scrollY, width:r.width, height:r.height}; })()');
+          const image = await call("Page.captureScreenshot", { clip: { ...rect, scale: 1 }, captureBeyondViewport: true });
+          await writeFile(join(process.env.SCREENSHOT_DIR, `dae-impact-use-${scheme}-${width}.png`), Buffer.from(image.data, "base64"));
+        }
+      }
+    }
+    // Collapsing the outer use() block hides its child rules; expanding restores them.
+    await js('document.querySelector(".impact-content .trace-use-toggle").click()');
+    await until('document.querySelectorAll(".impact-content .trace-step").length === 1');
+    await js('document.querySelector(".impact-content .trace-use-toggle").click()');
+    await until('document.querySelectorAll(".impact-content .trace-step").length === 4');
+    fixture.impactRules = previousImpact;
+    await setDisclosure('.set-row[data-name="internal/work"] .set-details', false);
+  });
+
   await test("routing rows expand independently and retain the matching details after reordering", async () => {
     await setDisclosure('.set-row[data-name="internal/work"] .set-details', true);
     await setDisclosure('.set-row[data-name="gaming"] .set-details', true);
@@ -2166,6 +2240,86 @@ try {
         await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-explanation-route-1280.png"), Buffer.from(image.data, "base64"));
       }
     }
+  });
+
+  await test("diagnostics accept bare domains with auto-resolve and render structured control-flow traces", async () => {
+    await visit("explain");
+    fixture.explanation = {
+      schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z",
+      context: [
+        { name: "source_ip", value: fixture.device.source_ip, source: "request" },
+        { name: "destination.ip", value: "198.51.100.42", source: "dns" },
+        { name: "destination.domain", value: "example.com", source: "input" },
+      ],
+      current: {
+        decision: { complete: true, verdict: "userspace", policy: "main", rule_id: "userspace/1/2", original_target: "198.51.100.42:443", targets: ["example.com:443"], outbound: "proxy", mark: 0, must: false },
+        steps: [
+          { id: "kernel/0/0", stage: "kernel", origin: "internal", parent: "main/api_bypass", policy: "main", policy_match: "match", expression: 'dip("<API addresses>") && dport("9080") && l4proto("tcp") -> direct', status: "evaluated", match: "miss", reason: "predicate_miss" },
+          { id: "kernel/1/1", stage: "kernel", origin: "internal", parent: "main/flow_control", policy: "main", policy_match: "match", action: "capture", expression: 'l4proto("tcp", "udp") && dip("203.0.113.254") && dport("443") -> capture("http_request")', status: "skipped", match: "unknown", reason: "client_not_allowed" },
+          { id: "kernel/2/2", stage: "kernel", origin: "internal", parent: "main/flow_control", policy: "main", policy_match: "match", action: "capture", expression: 'l4proto("tcp", "udp") && domain(full: "app.example.com") -> capture("http_request")', status: "skipped", match: "unknown", reason: "client_not_allowed" },
+          { id: "kernel/3/3", stage: "kernel", policy: "main", policy_match: "match", expression: 'dip(geoip: "private") -> direct', status: "evaluated", match: "miss", reason: "predicate_miss" },
+          { id: "kernel/4/4", stage: "kernel", policy: "main", policy_match: "match", expression: 'dip(geoip: "cn") -> direct', status: "evaluated", match: "miss", reason: "predicate_miss" },
+          { id: "kernel/5/5", stage: "kernel", policy: "main", policy_match: "match", action: "use", expression: 'sip("10.0.0.0/8") -> use("office")', status: "evaluated", match: "miss", reason: "predicate_miss" },
+          { id: "kernel/6/6", parent: "kernel/5/5", stage: "kernel", policy: "main", policy_match: "match", expression: 'dport("80") -> direct', status: "skipped", match: "unknown", reason: "condition_not_matched" },
+          { id: "kernel/7/7", stage: "kernel", policy: "main", policy_match: "match", action: "use", expression: 'client("work") -> use("work_rules")', status: "evaluated", match: "match", reason: "predicate_match" },
+          { id: "kernel/8/8", parent: "kernel/7/7", stage: "kernel", policy: "main", policy_match: "match", outbound: "proxy_us", expression: 'domain(geosite: "openai") -> proxy_us(skip_while_noalive)', status: "skipped", match: "match", reason: "outbound_unavailable" },
+          { id: "kernel/9/9", parent: "kernel/7/7", stage: "kernel", policy: "main", policy_match: "match", outbound: "proxy", expression: 'domain(geosite: "google") -> proxy', status: "selected", match: "ambiguous", reason: "ambiguous_handoff" },
+          { id: "kernel/10/10", parent: "kernel/7/7", stage: "kernel", policy: "main", policy_match: "match", expression: 'dport("8080") -> direct', status: "not_reached", match: "match", reason: "earlier_terminal_rule" },
+          { id: "kernel/11/11", stage: "kernel", policy: "main", policy_match: "match", outbound: "direct", expression: "fallback -> direct", status: "not_reached", match: "match", reason: "earlier_terminal_rule" },
+          { id: "userspace/0/1", stage: "userspace", policy: "main", policy_match: "match", expression: 'dip(geoip: "cn") -> direct', status: "evaluated", match: "miss", reason: "predicate_miss" },
+          { id: "userspace/1/2", stage: "userspace", policy: "main", policy_match: "match", outbound: "proxy", expression: 'domain(geosite: "google") -> proxy', status: "selected", match: "match", reason: "terminal_decision",
+            conditions: [{ expression: 'domain(geosite: "google")', match: "match", status: "evaluated", reason: "predicate_match", actual: "example.com", expected: 'domain(geosite: "google")' }] },
+          { id: "inactive/0", stage: "configuration", policy: "guest", policy_match: "miss", expression: "fallback -> block", status: "inactive", match: "unknown", reason: "different_ingress_policy" },
+        ],
+        domains: [
+          { domain: "example.com.", ip: "198.51.100.42", resident: true, source: "dns" },
+          { domain: "example.com.", ip: "198.51.100.43", resident: false, source: "dns" },
+        ],
+        outbounds: [], notes: [],
+      },
+    };
+    await js('document.querySelector("#diagnostic-target").value = "example.com"; document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-pipeline") !== null');
+    assert.equal(lastRequest().body.resolve, true, "empty destination IP enables auto-fill resolve");
+    assert.equal(lastRequest().body.flow?.http?.url, "https://example.com");
+    assert.equal(lastRequest().body.flow?.destination.port, 443);
+    assert.match(await js('document.querySelector(".trace-facts").textContent'), /resolved to 198\.51\.100\.42 via DNS/);
+    assert.match(await js('document.querySelector(".trace-pipeline").textContent'), /Kernel routing.*Userspace routing/);
+    assert.match(await js('document.querySelector(".trace-selected").textContent'), /domain\(geosite: "google"\) -> proxy/);
+    assert.match(await js('document.querySelector(".trace-deciding-conditions").textContent'), /actual example\.com/);
+    assert.equal(await js('document.querySelectorAll(".trace-stage").length'), 2, "completed flow opens structured stages by default");
+    // User no-match rules remain visible directly in execution flow; dae-injected rules and post-match rules fold.
+    assert.match(await js('document.querySelector(".trace-stage").textContent'), /geoip: "private"/);
+    assert.equal(await js('document.querySelectorAll(".trace-stage .trace-step[data-origin=internal]").length'), 0, "non-matching/skipped dae internal rules are folded by default");
+    assert.equal(await js('document.querySelectorAll(".trace-folded-run[data-fold=injected]").length'), 1, "consecutive dae internal rules fold together");
+    assert.equal(await js('document.querySelectorAll(".trace-folded-run[data-fold=not_reached]").length'), 2, "rules after deciding rule fold in place");
+    assert.equal(await js('document.querySelectorAll(".trace-folded-run[data-fold=skipped]").length'), 1, "skipped children inside missed use() block fold");
+    assert.equal(await js('document.querySelectorAll(".trace-children .trace-step").length'), 2, "entered use() block nests its key skipped and handoff children");
+    assert.equal(await js('document.querySelectorAll(".trace-inactive-group").length'), 1, "inactive policies are separated from active stages");
+    // Expanding the folded dae internal group reveals the capture rules on demand.
+    await js('document.querySelector(".trace-folded-run[data-fold=injected] .trace-folded-toggle").click()');
+    await until('document.querySelector(".trace-folded-run[data-fold=injected] .trace-step") !== null');
+    assert.match(await js('document.querySelector(".trace-folded-run[data-fold=injected]").textContent'), /capture\("http_request"\)/);
+    // Collapse it back before taking screenshots so screenshots show the clean default Execution flow.
+    await js('document.querySelector(".trace-folded-run[data-fold=injected] .trace-folded-toggle").click()');
+    await until('document.querySelector(".trace-folded-run[data-fold=injected] .trace-step") === null');
+    for (const [width, theme] of [[390, "light"], [1280, "light"], [1280, "dark"]] as const) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+      assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, `structured trace fits ${width}px`);
+      await readableText(".trace-stage .trace-step-badges > :first-child");
+      if (process.env.SCREENSHOT_DIR) {
+        await js('window.scrollTo(0, 0)');
+        const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
+        await writeFile(join(process.env.SCREENSHOT_DIR, `dae-web-explain-flow-${width}-${theme}.png`), Buffer.from(image.data, "base64"));
+      }
+    }
+    // Switching to manual lookup disables resolve on bare domains.
+    await setDisclosure(".diagnostic-advanced", true);
+    await choose("#diagnostic-resolve", "Manual only (no DNS lookup)");
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-pipeline") !== null');
+    assert.equal(lastRequest().body.resolve, undefined);
   });
 
   await test("diagnostics use analysis-specific summaries for domain, outbound and plugin checks", async () => {

@@ -20,7 +20,7 @@ import { codeBlock } from "./ui.ts";
 const kinds: Record<DiagnosticKind, string> = { flow: "Connection routing", dns: "DNS policy", domain: "Cached domain records", outbound: "Outbound nodes", plugins: "HTTP plugins" };
 const hint = "text-sm text-kumo-subtle";
 const fields = {
-  flow: ["Destination", "https://example.com or 203.0.113.10:443"],
+  flow: ["Destination", "https://example.com, example.com, or 203.0.113.10:443"],
   dns: ["DNS name", "example.com"],
   domain: ["Domain", "example.com"],
   outbound: ["Outbound group", "proxy"],
@@ -34,11 +34,17 @@ function parseTarget(value: string): DiagnosticFlow {
     return { destination: ip ? { ip: host } : {}, http: { url: value, method: "GET" } };
   }
   const matched = value.match(/^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/);
-  if (!matched) throw new Error("Enter an IP:port, domain:port, or HTTP(S) URL.");
-  const host = matched[1] || matched[2], port = Number(matched[3]);
-  if (port < 1 || port > 65535) throw new Error("Port must be in 1..65535.");
-  const address = host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host) ? { ip: host } : { domain: host };
-  return { destination: { ...address, port } };
+  if (matched) {
+    const host = matched[1] || matched[2], port = Number(matched[3]);
+    if (port < 1 || port > 65535) throw new Error("Port must be in 1..65535.");
+    const address = host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host) ? { ip: host } : { domain: host };
+    return { destination: { ...address, port } };
+  }
+  const bare = value.replace(/\.$/, "");
+  if (!bare.includes(":") && !/^\d+\.\d+\.\d+\.\d+$/.test(bare) && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(bare)) {
+    return { destination: { domain: bare, port: 443 }, http: { url: `https://${bare}`, method: "GET" } };
+  }
+  throw new Error("Enter a domain, HTTP(S) URL, domain:port, or IP:port.");
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -55,6 +61,7 @@ interface DiagnosticActions { invalidate: () => void }
 function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest: Comparison | null; deviceKey: string; ref: Ref<DiagnosticActions> }) {
   const [kind, setKind] = useState<DiagnosticKind>("flow");
   const [scope, setScope] = useState<"self" | "manual">("self");
+  const [resolveMode, setResolveMode] = useState<"auto" | "manual">("auto");
   const [comparison, setComparison] = useState<Comparison | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const target = useRef<HTMLInputElement>(null), formRef = useRef<HTMLFormElement>(null), cachedIP = useRef<string | null>(null);
@@ -121,6 +128,7 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
       const ip = formValue(form, "ip").trim(), sni = formValue(form, "sni").trim();
       if (ip && !dns && kind !== "outbound") payload.flow.destination.ip = ip;
       if (sni && flow) payload.flow.sni = sni;
+      if (kind === "flow" && !payload.flow.destination.ip && resolveMode === "auto") payload.resolve = true;
       const overrides: unknown = JSON.parse(formValue(form, "overrides") || "{}");
       if (!isObject(overrides)) throw new Error("Advanced request must be a JSON object.");
       payload = mergeFields(payload, overrides) as ExplainRequest;
@@ -145,12 +153,17 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
           <Select label="Question type" name="qtype" className="w-full" defaultValue="A" items={{ A: "A", AAAA: "AAAA", CNAME: "CNAME", HTTPS: "HTTPS", TXT: "TXT" }} onValueChange={() => explanation.reset()} render={<button type="button" id="diagnostic-qtype" />} />
         </div>
       </div>
-      <p id="diagnostic-target-hint" className={`field-hint -mt-2 mb-4 ${hint}`}>{kind === "flow" ? "Enter an IP:port, hostname:port or URL. For a hostname, supply the destination IP below to check its kernel route; this check does not resolve DNS." : kind === "dns" ? "Evaluates DNS policy without sending a DNS query." : kind === "plugins" ? "Checks plugin rules without fetching the URL or running scripts." : kind === "domain" ? "Reads existing records without refreshing DNS." : "Reads the current node selection and health without probing nodes."}</p>
+      <p id="diagnostic-target-hint" className={`field-hint -mt-2 mb-4 ${hint}`}>{kind === "flow" ? "Enter a domain, HTTP(S) URL, domain:port or IP:port. For a domain or URL, leave Destination IP blank to auto-fill from cached records or DNS." : kind === "dns" ? "Evaluates DNS policy without sending a DNS query." : kind === "plugins" ? "Checks plugin rules without fetching the URL or running scripts." : kind === "domain" ? "Reads existing records without refreshing DNS." : "Reads the current node selection and health without probing nodes."}</p>
       <div className="diagnostic-fields diagnostic-address mb-4 max-w-xl" id="diagnostic-flow-fields" hidden={dns || kind === "outbound"}>
-        <Input id="diagnostic-ip" name="ip" label="Destination IP" description={kind === "flow" ? "Needed to check routing for a hostname" : "Optional · filter by IP"}
-          placeholder="203.0.113.10" autoCapitalize="none" spellCheck={false} className="w-full" />
+        <Input id="diagnostic-ip" name="ip" label="Destination IP" description={kind === "flow" ? (resolveMode === "auto" ? "Optional · auto-filled from cache or DNS when blank" : "Needed to check routing for a hostname without DNS lookup") : "Optional · filter by IP"}
+          placeholder={kind === "flow" && resolveMode === "auto" ? "Auto-fill for domains, or enter 203.0.113.10" : "203.0.113.10"} autoCapitalize="none" spellCheck={false} className="w-full" />
       </div>
       <Disclosure className="diagnostic-advanced border-t border-kumo-hairline" title="Advanced context" meta="Optional" isOpen={advancedOpen} onOpenChange={setAdvancedOpen}>
+        <div className="diagnostic-identity max-w-sm" id="diagnostic-resolve-field" hidden={kind !== "flow"}>
+          <Select label="Destination IP lookup" className="w-full" value={resolveMode} render={<button type="button" id="diagnostic-resolve" />}
+            items={{ auto: "Auto-fill from cache or DNS", manual: "Manual only (no DNS lookup)" }}
+            onValueChange={(value) => { setResolveMode(value === "manual" ? "manual" : "auto"); explanation.reset(); }} />
+        </div>
         <div className="diagnostic-identity max-w-sm" id="diagnostic-sni-field" hidden={!flow}>
           <Input id="diagnostic-sni" name="sni" label="TLS hostname (SNI)" description="Optional · override the hostname supplied by the URL" placeholder="example.com" autoCapitalize="none" spellCheck={false} className="w-full" />
         </div>
