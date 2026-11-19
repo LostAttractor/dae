@@ -59,8 +59,8 @@ def main():
         "no-cache-interface": [(discovery, "entryDiscoveryKey{host: entryHostname(path.Nodes[0].Property.Address), iface: path.Entry.Interface}", "entryDiscoveryKey{host: entryHostname(path.Nodes[0].Property.Address)}")],
         "no-cache-mark": [(discovery, "key.mark, key.markSet = *path.Entry.Mark, true", "key.mark, key.markSet = 0, false")],
         "label-single-stack": [(label, "if p.showIPVersion {", "if p.IPVersion != 0 {")],
-        "no-socket-mark": [(socket, "\t\t\tif option.Mark != 0 {", "\t\t\tif false {")],
-        "no-socket-interface": [(socket, '\t\t\tif option.Interface != "" {', "\t\t\tif false {")],
+        "no-socket-mark": [(socket, "if option.Mark != 0 {", "if false {")],
+        "no-socket-interface": [(socket, 'if option.Interface != "" {', "if false {")],
         "serial": [(discovery, "maxConcurrentEntryLookups = 8", "maxConcurrentEntryLookups = 1")],
         "unbounded": [(discovery, "min(maxConcurrentEntryLookups, len(entries))", "len(entries)")],
         "no-dedup": [(discovery, "entry := cache[key]", "var entry *entryDiscovery")],
@@ -93,6 +93,7 @@ def main():
 \t\t\treturn dial(ctx, network, server)
 \t\t}
 \t}
+\tresolver.Dial = cacheDNSDial(internalDNSCache, resolver.Dial)
 \treturn resolver, nil''', "\treturn newInternalResolver(address, dial).Bootstrap, nil")
         mutations = {
             "full": [],
