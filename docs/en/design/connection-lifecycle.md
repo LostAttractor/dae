@@ -26,8 +26,9 @@ the full routing result, an expiry in monotonic seconds, the TCP initial sequenc
 number, and the local sender's process name for userspace `pname()` evaluation,
 without padding gaps. TCP accept atomically retrieves and removes its handoff;
 retransmitted SYN packets reuse the same handoff for up to 30 seconds without
-extending its expiry. UDP reads a snapshot. Handoff capacity and expiry do not
-control forwarding state for established TCP connections.
+extending its expiry. Non-DNS UDP reads a snapshot when establishing a source
+association; DNS uses a separate per-packet handoff. Handoff capacity and expiry
+do not control forwarding state for established TCP connections.
 
 ## TCP Flow Ownership
 
@@ -95,6 +96,7 @@ a deadline proving that every closing TCP socket has disappeared.
 Normal shutdown drains userspace and removes dae's host attachments, pinned state,
 and internal network resources, including map pins an earlier version left that
 this one no longer uses. It does not retain a second, offline daemon.
+There is no separate unload command.
 Once cleanup completes, ordinary network routing applies; dae no longer restores
 marks or enforces routing and capture rules. Connections depending on those marks
 can need to reconnect. A later cold start has no entries; connections that kept
@@ -166,7 +168,8 @@ replacement and in-place service replacement:
 - Selecting a host and registering work form one admission under a short lock.
   DNS requests and TCP/QUIC connections retain that admission until completion.
   Already admitted work can finish on the old host and does not wait on the new
-  admission barrier, including its auxiliary HTTP and internal DNS operations.
+  admission barrier, including its auxiliary HTTP, internal DNS, and post-rewrite
+  routing operations.
 - MITM route preparation transfers one owner containing the admission, upstream
   planner, and any retained dialer. TCP and QUIC release that owner on setup failure
   or protocol completion; QUIC construction also owns cleanup on packet-budget

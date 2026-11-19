@@ -70,6 +70,19 @@ TCP 使用短期 handoff，随后由真实 accepted socket 接收；SOCKHASH 只
 
 UDP 保留 `udp_conn_state_map`、`udp_inbound_pending_map`、binding、routing cache 及 timer 生命周期；host CT 提供新私有代恢复入站回复的方向证据。仅 `CT_ORIGINAL` 创建入站 pending，仅 `CT_REPLY` 恢复入站回复；CT miss、过期或 NOTRACK 不是 direct 证据，缺少有效 CT 时不承诺跨实例入站连续性。
 
+## 入口发现与出口约束
+
+入口候选和 socket 选项见[路由配置](../configuration/routing.md#入口-mark接口和地址族)。一次配置准备中，相同 hostname、有效 mark、接口和 resolver 共用发现结果。每批展开最多使用 8 个 worker，取消后不再开始新查询，成功结果按声明顺序交还各组。
+
+```sh
+python3 scripts/entry-egress-ablation.py
+python3 scripts/entry-egress-ablation.py --suite loopback-dns
+```
+
+脚本以独立 Go overlay 移除每项约束，要求对应的行为断言失败。编译失败、权限不足、测试跳过或超时均不算检出。出口测试在独立网络命名空间中检查路由和 socket 选项；DNS 测试覆盖 UDP 截断后的 TCP 重试及 IPv4-mapped 回环地址。结果保存在临时目录的 `summary.json` 和日志中，可用 `--output` 指定目录。
+
+默认套件支持 `--baseline-source /path/to/snapshot`。比较时固定路径数、唯一入口数和运行环境，结合发现次数、查询次数和分配判断变化。立即返回、固定等待、真实 loopback DNS 三种夹具分别衡量准备期的计算、并发和本机查询，不衡量代理转发吞吐。
+
 ## 性能测量
 
 `scripts/runtime-ablation.py` 在临时副本和独立网络命名空间中执行 reload 消融：可通过 `--baseline` 传入源代码快照，对比接入循环额外复制的监听 FD 数量及配置发布开销；`extra-fds` 不含各版本都需要的原始 TCP/UDP 监听 socket 和 map 描述符。逐项移除代际、SYN、长期 TCP 状态、过期、消费、策略归属与关闭屏障，要求相应行为断言失败。日志、固定 CPU 的交错重复样本和统计保存在输出目录。运行前生成生产及内核测试 BPF 对象，需要 Go、Clang 和免密 sudo。

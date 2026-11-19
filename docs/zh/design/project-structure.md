@@ -149,7 +149,7 @@ policy 内的 `rules {}` 与出站规则共享过滤条件解析、别名和数�
 
 内核以 `control_plane_routing` 表示未决路由。交接和 UDP 缓存共用无对齐空洞的 40 字节 `routing_result`：`route_epoch` 位于偏移 0，`profile_id` 位于偏移 16，`physinif` 位于偏移 32，`generation` 位于偏移 36。`generation` 标识配置代，`route_epoch` 独立标识设备连接策略版本。用户态 `routingResult` 嵌入该结果，并保存交接带来的本机进程名或内部请求的 PID/进程名。
 
-TCP 报文是否属于代理只看 dae 是否拥有该 tuple：accept 之前由交接 mailbox 拥有，之后由 dae 网络命名空间里已接受的 socket 拥有，内核直接查 socket 表。代理生命周期由 dae 路由的 SYN 开始、随 dae 的 socket 结束，因此不需要任何表记录：冷启动时没有代理连接，正常退出时全部 reset。两者都不拥有的报文按原生转发，保留自身 mark，包括早于 datapath 建立的连接，以及 dae 的 socket 消失后迟到的报文。
+TCP 报文是否属于代理取决于 dae 是否拥有该 tuple：accept 前由交接项拥有，之后由 dae 网络命名空间里的已接受 socket 拥有。`tcp_proxy_socket_map` 只索引活动 socket，未命中时回查命名空间 socket 表，不额外缓存代理归属或维护过期时间。代理生命周期由 dae 路由的 SYN 开始、随 socket 结束：冷启动时没有代理连接，正常退出时全部 reset。无主报文按原生转发，保留自身 mark，包括早于 datapath 建立的连接及 dae 的 socket 消失后迟到的报文。
 
 `tcp_flow_map` 是内核直通连接属性的 LRU，属性由 SYN 的路由决定固定。24 字节的 `tcp_flow_state` 保存设备版本、mark、fallback 令牌和 SYN 序列号。只有 dae 路由的 SYN 会创建或替换条目，普通无 mark 的直通也有条目，使后续报文不必查 socket；发送方的 RST 按保存的 mark 转发后删除条目。令牌 0 表示不受 fallback 代次撤销约束，1 始终无效，其他值由用户态为组及网络类型的 fallback 代次分配。命中有效条目的报文打上保存的 mark；设备版本变更或 fallback 令牌被收回后条目失效，报文交给透明 TCP 栈，由监听 socket reset 连接，使其按当前策略重连，离线时丢弃。LRU 淘汰只丢掉连接的属性、不中断连接：连接按原生转发、使用报文自身 mark，fallback 结束时也不再被 reset。首个分片不能携带 mark，也不能拆分到代理路径，因此代理拥有、带 mark 或条目失效的分片都会丢弃。
 
@@ -163,7 +163,7 @@ TCP 报文是否属于代理只看 dae 是否拥有该 tuple：accept 之前由�
 
 启动中、在线与终态离线分开，启动不会自动获得异常旁路，终态 Runtime 不能再次发布。新进程接管异常退出留下的兼容 pinned links，监听器和新配置代就绪后才切回在线；此前退出的重启不算接管，保留这些 links，继续按 `unexpected_exit_behavior` 处理，daemon goroutine panic 时也像 SIGKILL 一样跳过清理；实例锁排除双 daemon。fallback 序号跨异常退出单调发行，旧令牌不复用；正常清理确认所有旧条目和挂载已消失后才删除序号表。详细契约见[连接状态与重载生命周期（英文）](../../en/design/connection-lifecycle.md)。
 
-`routing_tuples_map` 是 16384 项的交接 LRU：64 字节值包含完整结果、单调秒数过期时间、TCP 初始序列号和发送方本机进程名（供用户态重新求值 `pname()`），字段无空洞。TCP accept 原子取出并删除交接；相同 SYN 的重传在 30 秒内复用它且不续期；UDP 读取快照。交接容量和过期都不影响已建立 TCP 的转发状态。
+`routing_tuples_map` 是 16384 项的交接 LRU：64 字节值包含完整结果、单调秒数过期时间、TCP 初始序列号和发送方本机进程名（供用户态重新求值 `pname()`），字段无空洞。TCP accept 原子取出并删除交接；相同 SYN 的重传在 30 秒内复用它且不续期。非 DNS UDP 在建立源关联时读取快照，DNS 使用单独的逐包交接。交接容量和过期都不影响已建立 TCP 的转发状态。
 
 编译后的目的地址谓词保存指令范围和目标 IP。`RouteParam.destination` 使用有效地址表示已选定目标，UDP 源生命周期固定首次选定的节点、路由及目的地址规则；规则或节点更新不改变已有生命周期，故障结束后同一源端口可按当前规则重新建立。`udp_destination.go` 管理目标 socket 与应答地址还原，`udp_binding.go` 管理源绑定。
 
