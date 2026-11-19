@@ -41,7 +41,7 @@ type WindowedFilterTime interface {
 type WindowedFilter[V WindowedFilterValue, T WindowedFilterTime] struct {
 	// Time length of window.
 	windowLength T
-	estimates    []entry[V, T]
+	estimates    [3]entry[V, T]
 	comparator   func(V, V) int
 }
 
@@ -64,7 +64,6 @@ func MaxFilter[O constraints.Ordered](a, b O) int {
 func NewWindowedFilter[V WindowedFilterValue, T WindowedFilterTime](windowLength T, comparator func(V, V) int) *WindowedFilter[V, T] {
 	return &WindowedFilter[V, T]{
 		windowLength: windowLength,
-		estimates:    make([]entry[V, T], 3, 3),
 		comparator:   comparator,
 	}
 }
@@ -147,5 +146,5 @@ func (f *WindowedFilter[V, T]) Reset(newSample V, newTime T) {
 }
 
 func (f *WindowedFilter[V, T]) Clear() {
-	f.estimates = make([]entry[V, T], 3, 3)
+	clear(f.estimates[:])
 }
