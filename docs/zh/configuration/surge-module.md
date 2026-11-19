@@ -329,11 +329,11 @@ fetch 提供 Headers、Request、Response 和 `text()` / `json()` / `arrayBuffer
 
 查询复用 daemon 的状态服务，无需开启 `api.listen`。`disabled` 表示模块条件不满足；`loaded` 表示资源已加载；`cached` 表示整模块使用上次完整缓存；`cached dependencies` 表示部分依赖使用缓存。加载失败时报告具体原因，`debug` 可查看各模块已加载、失败或尚未加载的进度；失败重载后的查询仍显示运行中的旧实例。加载状态不代表脚本已匹配或执行。
 
-`IP MAPS` 显示 IP 映射条目数。实际重写可查看 `debug` 路由日志：`destination_ip` 是原目标，`destination` 是拨号目标，`outbound` 是出站。
+`MAP`（JSON `host_mappings`）显示 IP 映射条目数。实际重写可查看 `debug` 路由日志：`destination_ip` 是原目标，`destination` 是拨号目标，`outbound` 是出站。
 
-`WARNINGS` 统计模块解析、加载和缓存回退的警告，命令在表格下按模块列出完整内容。TLS 握手失败和脚本运行日志不计入此列。
+`WARN`（JSON `warnings`）统计模块解析、加载和缓存回退的警告，命令在表格下按模块列出完整内容。TLS 握手失败和脚本运行日志不计入此列。
 
-`TASKS` 按 cron 和 generic 脚本定义计数（包含在 `SCRIPTS` 总数中），不会因多个执行域重复计数。`Surge script tasks` 按有效执行域显示：每个脚本始终有本机行，只有开启隔离才有设备行，本机在前、设备按 MAC 排序。`SCOPE` 显式区分 `local`、`device MAC …` 与 `unknown`，不能根据空 MAC 推断本机；unknown 不是可执行任务目标。其余列为类型、表达式、时区、超时、当前状态及下次执行时间；generic 没有定时字段。`Last script runs` 按相同执行域列出最近一次尝试、耗时、结果和运行/失败/重叠跳过次数。`TRIGGER` / `last_trigger` 为 `cron` 或 `http-api`。JSON 对应 `details.modules[].tasks`，每行显式包含 `scope: "local"|"device"`，仅 device 带 `mac`。也可用 `./dae plugins status -v` 查看。
+`TASK` 按 cron 和 generic 脚本定义计数（包含在 `SCR`/`scripts` 总数中），不会因多个执行域重复计数（全零计数列自动省略，单个零值以 `·` 表示）。`Surge tasks` 在同一张表内按有效执行域合并显示调度与最近执行结果：每个脚本始终有本机行，只有开启隔离才有设备行，本机在前、设备按 MAC 排序。`SCOPE` 显式区分 `local`、`device MAC …` 与 `unknown`，不能根据空 MAC 推断本机；unknown 不是可执行任务目标。`SCHEDULE`、`STATE`、`NEXT RUN` 和 `LAST RUN` 展示类型、表达式、时区、超时、当前状态、下次执行时间及最近一次尝试的结果、耗时、运行/失败/重叠跳过次数、触发源与时间（从未运行显示 `-`）。`last_trigger` 为 `cron` 或 `http-api`。JSON 对应 `details.modules[].tasks`，每行显式包含 `scope: "local"|"device"`，仅 device 带 `mac`。也可用 `./dae plugins status -v` 查看。
 
 需要 LAN 目标时，目标列表在插件启动、定时到期和指定 MAC 手动触发时刷新；启动及定时发现异步进行，最多一个自动查询在途，本机任务的准入和派发不等待它。status/list 只读取最近快照，不做设备发现 I/O；展示快照不作为新设备任务的授权依据，设备执行前仍复核当前资格。LAN 查询失败不阻断本机执行，也不沿用旧 LAN 目标派发任务；已知非 busy 设备行显示 `unavailable/device_query_failed`，没有设备行时通过模块 Warnings 报告。运行中的任务保留真实状态。查询恢复清除发现告警，不抹除执行历史；正常快照确认移除且没有进行中任务的设备会从列表删除，其计数不作为持久历史保留。全部脚本关闭隔离时不查询 LAN 目标。
 

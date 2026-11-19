@@ -71,22 +71,19 @@ Enable the [TCP API](api.md) and supply `user_key` or `admin_key` over HTTPS thr
 
 The Go SDK owns its transport and does not depend on application changes to `http.DefaultTransport`. With `client.Options.Timeout` unset, ordinary requests default to ten seconds; `Profile` uses the sampling duration plus ten seconds of transfer allowance, so the default 30-second CPU capture gets a 40-second request timeout. Explicit Timeout values and caller contexts remain effective, and profiling does not mutate the concurrently shared client's timeout. Successful responses are limited to 32 MiB and error bodies to 8 KiB. Oversized error bodies still preserve the HTTP status in `client.Error.StatusCode`.
 
-Status tables use composite titles for `UP/24H` and the traffic
-`AVG/MAX` pairs. These titles share field widths with their data: each title
-and value starts at the left of its field, and `/` stays
-at the same position across rows. Display widths account for CJK text and ANSI colors.
+Status tables left-align every column uniformly with two-space gutters and compact `a/b` values (`UP/24H`, `FAIL/DUR`, `USED/LIMIT`, `AVG/MAX`, `CONNS`) without interior padding spaces. Display widths account for CJK text and ANSI colors.
 
 ## Capacity tables
 
-Ordinary, `--verbose` and `--recent` status render the same `tables` snapshot.
+Ordinary, `--verbose` and `--recent` status render the same `tables` snapshot under a `Tables` section when entries are visible.
 `domain-registry` reports retained-history estimated bytes and the budget in
 its `used` and `limit` fields. This is not process RSS. The CLI and Web display
 these as IEC sizes (e.g. `1 MiB / 64 MiB`); JSON retains the byte counts. Its `breakdown.pairs`
-counts retained pairs separately from memory. Its detailed view also shows
+counts retained pairs separately from memory. Its detail line also shows
 `omit` behavior, domain, IP, address-family and GC counts, current incomplete
 buckets, and cumulative pair omission events. Other tables and resource pools are grouped under
-`Kernel tables` and `Userspace tables`, with `NAME`, `USED`, `LIMIT`, `USAGE%` and
-`ON FULL` columns. These include dynamic kernel hash/LRU tables and the global
+`Kernel tables` and `Userspace tables`, with `NAME`, `USED/LIMIT`, `USE%` and
+`ON FULL` columns (rendered in a two-column grid when wide enough). These include dynamic kernel hash/LRU tables and the global
 UDP source, packet-resource and reply-socket pools. `--verbose` lists all of them.
 Ordinary and `--recent` views list only tables with an active `alert`. The CLI
 and global Web status page show the same level and reason from the daemon:
@@ -114,66 +111,70 @@ For `selector` groups, the API's `nodes` includes only selected, continuously mo
 All text status modes end with a shared `Traffic` table:
 
 ```text
-GROUP / DIALER                UPLOAD 1M     DOWNLOAD 1M   AVG /MAX ↑     AVG /MAX ↓     TOTAL ↑  TOTAL ↓  TOTAL % ↑/↓
-ALL                           ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  12.2M    128M     100.0%/100.0%
-Kernel direct                 ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  4.99M    42.5M     40.9%/33.2%
-direct (userspace)            ..........▁▁  ..........▁▁  0   /0bps      0   /0bps      63.5K    112K       0.5%/0.1%
-proxy_jp (total) [lightsail]   ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M    85.4M     58.6%/66.7%
+TARGET                UP 1M         DOWN 1M       AVG/MAX ↑      AVG/MAX ↓      TOTAL ↑       TOTAL ↓
+ALL                   ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  12.2M         128M
+direct (kernel)       ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  4.99M (41%)   42.5M (33%)
+direct (userspace)    ..........▁▁  ..........▁▁  0/0bps         0/0bps         63.5K (0.5%)  112K (<0.1%)
+proxy_jp · lightsail  ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M (59%)   85.4M (67%)
 ```
 
 - Ordinary status shows groups with active connections or cumulative payload bytes,
   including their selected or active/data-bearing dialers. `--recent` shows only
   groups and dialers with a nonzero upload or download sample in the last minute;
   selection, active connections and historical totals alone do not keep a row visible.
-  After filtering, one dialer gives a `group (total) [dialer]` row. The bracketed
-  name identifies the visible dialer; the figures still describe the whole group.
-  Multiple dialers give `group (total)` followed by indented rows. Distinct IDs
-  remain separate even if their names match. `--verbose` expands all groups
-  and includes idle dialers.
+  After filtering, one dialer gives a `group · dialer` row; the dialer
+  name identifies the visible dialer, while the figures still describe the whole group.
+  Multiple dialers give a `group` parent row followed by indented tree rows (`├`/`└`). Distinct IDs
+  remain separate even if their names match. `--verbose` expands groups with traffic or active
+  connections (summarizing remaining zero-byte dialers as `N idle`) and lists completely idle
+  groups in an `Idle (0B)` footer line.
   Built-in direct uses one `direct (userspace)` row with its group totals.
 - `ALL` is always shown and uses daemon statistics; group rows, including collapsed
   rows, use group statistics from the API, including retired paths. Dialers are accounted for
   separately in each group. These aggregation levels should not be added together.
   `TOTAL ↑` and `TOTAL ↓` are cumulative payload bytes, preserved across reloads
   and reset on daemon restart.
-- `Kernel direct` is already included in `ALL`, not in the userspace `direct`
-  group. `TOTAL % ↑/↓` shows each row's upload/download share of `ALL`;
-  `--recent` shows `1M % ↑/↓` using only intervals with complete throughput
-  samples for both userspace and kernel traffic.
-  A zero denominator is shown as `-`.
-- `UPLOAD 1M` and `DOWNLOAD 1M` contain the twelve most recent completed five-second
+- `direct (kernel)` is already included in `ALL`, not in the userspace `direct`
+  group. Nonzero rows show each direction's cumulative share of `ALL` inline
+  beside `TOTAL ↑` and `TOTAL ↓` (`(56%)`, `(0.2%)`, `(<0.1%)`); `ALL` and zero
+  counts omit the suffix.
+- `UP 1M` and `DOWN 1M` contain the twelve most recent completed five-second
   throughput samples, oldest first. Both directions share a scale within each
   row; rows scale independently. Missing history shows `-`.
 - The `AVG/MAX` columns follow the graphs and precede `TOTAL ↑/↓`, showing each
-  direction's average and maximum bit rates over the available samples. Ordinary
-  and recent views hide both rate columns when the full table exceeds the terminal
-  width. `--verbose` always includes
-  them; remaining overflow is clipped at the right edge.
-- The shared `GROUP / DIALER` label uses at most 52 display columns. Long labels
-  are elided with `…`, and the bracketed name is omitted if it does not fit.
+  direction's average and maximum bit rates over the available samples. When the full table
+  exceeds the terminal width, `TARGET` flexes down before hiding `AVG/MAX`;
+  remaining overflow is clipped at the right edge.
+- The shared `TARGET` label uses at most 42 display columns. Long labels
+  are elided with `…`, and the `· dialer` suffix is dropped when space is tight.
   Whitespace within names is normalized so each entry occupies one row.
 
 ## Recent status view
 
-All text modes render built-in direct separately with active and lifetime connection
-counts, plus `Fallback Total` when nonzero. It has no connectivity check or
-availability history. `--verbose` also shows its per-network connection counts.
-Built-in block remains hidden by the daemon.
+All text modes render built-in direct in the header with active and lifetime connection
+counts, plus `fallback N` when nonzero. It has no connectivity check or
+availability history. `--verbose` also shows its per-network connection counts inline.
+Built-in block remains hidden by the daemon unless present. Ordinary status lists every path
+with active/selected paths placed first in a width-adaptive table, while `--verbose` renders
+every path in config order using a two-tier layout with wrapped metadata and untruncated
+`cause:` diagnostics.
 
 `status --recent` puts each proxy group's current selection and connectivity on one row,
 followed by the shared traffic table at the bottom.
 For example, without color:
 
 ```text
-direct: 8 active · 120 total · Fallback Total 3
+dae unstable-20261119  HEALTHY  up 28m17s
+Conns   116/3900 userspace · direct 8/120 (6.9%/3.1%), fallback 3
 
-GROUP     STATE  CONNS(A/T)             24H      1H            SELECTED
-proxy_hk  UP     0/100 (0.0%/2.5%)      100.00%  [......++++]  Hong Kong 2
-proxy_jp  UP     108/3780 (93.1%/94.5%)  100.00%  [......++++]  lightsail
+── Groups ──────────────────────────────────────────────────────────────
+GROUP     STATE  24H      1H          CONNS                   SELECTED
+proxy_hk  UP     100.00%  ......++++  0/100 (0.0%/2.5%)       Hong Kong 2
+proxy_jp  UP     100.00%  ......++++  108/3780 (93.1%/94.5%)  lightsail
 ```
 
-- `CONNS(A/T)` shows active and lifetime connections, with each share relative
-  to the corresponding daemon-wide userspace count. Fallback is a single
+- `CONNS` shows active and lifetime connections, with each nonzero group's share relative
+  to the corresponding daemon-wide userspace count (omitted below 80 columns). Fallback is a single
   process-lifetime direct counter, not a per-node, per-group or per-network metric.
   It counts no-connectivity fallback connections established in userspace, excluding
   fallback flows forwarded directly by eBPF, survives reloads and resets on restart; it is not the number currently using fallback.
@@ -186,18 +187,15 @@ proxy_jp  UP     108/3780 (93.1%/94.5%)  100.00%  [......++++]  lightsail
   selection show `-`; a group with no selection also shows `-`. `random` means per-connection
   selection with no stable group-level node. Existing connections may still use
   previously selected nodes.
-- `STATE`, `24H`, and `1H` are separate columns for current state, time-weighted
-  availability, and ten six-minute connectivity buckets. Titles and values are
-  left-aligned consistently, including the percentage and history columns. Without color,
+- `STATE`, `24H`, and `1H` show current state, time-weighted
+  availability, and ten six-minute connectivity buckets. Without color,
   `+`, `x`, and `.` mean available, unavailable, and
   unobserved. Color terminals use green/red dots and gray hollow dots. Unchecked
   groups show `N/A`, with `-` for availability and history.
-- Group names use at most 18 display columns; each node selection uses at most
+- Group names use at most 20 display columns; each node selection uses at most
   32, with longer names elided using `…`, including CJK text and ANSI colors.
-  Table headers, group rows and daemon summaries are clipped at the terminal's
-  right edge instead of wrapping;
-  trailing selections may therefore be partially hidden.
-  Without a known terminal width, lines are not clipped.
+  Table headers, group rows and daemon summaries fit within the terminal width without
+  wrapping into continuation lines; without a known terminal width, lines are not clipped.
 
 ## Independently deployable Web assets
 

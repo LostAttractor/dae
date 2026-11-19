@@ -63,13 +63,13 @@ TCP 需要启用 [API 配置](api.md)。通过 HTTPS 使用 `user_key` 或 `admi
 
 Go SDK 自建 transport，不依赖应用对 `http.DefaultTransport` 的修改。未设置 `client.Options.Timeout` 时，普通请求默认 10 秒；`Profile` 自动使用实际采集时长加 10 秒传输余量，例如默认 CPU 采集 30 秒对应 40 秒请求超时。显式 Timeout 和调用者 context 仍优先约束请求；profile 不修改并发共享客户端的超时。成功响应上限为 32 MiB，错误正文上限为 8 KiB；错误正文过长时仍可通过 `client.Error.StatusCode` 判断 HTTP 状态。
 
-状态表中的 `UP/24H` 和流量的 `AVG/MAX` 使用复合表头，与数据共用各子字段的宽度：标题与数值都从各自字段左侧开始，`/` 在各行中的位置固定。显示宽度计算支持中文和 ANSI 颜色。
+状态表统一采用左对齐列和固定两格列间距，并将 `UP/24H`、`FAIL/DUR`、`USED/LIMIT`、`AVG/MAX`、`CONNS` 等复合值紧凑展示为无内部空格的 `a/b` 形式。显示宽度计算支持中文和 ANSI 颜色。
 
 ## 容量表
 
-普通、`--verbose` 和 `--recent` 状态视图渲染同一份 `tables` 快照。`domain-registry` 的 `used` 和 `limit` 分别是保留历史的估算字节数与预算，不是进程 RSS。CLI 和 Web 按 IEC 单位显示（例如 `1 MiB / 64 MiB`），JSON 保留原始字节数。`breakdown.pairs` 单独记录配对数。明细还显示满载策略 `omit`、域名数、IP 数、地址类型、GC、当前不完整桶数和累计配对漏记次数。
+普通、`--verbose` 和 `--recent` 状态视图在有内容可展示时都在 `Tables` 分区下渲染同一份 `tables` 快照。`domain-registry` 的 `used` 和 `limit` 分别是保留历史的估算字节数与预算，不是进程 RSS。CLI 和 Web 按 IEC 单位显示（例如 `1 MiB / 64 MiB`），JSON 保留原始字节数。`breakdown.pairs` 单独记录配对数。明细行还显示满载策略 `omit`、域名数、IP 数、地址类型、GC、当前不完整桶数和累计配对漏记次数。
 
-其余表与资源池按 `Kernel tables`、`Userspace tables` 分组，以 `NAME`、`USED`、`LIMIT`、`USAGE%`、`ON FULL` 紧凑展示，包括内核动态 hash/LRU 表和全局 UDP source、packet resource、reply socket 三个池。`--verbose` 列出全部条目；普通和 `--recent` 视图只列出有 `alert` 的表。CLI 和 Web 全局状态页使用守护进程给出的同一等级和原因：
+其余表与资源池按 `Kernel tables`、`Userspace tables` 分组，以 `NAME`、`USED/LIMIT`、`USE%`、`ON FULL` 紧凑展示（终端足够宽时自动双栏并排），包括内核动态 hash/LRU 表和全局 UDP source、packet resource、reply socket 三个池。`--verbose` 列出全部条目；普通和 `--recent` 视图只列出有 `alert` 的表。CLI 和 Web 全局状态页使用守护进程给出的同一等级和原因：
 
 | 条件 | 提醒 |
 | --- | --- |
@@ -87,39 +87,41 @@ Go SDK 自建 transport，不依赖应用对 `http.DefaultTransport` 的修改�
 所有文本状态模式都在底部显示统一的 `Traffic` 表：
 
 ```text
-GROUP / DIALER                UPLOAD 1M     DOWNLOAD 1M   AVG /MAX ↑     AVG /MAX ↓     TOTAL ↑  TOTAL ↓  TOTAL % ↑/↓
-ALL                           ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  12.2M    128M     100.0%/100.0%
-Kernel direct                 ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  4.99M    42.5M     40.9%/33.2%
-direct (userspace)            ..........▁▁  ..........▁▁  0   /0bps      0   /0bps      63.5K    112K       0.5%/0.1%
-proxy_jp (total) [lightsail]   ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M    85.4M     58.6%/66.7%
+TARGET                UP 1M         DOWN 1M       AVG/MAX ↑      AVG/MAX ↓      TOTAL ↑       TOTAL ↓
+ALL                   ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  54.3/146Kbps   2.48/20.8Mbps  12.2M         128M
+direct (kernel)       ▃▂▄▅▃▃▃▃▃▂▃▃  ▄▅▅█▄▅▆▄▃▃▃▃  2.77/6.00Kbps  5.26/11.2Kbps  4.99M (41%)   42.5M (33%)
+direct (userspace)    ..........▁▁  ..........▁▁  0/0bps         0/0bps         63.5K (0.5%)  112K (<0.1%)
+proxy_jp · lightsail  ▂▂▂▂▂▂▂▂▂▂▂▂  █▂▂▂▂▂▂▂▂▂▂▂  51.5/144Kbps   2.47/20.8Mbps  7.15M (59%)   85.4M (67%)
 ```
 
-- 普通 status 显示有活动连接或累计有效载荷字节的 group，组内列出当前选中、有活动连接或累计字节的 dialer。`--recent` 只显示最近一分钟上传或下载样本非零的 group/dialer；仅有当前选择、活动连接或历史累计量不会保留该行。筛选后只有一个 dialer 时合并为 `group (total) [dialer]`，方括号只标记可见节点，数据仍是整组统计；多个时显示 `group (total)` 和缩进明细。同名但不同 ID 的 dialer 分开统计。`--verbose` 展开全部 group，并包含空闲 dialer。
+- 普通 status 显示有活动连接或累计有效载荷字节的 group，组内列出当前选中、有活动连接或累计字节的 dialer。`--recent` 只显示最近一分钟上传或下载样本非零的 group/dialer；仅有当前选择、活动连接或历史累计量不会保留该行。筛选后只有一个 dialer 时合并为 `group · dialer`，用于标记可见节点，数据仍是整组统计；多个时显示 `group` 父行及带 `├`/`└` 缩进的明细。同名但不同 ID 的 dialer 分开统计。`--verbose` 展开有流量或活动连接的 group（将组内其余零字节 dialer 汇总为 `N idle`），并在表尾以 `Idle (0B)` 一行汇总完全空闲的组。
 - 内置 direct 使用一行 `direct (userspace)` 展示组级总量，不重复展开同名节点。
 - `ALL` 始终显示并使用全局统计；group 行（包括合并行）使用 API 的 group 统计，包含已退休路径。同一 dialer 在不同 group 中分别计量，各统计层级不应相加。`TOTAL ↑`、`TOTAL ↓` 是累计上传、下载的有效载荷字节数，跨 reload 保留，重启清零。
-- `Kernel direct` 已计入 `ALL`，不计入用户态 `direct` 组。`TOTAL % ↑/↓` 显示各行累计上传、下载占 `ALL` 的比例；`--recent` 只使用内核和用户态都采样完整的窗口计算 `1M % ↑/↓`。分母为零时显示 `-`。
-- `UPLOAD 1M`、`DOWNLOAD 1M` 使用最近十二个已完成的五秒吞吐样本，时间从左到右。同一行上下行共用高度尺度，各行分别缩放；没有历史时显示 `-`。
-- `AVG/MAX` 位于趋势图之后、`TOTAL ↑/↓` 之前，显示同一窗口内已有样本的平均和最大比特率。完整表格超出终端宽度时，普通和 recent 视图隐藏这两个速率列；`--verbose` 始终包含它们。剩余溢出从右缘截断。
-- `GROUP / DIALER` 标签列最多占 52 个显示列，超长以 `…` 省略，空间不足时省去方括号内的名称。名称内部的空白统一为空格，确保每个条目只占一行。
+- `direct (kernel)` 已计入 `ALL`，不计入用户态 `direct` 组。非零行在 `TOTAL ↑`、`TOTAL ↓` 旁直接内联显示其占 `ALL` 的累计百分比（如 `(56%)`、`(0.2%)`、`(<0.1%)`），`ALL` 行和零字节省略括号。
+- `UP 1M`、`DOWN 1M` 使用最近十二个已完成的五秒吞吐样本，时间从左到右。同一行上下行共用高度尺度，各行分别缩放；没有历史时显示 `-`。
+- `AVG/MAX` 位于趋势图之后、`TOTAL ↑/↓` 之前，显示同一窗口内已有样本的平均和最大比特率。完整表格超出终端宽度时，先收缩 `TARGET`，再隐藏 `AVG/MAX`；剩余溢出从右缘截断。
+- `TARGET` 标签列最多占 42 个显示列，超长以 `…` 省略，空间不足时先省去 `· dialer` 后缀。名称内部的空白统一为空格，确保每个条目只占一行。
 
 ## 近期状态视图
 
-所有文本模式都单独显示内置 direct 的活动连接数、累计连接数及非零的 `Fallback Total`。direct 没有连通性检查或可用率历史；`--verbose` 额外显示其分网络连接数。内置 block 由 daemon 隐藏。
+所有文本模式都在顶部摘要中展示内置 direct 的活动连接数、累计连接数及非零的 `fallback N`。direct 没有连通性检查或可用率历史；`--verbose` 在同行内联显示其分网络连接数。内置 block 在存在时按同样格式显示。普通 status 会把当前选中和可用路径放在前面，并以自适应列宽完整列出组内全部路径；`--verbose` 按配置顺序使用双层行展开全部路径，附加缩进元数据和自动换行的完整 `cause:` 诊断信息。
 
 `status --recent` 每个代理组一行显示当前选择与连通性，底部再显示统一的流量表。例如无颜色输出：
 
 ```text
-direct: 8 active · 120 total · Fallback Total 3
+dae unstable-20261119  HEALTHY  up 28m17s
+Conns   116/3900 userspace · direct 8/120 (6.9%/3.1%), fallback 3
 
-GROUP     STATE  CONNS(A/T)             24H      1H            SELECTED
-proxy_hk  UP     0/100 (0.0%/2.5%)      100.00%  [......++++]  香港 2
-proxy_jp  UP     108/3780 (93.1%/94.5%)  100.00%  [......++++]  lightsail
+── Groups ──────────────────────────────────────────────────────────────
+GROUP     STATE  24H      1H          CONNS                   SELECTED
+proxy_hk  UP     100.00%  ......++++  0/100 (0.0%/2.5%)       香港 2
+proxy_jp  UP     100.00%  ......++++  108/3780 (93.1%/94.5%)  lightsail
 ```
 
-- `CONNS(A/T)` 显示组的活动和累计连接数，括号内分别为其占进程用户态连接总数的比例。fallback 是进程级的单一 direct 计数，不按节点、组或网络分别维护。它累计因无可用节点而回退到 direct 且在用户态成功建立的连接，不含内核直连转发的 fallback 流，跨 reload 保留，重启清零，不表示当前正在 fallback 的连接数。
+- `CONNS` 显示组的活动和累计连接数，非零组括号内分别为其占进程用户态连接总数的比例（终端不足 80 列时省去占比）。fallback 是进程级的单一 direct 计数，不按节点、组或网络分别维护。它累计因无可用节点而回退到 direct 且在用户态成功建立的连接，不含内核直连转发的 fallback 流，跨 reload 保留，重启清零，不表示当前正在 fallback 的连接数。
 - `SELECTED` 按 `selected_node_ids` 显示当前选中的节点。紧凑视图只列出已确认支持或已经有选择的网络；没有当前选择的 `unknown` 和 `unsupported` IP 家族、协议均省略。所有显示的网络选中同一节点时只写节点名。只有选择不同才用 `ipv4:`、`ipv6:`、`tcp:`、`udp:` 或具体网络名区分，并用分号连接。已确认支持但没有当前选择时显示 `-`；所有网络都没有选择时也显示 `-`。`random` 表示逐连接随机选择，没有稳定的组级节点。已有连接可能仍使用先前选择的节点。
-- `STATE`、`24H`、`1H` 分列显示当前状态、时间加权可用率和十个六分钟连通性桶。表头和数据统一左对齐，百分比与历史图也保持各自固定的左侧起点。无颜色时 `+` / `x` / `.` 分别表示可用、不可用、未观察；彩色终端使用绿点、红点和灰色空心点。无连通性检查的组显示 `N/A`，可用率和历史显示 `-`。
-- 组名最多占 18 个显示列，每个节点选择最多占 32 个显示列，超长部分以 `…` 省略，支持中文和 ANSI 颜色。表头、组行和全局摘要超过终端宽度时直接截断右侧，不生成续行，右侧的部分节点可能因此不可见。无法获取终端宽度时不做整行截断。
+- `STATE`、`24H`、`1H` 分列显示当前状态、时间加权可用率和十个六分钟连通性桶。无颜色时 `+` / `x` / `.` 分别表示可用、不可用、未观察；彩色终端使用绿点、红点和灰色空心点。无连通性检查的组显示 `N/A`，可用率和历史显示 `-`。
+- 组名最多占 20 个显示列，每个节点选择最多占 32 个显示列，超长部分以 `…` 省略，支持中文和 ANSI 颜色。所有表头、组行和全局摘要均控制在终端宽度内，不生成续行；无法获取终端宽度时不做整行截断。
 
 ## Web 独立更新
 
