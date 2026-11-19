@@ -543,6 +543,46 @@ func TestTCPSetupSendsSniffedBytesAsFirstUpstreamWrite(t *testing.T) {
 	}
 }
 
+func TestTCPSetupPreservesEOFFromSilentClient(t *testing.T) {
+	upstream, server := relayTestTCPPair(t)
+	unexpected := func(context.Context, string, string) (net.Conn, error) {
+		t.Error("dialed a non-proxy outbound")
+		return nil, net.ErrClosed
+	}
+	proxy := downloadTestGroup(t, "proxy", func(context.Context, string, string) (net.Conn, error) { return upstream, nil })
+	c := downloadTestPlane(t, "l4proto(tcp) -> proxy", downloadTestGroup(t, "direct", unexpected), downloadTestGroup(t, "block", unexpected), proxy)
+	c.core.domainRegistry = newRoutingDomainRegistry()
+	c.core.bpf = &BPFState{}
+	c.deviceRoutes = new(deviceRoutes)
+	c.sniffingTimeout = time.Second
+	accepted, client := relayTestTCPPair(t)
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	relay, err := c.prepareTCPRelay(t.Context(), accepted, &routingResult{Outbound: uint8(consts.OutboundControlPlaneRouting)})
+	if err != nil || relay == nil {
+		t.Fatalf("relay = %v, error = %v", relay, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- relay.run() }()
+	if got, err := io.ReadAll(server); len(got) != 0 || err != nil {
+		t.Fatalf("server read %q, %v; want empty request with EOF", got, err)
+	}
+	const response = "response after empty request"
+	if _, err := io.WriteString(server, response); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(client); string(got) != response || err != nil {
+		t.Fatalf("client read %q, %v; want %q", got, err, response)
+	}
+	if err := waitTCPRelayTest(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Bytes setup already sent upstream count as upload once.
 func TestRelayTCPCountsSetupPrefix(t *testing.T) {
 	path := stats.Path{Dialer: t.Name()}

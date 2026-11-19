@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
@@ -69,7 +70,9 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 
 	domain, err := sniffer.SniffTcp()
 	observedAt := time.Now()
-	if err != nil && !sniffing.IsSniffingError(err) {
+	// EOF before the first payload only closes the upload. Keep it for the
+	// relay to forward after selecting a route without a sniffed hostname.
+	if err != nil && !errors.Is(err, io.EOF) && !sniffing.IsSniffingError(err) {
 		c.domainActivity().observe(dst.Addr(), domain, observedAt)
 		// We ignore lConn errors or temporary network errors
 		if _, ok := errors.AsType[net.Error](err); ok {
