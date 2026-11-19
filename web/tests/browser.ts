@@ -2440,6 +2440,72 @@ try {
     assert.equal(lastRequest().body.resolve, undefined);
   });
 
+  await test("advanced context exposes common flow, DNS, outbound and manual identity fields", async () => {
+    await visit("explain");
+    await setDisclosure(".diagnostic-advanced", true);
+    await choose("#diagnostic-http-method", "POST");
+    await choose("#diagnostic-scope", "Custom identity");
+    await choose("#diagnostic-origin", "Local process (local)");
+    await choose("#diagnostic-link-type", "Ethernet (ethernet)");
+    await js(`document.querySelector("#diagnostic-target").value = "https://example.com/api";
+      document.querySelector("#diagnostic-sni").value = "sni.example.com";
+      document.querySelector("#diagnostic-http-host").value = "api.example.com";
+      document.querySelector("#diagnostic-source-port").value = "40123";
+      document.querySelector("#diagnostic-dscp").value = "46";
+      document.querySelector("#diagnostic-policy").value = "main";
+      document.querySelector("#diagnostic-source-ip").value = "192.0.2.50";
+      document.querySelector("#diagnostic-mac").value = "02:00:00:00:00:50";
+      document.querySelector("#diagnostic-interface").value = "br-lan";
+      document.querySelector("#diagnostic-process-name").value = "curl";
+      document.querySelector("#diagnostic-form").requestSubmit()`);
+    await until('document.querySelector(".trace-result") !== null');
+    assert.equal(lastRequest().path, "/api/diagnostics/explain");
+    assert.deepEqual(lastRequest().body.context, {
+      origin: "local",
+      policy: "main",
+      source_ip: "192.0.2.50",
+      source_port: 40123,
+      dscp: 46,
+      link_type: "ethernet",
+      mac: "02:00:00:00:00:50",
+      interface: "br-lan",
+      process_name: "curl",
+    });
+    assert.equal(lastRequest().body.flow?.sni, "sni.example.com");
+    assert.equal(lastRequest().body.flow?.http?.method, "POST");
+    assert.equal(lastRequest().body.flow?.http?.host, "api.example.com");
+    if (process.env.SCREENSHOT_DIR) {
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+      await elementShot(".diagnostic-advanced", "dae-web-advanced-context-1280-dark");
+    }
+    // Switching to IP-only hides and omits MAC; switching to daemon hides and omits LAN/local fields.
+    await choose("#diagnostic-link-type", "IP only (ip)");
+    assert.equal(await js('document.querySelector("#diagnostic-mac-field").hidden'), true);
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-result") !== null');
+    assert.equal(lastRequest().body.context?.mac, undefined);
+    await choose("#diagnostic-origin", "Daemon (daemon)");
+    assert.equal(await js('document.querySelector("#diagnostic-source-ip-field").hidden && document.querySelector("#diagnostic-process-name-field").hidden'), true);
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-result") !== null');
+    assert.deepEqual(lastRequest().body.context, { origin: "daemon", policy: "main", source_port: 40123, dscp: 46 });
+    // DNS and outbound modes expose their specific advanced fields.
+    await choose("#diagnostic-kind", "DNS policy");
+    await choose("#diagnostic-dns-class", "CH");
+    await choose("#diagnostic-dns-rcode", "3 · NXDOMAIN");
+    await js(`document.querySelector("#diagnostic-target").value = "example.com";
+      document.querySelector("#diagnostic-dns-upstream").value = "alidns";
+      document.querySelector("#diagnostic-dns-answer-ips").value = "203.0.113.10, 2001:db8::10";
+      document.querySelector("#diagnostic-form").requestSubmit()`);
+    await until('document.querySelector(".trace-result") !== null');
+    assert.deepEqual(lastRequest().body.dns, { name: "example.com", type: "A", class: "CH", upstream: "alidns", answer_ips: ["203.0.113.10", "2001:db8::10"], rcode: 3 });
+    await choose("#diagnostic-kind", "Outbound nodes");
+    await choose("#diagnostic-network", "TCP IPv6 (tcp6)");
+    await js('document.querySelector("#diagnostic-target").value = "proxy"; document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-result") !== null');
+    assert.equal(lastRequest().body.network, "tcp6");
+  });
+
   await test("diagnostics use analysis-specific summaries for domain, outbound and plugin checks", async () => {
     await visit("explain");
     const cases: [string, string, Partial<FixtureResult>, string][] = [
