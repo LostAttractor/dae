@@ -413,6 +413,7 @@ volatile __u32 api_lpm_slot = (__u32)-1;
 volatile __u32 default_routing_profile;
 /* Fixed before this generation's programs are attached. */
 volatile __u32 routing_generation;
+volatile const __u8 route_debug_enabled;
 /* Published per generation; only terminal unexpected exit uses this policy. */
 volatile __u32 unexpected_exit_behavior = OUTBOUND_DIRECT;
 
@@ -1046,6 +1047,8 @@ is_utp(const struct __sk_buff *skb, __u8 l4proto, __u32 offset,
 }
 
 #include "routing.h"
+#include "kernel_events.h"
+#include "route_debug.h"
 
 /* Reuse per-CPU ingress storage for pointer-free routing input and state,
  * leaving stack space for predicate lookups and independently verified actions.
@@ -1199,6 +1202,7 @@ static __noinline int read_udp_route(struct udp_routing_cache_key *key,
 	return 1;
 }
 
+/* 0 = new decision, 1 = adopted a concurrent decision, -1 = failure. */
 static __noinline int save_udp_route(struct udp_routing_cache_key *key,
 				     struct routing_result *result, __u32 fallback)
 {
@@ -1235,7 +1239,7 @@ static __noinline int save_udp_route(struct udp_routing_cache_key *key,
 
 	__builtin_memcpy(source.mac, result->mac, sizeof(source.mac));
 	/* Concurrent first packets can only adopt a decision from the same trusted source. */
-	return read_udp_route(key, result, &source) == 1 ? 0 : -1;
+	return read_udp_route(key, result, &source) == 1 ? (ret == -EEXIST) : -1;
 }
 
 static __always_inline bool redirect_entry_changed(const struct redirect_entry *stored,
@@ -1861,6 +1865,9 @@ static __always_inline int do_tproxy_first_fragment(
 	if (!scratch)
 		return TCX_DROP;
 	struct tuples *tuples = &scratch->tuples;
+	__u8 original_outbound = OUTBOUND_DIRECT;
+	enum route_debug_reason debug_reason = ROUTE_DEBUG_POLICY;
+	bool new_decision = false;
 
 	get_tuples(skb, tuples, l3h, l4h, l4proto);
 	struct pid_pname *pid_pname = NULL;
@@ -1935,10 +1942,22 @@ static __always_inline int do_tproxy_first_fragment(
 	__u32 fallback = 0;
 
 	decode_route_result(&decoded, route_result);
+	if (route_debug_enabled)
+		original_outbound = decoded.outbound;
+	if (decoded.outbound == OUTBOUND_BLOCK) {
+		if (route_debug_enabled)
+			record_route_debug(params, OUTBOUND_BLOCK, original_outbound, 0,
+					   route_debug_policy_reason(route_result));
+		return TCX_DROP;
+	}
 	if (stopping() && !(decoded.flow_flags & FLOW_EXPLICIT_DIRECT))
 		return TCX_DROP;
-	if (!stopping() && degrade_unavailable(&decoded, skb->protocol, l4proto, &fallback))
+	if (!stopping() && degrade_unavailable(&decoded, skb->protocol, l4proto, &fallback)) {
+		if (route_debug_enabled)
+			record_route_debug(params, OUTBOUND_BLOCK, original_outbound, 0,
+					   ROUTE_DEBUG_NO_CONNECTIVITY);
 		return TCX_DROP;
+	}
 	if (decoded.outbound == OUTBOUND_DIRECT) {
 		if (!fallback_live(fallback) || decoded.mark || skb->mark)
 			return TCX_DROP;
@@ -1949,14 +1968,23 @@ static __always_inline int do_tproxy_first_fragment(
 		result->flow_flags = decoded.flow_flags | FLOW_OBSERVABLE_DIRECT;
 		fill_route_metadata(result, params, generation, route_epoch, is_wan);
 		if (l4proto == IPPROTO_UDP) {
-			if (save_udp_route(&udp_key, result, fallback) ||
-			    result->outbound != OUTBOUND_DIRECT)
+			int saved = save_udp_route(&udp_key, result, fallback);
+
+			if (saved < 0 || result->outbound != OUTBOUND_DIRECT)
 				return TCX_DROP;
+			if (route_debug_enabled)
+				new_decision = !saved;
 		} else {
 			if (save_tcp_flow(&tuples->five, result, fallback, &l4h->tcph, 0))
 				return TCX_DROP;
 			bpf_map_delete_elem(&routing_tuples_map, &tuples->five);
+			if (route_debug_enabled)
+				new_decision = true;
 		}
+		if (route_debug_enabled)
+			debug_reason = original_outbound != OUTBOUND_DIRECT ?
+				ROUTE_DEBUG_NO_CONNECTIVITY :
+				route_debug_policy_reason(route_result);
 		goto direct;
 	}
 
@@ -1970,6 +1998,9 @@ direct:
 	if (l4proto == IPPROTO_UDP && !track_udp_conn_state(&tuples->five, false))
 		return TCX_DROP;
 	skb->mark = 0;
+	if (new_decision && route_debug_enabled)
+		record_route_debug(&scratch->params, OUTBOUND_DIRECT, original_outbound,
+				   0, debug_reason);
 	return TCX_NEXT;
 }
 
@@ -2002,17 +2033,12 @@ static __noinline void observe_direct_domain(const void *ip)
 	if (now <= old || (old && now - old < 5 * NSEC_PER_SEC) || daemon_offline() ||
 	    __sync_val_compare_and_swap(&slot->last_seen_ns, old, now) != old)
 		return;
-	struct domain_activity_event *event =
-		bpf_ringbuf_reserve(&domain_activity_events, sizeof(*event), 0);
+	struct domain_activity_event *event = reserve_kernel_event(&domain_activity_events,
+						   sizeof(*event), &domain_activity_losses);
 
-	if (!event) {
-		/* The updated slot remains available to a userspace rescan. */
-		__u64 *losses = bpf_map_lookup_elem(&domain_activity_losses, &zero_key);
-
-		if (losses)
-			__sync_fetch_and_add(losses, 1);
+	/* The updated slot remains available to a userspace rescan. */
+	if (!event)
 		return;
-	}
 	__builtin_memcpy(event->ip, ip, sizeof(event->ip));
 	event->token = slot->token;
 	event->last_seen_ns = now;
@@ -2118,6 +2144,9 @@ static __always_inline int do_tproxy_unfragmented(
 
 	struct routing_result *routing_result = &scratch->route.result;
 	__u32 fallback = 0;
+	__u8 original_outbound = OUTBOUND_DIRECT;
+	enum route_debug_reason debug_reason = ROUTE_DEBUG_POLICY;
+	bool new_decision = false;
 
 	struct udp_routing_cache_key udp_key = {};
 
@@ -2158,7 +2187,7 @@ static __always_inline int do_tproxy_unfragmented(
 		routing_result->outbound = OUTBOUND_DIRECT;
 		routing_result->mark = skb->mark;
 		fill_route_metadata(routing_result, params, generation, route_epoch, is_wan);
-		if (l4proto == IPPROTO_UDP && save_udp_route(&udp_key, routing_result, 0))
+		if (l4proto == IPPROTO_UDP && save_udp_route(&udp_key, routing_result, 0) < 0)
 			return TCX_DROP;
 		goto selected;
 	}
@@ -2171,12 +2200,28 @@ static __always_inline int do_tproxy_unfragmented(
 		return TCX_DROP;
 	decode_route_result(routing_result, route_ret);
 
-	if (routing_result->outbound == OUTBOUND_BLOCK ||
-	    (stopping() && !(routing_result->flow_flags & FLOW_EXPLICIT_DIRECT)))
+	if (route_debug_enabled)
+		original_outbound = routing_result->outbound;
+	if (routing_result->outbound == OUTBOUND_BLOCK) {
+		if (route_debug_enabled)
+			record_route_debug(params, OUTBOUND_BLOCK, original_outbound, 0,
+					   route_debug_policy_reason(route_ret));
+		return TCX_DROP;
+	}
+	if (stopping() && !(routing_result->flow_flags & FLOW_EXPLICIT_DIRECT))
 		return TCX_DROP;
 	if (!stopping() && !routing_result->capture_flags &&
-	    degrade_unavailable(routing_result, protocol, l4proto, &fallback))
+	    degrade_unavailable(routing_result, protocol, l4proto, &fallback)) {
+		if (route_debug_enabled)
+			record_route_debug(params, OUTBOUND_BLOCK, original_outbound, 0,
+					   ROUTE_DEBUG_NO_CONNECTIVITY);
 		return TCX_DROP;
+	}
+	if (route_debug_enabled) {
+		new_decision = true;
+		debug_reason = original_outbound != routing_result->outbound ?
+			ROUTE_DEBUG_NO_CONNECTIVITY : route_debug_policy_reason(route_ret);
+	}
 	fill_route_metadata(routing_result, params, generation, route_epoch, is_wan);
 	if (routing_result->outbound == OUTBOUND_DIRECT && !routing_result->capture_flags)
 		routing_result->flow_flags |= FLOW_OBSERVABLE_DIRECT;
@@ -2197,8 +2242,12 @@ static __always_inline int do_tproxy_unfragmented(
 			     !udp_source_matches(binding->source_origin, binding->mac, &source)))
 				return TCX_DROP;
 		}
-		if (save_udp_route(&udp_key, routing_result, fallback))
+		int saved = save_udp_route(&udp_key, routing_result, fallback);
+
+		if (saved < 0)
 			return TCX_DROP;
+		if (route_debug_enabled && saved)
+			new_decision = false;
 		/* Adopt the source's existing outbound/mark, but do not let its
 		 * non-DNS decision admit this explicitly bypassed packet to DNS plugins.
 		 * This is per-packet: the cached source decision stays unchanged. */
@@ -2251,6 +2300,9 @@ control_plane:
 
 direct:
 	skb->mark = routing_result->mark;
+	if (new_decision && route_debug_enabled)
+		record_route_debug(&scratch->params, OUTBOUND_DIRECT, original_outbound,
+				   routing_result->mark, debug_reason);
 	if (udp && udp->traffic_origin != traffic_origin)
 		udp->traffic_origin = traffic_origin;
 	if (traffic_origin)

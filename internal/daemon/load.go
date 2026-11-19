@@ -160,6 +160,10 @@ func (input *controlInputs) equal(other *controlInputs) bool {
 
 // management-independent inputs are compared after expanding external resources.
 func sameControlConfig(previous, next *config.Config) bool {
+	// Changing kernel route logging must load a new read-only generation.
+	if control.KernelRouteLogEnabled(previous.Global.LogLevel) != control.KernelRouteLogEnabled(next.Global.LogLevel) {
+		return false
+	}
 	project := func(conf *config.Config) config.Config {
 		value := *conf
 		value.Plugins, value.Subscription, value.Node = nil, nil, nil

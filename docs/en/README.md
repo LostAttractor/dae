@@ -30,6 +30,8 @@ Both interface binding modes require Linux 6.13+:
 
 Set both `lan_interface` and `wan_interface` if you want dae to handle both local and LAN traffic.
 
+Route logs are visible at `global.log_level: info` (the default), `debug`, or `trace` for both userspace and kernel routing. Filter `msg=route` records by `datapath=kernel` to see kernel direct or block decisions, including connectivity fallback. Cache hits do not produce new decisions. Kernel events are rate-limited; loss summaries are also logged at `info`, and neither limit nor buffer overflow changes forwarding.
+
 ## Kernel Configurations
 
 `dae run` automatically probes kernel support before waiting for the network, loading rule resources, or downloading subscriptions. You can run the same check standalone without a config file:

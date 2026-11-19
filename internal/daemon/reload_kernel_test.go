@@ -204,12 +204,23 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	if after := app.plane.MITMStatus(); !reflect.DeepEqual(after.Plugins, status.Plugins) || !reflect.DeepEqual(after.CompiledPlugins, status.CompiledPlugins) {
 		t.Fatalf("failed reload changed plugin status: %+v", after)
 	}
-	write("global { disable_waiting_network:true log_level:debug }\napi { admin_key:'new-key' }\nplugins { fixture {} }\nrouting { fallback:direct }")
+	management := "global { disable_waiting_network:true log_level:debug }\napi { admin_key:'new-key' }\nplugins { fixture {} }\nrouting { fallback:direct }"
+	write(management)
 	if _, err := app.reload(t.Context(), false, false); err != nil {
 		t.Fatal(err)
 	}
 	if app.plane != original || app.plane.MITMHost() != host {
 		t.Fatal("management edit rebuilt datapath/plugins")
+	}
+	for _, level := range []string{"warn", "error", "info"} {
+		write(strings.Replace(management, "log_level:debug", "log_level:"+level, 1))
+		if _, err := app.reload(t.Context(), false, false); err != nil {
+			t.Fatal(err)
+		}
+		if (app.plane == original) != (level == "error") || !app.plane.MITMHost().SameInstances(host) || built.Load() != 1 {
+			t.Fatalf("unexpected generation or plugin change at log level %s", level)
+		}
+		original, host = app.plane, app.plane.MITMHost()
 	}
 	if err := os.WriteFile(resourcePath, []byte("second"), 0600); err != nil {
 		t.Fatal(err)

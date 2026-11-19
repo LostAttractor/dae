@@ -36,7 +36,7 @@ func (c *ControlPlane) PrepareKernelBindings(ctx context.Context, runtime *Runti
 	if c.routingMatcher == nil {
 		return errors.New("compiled routing is required for kernel preparation")
 	}
-	preparation, err := prepareControlPlane(ctx, runtime, c.soMarkFromDae, c.routingMatcher)
+	preparation, err := prepareControlPlane(ctx, runtime, c.soMarkFromDae, c.routingMatcher, c.kernelRouteLog)
 	if err != nil {
 		return err
 	}
@@ -51,9 +51,10 @@ func prepareControlPlane(
 	runtime *Runtime,
 	soMarkFromDae uint32,
 	routing *RoutingMatcher,
+	kernelRouteLog bool,
 ) (*ControlPlanePreparation, error) {
 	started := time.Now()
-	bpf, err := prepareBPF(ctx, runtime, soMarkFromDae, routing)
+	bpf, err := prepareBPF(ctx, runtime, soMarkFromDae, routing, kernelRouteLog)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +62,7 @@ func prepareControlPlane(
 	return &ControlPlanePreparation{bpf: bpf, isReload: runtime.IsReload()}, nil
 }
 
-func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32, routing *RoutingMatcher) (_ *BPFState, err error) {
+func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32, routing *RoutingMatcher, kernelRouteLog bool) (_ *BPFState, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -130,7 +131,7 @@ func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32, rou
 	}
 	runtime.nextGeneration++
 	bpf := &BPFState{bpfObjects: new(bpfObjects), Runtime: runtime, routingGeneration: runtime.nextGeneration}
-	kernelPID, err := fullLoadBpfObjects(bpf.bpfObjects, collectionOpts, spec)
+	kernelPID, err := fullLoadBpfObjects(bpf.bpfObjects, collectionOpts, spec, kernelRouteLog)
 	if err != nil {
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}

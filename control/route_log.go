@@ -15,7 +15,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const routeLogMessage = "route"
+const (
+	routeLogMessage = "route"
+	routeLogLevel   = log.InfoLevel
+)
 
 func RefineSourceToShow(src netip.AddrPort, dst netip.Addr) string {
 	if src.Addr() == dst {
@@ -83,7 +86,7 @@ func (c *ControlPlane) interfaceName(ifindex uint32) string {
 }
 
 func (c *ControlPlane) logBlocked(src, dst netip.AddrPort, domain, network string, routingResult *routingResult, blocked *routeBlocked) {
-	if !log.IsLevelEnabled(log.InfoLevel) {
+	if !log.IsLevelEnabled(routeLogLevel) {
 		return
 	}
 	destination := RefineAddrPortToShow(dst)
@@ -96,7 +99,7 @@ func (c *ControlPlane) logBlocked(src, dst netip.AddrPort, domain, network strin
 	if blocked.original != nil {
 		addOriginalOutbound(fields, blocked.original)
 	}
-	log.WithFields(fields).Info(routeLogMessage)
+	log.WithFields(fields).Log(routeLogLevel, routeLogMessage)
 }
 
 // addOriginalOutbound names the routed group whose no-connectivity behavior
@@ -110,7 +113,7 @@ func addOriginalOutbound(fields log.Fields, original *outbound.DialerGroup) {
 }
 
 func (c *ControlPlane) logDial(src, dst netip.AddrPort, domain string, dialOption *DialOption, network string, routingResult *routingResult) {
-	if log.IsLevelEnabled(log.InfoLevel) {
+	if log.IsLevelEnabled(routeLogLevel) {
 		destinationIP := RefineAddrPortToShow(dst)
 		fields := routeLogFields(
 			routingResult,
@@ -139,6 +142,6 @@ func (c *ControlPlane) logDial(src, dst netip.AddrPort, domain string, dialOptio
 		} else if policy := dialOption.Outbound.DisplayPolicy(); policy != "" {
 			fields["policy"] = policy
 		}
-		log.WithFields(fields).Info(routeLogMessage)
+		log.WithFields(fields).Log(routeLogLevel, routeLogMessage)
 	}
 }

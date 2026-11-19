@@ -52,8 +52,10 @@ global {
     # rejected. Marked lookups use Go's resolver, so hostname sources provided only by libc NSS modules are not supported.
     #so_mark_from_dae: 0x100
 
-    # Log level: error (feature failure), warn (degradation), info (lifecycle and availability),
-    # debug (connections and requests), trace (packets and processing steps).
+    # Log level: error (feature failure), warn (degradation), info (lifecycle, availability and route decisions),
+    # debug (connection and request details), trace (packets and processing steps).
+    # Sampled kernel direct/block decisions use the same route log level as userspace and include datapath=kernel.
+    # Cached packets produce no new decision; logging losses never change packet verdicts.
     # Surge console.log/info use info; console.debug/warn/error use their corresponding levels.
     log_level: info
 

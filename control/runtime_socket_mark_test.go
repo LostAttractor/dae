@@ -24,7 +24,7 @@ func TestRuntimeRejectsSocketMarkChangeBeforeKernelPreparation(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "so_mark_from_dae") {
 			t.Fatalf("changed/reserved mark accepted: %v", err)
 		}
-		_, prepareErr := prepareBPF(t.Context(), r, mark, nil)
+		_, prepareErr := prepareBPF(t.Context(), r, mark, nil, false)
 		if prepareErr == nil || prepareErr.Error() != err.Error() {
 			t.Fatalf("early and publication checks disagree: %v / %v", err, prepareErr)
 		}

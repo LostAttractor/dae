@@ -61,6 +61,7 @@ func (c *ControlPlane) PrepareKernel() error {
 	if err := c.core.publishOutboundConnectivity(); err != nil {
 		return err
 	}
+	c.startKernelRouteLog()
 	c.kernelReady = true
 	return nil
 }

@@ -178,7 +178,7 @@ int test_expire_closing_udp_route(struct __sk_buff *skb)
 	struct routing_result result = { .generation = routing_generation, .source_origin = SOURCE_LOCAL };
 	struct udp_routing_cache_value *value;
 
-	if (save_udp_route(&key, &result, 0))
+	if (save_udp_route(&key, &result, 0) < 0)
 		return TC_ACT_SHOT;
 	value = bpf_map_lookup_elem(&udp_routing_cache_map, &key);
 	if (!value)
@@ -343,7 +343,7 @@ int test_save_udp_route(struct __sk_buff *skb)
 		.outbound = skb->mark >> 16,
 	};
 
-	return save_udp_route(&key, &result, 0) ? TCX_DROP : TC_ACT_OK;
+	return save_udp_route(&key, &result, 0) < 0 ? TCX_DROP : TC_ACT_OK;
 }
 
 SEC("tc/benchmark/parser")
@@ -3576,7 +3576,7 @@ int testsetup_offline_fallback_lease(struct __sk_buff *skb)
 	    result.outbound != OUTBOUND_DIRECT || result.mark != 0x35 || fallback != token)
 		goto out;
 	result.generation = routing_generation;
-	if (save_udp_route(&key, &result, fallback) || read_udp_route(&key, &result, NULL) != 1)
+	if (save_udp_route(&key, &result, fallback) < 0 || read_udp_route(&key, &result, NULL) != 1)
 		goto out;
 	exited = DAEMON_OFFLINE;
 	if (bpf_map_update_elem(&exited_map, &zero_key, &exited, BPF_ANY) ||
@@ -3691,7 +3691,7 @@ int test_guard_udp_timers(struct __sk_buff *skb)
 		.source_origin = SOURCE_LOCAL,
 	};
 
-	if (!state || save_udp_route(&source, &result, 0))
+	if (!state || save_udp_route(&source, &result, 0) < 0)
 		return TCX_DROP;
 	state->last_seen = udp_conn_now() - UDP_CONN_STATE_TIMEOUT_S - 1;
 	if (bpf_timer_start(&state->timer, 100000000, 0))

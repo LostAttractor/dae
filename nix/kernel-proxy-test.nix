@@ -81,6 +81,7 @@ in
             rules {
               dport(53) -> must
             }
+            dport(18081) -> block
             dip(${peer4}, '${peer6}') -> relay
             fallback: direct
           }
@@ -183,6 +184,15 @@ in
         probe(client, ("${lan4}", "${lan6}"), 2, client.wait_until_succeeds)
         for source in (client, gateway):
             probe(source, targets, 3, source.succeed)
+
+    with subtest("kernel and userspace decisions reach the default traffic log"):
+        client.succeed("python3 /etc/datapath.py blocked 3 ${peer4} tcp 18081")
+        def expect_route(*fields):
+            gateway.wait_until_succeeds("journalctl -u dae.service -o cat --no-pager | " +
+                " | ".join(f"grep -F '{field}'" for field in ("level=info", "msg=route", *fields)), timeout=20)
+        expect_route("datapath=kernel", "outbound=direct", "destination=${lan4}:${toString echoPort}")
+        expect_route("datapath=kernel", "action=block", "destination=${peer4}:18081")
+        expect_route("outbound=relay", "destination=${peer4}:${toString echoPort}")
 
     with subtest("reload removes IPv6 proxying but preserves IPv4 proxying"):
         pid = gateway.succeed("systemctl show -p MainPID --value dae.service").strip()

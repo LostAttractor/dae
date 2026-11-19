@@ -114,14 +114,18 @@ func (f *textFormatter) Format(entry *log.Entry) ([]byte, error) {
 	return rendered, nil
 }
 
-// SetLevel applies the configured level without replacing log output or formatting.
-func SetLevel(logLevel string) {
+// EffectiveLevel resolves a configured level, defaulting to info.
+func EffectiveLevel(logLevel string) log.Level {
 	level, err := log.ParseLevel(logLevel)
 	if err != nil {
-		level = log.InfoLevel
+		return log.InfoLevel
 	}
+	return level
+}
 
-	log.SetLevel(level)
+// SetLevel applies the configured level without replacing log output or formatting.
+func SetLevel(logLevel string) {
+	log.SetLevel(EffectiveLevel(logLevel))
 }
 
 func SetLogger(logLevel string, disableTimestamp bool, logFileOpt *lumberjack.Logger) {

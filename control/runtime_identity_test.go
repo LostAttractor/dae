@@ -70,7 +70,7 @@ func TestHostIdentityPrecedesBusinessMaps(t *testing.T) {
 		}
 	}
 	checkOwner(ownerMap)
-	preparation, err := prepareControlPlane(t.Context(), runtime, 0, nil)
+	preparation, err := prepareControlPlane(t.Context(), runtime, 0, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -67,6 +67,7 @@ func configuredControlPlane(conf *config.Config, global *config.Global, runtimeS
 		clients:                   clients,
 		mitmClients:               mitmClients,
 		mitmEnabled:               conf.MITM.Enabled,
+		kernelRouteLog:            KernelRouteLogEnabled(global.LogLevel),
 		closeOnRouteChange:        global.RouteChangeBehavior == "close",
 		noConnectivityOutbound:    noConnectivityOutbound,
 		unexpectedExitOutbound:    unexpectedExitOutbound,

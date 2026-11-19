@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
-	"os"
 	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/ringbuf"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
@@ -73,13 +71,8 @@ type domainDirectFeed struct {
 	slots, events, losses *ebpf.Map
 	clock                 domainDirectClock
 	mu                    sync.Mutex // reader lifetime, never held by a callback
-	reader                *domainDirectReader
+	reader                *kernelEventStream
 	recovery              domainDirectRecovery // used by one running reader at a time
-}
-
-type domainDirectReader struct {
-	ring *ringbuf.Reader
-	done chan struct{}
 }
 
 func newDomainDirectFeed(slots, events, losses *ebpf.Map) (*domainDirectFeed, error) {
@@ -87,8 +80,7 @@ func newDomainDirectFeed(slots, events, losses *ebpf.Map) (*domainDirectFeed, er
 		return nil, errors.New("domain direct activity maps unavailable")
 	}
 	if slots.Type() != ebpf.Hash || slots.KeySize() != 16 || slots.ValueSize() != 16 ||
-		events.Type() != ebpf.RingBuf || losses.Type() != ebpf.Array || losses.KeySize() != 4 ||
-		losses.ValueSize() != 8 || losses.MaxEntries() != 1 {
+		events.Type() != ebpf.RingBuf || !validKernelEventLosses(losses) {
 		return nil, errors.New("domain direct activity map ABI mismatch")
 	}
 	before := time.Now()
@@ -136,13 +128,11 @@ func (f *domainDirectFeed) start(observe func([]domainDirectObservation)) error 
 			return nil
 		}
 	}
-	ring, err := ringbuf.NewReader(f.events)
+	run, err := startKernelEvents(f.events, domainDirectPoll, f.sink(observe))
 	if err != nil {
 		return fmt.Errorf("open domain direct activity ring: %w", err)
 	}
-	run := &domainDirectReader{ring: ring, done: make(chan struct{})}
 	f.reader = run
-	go f.read(run, observe)
 	return nil
 }
 
@@ -153,8 +143,7 @@ func (f *domainDirectFeed) stop() {
 	if run == nil {
 		return
 	}
-	_ = run.ring.Close() // Interrupt ReadInto even if the ring is idle.
-	<-run.done
+	run.stop(false)
 	f.mu.Lock()
 	if f.reader == run {
 		f.reader = nil
@@ -162,10 +151,7 @@ func (f *domainDirectFeed) stop() {
 	f.mu.Unlock()
 }
 
-func (f *domainDirectFeed) read(run *domainDirectReader, observe func([]domainDirectObservation)) {
-	defer close(run.done)
-	defer run.ring.Close()
-	var record ringbuf.Record
+func (f *domainDirectFeed) sink(observe func([]domainDirectObservation)) kernelEventSink {
 	var batch [domainDirectRingBatch]domainDirectObservation
 	length, readCount := 0, 0
 	emit := func() {
@@ -176,13 +162,10 @@ func (f *domainDirectFeed) read(run *domainDirectReader, observe func([]domainDi
 		readCount = 0
 	}
 	clock := f.clock.anchored(time.Now())
-	nextPoll := clock.at.Add(domainDirectPoll)
-	run.ring.SetDeadline(nextPoll)
 	var warnedAt time.Time
-	for {
-		err := run.ring.ReadInto(&record)
-		if err == nil {
-			if o := clock.decode(record.RawSample); o.token != 0 {
+	return kernelEventSink{
+		sample: func(raw []byte) {
+			if o := clock.decode(raw); o.token != 0 {
 				batch[length] = o
 				length++
 			}
@@ -190,16 +173,15 @@ func (f *domainDirectFeed) read(run *domainDirectReader, observe func([]domainDi
 			if readCount == len(batch) {
 				emit()
 			}
-		} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+		},
+		exit: func(err error) {
 			emit()
-			if !errors.Is(err, os.ErrClosed) {
+			if err != nil {
 				log.WithError(err).Warn("Read domain direct activity ring; leaving traffic forwarding unchanged")
 				f.recovery.force = true
 			}
-			return
-		}
-
-		if now := time.Now(); !now.Before(nextPoll) {
+		},
+		poll: func(now time.Time) {
 			emit()
 			clock = f.clock.anchored(now)
 			if err := f.recovery.poll(f.lossEpoch, f.slots, clock, observe); err != nil &&
@@ -207,16 +189,12 @@ func (f *domainDirectFeed) read(run *domainDirectReader, observe func([]domainDi
 				log.WithError(err).Warn("Recover dropped domain direct activity; leaving traffic forwarding unchanged")
 				warnedAt = now
 			}
-			nextPoll = time.Now().Add(domainDirectPoll)
-			run.ring.SetDeadline(nextPoll)
-		}
+		},
 	}
 }
 
 func (f *domainDirectFeed) lossEpoch() (uint64, error) {
-	var epoch uint64
-	err := f.losses.Lookup(uint32(0), &epoch)
-	return epoch, err
+	return readKernelEventLosses(f.losses)
 }
 
 type domainDirectScanMap interface {

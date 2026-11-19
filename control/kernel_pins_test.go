@@ -806,7 +806,7 @@ func TestPersistentKernelProcess(t *testing.T) {
 		}
 	}
 	r := NewRuntime()
-	preparation, err := prepareControlPlane(t.Context(), r, 0x80, nil)
+	preparation, err := prepareControlPlane(t.Context(), r, 0x80, nil, false)
 	if err != nil {
 		if verifier, ok := errors.AsType[*ebpf.VerifierError](err); ok {
 			t.Fatalf("prepare kernel resources: %+v", verifier)

@@ -40,6 +40,7 @@ type ControlPlane struct {
 	diagnosticLookupIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
 	kernelReady            bool
+	kernelRouteLog         bool
 	routingGeneration      uint32
 	deviceRoutes           *deviceRoutes
 	closeOnRouteChange     bool
