@@ -14,7 +14,25 @@ import (
 	"github.com/daeuniverse/dae/pkg/terminaltext"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/jedib0t/go-pretty/v6/table"
+	"github.com/jedib0t/go-pretty/v6/text"
 )
+
+func surgeSection(title string) string {
+	const width = 72
+	title = terminaltext.Line(title)
+	titleW := text.StringWidthWithoutEscSequences(title)
+	if titleW+6 >= width {
+		return "── " + title
+	}
+	return "── " + title + " " + strings.Repeat("─", width-titleW-4)
+}
+
+func formatZeroDot(v int) string {
+	if v == 0 {
+		return "·"
+	}
+	return fmt.Sprint(v)
+}
 
 func RenderSurge(status surgeapi.SurgeStatus, verbose bool) string {
 	if !status.Enabled {
@@ -23,33 +41,91 @@ func RenderSurge(status surgeapi.SurgeStatus, verbose bool) string {
 	if len(status.Modules) == 0 && len(status.Notifications) == 0 {
 		return strings.TrimSpace("Surge modules: no modules configured\n\n" + renderSurgeRuntimes(status.Runtimes))
 	}
-	rows := make([]table.Row, 0, len(status.Modules))
-	var taskRows, runRows []table.Row
-	var errors, warnings []string
-	for _, module := range status.Modules {
+
+	singleModInst := ""
+	if len(status.Modules) > 0 && status.Modules[0].Instance != "" {
+		singleModInst = status.Modules[0].Instance
+		for _, m := range status.Modules[1:] {
+			if m.Instance != singleModInst {
+				singleModInst = ""
+				break
+			}
+		}
+	}
+
+	type countCol struct {
+		label string
+		value func(surgeapi.ModuleStatus, int) int
+	}
+	countCols := []countCol{
+		{"SCR", func(m surgeapi.ModuleStatus, _ int) int { return m.Scripts }},
+		{"TASK", func(_ surgeapi.ModuleStatus, tasks int) int { return tasks }},
+		{"HOST", func(m surgeapi.ModuleStatus, _ int) int { return m.Hostnames }},
+		{"MAP", func(m surgeapi.ModuleStatus, _ int) int { return m.HostMappings }},
+		{"URL", func(m surgeapi.ModuleStatus, _ int) int { return m.URLRewrites }},
+		{"HDR", func(m surgeapi.ModuleStatus, _ int) int { return m.HeaderRewrites }},
+		{"BODY", func(m surgeapi.ModuleStatus, _ int) int { return m.BodyRewrites }},
+		{"LOCAL", func(m surgeapi.ModuleStatus, _ int) int { return m.MapLocals }},
+		{"RULE", func(m surgeapi.ModuleStatus, _ int) int { return m.Rules }},
+		{"WARN", func(m surgeapi.ModuleStatus, _ int) int { return len(m.Warnings) }},
+	}
+
+	taskCounts := make([]int, len(status.Modules))
+	activeCountCol := make([]bool, len(countCols))
+	anyActiveCol := false
+	for i, module := range status.Modules {
 		definitions := make(map[string]struct{})
 		for _, task := range module.Tasks {
 			definitions[task.Name] = struct{}{}
 		}
-		rows = append(rows, table.Row{
-			module.Instance, module.Name, module.State, module.Scripts, len(definitions), module.Hostnames, module.HostMappings,
-			module.URLRewrites, module.HeaderRewrites, module.BodyRewrites,
-			module.MapLocals, module.Rules, len(module.Warnings),
-		})
-		for _, job := range module.Tasks {
-			taskRows = append(taskRows, table.Row{module.Instance, module.Name, job.Name, surgeScopeLabel(job.Scope, job.MAC), job.Type, job.CronExp,
-				job.Timezone, fmt.Sprintf("%gs", job.TimeoutSeconds), job.State, surgeTimestamp(job.NextRun)})
-			result := job.LastResult
-			if result == "" {
-				result = "-"
+		taskCounts[i] = len(definitions)
+		for c, col := range countCols {
+			if col.value(module, taskCounts[i]) != 0 {
+				activeCountCol[c] = true
+				anyActiveCol = true
 			}
-			if job.LastError != "" {
-				result += "/" + job.LastError
-			}
-			runRows = append(runRows, table.Row{module.Instance, module.Name, job.Name, surgeScopeLabel(job.Scope, job.MAC), job.Type,
-				surgeTimestamp(job.LastStartedAt), surgeTimestamp(job.LastFinishedAt),
-				fmt.Sprintf("%dms", job.LastDurationMS), job.LastTrigger, result, job.Runs, job.Failures, job.Skipped})
 		}
+	}
+	if !anyActiveCol {
+		activeCountCol[0] = true
+	}
+
+	var modHeader table.Row
+	if singleModInst == "" {
+		modHeader = append(modHeader, "INSTANCE")
+	}
+	modHeader = append(modHeader, "MODULE", "STATE")
+	for c, col := range countCols {
+		if activeCountCol[c] {
+			modHeader = append(modHeader, col.label)
+		}
+	}
+
+	rows := make([]table.Row, 0, len(status.Modules))
+	var errors, warnings []string
+	type moduleJob struct {
+		instance string
+		module   string
+		job      api.ScriptTaskStatus
+	}
+	var allJobs []moduleJob
+	for i, module := range status.Modules {
+		var row table.Row
+		if singleModInst == "" {
+			row = append(row, module.Instance)
+		}
+		row = append(row, module.Name, module.State)
+		for c, col := range countCols {
+			if activeCountCol[c] {
+				row = append(row, formatZeroDot(col.value(module, taskCounts[i])))
+			}
+		}
+		rows = append(rows, row)
+
+		for _, job := range module.Tasks {
+			allJobs = append(allJobs, moduleJob{instance: module.Instance, module: module.Name, job: job})
+		}
+
 		identity := module.Name
 		if module.Instance != "" {
 			identity = module.Instance + "/" + identity
@@ -62,21 +138,55 @@ func RenderSurge(status surgeapi.SurgeStatus, verbose bool) string {
 			warnings = append(warnings, identity+": "+terminaltext.Line(warning))
 		}
 	}
-	sections := []string{"Surge modules:\n" + clitable.RenderLog(table.Row{
-		"INSTANCE", "MODULE", "STATE", "SCRIPTS", "TASKS", "HOSTS", "IP MAPS", "URL", "HEADER", "BODY", "LOCAL", "RULES", "WARNINGS",
-	}, rows)}
-	if len(taskRows) > 0 {
-		sections = append(sections, "Surge script tasks:\n"+clitable.RenderLog(table.Row{
-			"INSTANCE", "MODULE", "SCRIPT", "SCOPE", "TYPE", "EXPRESSION", "TIMEZONE", "TIMEOUT", "STATE", "NEXT RUN",
-		}, taskRows), "Last script runs:\n"+clitable.RenderLog(table.Row{
-			"INSTANCE", "MODULE", "SCRIPT", "SCOPE", "TYPE", "STARTED", "FINISHED", "DURATION", "TRIGGER", "RESULT", "RUNS", "FAILED", "SKIPPED",
-		}, runRows))
+
+	modTitle := "Surge modules"
+	if singleModInst != "" {
+		modTitle = fmt.Sprintf("Surge modules (%s)", singleModInst)
 	}
+	sections := []string{surgeSection(modTitle) + "\n" + clitable.RenderLog(modHeader, rows)}
+
+	if len(allJobs) > 0 {
+		singleTaskInst := ""
+		if allJobs[0].instance != "" {
+			singleTaskInst = allJobs[0].instance
+			for _, item := range allJobs[1:] {
+				if item.instance != singleTaskInst {
+					singleTaskInst = ""
+					break
+				}
+			}
+		}
+		var taskHeader table.Row
+		if singleTaskInst == "" {
+			taskHeader = append(taskHeader, "INSTANCE")
+		}
+		taskHeader = append(taskHeader, "TASK", "SCOPE", "SCHEDULE", "STATE", "NEXT RUN", "LAST RUN")
+
+		taskRows := make([]table.Row, 0, len(allJobs))
+		for _, item := range allJobs {
+			job := item.job
+			var row table.Row
+			if singleTaskInst == "" {
+				row = append(row, item.instance)
+			}
+			schedule := formatTaskSchedule(job)
+			nextRun := surgeTaskTimestamp(job.NextRun, verbose)
+			lastRun := formatTaskLastRun(job, verbose)
+			row = append(row, item.module+"/"+job.Name, surgeScopeLabel(job.Scope, job.MAC), schedule, job.State, nextRun, lastRun)
+			taskRows = append(taskRows, row)
+		}
+		taskTitle := "Surge tasks"
+		if singleTaskInst != "" {
+			taskTitle = fmt.Sprintf("Surge tasks (%s)", singleTaskInst)
+		}
+		sections = append(sections, surgeSection(taskTitle)+"\n"+clitable.RenderLog(taskHeader, taskRows))
+	}
+
 	if len(errors) > 0 {
-		sections = append(sections, "Errors:\n"+strings.Join(errors, "\n"))
+		sections = append(sections, surgeSection("Errors")+"\n"+strings.Join(errors, "\n"))
 	}
 	if len(warnings) > 0 {
-		sections = append(sections, "Warnings:\n"+strings.Join(warnings, "\n"))
+		sections = append(sections, surgeSection("Warnings")+"\n"+strings.Join(warnings, "\n"))
 	}
 	if len(status.Notifications) > 0 {
 		sections = append(sections, renderSurgeNotifications(status.Notifications, verbose))
@@ -85,6 +195,62 @@ func RenderSurge(status surgeapi.SurgeStatus, verbose bool) string {
 		sections = append(sections, runtime)
 	}
 	return strings.Join(sections, "\n\n")
+}
+
+func formatTaskSchedule(job api.ScriptTaskStatus) string {
+	var schedule string
+	if job.Type == "cron" {
+		schedule = "cron " + job.CronExp
+		if job.Timezone != "" && job.Timezone != "Local" {
+			schedule += " " + job.Timezone
+		}
+	} else {
+		schedule = job.Type
+	}
+	if job.TimeoutSeconds > 0 {
+		schedule += fmt.Sprintf(" (%gs)", job.TimeoutSeconds)
+	}
+	return schedule
+}
+
+func formatTaskLastRun(job api.ScriptTaskStatus, verbose bool) string {
+	if job.Runs == 0 && job.LastStartedAt.IsZero() && job.LastFinishedAt.IsZero() && job.LastResult == "" && job.LastError == "" {
+		return "-"
+	}
+	result := job.LastResult
+	if result == "" {
+		result = "-"
+	}
+	if job.LastError != "" {
+		result += "/" + job.LastError
+	}
+	counts := []string{fmt.Sprintf("%dr", job.Runs)}
+	if job.Failures > 0 {
+		counts = append(counts, fmt.Sprintf("%df", job.Failures))
+	}
+	if job.Skipped > 0 {
+		counts = append(counts, fmt.Sprintf("%ds", job.Skipped))
+	}
+	summary := fmt.Sprintf("%s %dms (%s)", result, job.LastDurationMS, strings.Join(counts, ", "))
+	if job.LastTrigger != "" {
+		summary += " [" + job.LastTrigger + "]"
+	}
+	if !job.LastFinishedAt.IsZero() {
+		summary += " @" + surgeTaskTimestamp(job.LastFinishedAt, verbose)
+	} else if !job.LastStartedAt.IsZero() {
+		summary += " @" + surgeTaskTimestamp(job.LastStartedAt, verbose)
+	}
+	return summary
+}
+
+func surgeTaskTimestamp(timestamp time.Time, verbose bool) string {
+	if timestamp.IsZero() {
+		return "-"
+	}
+	if verbose {
+		return timestamp.Format(time.RFC3339)
+	}
+	return timestamp.Format("2006-01-02 15:04")
 }
 
 func surgeTimestamp(timestamp time.Time) string {
@@ -98,7 +264,7 @@ const displayedNotificationsPerScript = 3
 
 func renderSurgeNotifications(notifications []surgeapi.SurgeNotification, verbose bool) string {
 	var output strings.Builder
-	output.WriteString("Recent Surge notifications:")
+	output.WriteString(surgeSection("Recent Surge notifications"))
 	counts := make(map[[6]string]int)
 	hidden := 0
 	for _, notification := range notifications {

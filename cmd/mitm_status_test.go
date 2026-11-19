@@ -117,7 +117,7 @@ func TestMITMVerboseStatusUsesOneSnapshotAndPluginCommands(t *testing.T) {
 		json           bool
 	}{
 		{name: "overview", args: []string{"status"}, absent: []string{"model=k3", "Surge modules:", "nested detail"}},
-		{name: "verbose", args: []string{"status", "--verbose"}, renders: 1, want: []string{"INSTANCE", "Custom personal: model=k3", "Custom work: model=k3", "Surge modules:", "modules/bilihelper: unsupported rule", "nested detail", "unknown plugin detail", "oldest-notice"}, absent: []string{"older notifications hidden"}},
+		{name: "verbose", args: []string{"status", "--verbose"}, renders: 1, want: []string{"INSTANCE", "Custom personal: model=k3", "Custom work: model=k3", "── Surge modules (modules)", "modules/bilihelper: unsupported rule", "nested detail", "unknown plugin detail", "oldest-notice"}, absent: []string{"older notifications hidden"}},
 		{name: "Surge default", args: []string{"surge", "status"}, want: []string{"notice-4", "1 older notifications hidden"}, absent: []string{"oldest-notice"}},
 		{name: "Surge verbose", args: []string{"surge", "status", "-v"}, want: []string{"notice-4", "oldest-notice"}, absent: []string{"older notifications hidden"}},
 		{name: "instance", instance: "work", args: []string{"status", "-v", "--instance", "work"}, renders: 1, want: []string{"Custom work: model=k3"}, absent: []string{"personal", "bilihelper", "nested detail", "unknown plugin detail"}},

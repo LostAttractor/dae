@@ -181,6 +181,17 @@ func renderMITMReports(cmd *cobra.Command, commands MITMCommandFactory, statuses
 			}
 		}
 		if !custom || err != nil || output.Len() == 0 {
+			// Skip empty-details JSON dumps on generic plugins unless custom rendering failed.
+			hasDetails := false
+			for _, inst := range instances {
+				if len(bytes.TrimSpace(inst.Details)) > 0 {
+					hasDetails = true
+					break
+				}
+			}
+			if !custom && err == nil && !hasDetails {
+				continue
+			}
 			// Keep unknown reports and reports rejected by an older renderer
 			// visible, and continue displaying the other plugin types.
 			if output.Len() > 0 {

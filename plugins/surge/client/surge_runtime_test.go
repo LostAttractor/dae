@@ -30,7 +30,7 @@ func TestRuntimeMetricsInStatusViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := RenderSurge(report, false)
-	for _, want := range []string{"Surge runtime personal: nodejs", "active=1 idle=1 limit=4", "idle timeout=60s", "RSS=144.0 MiB PSS=96.0 MiB", "2/2 workers", "Cgroup: used=100.0 MiB peak=120.0 MiB limit=768.0 MiB; OOM kills=2", "started=8 reused=27 start errors=2", "idle=5 failed/canceled=1"} {
+	for _, want := range []string{"── Surge runtime (personal: nodejs)", "1 active, 1 idle / 4 limit (idle timeout 60s)", "started 8, reused 27, errors 2", "retired: 5 idle, 1 failed", "RSS 144.0 MiB · PSS 96.0 MiB", "2/2 workers", "Cgroup   100.0 / 768.0 MiB (peak 120.0 MiB, OOM kills 2"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in plugin status:\n%s", want, output)
 		}
@@ -47,7 +47,7 @@ func TestRuntimeMemoryCoverage(t *testing.T) {
 		t.Fatalf("unsampled workers reported as zero memory: %s", got)
 	}
 	n.MemorySampledWorkers, n.RSSBytes, n.PSSBytes, n.MemorySampledAt = 1, 70<<20, 40<<20, time.Now()
-	if got := renderSurgeRuntimes(runtimes); !strings.Contains(got, "1/2 workers") || !strings.Contains(got, "PSS=40.0 MiB") {
+	if got := renderSurgeRuntimes(runtimes); !strings.Contains(got, "1/2 workers") || !strings.Contains(got, "PSS 40.0 MiB") {
 		t.Fatalf("partial memory sample lost coverage: %s", got)
 	}
 }

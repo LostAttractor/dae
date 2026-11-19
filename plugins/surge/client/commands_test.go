@@ -59,13 +59,13 @@ func TestMITMCommandsUseAPIAndScopeReports(t *testing.T) {
 		{name: "native summary", args: []string{"status", "--instance", "native"}, want: "running=7", absent: "hidden-in-summary"},
 		{name: "Surge table", args: []string{"surge", "status"}, want: "personal/shared: offline", absent: "native"},
 		{name: "cron details", args: []string{"surge", "status", "--instance", "personal"}, want: "有品签到", absent: "work"},
-		{name: "cron in verbose plugins", args: []string{"status", "-v", "--instance", "personal"}, want: "Surge script tasks:", absent: "work"},
+		{name: "cron in verbose plugins", args: []string{"status", "-v", "--instance", "personal"}, want: "── Surge tasks (personal)", absent: "work"},
 		{name: "cron JSON", args: []string{"surge", "status", "--json", "--instance", "personal"}, count: 1, want: `"cronexp":"5 9 * * *"`, absent: "work"},
 		{name: "list cron tasks", args: []string{"surge", "list"}, want: "有品签到", absent: "native"},
 		{name: "list selected module JSON", args: []string{"surge", "list", "--instance", "personal", "--module", "shared", "--json"}, want: `"name":"有品签到"`, absent: "notifications"},
 		{name: "list empty instance", args: []string{"surge", "list", "--instance", "work"}, want: "No configured Surge script tasks", absent: "有品签到"},
 		{name: "list empty selection JSON", args: []string{"surge", "list", "--module", "missing", "--json"}, want: "[]", absent: "null"},
-		{name: "recent notifications", args: []string{"surge", "status", "--instance", "personal"}, want: "Recent Surge notifications:", absent: "work"},
+		{name: "recent notifications", args: []string{"surge", "status", "--instance", "personal"}, want: "── Recent Surge notifications", absent: "work"},
 		{name: "notifications in verbose plugins", args: []string{"status", "-v", "--instance", "personal"}, want: "Body: 余额 1.2", absent: "work"},
 		{name: "notifications JSON", args: []string{"surge", "status", "--json", "--instance", "personal"}, count: 1, want: `"title":"签到成功"`, absent: "work"},
 		{name: "other instance excludes notifications", args: []string{"surge", "status", "--instance", "work"}, want: "work", absent: "签到成功"},
@@ -101,7 +101,7 @@ func TestMITMCommandsUseAPIAndScopeReports(t *testing.T) {
 					t.Fatalf("raw report lost buffer memory statistics: %+v", reports.BufferMemory)
 				}
 			} else if test.args[0] == "status" {
-				const summary = "Body buffers (process): 1.00 / 64.00 MiB; peak=2.00 MiB; denied=3"
+				const summary = "Buffers  1.00 / 64.00 MiB (peak 2.00 MiB, denied 3)"
 				if strings.Count(output.String(), summary) != 1 {
 					t.Fatalf("process memory summary missing or duplicated: %s", output.String())
 				}

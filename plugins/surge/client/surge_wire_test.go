@@ -55,9 +55,12 @@ func TestSurgeStatusWireAndTable(t *testing.T) {
 		}
 		if len(status.Modules) > 0 {
 			for _, want := range []string{
-				"Surge modules:\nINSTANCE",
-				"\n\nErrors:\ntest/offline: download failed",
-				"\n\nWarnings:\ntest/offline: refresh failed\ntest/offline: using cached module",
+				"── Surge modules (test)",
+				"MODULE",
+				"── Errors ",
+				"\ntest/offline: download failed",
+				"── Warnings ",
+				"\ntest/offline: refresh failed\ntest/offline: using cached module",
 			} {
 				if !strings.Contains(output, want) {
 					t.Fatalf("missing %q in status:\n%s", want, output)
@@ -79,7 +82,7 @@ func TestSurgeStatusSelectsAndLabelsInstances(t *testing.T) {
 		t.Fatalf("mixed or mislabelled plugin reports: %+v, %v", status, err)
 	}
 	output := RenderSurge(status, false)
-	for _, name := range []string{"INSTANCE", "personal", "work", "\n\nWarnings:\npersonal/shared: unsupported rule\nwork/shared: unsupported rule"} {
+	for _, name := range []string{"INSTANCE", "personal", "work", "── Warnings ", "\npersonal/shared: unsupported rule\nwork/shared: unsupported rule"} {
 		if !strings.Contains(output, name) {
 			t.Fatalf("missing %q in table: %s", name, output)
 		}
@@ -112,10 +115,14 @@ func TestSurgeTaskStatusWireAndTable(t *testing.T) {
 		t.Fatalf("cron state lost in wire roundtrip: %+v", job)
 	}
 	output := RenderSurge(report, false)
-	for _, want := range []string{"Surge script tasks:", "Last script runs:", "MAC", "02:00:00:00:00:50", "personal", "youpin", "有品签到", "5 9 * * *", "Asia/Shanghai", "60s", "scheduled", "2026-09-29T09:05:00+08:00", "failed/timeout", "60000ms", "RUNS", "FAILED", "SKIPPED"} {
+	for _, want := range []string{"── Surge tasks (personal)", "MAC", "02:00:00:00:00:50", "youpin/有品签到", "cron 5 9 * * * Asia/Shanghai (60s)", "scheduled", "2026-09-29 09:05", "failed/timeout 60000ms (3r, 1f, 2s)", "LAST RUN"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("cron table missing %q:\n%s", want, output)
 		}
+	}
+	verboseOutput := RenderSurge(report, true)
+	if !strings.Contains(verboseOutput, "2026-09-29T09:05:00+08:00") {
+		t.Errorf("verbose cron table missing RFC3339 timestamp:\n%s", verboseOutput)
 	}
 	status.Modules[0].Tasks = []api.ScriptTaskStatus{{Name: "manual", Scope: "local", Type: "generic", State: "ready"}}
 	detail, err = json.Marshal(status)
@@ -140,7 +147,7 @@ func TestSurgeTaskCountUsesDefinitions(t *testing.T) {
 	}}}, false)
 	lines := strings.Split(output, "\n")
 	fields := strings.Fields(lines[2])
-	if len(fields) < 5 || fields[3] != "2" || fields[4] != "2" {
+	if len(fields) != 4 || fields[2] != "2" || fields[3] != "2" {
 		t.Fatalf("device rows changed definition counts: %s", output)
 	}
 	for _, want := range []string{"MAC", "02:00:00:00:00:50", "02:00:00:00:00:51", "local"} {
@@ -168,7 +175,7 @@ func TestSurgeNotificationStatusWireAndDisplay(t *testing.T) {
 		t.Fatalf("notification identity/order/text lost: %+v %v", report, err)
 	}
 	output := RenderSurge(report, false)
-	for _, want := range []string{"Recent Surge notifications:", "2026-09-29T09:05:01Z", "work/account/sign (#1, cron) [device MAC 02:00:00:00:00:50] [truncated]", "personal/account/sign", "Title: 签到成功", "Subtitle: 账户一", "Body: 余额 1.2\n    明日继续"} {
+	for _, want := range []string{"── Recent Surge notifications", "2026-09-29T09:05:01Z", "work/account/sign (#1, cron) [device MAC 02:00:00:00:00:50] [truncated]", "personal/account/sign", "Title: 签到成功", "Subtitle: 账户一", "Body: 余额 1.2\n    明日继续"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("notification display missing %q:\n%s", want, output)
 		}

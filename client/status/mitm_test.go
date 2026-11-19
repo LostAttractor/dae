@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package status
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/daeuniverse/dae/api"
+	"github.com/jedib0t/go-pretty/v6/text"
+)
+
+func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
+	withoutStatusColors(t)
+	snap := api.PluginStatus{
+		CompiledPlugins: []string{"bilijump", "surge", "youtube"},
+		BufferMemory:    api.BufferMemoryStatus{Used: 0, Limit: 256 << 20, Peak: 1480 << 10, Denied: 0},
+		Plugins: []api.PluginInstanceStatus{
+			{
+				ID: "surge", Type: "surge", Enabled: true, State: "active",
+				DeclaredScopes: 12, HTTPActive: true, Scopes: 12, DestinationRules: 8,
+				Details: json.RawMessage(`{"enabled":true}`),
+			},
+			{
+				ID: "bilijump", Type: "bilijump", Enabled: true, State: "active",
+				DeclaredScopes: 1, HTTPActive: true, Scopes: 1, DestinationRules: 0,
+				Details: json.RawMessage(`{
+					"awaiting_danmaku":0,"cached":0,"configured_model":"gpt-6.1-sol",
+					"danmaku_prefix_ms":120000,"danmaku_window_ms":15000,"failed":0,
+					"invalid_cookie":0,"missing_cookie":0,"no_subtitle":0,"partial":0,
+					"queued":0,"retry_wait":0,"running":0,"skipped":0,"task_timeout_ms":120000
+				}`),
+			},
+			{
+				ID: "dae-mitm-test", Type: "mitm-test", Enabled: true, State: "active",
+				DeclaredScopes: 1, HTTPActive: true, Scopes: 1, DestinationRules: 0,
+			},
+		},
+	}
+
+	out := RenderMITM(snap, true)
+	if strings.Contains(out, "surge: enabled=true") {
+		t.Fatalf("redundant surge enabled=true appeared in summary:\n%s", out)
+	}
+	if strings.Contains(out, "dae-mitm-test:") {
+		t.Fatalf("empty details produced unexpected summary line:\n%s", out)
+	}
+	for _, want := range []string{
+		"Plugins  bilijump, surge, youtube",
+		"Buffers  0.00 / 256.00 MiB",
+		"12/12",
+		"bilijump: configured_model=gpt-6.1-sol",
+		"(11 zero counters hidden; -v for full)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("RenderMITM missing %q:\n%s", want, out)
+		}
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		if w := text.StringWidthWithoutEscSequences(line); w > 100 {
+			t.Fatalf("RenderMITM line exceeded 100 cols (%d): %q", w, line)
+		}
+	}
+
+	// Multibyte instance ID continuation indentation must use display width (10), not byte length (14).
+	cjkSnap := api.PluginStatus{
+		Plugins: []api.PluginInstanceStatus{{
+			ID: "代理插件", Type: "custom", Enabled: true, State: "active",
+			DeclaredScopes: 1, HTTPActive: true, Scopes: 1,
+			Details: json.RawMessage(`{
+				"alpha":"11111111111111111111","beta":"22222222222222222222",
+				"gamma":"33333333333333333333","delta":"44444444444444444444"
+			}`),
+		}},
+	}
+	cjkOut := RenderMITM(cjkSnap, true)
+	_, after, found := strings.Cut(cjkOut, "\n代理插件: ")
+	if !found {
+		t.Fatalf("missing CJK plugin summary:\n%s", cjkOut)
+	}
+	lines := strings.Split(strings.TrimSuffix(after, "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected CJK summary to wrap across lines:\n%s", cjkOut)
+	}
+	wantIndent := text.StringWidthWithoutEscSequences("代理插件: ")
+	if wantIndent != 10 {
+		t.Fatalf("unexpected label display width %d", wantIndent)
+	}
+	cont := lines[1]
+	leadingSpaces := len(cont) - len(strings.TrimLeft(cont, " "))
+	if leadingSpaces != wantIndent {
+		t.Fatalf("continuation indent = %d spaces, want display width %d (line: %q)\n%s", leadingSpaces, wantIndent, cont, cjkOut)
+	}
+}
