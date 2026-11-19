@@ -75,6 +75,7 @@ class IncrementalBuildTest(unittest.TestCase):
                      'trace/trace.go', 'control/kern/main.c', 'trace/kern/main.c',
                      'kern/headers/nested/header.h', 'cmd/dae-bpf-pack/main.go',
                      'web/src/app.ts', 'web/tooling/tool.ts', 'web/tests/test.ts',
+                     'web/tsconfig.json', 'web/tsconfig.build.json',
                      'web/package.json', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'):
             self.write(path, '')
         self.write('tool-version', 'fixture-1')
@@ -148,22 +149,24 @@ class IncrementalBuildTest(unittest.TestCase):
         self.make('web-assets')
         index = self.root / 'internal/webui/assets/index.html'
         modified = index.stat().st_mtime_ns
+        for name in ('web/tests/test.ts', 'web/tsconfig.node.json', 'web/tooling/generate-api-types.ts'):
+            self.write(name, 'test changes only')
         self.make('web-assets')
         self.assertEqual(len(self.calls('pnpm')), 1)
         self.assertEqual(index.stat().st_mtime_ns, modified)
-        for name in ('web/src/app.ts', 'web/src/added.ts'):
+        for name in ('web/src/app.ts', 'web/src/added.ts', 'web/tooling/tool.ts', 'web/tsconfig.build.json'):
             self.write(name, 'changed')
             self.make('web-assets')
         (self.root / 'web/src/added.ts').unlink()
         self.make('web-assets')
-        self.assertEqual(len(self.calls('pnpm')), 4)
+        self.assertEqual(len(self.calls('pnpm')), 6)
         index.unlink()
         self.make('web-assets')
         self.assertTrue(index.exists())
-        self.assertEqual(len(self.calls('pnpm')), 4)
+        self.assertEqual(len(self.calls('pnpm')), 6)
         (self.root / 'build/web/assets/app.js').unlink()
         self.make('web-assets')
-        self.assertEqual(len(self.calls('pnpm')), 5)
+        self.assertEqual(len(self.calls('pnpm')), 7)
         self.make('web-assets', 'WEB_OUTPUT=build/other')
         self.assertTrue((self.root / 'build/other/index.html').exists())
         self.make('web-assets', success=False, FAIL_WEB='1')

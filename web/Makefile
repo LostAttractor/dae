@@ -3,8 +3,8 @@
 # Uses the repository's pnpm workspace without the daemon or Go toolchain.
 DIST ?= dist
 
-INPUTS := Makefile $(wildcard *.ts *.json .env*) \
-	$(shell find src tooling tests -type f) \
+INPUTS := Makefile package.json tsconfig.json tsconfig.build.json $(wildcard *.ts .env*) \
+	$(filter-out tooling/generate-api-types.ts,$(shell find src tooling -type f)) \
 	../package.json ../pnpm-lock.yaml ../pnpm-workspace.yaml ../node_modules/.modules.yaml
 
 .PHONY: all clean deps dev test typecheck FORCE
