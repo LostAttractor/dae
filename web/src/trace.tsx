@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 import type { ExplainStep, ExplainCondition, ExplainResult, ExplainDecision, ExplainResponse, DiagnosticField, DiagnosticKind } from "./types.ts";
 interface TraceActions { onEdit: (name: string) => void; onUseIP: (ip: string) => void }
 import { Badge } from "@cloudflare/kumo/components/badge";
@@ -6,15 +6,15 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
 import { Select } from "@cloudflare/kumo/components/select";
 import { ArrowRightIcon, CaretDownIcon, CheckIcon, ProhibitIcon, WarningIcon } from "@phosphor-icons/react";
-import { useMemo, useState } from "react";
-import { Disclosure } from "./disclosure.tsx";
+import { useMemo, useRef, useState } from "react";
+import { Disclosure, hasSelectedText } from "./disclosure.tsx";
 import { cardTitle, codeBlock, framed, nested } from "./ui.ts";
 
 const note = "text-sm text-kumo-subtle";
 const code = `code-block ${codeBlock} whitespace-pre-wrap`;
 const section = "trace-disclosure border-t border-kumo-hairline";
 // Long lists grow with the page; they never scroll inside their section.
-const rows = "divide-y divide-kumo-hairline text-sm [&>*]:py-2.5 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0";
+const rows = "[&>*+*]:border-t [&>*+*]:border-kumo-hairline text-sm [&>*]:py-2.5 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0";
 const factList = "grid gap-2.5 [&>div]:grid [&>div]:gap-x-2 [&>div]:sm:grid-cols-[minmax(100px,1fr)_3fr] [&_dt]:text-sm [&_dt]:text-kumo-subtle";
 
 const words = (value: string = "") => value.replaceAll("_", " ");
@@ -46,7 +46,7 @@ const reasons: Record<string, string> = {
 };
 const reasonText = (reason?: string) => (reason ? reasons[reason] : undefined) || words(reason);
 
-type BadgeVariant = "success" | "info" | "warning" | "error" | "secondary";
+type BadgeVariant = "success" | "info" | "warning" | "error" | "secondary" | "outline";
 type StepCategory = "selected" | "matched" | "skipped" | "miss" | "uncertain" | "not_reached" | "inactive" | "referenced" | "error";
 type StepOrigin = "internal" | "plugin" | "";
 
@@ -59,9 +59,81 @@ function stepOrigin(step: ExplainStep): StepOrigin {
   return "";
 }
 
+function splitRuleExpression(expression: string): { condition: string; target: string } {
+  let quote: "" | '"' | "'" = "";
+  let escaped = false;
+  let depth = 0;
+  let splitAt = -1;
+  for (let i = 0; i < expression.length; i++) {
+    const ch = expression[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")" && depth > 0) depth--;
+    else if (depth === 0 && expression.startsWith(" -> ", i)) splitAt = i;
+  }
+  if (splitAt < 0) return { condition: expression, target: "" };
+  return {
+    condition: expression.slice(0, splitAt).trimEnd(),
+    target: expression.slice(splitAt + 4).trimStart(),
+  };
+}
+
+type InactiveBucketKind = "other_policy" | "unbound_policy" | "unused_rule_set" | "other";
+
+interface InactiveStepInfo {
+  kind: InactiveBucketKind;
+  kindLabel: string;
+  owner: string;
+  explanation: string;
+}
+
+function inactiveStepInfo(step: ExplainStep, activePolicy?: string): InactiveStepInfo {
+  if (step.reason === "different_ingress_policy") {
+    const owner = step.policy || step.parent || "";
+    const explanation = activePolicy
+      ? `Bound to a different ingress interface; this request used policy "${activePolicy}", so these rules were not evaluated.`
+      : owner
+        ? `Bound to ingress policy "${owner}", which was not selected for this request.`
+        : "Belongs to another ingress policy that was not selected for this request.";
+    return { kind: "other_policy", kindLabel: "Other ingress policy", owner, explanation };
+  }
+  if (step.reason === "not_bound_to_active_policy") {
+    const parent = step.parent || "";
+    if (parent.startsWith("rule_set/")) {
+      return {
+        kind: "unused_rule_set",
+        kindLabel: "Unused rule set",
+        owner: parent.slice("rule_set/".length),
+        explanation: "Defined as a rule_set in configuration, but never referenced by use() in any active policy.",
+      };
+    }
+    if (parent.startsWith("policy/") || step.policy) {
+      return {
+        kind: "unbound_policy",
+        kindLabel: "Unbound policy",
+        owner: step.policy || parent.slice("policy/".length),
+        explanation: "Defined as a routing policy in configuration, but not bound to any active interface or hook.",
+      };
+    }
+  }
+  return {
+    kind: "other",
+    kindLabel: step.stage === "mitm" ? "HTTP & plugins" : "Inactive",
+    owner: step.policy || step.parent || "",
+    explanation: reasonText(step.reason),
+  };
+}
+
 interface StepClassification {
   label: string;
   variant: BadgeVariant;
+  badgeClass?: string;
   warningText: boolean;
   category: StepCategory;
   important: boolean;
@@ -95,24 +167,30 @@ function membershipTransition(step: ExplainStep): MembershipTransition | null {
     return { state: "deactivating", label: "Active → Skipped", detail: "active now, skipped after", variant: "warning", warningText: true };
   }
   if (becomingTrue && !becomingFalse) {
-    return { state: "activating", label: "Skipped → Active", detail: "skipped now, active after", variant: "info", warningText: false };
+    return { state: "activating", label: "Skipped → Active", detail: "skipped now, active after", variant: "success", warningText: false };
   }
   return null;
 }
 
-function actionHint(step: ExplainStep): string | undefined {
+function actionHint(step: ExplainStep, target = splitRuleExpression(step.expression).target): string | undefined {
   if (step.action === "flow_end") return "→ userspace";
-  if (step.outbound) return step.mark ? `→ ${step.outbound} (mark ${step.mark})` : `→ ${step.outbound}`;
+  if (step.outbound) {
+    if (target === step.outbound) return step.mark ? `mark ${step.mark}` : undefined;
+    return step.mark ? `→ ${step.outbound} (mark ${step.mark})` : `→ ${step.outbound}`;
+  }
   if (step.action === "destination" && step.targets?.length) return `→ ${step.targets.join(", ")}`;
   if (step.action === "must") return "forces route";
   if (step.action === "bump") return "defers to userspace";
   if (step.action === "capture") return "captures to userspace";
-  if (step.action === "dnat") return "DNAT";
+  if (step.action === "dnat" && !target.startsWith("dnat(")) return "DNAT";
   return undefined;
 }
 
+const matchedOutlineBadge = "border-kumo-success/55 text-kumo-success";
+
 function classifyStep(step: ExplainStep): StepClassification {
   const origin = stepOrigin(step);
+  const { target } = splitRuleExpression(step.expression);
   if (step.status === "error") {
     return { label: "Error", variant: "error", warningText: false, category: "error", important: true, muted: false, origin };
   }
@@ -122,8 +200,7 @@ function classifyStep(step: ExplainStep): StepClassification {
       if (step.action === "use") {
         return { label: "Rule set", variant: "secondary", warningText: false, category: "referenced", important: true, muted, origin };
       }
-      const redundantOutbound = Boolean(step.outbound && !step.mark && step.expression.trimEnd().endsWith(`-> ${step.outbound}`));
-      return { label: "Rule", variant: "secondary", warningText: false, category: "referenced", important: true, muted, origin, hint: redundantOutbound ? undefined : actionHint(step) };
+      return { label: "Rule", variant: "secondary", warningText: false, category: "referenced", important: true, muted, origin, hint: actionHint(step, target) };
     }
     return { label: "Referenced", variant: "secondary", warningText: false, category: "referenced", important: true, muted: false, origin };
   }
@@ -131,7 +208,7 @@ function classifyStep(step: ExplainStep): StepClassification {
     if (step.match === "ambiguous" || step.reason === "ambiguous_handoff") {
       return { label: "Handoff", variant: "warning", warningText: true, category: "selected", important: true, muted: false, origin, hint: "ambiguous → userspace" };
     }
-    return { label: "Selected", variant: "success", warningText: false, category: "selected", important: true, muted: false, origin, hint: actionHint(step) };
+    return { label: "Selected", variant: "success", warningText: false, category: "selected", important: true, muted: false, origin, hint: actionHint(step, target) };
   }
   if (step.status === "skipped") {
     const notable = step.reason === "outbound_unavailable" || (step.reason === "client_not_allowed" && !origin);
@@ -155,7 +232,7 @@ function classifyStep(step: ExplainStep): StepClassification {
   }
   if (step.match === "match") {
     if (step.action === "use") {
-      return { label: "Entered", variant: "info", warningText: false, category: "matched", important: true, muted: false, origin, hint: "entered block" };
+      return { label: "Entered", variant: "outline", badgeClass: matchedOutlineBadge, warningText: false, category: "matched", important: true, muted: false, origin, hint: "entered block" };
     }
     const hint = step.action === "must"
       ? "forces route"
@@ -164,7 +241,7 @@ function classifyStep(step: ExplainStep): StepClassification {
         : step.action === "capture"
           ? "captures to userspace"
           : undefined;
-    return { label: "Matched", variant: "info", warningText: false, category: "matched", important: true, muted: false, origin, hint };
+    return { label: "Matched", variant: "outline", badgeClass: matchedOutlineBadge, warningText: false, category: "matched", important: true, muted: false, origin, hint };
   }
   if (step.match === "ambiguous") {
     return { label: "Ambiguous", variant: "warning", warningText: true, category: "uncertain", important: true, muted: false, origin, hint: "shared IP" };
@@ -197,18 +274,23 @@ const policyStates = {
   unknown: { label: "Unknown", variant: "warning", description: "The ingress interface is unknown, so policy applicability cannot be determined." },
 } as const;
 
+function policyMatchState(step: ExplainStep): "match" | "miss" | "unknown" {
+  return step.policy_match || (step.status === "inactive" ? "miss" : "unknown");
+}
+
 function PolicyBadge({ step }: { step: ExplainStep }) {
   if (!step.policy) return null;
-  const state = policyStates[step.policy_match || "unknown"];
+  const state = policyStates[policyMatchState(step)];
   return <span className="trace-policy min-w-0 max-w-full" title={state.description}><Badge className={`max-w-full whitespace-normal ${state.variant === "warning" ? "text-kumo-default" : ""}`} variant={state.variant}>{`Policy: ${step.policy} · ${state.label}`}</Badge></span>;
 }
 
 function PolicyIndicator({ step }: { step: ExplainStep }) {
-  if (!step.policy) return null;
-  const state = policyStates[step.policy_match || "unknown"];
+  if (!step.policy || step.status === "inactive") return null;
+  const match = policyMatchState(step);
+  const state = policyStates[match];
   const label = `Policy: ${step.policy} · ${state.label}`;
-  const color = step.policy_match === "match" ? "bg-kumo-success" : step.policy_match === "miss" ? "bg-kumo-badge-neutral" : "bg-kumo-badge-orange";
-  return <span className={`trace-policy-indicator inline-block size-2 flex-none rounded-full ${color}`} data-state={step.policy_match || "unknown"} role="img" aria-label={label} title={label} />;
+  const color = match === "match" ? "bg-kumo-success" : match === "miss" ? "bg-kumo-badge-neutral" : "bg-kumo-badge-orange";
+  return <span className={`trace-policy-indicator inline-block size-2 flex-none rounded-full ${color}`} data-state={match} role="img" aria-label={label} title={label} />;
 }
 
 interface StepNode {
@@ -335,16 +417,16 @@ function ImpactTreeNode({ node }: { node: StepNode }) {
   const rail = transition?.state === "deactivating"
     ? "border-kumo-warning/70"
     : transition?.state === "activating"
-      ? "border-kumo-info/70"
+      ? "border-kumo-success/60"
       : "border-kumo-fill";
   const hiddenCount = !showAll && node.children.length > impactBlockCollapseThreshold
     ? node.children.length - impactBlockPreviewLimit
     : 0;
   const visibleChildren = hiddenCount > 0 ? node.children.slice(0, impactBlockPreviewLimit) : node.children;
 
-  return <div className="trace-use-node" data-transition={transition?.state || "inherited"}>
+  return <div className="trace-use-node group/use" data-transition={transition?.state || "inherited"}>
     <TraceStep step={node.step} />
-    <div className={`trace-use-block mb-3 border-l-2 pl-3.5 ${rail}`}>
+    <div className={`trace-use-block mb-2.5 group-last/use:mb-0 border-l-2 pl-3.5 ${rail}`}>
       <div className="trace-use-header flex flex-wrap items-center justify-between gap-x-2 gap-y-1 py-1.5">
         <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
           {transition && transition.state !== "inactive" && (
@@ -362,7 +444,7 @@ function ImpactTreeNode({ node }: { node: StepNode }) {
           <CaretDownIcon className={`transition-transform ${expanded ? "" : "-rotate-90"}`} size={11} weight="bold" aria-hidden />
         </button>
       </div>
-      {expanded && <div className="trace-use-children divide-y divide-kumo-hairline">
+      {expanded && <div className="trace-use-children [&>*+*]:border-t [&>*+*]:border-kumo-hairline">
         {visibleChildren.map(child => <ImpactTreeNode key={`${child.step.id || child.step.expression}:${child.index}`} node={child} />)}
         {hiddenCount > 0 && (
           <button type="button"
@@ -377,48 +459,67 @@ function ImpactTreeNode({ node }: { node: StepNode }) {
 }
 
 // Collapsed rules keep a one-line expression; expanding wraps it in place.
-export function TraceSteps({ steps = [] }: { steps?: ExplainStep[] }) {
+export function TraceSteps({ steps = [], activePolicy }: { steps?: ExplainStep[]; activePolicy?: string }) {
   const roots = useMemo(() => buildStepTree(steps), [steps]);
   const hasTree = roots.some(root => root.children.length > 0);
   if (!hasTree) {
-    return <div className="trace-steps divide-y divide-kumo-hairline">{steps.map((step, index) => <TraceStep key={`${step.id || step.expression}:${index}`} step={step} />)}</div>;
+    return <div className="trace-steps [&>*+*]:border-t [&>*+*]:border-kumo-hairline">{steps.map((step, index) => <TraceStep key={`${step.id || step.expression}:${index}`} step={step} activePolicy={activePolicy} />)}</div>;
   }
-  return <div className="trace-steps trace-impact-tree divide-y divide-kumo-hairline">
+  return <div className="trace-steps trace-impact-tree [&>*+*]:border-t [&>*+*]:border-kumo-hairline">
     {roots.map(root => <ImpactTreeNode key={`${root.step.id || root.step.expression}:${root.index}`} node={root} />)}
   </div>;
 }
 
-function TraceStep({ step, extraHint }: { step: ExplainStep; extraHint?: string }) {
+function TraceStep({ step, extraHint, activePolicy }: { step: ExplainStep; extraHint?: string; activePolicy?: string }) {
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLDivElement>(null);
   const info = classifyStep(step);
+  const { condition, target } = splitRuleExpression(step.expression);
   const originTag = info.origin === "internal" ? "dae internal" : info.origin === "plugin" ? "plugin" : "";
   const hint = extraHint || (originTag && !info.muted ? (info.hint ? `${originTag} · ${info.hint}` : originTag) : info.hint);
-  return <Collapsible.Root className="trace-step" data-category={info.category} data-origin={info.origin || "user"} open={open} onOpenChange={setOpen}>
-    <Collapsible.Trigger className="disclosure-trigger group grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-baseline gap-2 py-2.5 text-left text-kumo-default">
-      <span className="trace-step-label grid items-baseline gap-x-2 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+  const textTone = info.muted ? "text-kumo-subtle" : info.category === "selected" ? "font-medium text-kumo-default" : "text-kumo-default";
+  const detailReason = step.status === "inactive" || step.stage === "configuration"
+    ? inactiveStepInfo(step, activePolicy).explanation
+    : reasonText(step.reason);
+  return <Collapsible.Root className="trace-step" data-category={info.category} data-origin={info.origin || "user"} open={open} onOpenChange={(next, details) => {
+    if (details.event instanceof MouseEvent && hasSelectedText(triggerRef.current)) {
+      details.cancel();
+      return;
+    }
+    setOpen(next);
+  }}>
+    <Collapsible.Trigger nativeButton={false} render={<div ref={triggerRef} />} className="disclosure-trigger group grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-baseline gap-2 rounded-md py-2.5 text-left text-kumo-default select-text outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
+      <span className="trace-step-label grid min-w-0 items-baseline gap-x-3 gap-y-1 @lg:grid-cols-[6.75rem_minmax(0,1fr)]">
         <span className="trace-step-badges flex flex-wrap items-center gap-1.5 justify-self-start">
-          <Badge className={info.warningText ? "text-kumo-default" : undefined} variant={info.variant}>{info.label}</Badge>
+          <Badge className={info.badgeClass || (info.warningText ? "text-kumo-default" : undefined)} variant={info.variant}>{info.label}</Badge>
           <PolicyIndicator step={step} />
         </span>
-        <span className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className={`trace-expression -my-0.5 min-w-0 max-w-full truncate py-0.5 font-mono text-sm group-data-[panel-open]:overflow-visible group-data-[panel-open]:whitespace-pre-wrap group-data-[panel-open]:[text-overflow:clip] ${info.muted ? "text-kumo-subtle" : info.category === "selected" ? "font-medium text-kumo-default" : "text-kumo-default"}`}>{step.expression}</span>
-          {hint && <span className="trace-step-hint text-xs text-kumo-subtle whitespace-nowrap">{hint}</span>}
+        <span className={`trace-step-rule grid min-w-0 items-baseline gap-x-3 gap-y-0.5 ${target ? "@lg:grid-cols-[minmax(0,1fr)_12.5rem] @2xl:grid-cols-[minmax(0,1fr)_14.5rem]" : ""}`}>
+          <span className="grid min-w-0 gap-0.5">
+            <span className={`trace-expression -my-0.5 min-w-0 max-w-full truncate py-0.5 font-mono text-sm group-data-[panel-open]:overflow-visible group-data-[panel-open]:whitespace-pre-wrap group-data-[panel-open]:[text-overflow:clip] ${textTone}`}>{condition}</span>
+            {hint && <span className="trace-step-hint text-xs text-kumo-subtle">{hint}</span>}
+          </span>
+          {target && (
+            <span className={`trace-target -my-0.5 min-w-0 max-w-full truncate py-0.5 font-mono text-sm group-data-[panel-open]:overflow-visible group-data-[panel-open]:whitespace-pre-wrap group-data-[panel-open]:[text-overflow:clip] ${textTone}`} title={target}>
+              <span className="whitespace-normal"> </span><span className="text-kumo-subtle">{"-> "}</span><span>{target}</span>
+            </span>
+          )}
         </span>
       </span>
       <CaretDownIcon className="text-kumo-subtle group-data-[panel-open]:rotate-180" size={12} weight="bold" aria-hidden />
     </Collapsible.Trigger>
-    <Collapsible.Panel keepMounted className={`trace-step-content mb-3.5 grid gap-2 pt-1.5 ${nested}`}>
+    <Collapsible.Panel keepMounted className={`trace-step-content mb-3.5 in-[.trace-step:last-child]:mb-1 grid gap-2 pt-1.5 ${nested}`}>
       {open && <>
         {(step.section === "rules" || step.policy || info.origin) && <div className="trace-step-meta flex flex-wrap items-center gap-1.5">
           {step.section === "rules" && <Badge variant="secondary">Rules</Badge>}
           {info.origin && <Badge variant="secondary">{info.origin === "internal" ? "dae internal" : "Plugin"}</Badge>}
           <PolicyBadge step={step} />
         </div>}
-        <p>{reasonText(step.reason)}</p>
-        {step.policy && <p className={note}>{policyStates[step.policy_match || "unknown"].description}</p>}
+        <p>{detailReason}</p>
+        {step.policy && step.status !== "inactive" && <p className={note}>{policyStates[policyMatchState(step)].description}</p>}
         <p className={note}>Stage: {words(step.stage)}{step.parent && step.parent !== step.policy ? ` · Context: ${step.parent}` : ""}</p>
         <p className={code}>{step.expression}</p>
-        {step.outbound && <p className="text-sm">Outbound: <strong className="font-medium">{step.outbound}</strong>{step.mark ? ` · mark ${step.mark}` : " · mark 0"}</p>}
+        {step.outbound && <p className="text-sm">Outbound: <strong className="font-medium">{step.outbound}</strong>{step.mark ? ` · mark ${step.mark}` : ""}</p>}
         {!!step.targets?.length && <p className="text-sm">Targets: <span className="font-mono">{step.targets.join(", ")}</span></p>}
         {(step.sources || []).map((source, index) => <p key={index} className={code}>{source.file || "configuration"}:{source.line || 0}:{source.column || 0} {source.expression}</p>)}
         {(step.conditions || []).map((condition, index) => {
@@ -499,6 +600,7 @@ function injectedRunSummary(nodes: StepNode[]): string {
 
 function FoldedRun({ foldKind, nodes, blockName }: { foldKind: FoldKind; nodes: StepNode[]; blockName?: string }) {
   const [open, setOpen] = useState(false);
+  const toggleRef = useRef<HTMLDivElement>(null);
   const skippedInBlocks = nodes.reduce((sum, node) => sum + node.skippedDescendantCount, 0);
   const summary = foldKind === "injected"
     ? injectedRunSummary(nodes)
@@ -509,13 +611,23 @@ function FoldedRun({ foldKind, nodes, blockName }: { foldKind: FoldKind; nodes: 
         : skippedInBlocks > 0
           ? `${countLabel(nodes.length, "rule")} did not match · ${countLabel(skippedInBlocks, "skipped rule")} inside blocks`
           : `${countLabel(nodes.length, "rule")} did not match`;
-  return <div className="trace-folded-run" data-fold={foldKind}>
-    <button type="button" className="trace-folded-toggle flex w-full cursor-pointer items-center gap-2 py-2 text-left text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
-      aria-expanded={open} onClick={() => setOpen(value => !value)}>
+  function toggle() {
+    if (hasSelectedText(toggleRef.current)) return;
+    setOpen(value => !value);
+  }
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      setOpen(value => !value);
+    }
+  }
+  return <div className="trace-folded-run group/fold" data-fold={foldKind}>
+    <div ref={toggleRef} role="button" tabIndex={0} className="trace-folded-toggle flex w-full cursor-pointer items-center gap-2 rounded-md py-2 text-left text-xs text-kumo-subtle select-text hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+      aria-expanded={open} onClick={toggle} onKeyDown={onKeyDown}>
       <CaretDownIcon className={`shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} size={11} weight="bold" aria-hidden />
       <span>{summary}</span>
-    </button>
-    {open && <div className={`mb-2 ${nested}`}><TraceTreeNodes nodes={nodes} mode="all" collapseSkippedChildren /></div>}
+    </div>
+    {open && <div className={`mb-2 group-last/fold:mb-0 ${nested}`}><TraceTreeNodes nodes={nodes} mode="all" collapseSkippedChildren /></div>}
   </div>;
 }
 
@@ -526,12 +638,12 @@ function TraceTreeNode({ node, mode, collapseSkippedChildren }: { node: StepNode
     ? (skippedBlock ? `skipped ${countLabel(node.descendantCount, "rule")}` : `${node.info.hint ? `${node.info.hint} · ` : ""}${countLabel(node.descendantCount, "rule")}`)
     : undefined;
   const rail = !skippedBlock && node.info.category === "matched"
-    ? "border-l-2 border-kumo-info/60 pl-4"
+    ? "border-l-2 border-kumo-success/45 pl-4"
     : nested;
-  return <div className="trace-tree-node">
+  return <div className="trace-tree-node group/tree">
     <TraceStep step={node.step} extraHint={extraHint} />
     {node.children.length > 0 && (
-      <div className={`trace-children mb-2 ${rail}`}>
+      <div className={`trace-children mb-2 group-last/tree:mb-0 ${rail}`}>
         {skippedBlock && (mode !== "all" || collapseSkippedChildren)
           ? <FoldedRun foldKind="skipped" nodes={node.children} blockName={target || undefined} />
           : <TraceTreeNodes nodes={node.children} mode={mode} collapseSkippedChildren={collapseSkippedChildren} />}
@@ -545,21 +657,66 @@ function TraceTreeNodes({ nodes, mode, collapseSkippedChildren = false }: { node
   // Render top-level TraceStep rows directly under .trace-steps when there is no nesting/folding.
   const simple = segments.every(seg => seg.kind === "node" && seg.node.children.length === 0);
   if (simple) {
-    return <div className="trace-steps divide-y divide-kumo-hairline">
+    return <div className="trace-steps [&>*+*]:border-t [&>*+*]:border-kumo-hairline">
       {segments.map(seg => seg.kind === "node" && <TraceStep key={`${seg.node.step.id || seg.node.step.expression}:${seg.node.index}`} step={seg.node.step} />)}
     </div>;
   }
-  return <div className="trace-steps trace-tree divide-y divide-kumo-hairline">
+  return <div className="trace-steps trace-tree [&>*+*]:border-t [&>*+*]:border-kumo-hairline">
     {segments.map((seg, index) => seg.kind === "folded"
       ? <FoldedRun key={`fold:${seg.foldKind}:${index}`} foldKind={seg.foldKind} nodes={seg.nodes} />
       : <TraceTreeNode key={`${seg.node.step.id || seg.node.step.expression}:${seg.node.index}`} node={seg.node} mode={mode} collapseSkippedChildren={collapseSkippedChildren} />)}
   </div>;
 }
 
-function RuleTrace({ steps, defaultOpen = false }: { steps: ExplainStep[]; defaultOpen?: boolean }) {
+interface InactiveBucket extends InactiveStepInfo {
+  key: string;
+  steps: ExplainStep[];
+}
+
+function groupInactiveSteps(steps: ExplainStep[], activePolicy?: string): InactiveBucket[] {
+  const byKey = new Map<string, InactiveBucket>();
+  for (const step of steps) {
+    const info = inactiveStepInfo(step, activePolicy);
+    const key = `${info.kind}:${info.owner}:${step.reason}`;
+    const existing = byKey.get(key);
+    if (existing) existing.steps.push(step);
+    else byKey.set(key, { key, ...info, steps: [step] });
+  }
+  return [...byKey.values()];
+}
+
+function InactiveBucketView({ bucket, activePolicy }: { bucket: InactiveBucket; activePolicy?: string }) {
+  const [showAll, setShowAll] = useState(false);
+  const hiddenCount = !showAll && bucket.steps.length > impactBlockCollapseThreshold
+    ? bucket.steps.length - impactBlockPreviewLimit
+    : 0;
+  const visibleSteps = hiddenCount > 0 ? bucket.steps.slice(0, impactBlockPreviewLimit) : bucket.steps;
+  return <section className="trace-inactive-bucket grid gap-1.5 border-t border-kumo-hairline pt-3 first:border-t-0 first:pt-0" data-kind={bucket.kind}>
+    <div className="trace-inactive-header flex flex-wrap items-center gap-x-2 gap-y-1">
+      <Badge variant="secondary">{bucket.kindLabel}</Badge>
+      {bucket.owner && <span className="font-mono text-sm font-medium text-kumo-default">{bucket.owner}</span>}
+      <span className="ml-auto text-xs text-kumo-subtle tabular-nums">{countLabel(bucket.steps.length, "rule")}</span>
+    </div>
+    <p className="trace-inactive-reason text-xs text-kumo-subtle">{bucket.explanation}</p>
+    <div className={nested}>
+      <TraceSteps steps={visibleSteps} activePolicy={activePolicy} />
+      {hiddenCount > 0 && (
+        <button type="button"
+          className="trace-inactive-more flex w-full cursor-pointer items-center gap-1.5 py-2 text-left text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+          onClick={() => setShowAll(true)}>
+          <span>Show {countLabel(hiddenCount, "more rule")}{bucket.owner ? ` in ${bucket.owner}` : ""}</span>
+        </button>
+      )}
+    </div>
+  </section>;
+}
+
+function RuleTrace({ steps, activePolicy, defaultOpen = false }: { steps: ExplainStep[]; activePolicy?: string; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
+  const [inactiveOpen, setInactiveOpen] = useState(false);
   const [filter, setFilter] = useState("flow");
   const { active, inactive } = useMemo(() => groupStages(steps), [steps]);
+  const inactiveBuckets = useMemo(() => groupInactiveSteps(inactive, activePolicy), [inactive, activePolicy]);
   const counts = useMemo(() => {
     const c: Record<StepCategory, number> = { selected: 0, matched: 0, skipped: 0, miss: 0, uncertain: 0, not_reached: 0, inactive: 0, referenced: 0, error: 0 };
     for (const step of steps) c[classifyStep(step).category]++;
@@ -588,6 +745,9 @@ function RuleTrace({ steps, defaultOpen = false }: { steps: ExplainStep[]; defau
   const flatFiltered = open && filter in flatFilters ? steps.filter(flatFilters[filter]) : [];
   const treeMode: TreeMode = filter === "all" ? "all" : filter === "key" ? "key" : "flow";
   const showStageHeaders = active.length > 1 || (active.length === 1 && active[0].key !== "kernel");
+  const inactiveMeta = inactiveBuckets.length > 1
+    ? `${countLabel(inactiveBuckets.length, "group")} · ${countLabel(inactive.length, "rule")}`
+    : countLabel(inactive.length, "rule");
 
   return <Disclosure className={`${section} trace-rule-list`} title="Rule trace" meta={countLabel(steps.length, "rule")} isOpen={open} onOpenChange={setOpen}>
     {open && <>
@@ -598,7 +758,7 @@ function RuleTrace({ steps, defaultOpen = false }: { steps: ExplainStep[]; defau
         <div className="trace-stages grid gap-4">
           {active.map((stage, index) => {
             const parts = stageSummaryParts(stage.counts);
-            return <div key={`${stage.key}:${index}`} className="trace-stage grid gap-1.5">
+            return <div key={`${stage.key}:${index}`} className="trace-stage grid">
               {(showStageHeaders || filter !== "all") && (
                 <div className="trace-stage-header flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-kumo-hairline pb-1.5">
                   <div className="flex flex-wrap items-baseline gap-x-2">
@@ -613,13 +773,17 @@ function RuleTrace({ steps, defaultOpen = false }: { steps: ExplainStep[]; defau
           })}
           {!active.length && !inactive.length && <p className={note}>No rules evaluated.</p>}
           {inactive.length > 0 && (
-            <Disclosure nested className="trace-inactive-group" title="Inactive policies & rule sets" meta={countLabel(inactive.length, "rule")}>
-              <TraceSteps steps={inactive} />
+            <Disclosure nested className="trace-inactive-group" title="Inactive policies & rule sets" meta={inactiveMeta} isOpen={inactiveOpen} onOpenChange={setInactiveOpen}>
+              {inactiveOpen && (
+                <div className="trace-inactive-buckets grid gap-4 pt-1">
+                  {inactiveBuckets.map(bucket => <InactiveBucketView key={bucket.key} bucket={bucket} activePolicy={activePolicy} />)}
+                </div>
+              )}
             </Disclosure>
           )}
         </div>
       ) : (
-        <div><TraceSteps steps={flatFiltered} />{!flatFiltered.length && <p className={note}>No rules in this category.</p>}</div>
+        <div>{flatFiltered.length ? <TraceSteps steps={flatFiltered} activePolicy={activePolicy} /> : <p className={note}>No rules in this category.</p>}</div>
       )}
     </>}
   </Disclosure>;
@@ -665,7 +829,7 @@ function MissingContext({ decision, context, onEdit, onUseIP }: TraceActions & {
   // An inherited IPv4 identity cannot simulate an IPv6 connection (or vice versa).
   const candidates = [...new Set((decision.targets || []).map(target => target.match(/^\[([^\]]+)\]:\d+$/)?.[1] || target.match(/^(\d+\.\d+\.\d+\.\d+):\d+$/)?.[1]).filter(ip => ip && (!source || ip.includes(":") === source.includes(":"))))];
   if (!missing.length) return null;
-  return <div className="trace-missing my-4">
+  return <div className="trace-missing mb-4">
     <h4 className="mb-3 text-base font-semibold">Complete the missing information</h4>
     <ul className="mb-4 grid gap-3">{missing.map(field => <li key={field} className="grid gap-0.5"><strong className="font-medium">{missingFields[field]?.[0] || words(field)}</strong><span className="text-kumo-subtle">{missingFields[field]?.[1] || "Supply this field in Advanced context if it is known. Omitted values remain unknown."}</span></li>)}</ul>
     <div className="button-row flex flex-wrap gap-2">
@@ -741,9 +905,9 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
 
   const matchedConditions = selected ? (selected.conditions || []).filter(c => c.match === "match" && c.expression !== "fallback") : [];
 
-  return <section className="trace-result @container grid min-w-0 content-start gap-1">
+  return <section className="trace-result @container grid min-w-0 content-start gap-0">
     {/* The surface stays neutral so labels keep their contrast; the ring and icon carry the state. */}
-    <div className={`trace-outcome ${framed} data-[state=blocked]:ring-kumo-danger/60 data-[state=unknown]:ring-kumo-warning/70`} data-state={state}>
+    <div className={`trace-outcome mb-4 ${framed} data-[state=blocked]:ring-kumo-danger/60 data-[state=unknown]:ring-kumo-warning/70`} data-state={state}>
       <p className="trace-label mb-1 text-sm text-kumo-subtle">{title}</p>
       <h3 className="mb-1 flex items-center gap-2 text-xl font-semibold max-sm:text-lg">
         {state === "unknown" && <WarningIcon className="trace-outcome-icon shrink-0 text-kumo-warning" size={20} weight="fill" aria-hidden />}
@@ -783,8 +947,8 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
       )}
     </div>
     {!decision.complete && <MissingContext decision={decision} context={context} onEdit={onEdit} onUseIP={onUseIP} />}
-    {!decision.complete && !decision.missing?.length && result.notes?.length > 0 && <p className="trace-runtime-note my-4">{result.notes.filter(note => !note.startsWith("Fresh unfragmented flow")).join(" ")}</p>}
-    {steps.length > 0 && <RuleTrace key={`${decision.verdict}:${decision.complete}:${decision.rule_id || ""}:${steps.length}`} steps={steps} defaultOpen={decision.complete && decision.verdict !== "analysis" && activeStages.length > 0} />}
+    {!decision.complete && !decision.missing?.length && result.notes?.length > 0 && <p className="trace-runtime-note mb-4">{result.notes.filter(note => !note.startsWith("Fresh unfragmented flow")).join(" ")}</p>}
+    {steps.length > 0 && <RuleTrace key={`${decision.verdict}:${decision.complete}:${decision.rule_id || ""}:${steps.length}`} steps={steps} activePolicy={decision.policy} defaultOpen={decision.complete && decision.verdict !== "analysis" && activeStages.length > 0} />}
     {(result.outbounds || []).map((group, index) => <Disclosure className={section} key={index} title={`Outbound nodes · ${group.name}`} meta={group.available ? "available" : "unavailable"}>
       <p className={note}>{group.policy || "builtin"} · {group.network}{group.random ? " · random selection at connection time" : ""}</p>
       <ul className={rows}>{group.nodes.map((node, index) => <li key={index} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -797,7 +961,7 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
     </Disclosure>}
     <Disclosure className={section} title="Technical details">
       <dl className={`trace-technical ${factList}`}>
-        {Object.entries({ Verdict: decision.verdict, Complete: String(decision.complete), "Rule ID": decision.rule_id || "—", "Original target": decision.original_target || "—", "Original outbound": decision.original_outbound || "—", Mark: decision.mark, Must: String(decision.must), Capture: (decision.capture || []).join(", ") || "none" }).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+        {Object.entries({ Verdict: decision.verdict, Complete: String(decision.complete), "Rule ID": decision.rule_id || "—", "Original target": decision.original_target || "—", "Original outbound": decision.original_outbound || "—", ...(decision.mark ? { Mark: decision.mark } : {}), Must: String(decision.must), Capture: (decision.capture || []).join(", ") || "none" }).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
       </dl>
       {targets.length > 0 && <Disclosure nested title="Destination list" meta={`${targets.length}`}><ul className={`${rows} font-mono`}>{targets.map((target, index) => <li key={index}>{target}</li>)}</ul></Disclosure>}
       {(result.notes || []).map((text, index) => <p key={index} className={note}>{text}</p>)}

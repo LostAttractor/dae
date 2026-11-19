@@ -1998,7 +1998,7 @@ try {
     const shortRule = '.impact-content .trace-step:nth-child(2)';
     const longRule = '.impact-content .trace-step:nth-child(3)';
     const geometry = () => js<{ height: number; offset: number; textHeight: number; lineHeight: number; fits: boolean; glyphTop: number; glyphBottom: number }>(`(() => {
-      const button = document.querySelector(${JSON.stringify(shortRule + ' > button')}), expression = button.querySelector('.trace-expression');
+      const button = document.querySelector(${JSON.stringify(shortRule + ' > .disclosure-trigger')}), expression = button.querySelector('.trace-expression');
       const rect = button.getBoundingClientRect(), text = expression.getBoundingClientRect(), range = document.createRange();
       range.selectNodeContents(expression);
       const glyph = range.getBoundingClientRect();
@@ -2340,7 +2340,9 @@ try {
           { id: "userspace/0/1", stage: "userspace", policy: "main", policy_match: "match", expression: 'dip(geoip: "cn") -> direct', status: "evaluated", match: "miss", reason: "predicate_miss" },
           { id: "userspace/1/2", stage: "userspace", policy: "main", policy_match: "match", outbound: "proxy", expression: 'domain(geosite: "google") -> proxy', status: "selected", match: "match", reason: "terminal_decision",
             conditions: [{ expression: 'domain(geosite: "google")', match: "match", status: "evaluated", reason: "predicate_match", actual: "example.com", expected: 'domain(geosite: "google")' }] },
-          { id: "inactive/0", stage: "configuration", policy: "guest", policy_match: "miss", expression: "fallback -> block", status: "inactive", match: "unknown", reason: "different_ingress_policy" },
+          { id: "inactive/0", stage: "configuration", parent: "guest", policy: "guest", policy_match: "miss", expression: "fallback -> block", status: "inactive", match: "unknown", reason: "different_ingress_policy" },
+          { id: "inactive/1", stage: "configuration", parent: "policy/sandbox", policy: "sandbox", expression: 'dip(geoip: "cn") -> direct', status: "inactive", match: "unknown", reason: "not_bound_to_active_policy" },
+          { id: "inactive/2", stage: "configuration", parent: "rule_set/legacy_rules", expression: 'dport("8080") -> proxy', status: "inactive", match: "unknown", reason: "not_bound_to_active_policy" },
         ],
         domains: [
           { domain: "example.com.", ip: "198.51.100.42", resident: true, source: "dns" },
@@ -2367,6 +2369,39 @@ try {
     assert.equal(await js('document.querySelectorAll(".trace-folded-run[data-fold=skipped]").length'), 1, "skipped children inside missed use() block fold");
     assert.equal(await js('document.querySelectorAll(".trace-children .trace-step").length'), 2, "entered use() block nests its key skipped and handoff children");
     assert.equal(await js('document.querySelectorAll(".trace-inactive-group").length'), 1, "inactive policies are separated from active stages");
+    // Rule targets align across top-level and nested rows at desktop width.
+    assert.equal(await js(`(() => {
+      const targets = [...document.querySelectorAll(".trace-stage .trace-target")].map(el => el.getBoundingClientRect().left);
+      return targets.length >= 4 && targets.every(left => Math.abs(left - targets[0]) < 1);
+    })()`), true, "rule targets align vertically across top-level and nested rules");
+    // Expanding a step with outbound and no mark omits redundant "mark 0"; Technical details also omits Mark when 0.
+    await setDisclosure('.trace-stage:nth-of-type(2) .trace-step:nth-of-type(2)', true);
+    const expandedStepText = await js<string>('document.querySelector(".trace-stage:nth-of-type(2) .trace-step:nth-of-type(2) .trace-step-content").textContent');
+    assert.match(expandedStepText, /Outbound: proxy/);
+    assert.doesNotMatch(expandedStepText, /mark 0/i);
+    await setDisclosure('.trace-stage:nth-of-type(2) .trace-step:nth-of-type(2)', false);
+    assert.doesNotMatch(await js('document.querySelector(".trace-technical").textContent'), /Mark0/);
+    // Rule expression text can be drag-selected without accidentally expanding the step.
+    const dragRect = await js<{ x1: number; x2: number; y: number }>(`(() => {
+      const el = document.querySelector(".trace-stage .trace-expression");
+      el.scrollIntoView({ block: "center" });
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const r = range.getBoundingClientRect();
+      return { x1: r.left + 2, x2: r.right - 2, y: (r.top + r.bottom) / 2 };
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", x: dragRect.x1, y: dragRect.y, button: "left", clickCount: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: dragRect.x2, y: dragRect.y, button: "left", buttons: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", x: dragRect.x2, y: dragRect.y, button: "left", clickCount: 1 });
+    assert.match(await js('window.getSelection().toString()'), /geoip: "private"/, "rule expressions can be drag-selected for copying");
+    assert.equal(await js('document.querySelector(".trace-stage .trace-step > .disclosure-trigger").getAttribute("aria-expanded")'), "false", "drag-selecting rule text does not accidentally expand the row");
+    await js('window.getSelection().removeAllRanges()');
+    assert.equal(await js(`(() => {
+      const outcome = document.querySelector(".trace-outcome").getBoundingClientRect();
+      const disclosures = [...document.querySelectorAll(".trace-result > .trace-disclosure")].map(el => el.getBoundingClientRect());
+      return disclosures[0].top - outcome.bottom >= 14
+        && disclosures.slice(1).every((rect, i) => Math.abs(rect.top - disclosures[i].bottom) < 1);
+    })()`), true, "outcome card keeps breathing room while consecutive disclosures sit flush");
     // Expanding the folded dae internal group reveals the capture rules on demand.
     await js('document.querySelector(".trace-folded-run[data-fold=injected] .trace-folded-toggle").click()');
     await until('document.querySelector(".trace-folded-run[data-fold=injected] .trace-step") !== null');
@@ -2384,6 +2419,18 @@ try {
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
         await writeFile(join(process.env.SCREENSHOT_DIR, `dae-web-explain-flow-${width}-${theme}.png`), Buffer.from(image.data, "base64"));
       }
+    }
+    // Inactive policies & rule sets group by kind and explain why each bucket did not apply.
+    await setDisclosure(".trace-inactive-group", true);
+    await until('document.querySelectorAll(".trace-inactive-bucket").length === 3');
+    assert.deepEqual(await js('[...document.querySelectorAll(".trace-inactive-bucket")].map(el => el.dataset.kind)'), ["other_policy", "unbound_policy", "unused_rule_set"]);
+    assert.match(await js('document.querySelector(".trace-inactive-bucket[data-kind=other_policy]").textContent'), /Other ingress policy.*guest.*used policy "main"/);
+    assert.match(await js('document.querySelector(".trace-inactive-bucket[data-kind=unbound_policy]").textContent'), /Unbound policy.*sandbox.*not bound to any active interface/);
+    assert.match(await js('document.querySelector(".trace-inactive-bucket[data-kind=unused_rule_set]").textContent'), /Unused rule set.*legacy_rules.*never referenced by use\(\)/);
+    assert.equal(await js('document.querySelectorAll(".trace-inactive-group .trace-policy-indicator").length'), 0, "inactive buckets do not show misleading unknown policy dots");
+    if (process.env.SCREENSHOT_DIR) {
+      await delay(150);
+      await elementShot(".trace-inactive-group", "dae-web-explain-inactive-1280-dark");
     }
     // Switching to manual lookup disables resolve on bare domains.
     await setDisclosure(".diagnostic-advanced", true);
