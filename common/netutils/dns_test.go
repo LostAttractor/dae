@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -77,6 +78,72 @@ func (d blockingDNSDialer) DialContext(context.Context, string, string) (net.Con
 }
 func (d blockingDNSDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
 	return nil, errors.New("not implemented")
+}
+
+func TestResolveNetipContextResponseCode(t *testing.T) {
+	addr := netip.MustParseAddr("192.0.2.1")
+	for _, tt := range []struct {
+		name      string
+		rcode     int
+		wantAddrs []netip.Addr
+		wantErr   string
+	}{
+		{name: "success", rcode: dnsmessage.RcodeSuccess, wantAddrs: []netip.Addr{addr}},
+		{name: "no data", rcode: dnsmessage.RcodeSuccess},
+		{name: "name error", rcode: dnsmessage.RcodeNameError},
+		{name: "server failure", rcode: dnsmessage.RcodeServerFailure, wantErr: "dns rcode SERVFAIL (2)"},
+		{name: "refused", rcode: dnsmessage.RcodeRefused, wantErr: "dns rcode REFUSED (5)"},
+		{name: "unknown", rcode: 15, wantErr: "dns rcode unknown (15)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			client, server := net.Pipe()
+			defer client.Close()
+			wg.Go(func() {
+				defer server.Close()
+				wire, err := ReadDNSFrame(server)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var query dnsmessage.Msg
+				if err := query.Unpack(wire); err != nil {
+					t.Error(err)
+					return
+				}
+				response := new(dnsmessage.Msg).SetRcode(&query, tt.rcode)
+				if len(tt.wantAddrs) != 0 {
+					response.Answer = []dnsmessage.RR{&dnsmessage.A{
+						Hdr: dnsmessage.RR_Header{Name: query.Question[0].Name, Rrtype: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+						A:   addr.AsSlice(),
+					}}
+				}
+				wire, err = response.Pack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := WriteDNSFrame(server, wire); err != nil {
+					t.Error(err)
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			addrs, err := ResolveNetipContext(ctx, blockingDNSDialer{conn: client}, netip.MustParseAddrPort("127.0.0.1:53"), "example.com", dnsmessage.TypeA, "tcp")
+			if !slices.Equal(addrs, tt.wantAddrs) {
+				t.Errorf("addresses = %v, want %v", addrs, tt.wantAddrs)
+			}
+			var gotErr string
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if gotErr != tt.wantErr {
+				t.Errorf("error = %q, want %q", gotErr, tt.wantErr)
+			}
+		})
+	}
 }
 
 func TestResolveNetipContextCancellationClosesConnection(t *testing.T) {

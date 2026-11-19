@@ -6,6 +6,7 @@
 package netutils
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -321,6 +322,7 @@ func resolveUDP(ctx context.Context, conn net.Conn, msg *dnsmessage.Msg, retryIn
 }
 
 // ResolveNetipContext resolves address records with caller-controlled cancellation.
+// DNS response codes other than NOERROR and NXDOMAIN are returned as errors.
 // Canceling ctx also closes an established DNS connection, so a health-check
 // goroutine cannot remain stuck in a TCP/UDP read while its dialer is closing.
 func ResolveNetipContext(ctx context.Context, d netproxy.Dialer, dns netip.AddrPort, host string, typ uint16, network string) (addrs []netip.Addr, err error) {
@@ -392,6 +394,11 @@ func resolveContext(ctx context.Context, dialer netproxy.Dialer, server netip.Ad
 		msg = *request
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	switch msg.Rcode {
+	case dnsmessage.RcodeSuccess, dnsmessage.RcodeNameError:
+	default:
+		return nil, fmt.Errorf("dns rcode %s (%d)", cmp.Or(dnsmessage.RcodeToString[msg.Rcode], "unknown"), msg.Rcode)
 	}
 	return msg.Answer, nil
 }
