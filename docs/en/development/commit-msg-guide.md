@@ -1,75 +1,55 @@
 # Semantic Commit Messages
 
-## The reasons for these conventions
-
-- automatic generating of the changelog
-- simple navigation through Git history (e.g. ignoring the style changes)
-
-See how a minor change to your commit message style can make you a better developer.
+Using consistent commit messages makes it easy to generate changelogs and scan Git history (for example, filtering out style-only changes).
 
 ## Format
 
-```
-`<type>(<scope>): <subject>`
-
-`<scope>` is optional
+```text
+<type>(<scope>): <subject>
 ```
 
-## Example
+`<scope>` is optional. Omit the parentheses when there is no scope.
 
-```
+### Example
+
+```text
 feat: add hat wobble
 ^--^  ^------------^
 |     |
-|     +-> Summary in present tense.
+|     +-> Summary in imperative present tense
 |
-+-------> Type: chore, docs, feat, fix, refactor, style, or test.
++-------> Type: chore, ci, docs, feat, fix, perf, refactor, style, or test
 ```
 
-Example `<type>` values:
+## Types and Scopes
 
-- `feat`: (new feature for the user, not a new feature for build script)
-- `fix`: (bug fix for the user, not a fix to a build script)
-- `docs`: (changes to the documentation)
-- `style`: (formatting, missing semi colons, etc; no production code change)
-- `refactor`: (refactoring production code, eg. renaming a variable)
-- `test`: (adding missing tests, refactoring tests; no production code change)
-- `chore`: (updating grunt tasks etc; no production code change, e.g. dependencies upgrade)
-- `perf`: (perfomance improvement change, e.g. better concurrency performance)
-- `ci`: (updating CI configuration files and scripts e.g. `.gitHub/workflows/*.yml` )
+| Type | Use for |
+| --- | --- |
+| `feat` | New user-facing feature (not build-script features) |
+| `fix` | User-facing bug fix (not build-script fixes) |
+| `docs` | Documentation changes |
+| `style` | Formatting, whitespace, or lint-only edits with no behavior change |
+| `refactor` | Code restructuring that neither fixes a bug nor adds a feature |
+| `test` | Adding or updating tests with no production code change |
+| `perf` | Performance improvements |
+| `ci` | CI workflow and script updates (for example, `.github/workflows/*.yml`) |
+| `chore` | Maintenance tasks such as dependency updates or build scripts |
 
-Example `<Scope>` values:
+Common `<scope>` values include `init`, `runner`, `watcher`, `config`, `web-server`, and `proxy`. Leave `<scope>` empty for repo-wide changes or changes that span multiple components.
 
-- `init`
-- `runner`
-- `watcher`
-- `config`
-- `web-server`
-- `proxy`
+## Subject, Body, and Footer
 
-The `<scope>` can be empty (e.g. if the change is a global or difficult to assign to a single component), in which case the parentheses are omitted. In smaller projects such as Karma plugins, the `<scope>` is empty.
+- **Subject (first line)**: Keep under `72` characters, write both `<type>` and `<scope>` in lowercase, use the imperative present tense (`change`, not `changed` or `changes`), and follow with a blank line.
+- **Body**: Write in the imperative present tense. Explain why the change is needed and how it differs from previous behavior.
+- **Footer (referencing issues)**: List closed issues on a separate line prefixed with `Closes`:
 
-## Message Subject (First Line)
-
-The first line cannot be longer than `72` characters and should be followed by a blank line. The type and scope should always be lowercase as shown below
-
-## Message Body
-
-use as in the `<subject>`, use the imperative, present tense: "change" not "changed" nor "changes". Message body should include motivation for the change and contrasts with previous behavior.
-
-## Message footer
-
-### Referencing issues
-
-Closed issues should be listed on a separate line in the footer prefixed with "Closes" keyword as the following:
-
-```
+```text
 Closes #234
 ```
 
-or in the case of multiple issues:
+For multiple issues:
 
-```
+```text
 Closes #123, #245, #992
 ```
 

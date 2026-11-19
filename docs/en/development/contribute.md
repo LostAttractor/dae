@@ -1,580 +1,187 @@
 # Contribute
 
-If you want to contribute to a project and make it better, your help is very welcome. Contributing is also a great way to learn more about social coding on GitHub, new technologies and their ecosystems and how to make constructive, helpful bug reports, feature requests and the noblest of all contributions: a good, clean pull request.
+Contributions are welcome — from clear bug reports and feature proposals to focused pull requests.
 
 ## Bug Reports and Feature Requests
 
-If you have found a `bug` or have a `feature request`, please use the search first in case a similar issue already exists. If not, please create an [issue](https://github.com/LostAttractor/dae/issues/new/choose) in this repository
+Search existing issues first to avoid duplicates. If nothing matches, open a new [issue](https://github.com/LostAttractor/dae/issues/new/choose).
 
-## Code
+## Code and Local Verification
 
-If you would like to fix a bug or implement a feature, please `fork` the repository and `create a Pull Request`.
+Core, CLI, outbound protocols, the config parser, and first-party plugins all share the root Go module and release version. Include contract changes and all affected first-party consumers in the same pull request.
 
-Before you start any Pull Request, `it is recommended that you create an issue` to discuss first if you have any doubts about requirement or implementation. That way you can be sure that the maintainer(s) agree on what to change and how, and you can hopefully get a quick merge afterwards.
+Before starting a large PR, open an issue to align on requirements and design. All CI checks must pass before merge.
 
-`Pull Requests` can only be merged once all status checks are green.
+### Everyday Test Commands
 
-Core, CLI, outbound protocols, the parser and first-party plugins share the root
-Go module and release version. Include contract changes and their consumers in
-the same pull request. Copy `plugins.cfg.example` to a local `plugins.cfg` and
-uncomment the optional plugin entries to test the full selection with `make test`.
-Repeat with `SURGE_RUNTIME=nodejs` for the Node backend.
-During iteration, test the affected Go packages first. For a broader pass,
-`make test TEST_ARGS=-short` skips long Linux TCP timer tests. Use the full
-run for changes to direct TCP, retransmission or socket options: the zero-window
-regression needs a real connection to survive the former 30-second timeout.
-Leave off `-count=1` unless a fresh execution is needed, so Go can reuse passing results.
-`make client-test` checks lightweight client dependencies. See the
-[build guide](../user-guide/build-by-yourself.md) for parser generation,
-third-party forks and external plugin workspaces.
+Copy `plugins.cfg.example` to a local `plugins.cfg` and uncomment optional first-party plugins to test the full selection.
 
-For documentation changes, run `pnpm install --frozen-lockfile`,
-`pnpm run test-doc-tools`, `pnpm run markdown-lint` and
-`pnpm run check-broken-link` from the repository root. During frontend
-iteration, [select checks for the affected behavior](../../../web/README.md#browser-checks);
-CI runs the full `make -C web test`. Both use the root pnpm lockfile;
-commit manifest and lockfile changes together when changing dependencies.
+| Goal | Command | Notes |
+| --- | --- | --- |
+| Full Go suite (QuickJS) | `make test` | Covers core, `pkg/outbound`, parser, and first-party plugins |
+| Full Go suite (Node.js) | `make test SURGE_RUNTIME=nodejs` | Tests the Node.js Surge backend |
+| Fast cross-package pass | `make test TEST_ARGS=-short` | Skips long Linux TCP timer tests; use full `make test` for direct TCP, retransmission, or socket options (zero-window regression must survive the former 30 s timeout) |
+| Lightweight client deps | `make client-test` | Verifies CGO-free API/CLI boundary |
+| Privileged eBPF tests | `make ebpf-test` | Requires root |
+| Documentation checks | `pnpm install --frozen-lockfile && pnpm run test-doc-tools && pnpm run markdown-lint && pnpm run check-broken-link` | Run from repo root; commit manifest and lockfile together on dependency changes |
+| Frontend tests | `make -C web test` | During iteration, [select checks for the affected behavior](../../../web/README.md#browser-checks) |
 
-For DNS registry tests and direct activity benchmarks, see the [testing and
-performance guide (Chinese)](../../zh/development/testing-and-performance.md).
+Test affected Go packages first during iteration, and omit `-count=1` unless you need a fresh run so Go can reuse cached passing results. See:
 
-Queueing changes use the [scenario-specific validation goals](queueing-tests.md),
-including matched build conditions and loss-aware latency interpretation.
+- [Build guide](../user-guide/build-by-yourself.md) for parser generation, third-party forks, and external plugin workspaces.
+- [Testing and performance guide (Chinese)](../../zh/development/testing-and-performance.md) for DNS registry tests, direct activity benchmarks, and KVM kernel checks.
+- [Queueing goals and validation](queueing-tests.md) for matched queueing benchmarks and ablation checks.
 
-## Pinned kernel state
+## Pinned Kernel State and ABI
 
-Persistent state includes `tcp_flow_map` (LRU hash, 40-byte key and 32-byte value)
-and its atomic gate array (4-byte key, 8-byte value). `socket_owner_map` uses socket-local storage with a 4-byte
-key and 20-byte value; `daemon_identity_map` and `fallback_sequence_map` each use
-a 4-byte key and 8-byte value.
-The device-policy outer/inner maps retain device epochs. Ordinary restart reuses compatible
-canonical pins; replacing an incompatible flow map drops its connections' marks and
-fallback constraints, not the connections.
-Reload within a process shares the Runtime's maps.
+Ordinary restarts reuse compatible canonical bpffs pins; in-process reloads share the `Runtime`'s maps. See [connection lifecycle](../design/connection-lifecycle.md) for full state transitions.
 
-Pinned bytes and meanings are an explicit contract. TCP flow properties store
-`route_epoch`, `mark`, `fallback`, and `syn_seq` at offsets 0, 8, 12, and 16.
-The u32 `explicit_direct` at offset 20 stores only explicit-direct evidence.
-The byte at offset 24 stores the traffic observation origin independently.
-`routing_result` uses the byte at offset 31 for explicit-direct evidence.
-A zero `explicit_direct` cannot prove direct routing in `STOPPING`.
-Fallback zero is not tied to a revocable generation, but does not prove explicit
-direct routing; one is always invalid, and other values name unique group grants.
-There is no special `PERMANENT` token. The pinned issuance counter never reuses tokens. Socket owner values keep `pid` at offset 0 and
-the 16-byte `pname` at 4. Metadata comparisons cannot detect same-size semantic
-changes; `TestPinnedMapABI` and fixed-byte fixtures independently check the
-contract. A capacity mismatch replaces only the corresponding map.
+### Pinned BPF Maps
 
-`TestRemoveIncompatiblePinnedMaps` checks selective replacement and retained IDs
-and contents. `TestPinnedTCPFlowEncoding` checks direct marks and token boundaries.
-`TestPersistentKernelLifecycle` creates private network/mount namespaces, bpffs,
-and `/run`, and starts only its own helper processes. It verifies one real TCP
-connection across SIGKILL, a restart that never goes online, and takeover, together
-with normal-stop cleanup, including map pins of earlier versions, identity
-revocation, epoch recovery, fresh UDP routing after process exit, private timer
-map replacement, and cleanup failure boundaries. Native NAT tests use disposable namespaces
-and minimal nftables rules for IPv4/IPv6 local sockets, local DNAT, and LAN
-forwarding; concurrent handshakes must not mix a new SYN's policy with a delayed
-SYN-ACK. Never access a running daemon's pins or kill unrelated processes.
-Keeping kernel state does not preserve userspace relay sockets; process-local
-fallback generations can still end on cold restart.
+| Map | Type | Key / Value | Role |
+| --- | --- | --- | --- |
+| `tcp_flow_map` | LRU hash | 40 B / 32 B | Native TCP flow properties |
+| Atomic gate array | Array | 4 B / 8 B | Atomic gate paired with `tcp_flow_map` |
+| `socket_owner_map` | Socket-local storage | 4 B / 20 B | Socket owner `pid` / `pname` |
+| `daemon_identity_map` | Array / hash | 4 B / 8 B | Explicitly registered daemon identities |
+| `fallback_sequence_map` | Array | 4 B / 8 B | Monotonic fallback token issuer |
+| Device-policy maps | Outer / inner | — | Device connection-policy epochs |
 
-## Table capacity snapshots
+### Fixed Binary Layout Contract
 
-Status samples hash/LRU map occupancy with the kernel's existing element counters.
-The optional BPF iterator samples counters only for map IDs selected by the current control plane;
-it does not walk flow entries, refresh LRU entries, or count packets. Per-CPU sums
-are sampled rather than transactional during concurrent churn. Array rows report
-compiled instruction or LPM-map slots, not the array's preallocated cells.
+Metadata checks cannot detect same-size semantic changes, so `TestPinnedMapABI` and fixed-byte fixtures validate this layout independently of generated Go structs:
 
-Userspace UDP rows read the existing source, packet-resource, and reply-socket
-admission budgets once per shared resource. Opening and closing reservations stay
-charged until their admission owner releases them. Occupied entries are not active
-connection counts. A failed read is unavailable, never an empty table. Tests use
-private small maps and pool fixtures; no production table contents are inspected.
+| Structure | Field | Offset | Meaning |
+| --- | --- | --- | --- |
+| `tcp_flow_state` (32 B) | `route_epoch` | 0 | Device connection-policy epoch |
+| `tcp_flow_state` (32 B) | `mark` | 8 | Saved packet mark |
+| `tcp_flow_state` (32 B) | `fallback` | 12 | Fallback token (`0`: not tied to a revocable generation, does not prove explicit direct; `1`: always invalid; others: unique non-reused group grants — no `PERMANENT` token) |
+| `tcp_flow_state` (32 B) | `syn_seq` | 16 | Initial SYN sequence number |
+| `tcp_flow_state` (32 B) | `explicit_direct` (`u32`) | 20 | Explicit-direct evidence (`0` cannot prove direct routing in `STOPPING`) |
+| `tcp_flow_state` (32 B) | observation origin (`u8`) | 24 | Independent traffic observation origin |
+| `routing_result` (40 B) | explicit-direct byte | 31 | Explicit-direct evidence |
+| `socket_owner_map` (20 B) | `pid` / `pname` | 0 / 4 | Process ID (`u32`) and 16-byte process name |
 
-## Private replacement state and blocking guards
+### Pinned Lifecycle Guarantees and Test Isolation
 
-Process replacement is a restart with failure protection, not a globally atomic
-or lossless handoff. Before Block, failures preserve the old service. After Block,
-closing old connections is irreversible; failures retain fail-closed protection
-until successful recovery. Incremental installation and retirement across hooks
-are protected intermediate states, not one global transaction.
+- **Selective replacement**: A capacity mismatch replaces only that map. Replacing an incompatible flow map drops saved marks and fallback constraints, not the connections themselves.
+- **What pins do not preserve**: Keeping kernel state does not preserve userspace relay sockets; process-local fallback generations can still end on cold restart.
+- **Test coverage & isolation**: Persistent kernel lifecycle and native NAT tests (IPv4/IPv6 local sockets, local DNAT, LAN forwarding, concurrent SYN vs. delayed SYN-ACK) run in disposable network/mount namespaces with private bpffs and `/run`, starting only their own helper processes. Never touch a running daemon's pins or kill unrelated processes.
 
-Only process replacement and guard recovery create private business maps without
-adopting the predecessor's business pins. Successful commit explicitly publishes
-the successor's canonical pins; normal operation remains persistent, ordinary
-restart reuses compatible pins, and configuration reload shares Runtime maps.
-TCP/UDP userspace relay sockets, fallback leases and private connection state do
-not migrate across exec. Links for shared network objects are handed over through
-FDs. Link roles, the fixed topology and the managed interface set remain handoff
-contracts. See the [process replacement design (Chinese)](../../zh/design/process-replacement.md).
+### Table Capacity Snapshots
 
-Each guard bundle under `/sys/fs/bpf/dae/guards/<link-id>/` holds its ingress link,
-`udp_conn_state_map`, `udp_routing_cache_map`, that generation's socket-owner
-writer links, exit hook and `daemon_identity_map`. Only UDP has timer maps. Kernel
-timers need a map FD or map pin; a link→program→map reference alone does not keep
-expiry collection running. Old canonical and guard references must both be
-released. Reusing a pin name must not update an old identity writer to the new
-program. Guard maps are not adopted as successor business state. Recovery verifies
-coverage of every old capture hook before releasing guards.
+- Status reads hash/LRU occupancy from the kernel's element counters. The optional BPF iterator queries only control-plane-selected map IDs; it never walks flow entries, refreshes LRU entries, or counts packets.
+- Per-CPU sums are sampled (non-transactional under concurrent churn). Array rows report compiled instruction or LPM-map slots, not preallocated array cells.
+- Userspace UDP rows read source, packet-resource, and reply-socket admission budgets once per shared resource; opening and closing reservations stay charged until released by their admission owner.
+- Occupied entries are not active connection counts, and failed reads report unavailable (never an empty table). Tests use private small maps and pool fixtures.
 
-TCP setup uses a short-lived handoff followed by the real accepted socket.
-SOCKHASH is optional acceleration; full or failed registration falls back to proxy
-network-namespace socket lookup. The LRU `tcp_flow_map` stores only native
-properties, not a proxy admission ledger or FIN/ACK state machine. There is no TCP
-timer takeover. Successful replacement follows ordinary restart semantics:
-unknown non-SYN packets are native in `ONLINE`, not permanently rejected.
+## Process Replacement Tests
 
-`TestTCPProxyTupleKeepsAcceptedSocket` and `TestTCPSocketIndexLifecycle` check real
-accepted-socket ownership and the optional SOCKHASH index lifecycle;
-`TestTCPFlowEvictionKeepsConnection` checks that LRU property eviction does not
-close a real connection. `TestStoppingEntryAndExit` and
-`TestStoppingUDPAndFragments` distinguish `STOPPING` rejection of captured or
-uncertain traffic from `ONLINE` native behavior, including unknown non-SYN packets
-and replies to newly observed inbound TCP connections. Existing explicit-direct
-traffic may continue through a single old guard while its evidence remains valid;
-non-first fragments do not. This is not a cross-generation continuity guarantee:
-private old/new maps do not share direct evidence, so overlapping guards may pause
-direct traffic, and a later failure can extend the pause until successful recovery.
-Replacement tests must allow that pause while still rejecting captured or uncertain
-traffic; do not require uninterrupted direct traffic.
+Process replacement is a restart with fail-closed protection, not an atomic or lossless handoff. Pre-Block failures keep the old service running; post-Block failures retain fail-closed guards until successful recovery. See the [process replacement design (Chinese)](../../zh/design/process-replacement.md) and [DNS persistence](../configuration/dns.md#persistence-and-diagnostics) for the complete architecture.
 
-`TestReplacementGuardBundleKernel` checks bundle references, repeated pin identity,
-partial-failure rollback and cleanup order. `TestGuardTimerMapReferences` compares
-actual UDP GC after closing map FDs with only program references versus additional
-map pins. `TestReplacementGuardsKernel` and
-`TestFailedRecoveryDoesNotExpandGuardsKernel` check blocking after process-owned
-FDs close and prevent failed recovery from expanding the required hook set.
-`TestFailedRecoveryPrunesUDPTimerPinsKernel` checks that failed candidates release
-unused timer pins while preserving references from attached guards, including
-partially cleaned bundles. `TestFailedRecoveryTimerPinsKernel` runs two separate
-daemon processes whose live plugin constructors fail; neither may leave unused
-runtime timer pins or disturb the existing DROP guard. Run each in fresh private
-PID/network/mount namespaces with private `/run` and bpffs.
-`TestUDPRepliesReleaseRetiredTimerPrograms` checks UDP timer callback retirement
-without introducing TCP timer state. Use isolated maps, PID/network/mount namespaces
-and private bpffs; never use a running daemon's pins.
+### Key Invariants Verified by Tests
+
+- **Private maps vs. canonical pins**: Only replacement and guard recovery create private business maps; successful commit explicitly publishes canonical pins. Userspace TCP/UDP relay sockets, fallback leases, and private connection state never migrate across exec.
+- **Guard bundles & UDP timers**: Each bundle under `/sys/fs/bpf/dae/guards/<link-id>/` holds its ingress link, `udp_conn_state_map`, `udp_routing_cache_map`, generation-local socket-owner writer links, exit hook, and `daemon_identity_map`. Only UDP uses timer maps, and kernel timers require a map FD or map pin (a link→program→map reference alone stops expiry GC). Reusing a pin name must not update an old identity writer to a new program, and recovery verifies coverage of every old capture hook before releasing guards.
+- **TCP & `STOPPING` behavior**: TCP hands off from a short-lived setup entry to the real accepted socket; SOCKHASH is optional acceleration falling back to proxy netns socket lookup, and `tcp_flow_map` LRU eviction never closes connections. Under `STOPPING`, captured, uncertain traffic, and non-first fragments are rejected; existing explicit-direct traffic may continue through a single old guard, but private old/new maps do not share direct evidence — tests must allow direct pauses during guard overlap and post-Block failure while still blocking captured/uncertain traffic. In `ONLINE`, unknown non-SYN packets are native.
+- **Handoff & strict input replay**: Both sides require matching `handoff.Protocol`. The sealed handoff description memfd is capped at **64 KiB**; the separate raw-input memfd (created by parent, written and sealed by target via `ExtraFiles`) caps each input or resource group at **128 MiB** and the full archive at **512 MiB**. Strict replay covers config bytes, include/glob selections, asset locations/bytes, and complete resource-cache groups (including failures, fallbacks, and skipped subscriptions). `ErrInputRecording`/`ErrInputReplay` are fatal and must never fall back to live I/O or skips.
+- **Process identity & startup order**: Before initialization, startup restores the thread-group leader's `/proc/self/comm` so `pname()` routing survives FD-based exec. `KernelProcessID` uses a short-lived map-free BPF probe so kernel TGID matches socket owners even inside PID namespaces; preflight uses the old daemon's logical PID/pname for routing while granting temporary `replacement_pid_map` exemption to the helper's real kernel TGID (revoked before `Wait`, and also cleared on exit). Formal startup installs minimal host socket-owner hooks before proxy sockets, compiles userspace routing, then binds business BPF and restores `DomainRegistry` once in `PrepareKernel` after the old writer flushes. On validated sealed exec resume, `Run` skips repeating `CheckKernelFeatures` already passed by the target ELF, while still running plugin `Configure`/`Preflight` and loading business BPF.
+- **Readiness & shutdown ownership**: `settings.Open` runs once after exec. `CommitReplacement` prepares/applies client exports, installs hooks, starts plugin workers, enables Registry persistence, creates `replacement_pending` before replacing canonical pins, releases old guards, and enters `ONLINE`. `ConfirmReady` validates attachments while interfaces remain frozen and sends `READY` within the original deadline before transferring cleanup ownership (late `READY` failures re-block and terminate; post-commit redundant bundle, unreferenced timer-pin, and backup cleanup failures log warnings, while state/topology validation and pre-commit guard-retirement errors stay fatal). `Startup` owns the single 15-second shutdown watchdog from before config I/O through `Run` (ELF loading and package init remain outside daemon watchdog scope).
+
+### Test Suites and Commands
+
+| Suite | Scope | Privileges |
+| --- | --- | --- |
+| Handoff & daemon lifecycle | Different/same-ELF self-exec, stable PID/starttime, fresh heap, FD whitelist & CLOEXEC, sealed memfd checks, stop-signal barrier, multi-thread child reaping, PID-exemption revocation before reaping, virtual-time lifecycle budget | None |
+| Registry & settings recovery | Single-writer final Registry append/compaction/projection without baseline rebuild, no write-back on early close, staging retention on projection error, final settings preservation and corrupt-settings rejection | None |
+| Surge lazy store | Lazy load/creation skipped through construct/`Warm`/non-store scripts/`Close`, pre-access sharing, atomic replace, bad JSON/FIFO failure & repair, cross-process merge, flock/gate deadlines (Node.js requires delegated cgroup v2 memory; see [temporary-unit procedure (Chinese)](../../zh/development/testing-and-performance.md)) | None (Node.js needs cgroup v2 delegation) |
+| Systemd exec primitive | Transient `Type=simple` / `Type=notify` (`NotifyAccess=main`, `Restart=no`, `KillMode=control-group`) units: stable MainPID/starttime, preserved env/args, child reaping, `RELOADING` → `READY`, normal stop, `Result=signal` on SIGKILL | Root (no BPF) |
+| End-to-end replacement | Full isolated replacement with private WAN veth + upstream HTTP subscription server (see below) | Root |
+
+```sh
+# 1. Handoff & daemon lifecycle
+go test -race ./internal/daemon ./internal/handoff
+
+# 2. Registry & settings replacement recovery
+go test -race -tags=netgo,osusergo,trace ./control \
+  -run '^TestReplacement(OpensFinalSettings|RejectsInvalidInitialSettings|RestoresFinalRegistry|RegistryCloseBeforePersistence|RegistryProjectionFailureKeepsStaged|RegistryRejectsClosedPlane)$' -count=1
+
+# 3. Surge lazy persistent store (add -tags=surge_nodejs for Node.js, keeping CGO_ENABLED=1)
+CGO_ENABLED=1 go test -race ./plugins/surge \
+  -run '^(TestRuntimeStore|TestRuntimePersistentStore|TestRuntimeRetiredStoreIsReleased|TestConfiguredStore)' -count=1
+
+# 4. Systemd exec primitive (no BPF)
+go test -c -o /tmp/dae-handoff.test ./internal/handoff
+sudo python3 -I scripts/test-exec-systemd.py /tmp/dae-handoff.test
+
+# 5. End-to-end replacement with private WAN
+sudo python3 -I scripts/test-process-replacement.py "$PWD/dae" --wan
+```
+
+Additional unit and privileged kernel tests cover:
+
+- **Input replay & plugin host (no root)**: Frozen config/subscription/module replay after deleting sources and stopping servers, static plan compilation without business BPF or live plugins, factory order/rollback, and one-time snapshot FD ownership transfer.
+- **Privileged kernel tests (`DAE_TEST_ISOLATED=1`)**: Run each in a fresh process with root, isolated PID/network/mount namespaces, private `/run`, and private bpffs. They cover guard bundle pin references & UDP timer GC, failed recovery pruning unused timer pins without expanding required hooks, pre-Block 409 vs. post-Block failure guard retention, temporary old WAN socket-owner hook retention, export prepare/partial-apply/after-apply failures, `READY` success/failure/cancellation, interface-freeze ownership transfer, and the 15-second pre-`Run` shutdown watchdog.
 
 ## UDP conntrack and replacement tests
 
-UDP retains `udp_conn_state_map`, `udp_inbound_pending_map`, bindings, routing
-caches and their timer lifecycle. Host-namespace conntrack (CT) supplies the
-direction evidence needed to restore inbound replies in a new private generation:
-only `CT_ORIGINAL` creates inbound pending state and only `CT_REPLY` restores
-inbound replies. LAN ingress queries an existing record in the default zone
-using the packet's forward tuple; local WAN egress reads attached CT, including
-NAT-translated packets. Missing or expired CT and NOTRACK do not prove direct or inbound
-traffic. `udp_routing_cache_map` and `udp_bindings_map` retain routing-cache and
-proxy-association responsibilities, not direction evidence. Genuine inbound
-replies across process replacement depend on still-valid system CT; without it,
-session continuity is not guaranteed.
+UDP retains `udp_conn_state_map`, `udp_inbound_pending_map`, bindings, routing caches, and timers. Host-namespace conntrack (CT) supplies the direction evidence needed to restore inbound replies in a fresh private generation:
 
-`DAE_REPLY_MARK` identifies a synthetic relay reply, not the client's connection
-direction. WAN synthetic UDP replies require the correct existing host CT REPLY
-direction before reinjection. A late reply with missing or mismatched CT is
-dropped rather than allowed to create a reverse connection. LAN synthetic replies
-go directly to LAN egress and do not require host CT for ordinary LAN relay.
+- **Direction rules**: Only `CT_ORIGINAL` creates inbound pending state, and only `CT_REPLY` restores inbound replies. LAN ingress looks up the packet's forward tuple in the default CT zone; local WAN egress reads attached CT (handling NAT-translated packets). Missing/expired CT and `NOTRACK` never prove direct or inbound traffic; without valid system CT, inbound continuity across replacement is not guaranteed.
+- **Synthetic relay replies**: `DAE_REPLY_MARK` marks a synthetic reply, not connection direction. WAN synthetic replies must match an existing host CT `REPLY` entry before reinjection — late replies with missing or mismatched CT are dropped instead of creating reverse CT. LAN synthetic replies go straight to LAN egress and do not need host CT.
+- **Startup/replacement preflight**: Exchanges real IPv4/IPv6 loopback UDP packets in the serving host namespace and verifies `ORIGINAL`/`REPLY` with an unattached BPF probe (testing lookup/release, options ABI, verifier support, and live tracking without attaching loopback TC, changing firewall rules, or flushing CT). Missing CT support fails startup or replacement preparation with family/stage-specific errors. Loopback success does not guarantee interface-specific `NOTRACK`, custom zones, or future firewall edits; normal runtime lookup misses still follow routing admission.
 
-Missing required CT support rejects startup or replacement preparation. The
-preflight exchanges real IPv4/IPv6 loopback UDP packets in the serving host
-namespace, then checks ORIGINAL/REPLY with an unattached BPF probe. This tests
-lookup/release, options ABI, verifier support and actual namespace tracking,
-not just module presence. Production preflight does not attach loopback TC,
-change firewall rules or flush CT. Errors distinguish probe loading, UDP
-exchange and direction-query failures by family and stage. A successful loopback
-check does not guarantee interface-specific NOTRACK, custom zones or future
-administrator changes. Business lookup misses still follow routing admission;
-they do not terminate the service or grant an inbound exemption.
+### CT and End-to-End Fixture Coverage
 
-- `TestHostConntrackIntegration` uses private network namespaces to cover enabled
-  tracking, no tracking, NOTRACK and a nondefault zone. Startup fixtures enable CT
-  explicitly in their own namespace rather than bypassing the production check.
-- In `control/kern/tests`, `TestUDPForwardConntrackReplacement` uses real CT and
-  isolated router/LAN/WAN endpoints. It covers IPv4/IPv6, outbound reply-first and
-  client-first ordering with and without SNAT, and the first local inbound reply
-  after replacement with and without DNAT. Other destinations on the same socket
-  must still follow the new routing rules.
-- `TestUDPInboundStateBehindRedirect` covers inbound reply direction after
-  REDIRECT. `TestUDPReplacementWithoutConntrack` rejects inferred inbound
-  exemptions without CT; `TestUDPReplyMarkerWithoutConntrack` checks that a reply
-  marker is not direction evidence. `TestUDPNotrackDoesNotExemptReplyAfterReplacement`
-  checks that NOTRACK cannot exempt a reply after replacement.
-- `TestUDPRelayDoesNotCreateInboundConntrack` uses production Netkit/veth paths
-  for LAN/WAN and IPv4/IPv6. It removes only the fixture flow's host CT, sends a
-  synthetic reply, and checks that WAN drops it, LAN direct delivery still works,
-  no reverse CT appears, and the next client packet is still captured. Run with
-  `DAE_TEST_ISOLATED=1` in isolated PID/network/mount namespaces with private bpffs,
-  never in a serving namespace.
+- **Host CT preflight (`TestHostConntrackIntegration`)**: Private network namespaces covering enabled tracking, no tracking, `NOTRACK`, and a non-default zone. Startup fixtures enable CT explicitly instead of bypassing the production check.
+- **UDP CT replacement (`control/kern/tests`)**: Isolated router/LAN/WAN endpoints with real CT covering IPv4/IPv6, outbound reply-first/client-first ordering (with and without SNAT), first local inbound reply after replacement (with and without DNAT), `REDIRECT`, non-exemption for other destinations on the same socket, and rejection of CT-less, reply-marker-only, or `NOTRACK` exemptions.
+- **Relay non-CT-creation (`TestUDPRelayDoesNotCreateInboundConntrack`)**: Uses production Netkit/veth paths (LAN/WAN, IPv4/IPv6), deletes only the fixture flow's host CT, injects a synthetic reply, and verifies WAN drops it, LAN delivers directly, no reverse CT appears, and the next client packet is still captured. Requires `DAE_TEST_ISOLATED=1` and isolated namespaces/bpffs.
+- **End-to-end replacement (`scripts/test-process-replacement.py`)**: Requires root, Python 3.12+, `iproute2`, `nftables`, and `util-linux`. Adds a minimal `nft` CT state rule only inside its private host namespace. Verifies single resident daemon process, stable PID/starttime/exe/lock inode, new `StartedAt`/startup log across real and forced same-ELF execs, preflight rejection keeping old API/traffic alive, uncached subscription prefetch before Block followed by strict replay after deleting local files and stopping servers, Block DNS denial (API may return 503, time out, or disconnect while only listener FDs survive exec), post-Block invalid-settings/occupied-port failure keeping guards and exports intact, idle TCP RSTs, listener reuse/port changes, stable FDs, and repeated SIGKILL cold recovery.
 
-The end-to-end `scripts/test-process-replacement.py` fixture also requires root,
-Python 3.12+, iproute2, nftables and `util-linux`. It adds a minimal nft CT state
-reference only in its private host namespace; production does not enable
-tracking by changing the host firewall. It checks a single resident business
-process, stable PID/starttime, actual `/proc/<pid>/exe` identity and a new API
-`StartedAt`/startup log for each exec, including forced same-ELF replacement.
-Preflight rejection must leave the old API and traffic available. Hold a controlled,
-uncached subscription download before Block and require the old API and captured
-traffic to continue, with shared exports unchanged. After input preparation,
-change or remove the configuration/includes and local resource files and stop the
-subscription server: strict exec replay must consume the accepted inputs without
-extra requests or rediscovering files. Separately verify Block with guards present,
-captured DNS denied without direct leakage, and exports unchanged until commit.
-During Block, API requests may receive 503, time out or disconnect: retained
-listener FDs do not keep Go HTTP servers alive. Invalid settings and ports occupied by another process
-are post-Block failures that retain guards, fixed objects and existing exports;
-normal cold startup recovers after repair, but the old operation fails. The fixture
-also checks idle TCP resets, listener reuse/port changes, stable FDs and repeated
-SIGKILL/cold recovery.
-
-After building, add `--wan` to exercise daemon identity through a real private WAN:
+Run with `--wan` to exercise daemon identity across a real private `wan0` veth and `upstream` namespace (verifying uncached WAN prefetch before Block, zero extra requests on exec replay, and that ordinary PIDs remain blocked for that same destination across every phase):
 
 ```sh
 sudo python3 -I scripts/test-process-replacement.py "$PWD/dae" --wan
 ```
 
-This mode creates a private `wan0` veth and an `upstream` network namespace with
-an HTTP subscription server, rather than bypassing capture through loopback. A
-random URL, an initially absent subscription cache, and matching URL/body in the
-validated response establish that target prefetch obtained uncached data before
-Block. Stop the server after preparation and require exec replay to make no extra
-request. An ordinary other PID must remain denied by the explicit block rule for
-that same destination while running, during prefetch, during Block and after
-takeover; daemon identity must not exempt other processes. Both modes
-use only isolated local networks, not the Internet. See the
-[test procedures (Chinese)](../../zh/development/testing-and-performance.md#进程热替换).
+Both modes use isolated local networks only. See the [test procedures (Chinese)](../../zh/development/testing-and-performance.md#进程热替换) for full details.
 
-## Same-PID exec tests
+## Replacement Measurements
 
-Run the unprivileged protocol and lifecycle tests first:
+### Timing Stages
 
-```sh
-go test -race ./internal/daemon ./internal/handoff
-```
+Keep these intervals separate when reporting replacement latency:
 
-`internal/handoff` uses its own test ELF for `TestSelfExec`, covering different
-images and forced same-image exec, stable PID/starttime, fresh package initialization
-and heap, preserved environment/arguments, child cleanup and stable FD counts.
-`TestExecFailure` checks exec errors and the FD whitelist; `TestSealedState` and
-`TestReadStateRejectsInvalidInput` check sealed memfd validation.
-`TestSignalsStopDrainsQueuedSIGTERM` checks the stop-signal barrier;
-`TestDrainChildren` and `TestChildrenAcrossThreads` check descendant cleanup and
-discovery across threads. In daemon, `TestReadReplacementRejectsInvalidState` and
-`TestStartupRejectsInvalidInheritedDescriptors` reject invalid internal entry;
-`TestStopReplacementCandidate` requires PID-exemption revocation before reaping.
-The kernel `TestReplacementPIDRevokedOnExit` checks that daemon or candidate exit
-also clears the temporary exemption without weakening `STOPPING`; unrelated exits
-do not revoke it.
+| Metric / Log field | Scope | Notes |
+| --- | --- | --- |
+| First full `Restore` | Validation, journal replay, expiry GC, rule matching, BPF projection | Not just file read time |
+| `Replacement inputs prepared` (`duration`, `bytes`) / `preparation_ms` | Parent prefetch start through sealed-archive validation, exemption revocation, and `Wait` | Includes target startup, probes, reads/downloads, userspace prep, sealing, and cleanup |
+| `Replacement datapath ready` (`cutover`) / `cutover_ms` | Final handoff description sealing through dataplane readiness | Includes API drain, Block, old shutdown, and post-exec init — not pure blocking time |
+| Continuous DNS inter-arrival gap | Client-observed gap between replies | Includes scheduling, client timeouts, and reconnects; a suite-wide gap spanning failures/cold recovery is not a single handoff's duration |
 
-On a systemd test host, test the real exec primitive without BPF:
+### Memory and CT Overhead
 
-```sh
-go test -c -o /tmp/dae-handoff.test ./internal/handoff
-sudo python3 -I scripts/test-exec-systemd.py /tmp/dae-handoff.test
-```
-
-The fixture creates uniquely named transient `Type=simple` and `Type=notify`
-units with `NotifyAccess=main`, `Restart=no` and `KillMode=control-group`. It checks
-stable MainPID/starttime across real ELF changes and forced same-ELF generations,
-preserved environment/arguments, child reaping, stable FDs, RELOADING → READY,
-normal stop and `Result=signal` after SIGKILL. Its RSS and idle CPU output measure
-only the minimal fixture, not daemon forwarding. Cleanup stops only its own units.
-
-## Replacement persistence and measurements
-
-Non-root input-boundary regressions include
-`TestPreparedInputsRebuildWithoutLiveSources` (configuration, local subscriptions,
-successful/failed remote subscriptions and modules after source deletion and
-server shutdown, unchanged accepted nodes and three requests, no live plugin),
-`TestUserspacePreparationCompilesStaticPlanBeforeInstances` (static routing without
-business BPF or live instances), and the `TestInputs*` codec/group tests. Pluginhost
-checks factory order, context ownership, missing declarations and resource-error
-rollback. Config, assets, geodata, routing and local-subscription tests cover frozen
-selection, ordinary security checks, missing replay entries and capture limits.
-The kernel-backed `TestPreparationConnectivityProjectsOriginalFallbackLease`
-checks that binding projects the retained lease rather than issuing a new policy
-identity during userspace preparation. `TestHostIdentityPrecedesBusinessMaps`
-also needs root: it checks that only socket-owner hooks/map exist initially, a real
-socket already has its kernel TGID, and subsequent business BPF reuses that map
-while temporary FDs are released.
-
-The daemon runs a short-lived target ELF preflight with its own effective run
-arguments, environment and working directory, not the reload CLI's environment.
-Preflight uses the target parser, plugin `Preflight` and kernel checks, then
-constructs a userspace control plane without business BPF. It reads configuration
-and include/glob selections, subscriptions, modules/dependencies, geodata and
-complete static plugin plans before Block. It does not read settings/Registry,
-construct live plugin instances, execute `Warm` or plugin workers, construct a full
-Runtime or publish client sets. The old dataplane and API remain available during
-prefetch; new configuration operations return 409. The parent revokes the temporary
-PID exemption before `Wait`. After preflight cleanup, the
-daemon freezes links, collects inherited FDs, and encodes and seals the handoff
-description before pausing plane requests and entering Block. The drain can be canceled
-without reinstalling the handler. Management reads/writes receive 503 during the drain;
-operation queries may time out or disconnect while only listener FDs survive exec.
-The API barrier freezes daemon writers, not external file editors.
-
-The internal handoff protocol version is 6. Same-PID exec retains only whitelisted
-FDs and carries the original process name in the sealed description. The handoff description remains a sealed memfd bounded to 64 KiB; operation
-inputs use a separate memfd created by the parent, written and sealed by the
-target through `ExtraFiles`. A single input or complete resource group is limited
-to 128 MiB; the whole archive, including its header, index, payload and digest, is
-limited to 512 MiB. Recovery validates seals, size, protocol, PID,
-the original deadline, FD roles/uniqueness and lock/namespace/link identities, then
-restores CLOEXEC before plugins can inherit FDs. There is no resident supervisor,
-predecessor-pidfd wait, adopted business worker or commit-authorization message.
-Before initialization, startup restores the process leader's `/proc/self/comm`;
-FD-based exec must not change the identity used by `pname()` routing.
-`TestRestoredProcessNameRoutesInternalRequests` checks restoration from a non-leader
-Go thread and fixed-name rules for internal DNS and resource requests. The exec
-fixture checks the name and lock inode across replacements and retries concurrent
-`dae run` after replacement and crash recovery.
-Old heap/goroutines disappear, so Runtime close, flush and descendant reaping must
-finish before exec. Stop signals and the remaining transaction deadline are checked
-at that boundary; the deadline does not reset. Permanently stuck ELF loading or
-package initialization still requires an external manager, not a resident watchdog.
-
-When resuming from validated sealed exec state, `Run` skips repeating
-`CheckKernelFeatures` already passed by the target ELF, but still runs plugin
-Configure/Preflight on the replayed configuration and loads/verifies business BPF;
-cold startup and restarts after failure retain full checks, settings/Registry
-are read only after the old writer closes, and no kernel-capability cache structure or configuration
-is introduced.
-
-Input replay is strict: configuration bytes and include/glob selection, asset
-locations and contents, and complete accepted resource-cache groups are frozen.
-Groups retain successful reads, failures, validated fallback and skipped-subscription
-decisions. Missing or inconsistent entries, corrupt archives and input limits are
-fatal; `ErrInputRecording`/`ErrInputReplay` must not trigger live fallback, compatibility
-fallback or optional-resource skip. Only initialization readers carry this context;
-runtime services and later reloads do not. No parsed `Config`/`Value`, live plane,
-settings or Registry objects are serialized.
-
-After exec, startup calls `settings.Open` once for outbound selection, private
-routing and later exports. It reconstructs userspace objects from the frozen raw
-inputs, then binds business BPF and builds live services. Downloads and static
-validation precede Block, but invalid final settings, ports occupied by another process, plugin
-construction, `Warm`, business BPF loading and publication may still fail after
-old-service retirement. Replay failure also retains guards, without fetching new
-inputs. The new runtime locally
-updates the socket lookup, peer DNS egress and both ingress links, then attaches new host TCX links after old guards.
-Temporary old WAN socket-owner hooks remain separate from new `pidLinks` until old
-guards retire. Their `socket_owner_map` storage stays generation-local; formal
-identity is registered in `daemon_identity_map`, including re-registration with
-old guards on a fresh recovery start. The exit hook unregisters the actual exiting
-identity without overwriting `STOPPING`; `replacement_pid_map` is a separate,
-temporary preflight exemption. `KernelProcessID`
-uses a temporary map-free BPF probe to obtain the kernel TGID for `PARAM` and the
-preflight hello, matching socket owners even inside a PID namespace without an
-extra socket-hot-path lookup.
-
-Logical routing identity is separate from the actual exempt TGID: the helper uses
-the old daemon's logical PID/pname for resource-request routing, while its actual
-kernel TGID receives the temporary exemption. Selector choices during prefetch are
-only old in-memory hints; final settings remain authoritative after exec. Formal
-Runtime startup establishes its namespace and interface view before compiling
-userspace routing, and installs minimal host socket-owner hooks before persistent
-proxy sockets. It loads business BPF only after userspace preparation. This keeps
-API exemptions and interface rules consistent with the installed host topology;
-the minimal hooks do not allocate business routing, traffic, timer or listener maps. Unbound
-connectivity updates retain their original fallback lease; token issuance waits
-until kernel projection after binding.
-
-DomainRegistry first restores during `PrepareKernel`, after old Runtime close/exec
-and before new host entries are installed. The old writer closes and completes its final flush before the
-new writer reads the final baseline/journal and enables persistence, preserving
-single-writer ownership without merging a warmup snapshot or forcing a baseline
-rebuild. `CommitReplacement` prepares client exports, installs the new downstream
-and host programs, applies the exports, then starts plugin workers through `Host.Start`, enables Registry persistence, validates
-complete hook coverage, publishes its canonical pins, incrementally releases old
-guards and enters `ONLINE`. `ONLINE` is this runtime's dataplane activation point,
-not an atomic publication of every hook and shared export. Its own guard bundles
-and `privatePins`/`preparing` interface freeze remain while `ConfirmReady` validates
-the attachments and sends READY within the original deadline. Successful notification
-grants canonical-pin cleanup ownership and clears `replacement_pending`. This bpffs
-marker is created before any canonical pin is replaced, even without a host guard. Fixed network
-objects and the Unix API socket also remain borrowed until final readiness. READY
-is a readiness notification, not a globally atomic commit receipt: a late READY
-failure or cancellation can still re-block and terminate the successor. This is
-failure handling after activation, not recovery of the old process; READY failures
-are not ignored.
-
-No shared exports change during preflight. Pre-Block failures keep the old service
-and resume admission to the original API handlers; post-Block failures retain applied sets and guards
-while cleaning temporary export backups, without resuming the old business or
-rolling back published sets. After commit, redundant guard-bundle cleanup and
-unreferenced old UDP timer-pin cleanup failures only log warnings, as does export
-backup cleanup after successful takeover. State/topology validation failures and
-errors retiring old guards before commit completes remain fatal. Ordinary
-configuration reload keeps its export rollback behavior. Full initialization is
-part of the interruption, with no lossless or fixed-duration guarantee. See
-[DNS persistence](../configuration/dns.md#persistence-and-diagnostics).
-
-`TestReplacementRestoresFinalRegistry` checks the predecessor's final append,
-compaction and activity renewals, current-rule projection, and normal journal
-appends without rebuilding a healthy baseline.
-`TestReplacementRegistryCloseBeforePersistence` checks that closing before
-restore or before persistence is enabled does not write back, including complete
-`.tmp` and legacy files. `TestReplacementRegistryProjectionFailureKeepsStaged`
-keeps incomplete projection from starting plugins, enabling persistence or
-releasing staging. `TestReplacementRegistryRejectsClosedPlane` checks the
-shutdown barrier. `TestReplacementOpensFinalSettings` checks that the candidate's
-first open sees the predecessor's final selector, MITM and membership preferences,
-which subsequent writes must preserve. `TestReplacementRejectsInvalidInitialSettings`
-rejects corrupt settings at that first open. These tests use temporary directories
-and map callbacks:
-
-```sh
-go test -race -tags=netgo,osusergo,trace ./control \
-  -run '^TestReplacement(OpensFinalSettings|RejectsInvalidInitialSettings|RestoresFinalRegistry|RegistryCloseBeforePersistence|RegistryProjectionFailureKeepsStaged|RegistryRejectsClosedPlane)$' -count=1
-```
-
-`TestReplacementFailureAfterBlockKernel` and
-`TestReplacementCloseFailureAfterBlockKernel` run the target test ELF's real
-parser/plugin Preflight and userspace input preparation; live plugin construction,
-`Warm` and workers must remain deferred.
-They check available old API/new-operation 409 during preflight, rejection and
-cancellation without retiring the old service or releasing its lock, and 503 only
-at final API drain. Invalid settings do not fail preflight. Cancellation or shared
-plugin state close errors after Block must prevent exec and new exports, retaining
-old sets, fixed objects and pinned guards.
-
-`TestReplacementReadinessFailureKernel` and
-`TestReplacementReadinessCanceledKernel` cover failures after datapath publication,
-while fixed objects remain borrowed: a failed READY notification or canceled startup
-must re-block before shutdown, retain fixed objects and keep published sets.
-These checks cover failure handling after `ONLINE`, not rollback to the old process
-or an atomic commit acknowledged by READY. Configuration operations remain blocked
-until the replacement operation completes.
-`TestReplacementReadinessSuccessKernel` receives READY over a local Unix datagram
-socket and checks that only successful readiness ends recovery protection and
-transfers deletion ownership. `TestReplacementClaimKeepsInterfaceFreezeUntilReady`
-checks that failed state/topology validation preserves `privatePins` and the
-interface freeze, and only a successful claim releases them. Redundant bundle
-cleanup failures on an already committed runtime must warn rather than fail the
-claim; tests must keep these separate from fatal validation or old-guard retirement
-errors. Normal shutdown must then remove the adopted network objects, canonical
-pins and Unix socket.
-
-`TestStartupStopBeforeRunKernel` blocks in I/O after `OpenStartup` but before
-`Run`, modeling configuration reads that do not accept context cancellation.
-SIGTERM must trigger the 15-second shutdown watchdog's forced exit. Startup
-installs the only `watchShutdown` before configuration I/O and owns cancellation
-and the recovery deadline. Run shares this lifecycle without handing over a
-watchdog or resetting an already-started stop deadline. This test requires root,
-`DAE_TEST_ISOLATED=1`, isolated PID/network/mount namespaces and private `/run`.
-It does not extend daemon watchdog protection to ELF loading or package initialization.
-
-`TestStartupLifecycleBudget` uses virtual time to check completed preparation,
-recovery expiry before Run, an earlier stop signal and repeated shutdown requests.
-Completing preparation must not cancel the business context; repeated shutdown
-requests must not extend the grace period. `TestStartupJoinsExpiredPreparation`
-checks that stopping the recovery timer joins an already-running cancellation
-callback, preventing expiry from arriving after readiness. These lifecycle tests
-do not require root.
-
-`TestReplacementSnapshotFileOwnership` uses local files without root to check
-one-time FD transfer, repeated snapshot release and closing only untransferred FDs.
-
-`TestReplacementRetainsSocketIdentityHooksKernel` checks temporary old WAN identity
-hooks across Runtime close, private old/new socket storage, kernel TGID agreement
-with real socket owners, rejected swapped hook FDs without leaks, and guard/hook
-retention on cancellation or topology change. It also runs real `PrepareKernel`
-to check that final Registry restoration happens once, before attachment installation
-and without enabling persistence early. Exported FDs
-transferred by `TakeFiles` must survive snapshot release and old Runtime close,
-and remain importable by the new Runtime; the snapshot closes only untransferred
-FDs. Successful Commit retires only the old hooks. `TestReplacementCommitCancellationWithoutHost` checks
-cancellation without a MITM host; `TestReplacementRequiresPreparationBeforeCommit`
-rejects an unprepared or unpublished replacement.
-
-`TestReplacementCommitExportsFailureKernel/prepare` rejects an incompatible nft
-set before consuming pending attachments or adding guards, leaving old exports
-unchanged. Its `after-apply` case fails `Host.Start` after
-real ipset/nft publication; `partial-apply` uses nft capacity to fail publication
-partway through. Both keep applied sets and staged/guard protection while removing
-temporary backups. Run each kernel test in a fresh test process with root,
-`DAE_TEST_ISOLATED=1`, isolated PID/network/mount namespaces, private `/run` and bpffs.
-
-Surge's `TestRuntimePersistentStoreIsLazy` checks construction, `Warm`, a script
-that does not access the store, and `Close` without loading contents or creating
-store directories, JSON or `.lock`. `TestRuntimePersistentStoreSharedBeforeFirstAccess`
-checks sharing before access and closing one runtime while the other remains
-usable. Store tests cover external atomic replacement before the first read/write,
-invalid JSON/FIFO failure and repair, cross-process merging, flock and gate deadlines:
-
-```sh
-CGO_ENABLED=1 go test -race ./plugins/surge \
-  -run '^(TestRuntimeStore|TestRuntimePersistentStore|TestRuntimeRetiredStoreIsReleased|TestConfiguredStore)' -count=1
-```
-
-Run for both backends; add `-tags=surge_nodejs` for Node, retaining `CGO_ENABLED=1`
-for race testing. Node worker tests need delegated cgroup v2 memory; use the
-[temporary-unit procedure (Chinese)](../../zh/development/testing-and-performance.md)
-rather than changing a running service. Store construction may still perform path
-metadata I/O; it does not read the store contents. Actual read/write calls retain
-refresh checks, cross-process write locking and atomic save behavior; invalid files
-fail at access without being overwritten and can be retried after repair. This
-contract does not defer all caches or certificates.
-
-Distinguish the first full `Restore` from the complete cutover stage. Restore
-includes validation, journal replay, expiry collection, rule matching and BPF
-projection, not just file reads. The `Replacement inputs prepared` log's `duration`
-runs from the parent's prefetch start through receipt and validation of the sealed
-archive, exemption revocation and `Wait`; `bytes` reports the archive size. It
-includes target startup, probes, reads/downloads, validation, userspace preparation,
-sealing and cleanup, not just disk/network I/O or local construction. The
-`Replacement datapath ready` log's `cutover` field measures final description
-sealing through dataplane readiness, including API draining, Block, old shutdown
-and initialization after exec. It is not pure traffic-blocking time. The fixture
-reports these as `preparation_ms` and `cutover_ms`. Report
-continuous DNS inter-arrival gaps separately: they also include scheduling,
-client timeouts and connection setup, not pure blocking time or a zero-loss
-guarantee. A suite-wide gap spanning failures and cold recovery is not a successful
-handoff's duration.
-
-For memory, sum `/proc/<pid>/smaps_rollup` PSS and `Private_Clean + Private_Dirty`
-over the entire daemon process tree, including temporary preflight and plugin
-children. Record stable states and the sampled replacement peak; the end-to-end
-fixture samples every 20 ms. Report the interval, process count, configuration,
-resource-cache state and toolchain, since shorter transients may be missed.
-Main-PID RSS, minimal exec-fixture RSS and isolated BPF-map allocations are not
-substitutes for total memory or replacement savings. Compare CT lookup costs with
-fixed rules, packet sequences, CPU, kernel and toolchain, using both kernel
-`bpf-ns/op` and real UDP latency/throughput; map memory or a routing-cache-only
-benchmark is not sufficient.
+- **Process-tree memory**: Sum `/proc/<pid>/smaps_rollup` `PSS` and `Private_Clean + Private_Dirty` across the entire daemon tree (including temporary preflight and plugin children). Report stable states, 20 ms sampled peak, sampling interval, process count, config, resource-cache state, and toolchain. Do not substitute main-PID RSS, minimal exec-fixture RSS, or isolated BPF-map memory for total memory.
+- **CT lookup cost**: Fix rules, packet sequences, CPU, kernel, and toolchain, and report both kernel `bpf-ns/op` and real UDP latency/throughput.
 
 ## Pre-commit Hook
 
-This repo uses [pre-commit hook](https://github.com/pre-commit/pre-commit-hooks) to apply linting check prior to writing commit to local Git history. To set up pre-commit, do the followings:
+This repository uses [pre-commit](https://github.com/pre-commit/pre-commit-hooks) to lint commits locally:
 
 ```bash
-# install pre-commit
 pip3 install pre-commit
-# install pre-commit hooks
 pre-commit install
 ```
 
-## How to make a clean pull request
+## How to Make a Clean Pull Request
 
-- Create a `personal fork` of the project on GitHub.
-- Clone the fork on your local machine. Your remote repo on GitHub is called `origin`.
-- Add the original repository as a remote called `upstream`.
-- If you created your fork a while ago be sure to pull upstream changes into your local repository.
-- Create a new branch to work on! Branch from `next`.
-- Implement/fix your feature, comment your code.
-- Follow the code style of the project, including indentation.
-- If the project has tests run them! For routine unit tests, use `make test`. For eBPF tests, use `make ebpf-test`.
-- Write or adapt tests as needed.
-- Add or change the documentation as needed.
-- Squash your commits into a single commit with Git's [interactive rebase](https://help.github.com/articles/interactive-rebase). Create a new branch if necessary.
-- Push your branch to your fork on GitHub, the remote `origin`.
-- From your fork open a pull request in the correct branch. Target the project's `next` branch.
-- Once the pull request is approved and merged you can pull the changes from `upstream` to your local repo and delete
-  your extra branch(es).
+1. Fork the repository on GitHub, clone your fork (`origin`), and add the main repo as `upstream`.
+2. Pull the latest `upstream/next` and create a feature branch from `next`.
+3. Implement your change, add or update tests (`make test`, `make ebpf-test`), and update documentation as needed.
+4. Squash commits cleanly with Git's [interactive rebase](https://help.github.com/articles/interactive-rebase) and write present-tense commit messages following the [commit message guide](commit-msg-guide.md) (describe what the commit does when applied, not what you did).
+5. Push your branch to `origin` and open a pull request targeting `next`.
+6. After merge, pull `upstream/next` and delete your merged branch.
 
-And last but not least: Always write your commit messages in the present tense. Your commit message should describe what the commit, when applied, does to the code – not what you did to the code.
+## Re-requesting a Review
 
-## Re-requesting a review
-
-Please do not ping your reviewer(s) by mentioning them in a new comment. Instead, use the re-request review functionality. Read more about this in the [GitHub docs, Re-requesting a review](https://docs.github.com/en/free-pro-team@latest/github/collaborating-with-issues-and-pull-requests/incorporating-feedback-in-your-pull-request#re-requesting-a-review).
+Use GitHub's built-in **Re-request review** button instead of pinging reviewers in a comment. See [GitHub docs: Re-requesting a review](https://docs.github.com/en/free-pro-team@latest/github/collaborating-with-issues-and-pull-requests/incorporating-feedback-in-your-pull-request#re-requesting-a-review).

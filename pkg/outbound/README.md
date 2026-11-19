@@ -1,50 +1,38 @@
 # Outbound
 
-Client protocol chains for dae, using `net.Conn`, `net.PacketConn`, `DialContext`
-and `ListenPacket`.
+`pkg/outbound` provides client-side proxy protocol chains for dae over standard `net.Conn`, `net.PacketConn`, `DialContext`, and `ListenPacket` interfaces.
 
-Protocols: Shadowsocks (AEAD, 2022 and stream ciphers), SSR, VMess AEAD,
-VLESS/Vision, Trojan, SOCKS5, HTTP, AnyTLS, TUIC, Juicity and Hysteria2.
-Transports: TLS/uTLS/REALITY, WebSocket, gRPC/Gun, HTTPUpgrade, Meek,
-simple-obfs and client multiplexing.
+## Supported Protocols and Transports
 
-Protocols that need no server reply defer their request header to the first
-write and send it with the caller's first payload. On a TCP stream, a read or
-half-close before any write sends the header first, with at most the protocol's
-own end-of-stream or padding record; a UDP stream waits for its first datagram.
-Exchanges that need a reply complete before handoff.
-Sessions own shared resources and publish state for recovery; owners issue
-`Lease.Abort(cause)` to terminate dependent traffic. Stream failures never
-authorize shared-resource shutdown.
+- **Protocols**: Shadowsocks (AEAD, 2022, and stream ciphers), SSR, VMess AEAD, VLESS/Vision, Trojan, SOCKS5, HTTP, AnyTLS, TUIC, Juicity, and Hysteria2.
+- **Transports**: TLS/uTLS/REALITY, WebSocket, gRPC/Gun, HTTPUpgrade, Meek, simple-obfs, and client multiplexing.
 
-`Runtime.Dialer()` provides traffic operations and `Runtime.Session()` the optional
-controller. `Retire()` drains retained connections before releasing the chain.
-`netproxy.CloseWrite` preserves reads, or returns `errors.ErrUnsupported`.
-Recovery follows the first unavailable dependency and never replays data.
+## Lifecycle and Ownership
 
-The package can construct and retire protocol chains without dae's control
-plane, plugin host or health checker. Shared project dependencies outside
-`pkg/outbound` are the pure link parser in `pkg/proxylink` and the
-standard-library-only owned buffer reservations in `pkg/membuffer`.
-Packet queues share one process-wide budget; admission does not exceed it,
-including requests protected from later eviction.
+- **Deferred request headers**: Protocols that do not expect a server reply defer their request header until the first `Write` and send both together. On TCP streams, calling `Read` or half-closing before any `Write` flushes the header first (plus at most the protocol's own end-of-stream or padding record). UDP streams wait for their first datagram. Handshakes that require a reply complete before returning the connection.
+- **Runtime and retirement**: `Runtime.Dialer()` exposes traffic operations; `Runtime.Session()` returns an optional session controller. `Retire()` stops new dials and waits for retained connections to drain before releasing the chain.
+- **Half-close**: `netproxy.CloseWrite` preserves reverse reads when supported, or returns `errors.ErrUnsupported`.
+- **Sessions and failure isolation**: Sessions own shared connections and publish state events for recovery. Owners call `Lease.Abort(cause)` to tear down dependent traffic; single-stream errors never shut down a shared resource. Recovery follows the first unavailable dependency and never replays application data.
 
-HTTP/2 and QUIC pools share `netproxy.PoolState` for member availability, capacity
-demand and failure episodes. Protocols retain ownership of negotiation, stream
-admission and resource cleanup. `TrackConn` and `TrackPacketConn` preserve socket
-capabilities and release each owner once when a connection closes; nested
-tracking combines ownership without stacking connection wrappers. Health checks,
-group selection and the decision to sleep a physical path remain above this layer.
+## Dependencies and Connection Pooling
 
-HTTP proxies use CONNECT; HTTP transport mode uses PUT. VMess requires
-`alterId=0` and supports AES-GCM or ChaCha20-Poly1305 body encryption.
-VMess JSON share links accept numeric or string fields such as `port`, `aid`
-and `v`. `allowInsecure` accepts a boolean, a number (nonzero is true), `null`,
-`""` or a boolean string such as `"true"`, `"false"`, `"1"` or `"0"`; other
-strings are rejected. Parsing does not depend on daemon-wide JSON initialization.
+`pkg/outbound` can build and retire protocol chains independently of dae's control plane, plugin host, and health checker.
 
-Tests use local wire peers and real TLS/HTTP2/gRPC/QUIC implementations. Run from
-the repository root with its pinned quic-go dependency:
+- **Shared repo dependencies**: Only the pure link parser in `pkg/proxylink` and standard-library-only memory reservations in `pkg/membuffer`.
+- **Packet queue budget**: Packet queues share a single process-wide budget; admission never exceeds it, including for requests protected from later eviction.
+- **Shared pool state**: HTTP/2 and QUIC pools use `netproxy.PoolState` for member availability, capacity demand, and failure episodes, while each protocol retains ownership of negotiation, stream admission, and cleanup.
+- **Connection tracking**: `TrackConn` and `TrackPacketConn` preserve underlying socket capabilities and release each owner once on close; nested tracking merges ownership without stacking connection wrappers.
+- **Layer boundary**: Health checks, group selection, and physical-path sleep decisions live above this package.
+
+## Protocol Notes
+
+- **HTTP**: Proxy mode uses `CONNECT`; transport mode uses `PUT`.
+- **VMess**: Requires `alterId=0` and supports AES-GCM or ChaCha20-Poly1305 body encryption.
+- **VMess JSON share links**: Accept numeric or string values for `port`, `aid`, and `v`. `allowInsecure` accepts a boolean, a number (nonzero is true), `null`, `""`, or `"true"` / `"false"` / `"1"` / `"0"`; other strings are rejected. Link parsing does not depend on daemon-wide JSON initialization.
+
+## Testing
+
+Tests run against local wire peers and real TLS, HTTP/2, gRPC, and QUIC implementations. Run from the repository root (using the pinned `quic-go` dependency):
 
 ```sh
 nix-shell --run 'go test -race ./pkg/outbound/... -count=1'
