@@ -147,7 +147,7 @@ func TestMITMQUICReloadKernelIntegration(t *testing.T) {
 				return err
 			}})
 			endpoint.mitm = true
-			endpoint.firstDst, endpoint.firstIfindex = dst, 7
+			endpoint.firstDst = dst
 			endpoint.traffic = stats.DefaultStore.OpenConnection(d.StatsPath("direct", common.NetworkUDP4.NetworkType()), false)
 			plane.udpEndpoints.add(key, endpoint)
 			endpointDone := make(chan error, 1)

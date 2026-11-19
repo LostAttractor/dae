@@ -32,6 +32,26 @@ func (kl *KeyLocker[K]) Lock(key K) (l *locker, isNew bool) {
 	return l, !ok
 }
 
+// TryLock acquires the key without waiting for its current owner.
+func (kl *KeyLocker[K]) TryLock(key K) (*locker, bool) {
+	kl.mu.Lock()
+	defer kl.mu.Unlock()
+	if l := kl.m[key]; l != nil {
+		if !l.mu.TryLock() {
+			return nil, false
+		}
+		l.ref++
+		return l, true
+	}
+	if kl.m == nil {
+		kl.m = make(map[K]*locker)
+	}
+	l := &locker{ref: 1}
+	l.mu.Lock()
+	kl.m[key] = l
+	return l, true
+}
+
 func (kl *KeyLocker[K]) Unlock(key K, l *locker) {
 	l.mu.Unlock()
 

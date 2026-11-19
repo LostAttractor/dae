@@ -112,12 +112,11 @@ type UdpEndpoint struct {
 	unbind  func()
 
 	// The source key lock serializes initialization and packet delivery.
-	pending      *udpSetup
-	firstDst     netip.AddrPort
-	firstIfindex uint32
-	binding      bpfUdpBinding  // Immutable after publication; queued packets cannot inherit another source's association.
-	writeDst     netip.AddrPort // source key lock
-	writeAddr    *net.UDPAddr
+	pending   *udpSetup
+	firstDst  netip.AddrPort
+	binding   bpfUdpBinding  // Immutable after publication; queued packets cannot inherit another source's association.
+	writeDst  netip.AddrPort // source key lock
+	writeAddr *net.UDPAddr
 }
 
 // udpSetup exists only while collecting the first destination's packets.
@@ -359,21 +358,32 @@ func (p *UdpEndpointPool) packetBudget() *netproxy.PacketBudget {
 	return p.resources
 }
 
-// deliverMITM admits only the established first-destination bridge during
-// retirement. Other sockets keep the source's route, but cannot accept new work.
-func (p *UdpEndpointPool) deliverMITM(src, dst netip.AddrPort, ifindex uint32, data []byte) {
-	lock, _ := p.UdpEndpointKeyLocker.Lock(src)
+// deliverMITM only uses the established bridge observed at admission. The
+// receive loop must not wait for an unrelated dial or write on this source.
+func (p *UdpEndpointPool) deliverMITM(src, dst netip.AddrPort, ue *UdpEndpoint, result *routingResult, data []byte) {
+	if ue.firstDst != dst || !ue.acceptsRoutingSource(result) {
+		return
+	}
+	lock, ok := p.UdpEndpointKeyLocker.TryLock(src)
+	if !ok {
+		// Clearing setupOwner publishes mitm after initialization.
+		if ue.setupOwner.Load() == nil && ue.mitm && !ue.IsClosed() {
+			if current, exists := p.pool.Load(src); exists && current == ue {
+				dropMITMDrainBusy.Add(1)
+			}
+		}
+		return
+	}
 	defer p.UdpEndpointKeyLocker.Unlock(src, lock)
-	ue, ok := p.Get(src)
-	if !ok || !ue.mitm || ue.firstDst != dst || ue.firstIfindex != ifindex {
+	if !ue.mitm || connectionAbortCause(ue.lease, ue.policyLease, ue.routeLease) != nil {
 		return
 	}
-	if connectionAbortCause(ue.lease, ue.policyLease, ue.routeLease) != nil {
-		p.removeInBackgroundLocked(src, ue)
+	bridge, ok := netproxy.PacketConnAs[*mitmPacketConn](ue.conn)
+	if !ok || !p.refreshTimerLocked(src, ue, time.Now()) {
 		return
 	}
-	_, _ = ue.conn.WriteTo(data, net.UDPAddrFromAddrPort(dst))
-	ue.observeDomain(dst)
+	_, _ = bridge.WriteTo(data, net.UDPAddrFromAddrPort(dst))
+	ue.observeTarget(dst, false)
 }
 
 func (p *UdpEndpointPool) removeInBackground(key netip.AddrPort, endpoint *UdpEndpoint) {

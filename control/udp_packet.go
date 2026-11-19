@@ -88,6 +88,7 @@ var (
 	dropDNSAdmission  = netproxy.NewDrop("", netproxy.DropUpload, "dns_admission")
 	dropUploadMITM    = netproxy.NewDrop("", netproxy.DropUpload, "mitm_bridge_full")
 	dropDownloadMITM  = netproxy.NewDrop("", netproxy.DropDownload, "mitm_bridge_full")
+	dropMITMDrainBusy = netproxy.NewQuietDrop("", netproxy.DropUpload, "mitm_drain_busy")
 	// A request-routed MITM source sent to another destination, or a
 	// destination socket received from another source.
 	dropUploadFiltered   = netproxy.NewQuietDrop("", netproxy.DropUpload, "filtered")

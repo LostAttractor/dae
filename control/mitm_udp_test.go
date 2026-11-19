@@ -24,7 +24,7 @@ func TestMITMUDPSourceKeepsSeparateDestinations(t *testing.T) {
 	bridge, server := newMITMPacketPair(source, destination, nil)
 	selected := &udpLifecycleDialer{opened: make(chan *udpLifecyclePacket, 8)}
 	endpoint := newUdpEndpoint(&UdpEndpointOptions{PacketConn: bridge, NatTimeout: time.Minute})
-	endpoint.mitm, endpoint.firstDst, endpoint.firstIfindex = true, destination, 7
+	endpoint.mitm, endpoint.firstDst = true, destination
 	endpoint.binding = bpfUdpBinding{SourceOrigin: uint8(plugin.SourceLocal)}
 	endpoint.packetDialer = selected
 	endpoint.destinations = map[netip.AddrPort]udpDestination{destination: {target: destination}}
@@ -63,22 +63,56 @@ func TestMITMUDPDrainOnlyDeliversExactAssociation(t *testing.T) {
 	destination := netip.MustParseAddrPort("198.51.100.1:443")
 	bridge, server := newMITMPacketPair(source, destination, nil)
 	target := newUdpEndpoint(&UdpEndpointOptions{PacketConn: bridge, NatTimeout: time.Minute})
-	target.mitm, target.firstDst, target.firstIfindex = true, destination, 7
+	target.mitm, target.firstDst = true, destination
 	target.traffic = stats.DefaultStore.OpenConnection(stats.Path{}, false)
 	ordinary := newTestPacketConn(false)
 	target.sockets = map[netip.AddrPort]*udpSocket{destination: {conn: bridge}, {}: {conn: ordinary}}
 	endpoints.add(source, target)
-	for _, missing := range []struct {
+	stale := &UdpEndpoint{conn: bridge, mitm: true, firstDst: destination}
+	pendingSource := netip.MustParseAddrPort("192.0.2.3:51000")
+	pending := &UdpEndpoint{firstDst: destination, mitm: true, NatTimeout: time.Minute}
+	pending.setupOwner.Store(new(ControlPlane))
+	endpoints.add(pendingSource, pending)
+	ordinarySource := netip.MustParseAddrPort("192.0.2.4:51000")
+	ordinaryEndpoint := &UdpEndpoint{conn: newTestPacketConn(false), firstDst: destination, NatTimeout: time.Minute}
+	endpoints.add(ordinarySource, ordinaryEndpoint)
+	type attempt struct {
 		source, destination netip.AddrPort
-		ifindex             uint32
-	}{
-		{source, destination, 8},
-		{source, netip.MustParseAddrPort("198.51.100.1:8443"), 7},
-		{netip.MustParseAddrPort("192.0.2.2:51000"), destination, 7},
-	} {
-		endpoints.deliverMITM(missing.source, missing.destination, missing.ifindex, []byte("wrong association"))
+		endpoint            *UdpEndpoint
+		result              *routingResult
 	}
-	endpoints.deliverMITM(source, destination, 7, []byte("QUIC drain"))
+	misses := []attempt{
+		{source, destination, stale, nil},
+		{source, destination, target, &routingResult{RouteEpoch: 1}},
+		{source, netip.MustParseAddrPort("198.51.100.1:8443"), target, nil},
+		{netip.MustParseAddrPort("192.0.2.2:51000"), destination, target, nil},
+		{pendingSource, destination, pending, nil},
+		{ordinarySource, destination, ordinaryEndpoint, nil},
+	}
+	busyBefore, fullBefore := dropMITMDrainBusy.Load(), dropUploadMITM.Load()
+	for _, missing := range misses {
+		endpoints.deliverMITM(missing.source, missing.destination, missing.endpoint, missing.result, []byte("wrong association"))
+	}
+	for _, blocked := range append(misses, attempt{source, destination, target, nil}) {
+		lock, _ := endpoints.UdpEndpointKeyLocker.Lock(blocked.source)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			endpoints.deliverMITM(blocked.source, blocked.destination, blocked.endpoint, blocked.result, []byte("busy source"))
+		}()
+		select {
+		case <-done:
+			endpoints.UdpEndpointKeyLocker.Unlock(blocked.source, lock)
+		case <-time.After(time.Second):
+			endpoints.UdpEndpointKeyLocker.Unlock(blocked.source, lock)
+			<-done
+			t.Fatal("UDP ingress waited for a busy source")
+		}
+	}
+	if got := dropMITMDrainBusy.Load() - busyBefore; got != 1 || dropUploadMITM.Load() != fullBefore {
+		t.Fatalf("drain lock drops = %d, bridge queue drops = %d; want 1, 0", got, dropUploadMITM.Load()-fullBefore)
+	}
+	endpoints.deliverMITM(source, destination, target, nil, []byte("QUIC drain"))
 	_ = server.SetReadDeadline(time.Now().Add(time.Second))
 	buf := make([]byte, 32)
 	if n, _, err := server.ReadFrom(buf); err != nil || string(buf[:n]) != "QUIC drain" {
