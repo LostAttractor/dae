@@ -8,11 +8,11 @@ package status
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/daeuniverse/dae/api"
-
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
@@ -55,7 +55,7 @@ func tableUsageRow(usage api.TableUsage) table.Row {
 	if usage.Error != "" {
 		used = "unavailable"
 	}
-	return table.Row{tableName(usage), used, limit, ratio, usage.OnFull}
+	return table.Row{tableName(usage), fmt.Sprintf("%s/%s", used, limit), ratio, usage.OnFull}
 }
 
 func tableName(usage api.TableUsage) string {
@@ -86,26 +86,110 @@ func statusTableHealth(snapshot *api.StatusSnapshot) (healthStatus, []string) {
 	return health, reasons
 }
 
+func tableScopeCols() []statusColSpec {
+	return []statusColSpec{
+		{header: "NAME", align: text.AlignLeft, minWidth: 12},
+		{header: "USED/LIMIT", align: text.AlignLeft},
+		{header: "USE%", align: text.AlignLeft},
+		{header: "ON FULL", align: text.AlignLeft, dropGroup: 1},
+	}
+}
+
+func renderScopeTable(rows []table.Row, width int) string {
+	cols := tableScopeCols()
+	if len(rows) >= 6 && width >= 112 {
+		mid := (len(rows) + 1) / 2
+		left := layoutAdaptiveTable(cols, rows[:mid], 0)
+		right := layoutAdaptiveTable(cols, rows[mid:], 0)
+		leftW := text.StringWidthWithoutEscSequences(left.header)
+		for _, line := range left.rows {
+			leftW = max(leftW, text.StringWidthWithoutEscSequences(line))
+		}
+		rightW := text.StringWidthWithoutEscSequences(right.header)
+		for _, line := range right.rows {
+			rightW = max(rightW, text.StringWidthWithoutEscSequences(line))
+		}
+		if leftW+3+rightW <= width {
+			sep := dim(" │ ")
+			padTo := func(s string, target int) string {
+				w := text.StringWidthWithoutEscSequences(s)
+				if w >= target {
+					return s
+				}
+				return s + strings.Repeat(" ", target-w)
+			}
+			var out strings.Builder
+			out.WriteString(padTo(left.header, leftW))
+			out.WriteString(sep)
+			out.WriteString(right.header)
+			for i, line := range left.rows {
+				out.WriteByte('\n')
+				if i < len(right.rows) {
+					out.WriteString(padTo(line, leftW))
+					out.WriteString(sep)
+					out.WriteString(right.rows[i])
+				} else {
+					out.WriteString(line)
+				}
+			}
+			return out.String()
+		}
+	}
+	return renderAdaptiveTable(cols, rows, width)
+}
+
 // printTables lists every table when verbose; otherwise only tables needing
 // attention, so a healthy daemon shows none.
 func printTables(out io.Writer, usages []api.TableUsage, verbose bool) {
+	hasVisible := false
+	for _, usage := range usages {
+		if verbose || usage.Alert != nil {
+			hasVisible = true
+			break
+		}
+	}
+	if !hasVisible {
+		return
+	}
+	width := getStatusTerminalWidth()
+	fmt.Fprintf(out, "\n%s\n", sectionHeader("Tables", width))
+
 	// Present retained evidence before its kernel projection.
 	for _, usage := range usages {
 		if usage.Name == "domain-registry" && (verbose || usage.Alert != nil) {
-			fmt.Fprintf(out, "\n%s (on full: %s):\n", tableName(usage), usage.OnFull)
 			used := formatIECBytes(usage.Used)
 			if usage.Error != "" {
 				used = "unavailable"
 			}
-			fmt.Fprintf(out, "ESTIMATED MEMORY: %s / %s\n", used, formatIECBytes(usage.Limit))
+			limit := "unlimited"
+			if usage.Limit > 0 {
+				limit = formatIECBytes(usage.Limit)
+			}
+			var line string
+			if usage.Error == "" && usage.Limit > 0 {
+				ratio := formatRatio(float64(usage.Used) / float64(usage.Limit))
+				line = fmt.Sprintf("%s  %s / %s %s", tableName(usage), used, limit, dim(fmt.Sprintf("(%s, on full: %s)", ratio, usage.OnFull)))
+			} else {
+				line = fmt.Sprintf("%s  %s / %s %s", tableName(usage), used, limit, dim(fmt.Sprintf("(on full: %s)", usage.OnFull)))
+			}
+			writeStatusLine(out, line, width)
 			if detail := usage.Breakdown; detail != nil {
-				printTable(out, table.Row{"PAIRS", "DOMAINS", "IPs", "IPv4", "IPv6", "GC (PAIRS)"}, []table.Row{
-					{detail.Pairs, detail.Domains, detail.IPs, detail.IPv4, detail.IPv6, detail.GC},
-				})
-				fmt.Fprintf(out, "INCOMPLETE BUCKETS: %d; PAIR OMISSIONS: %d\n", detail.IncompleteBuckets, detail.OmittedPairs)
+				parts := []string{
+					fmt.Sprintf("pairs %d", detail.Pairs),
+					fmt.Sprintf("domains %d", detail.Domains),
+					fmt.Sprintf("IPs %d (v4 %d, v6 %d)", detail.IPs, detail.IPv4, detail.IPv6),
+					fmt.Sprintf("gc %d", detail.GC),
+					fmt.Sprintf("incomplete %d", detail.IncompleteBuckets),
+					fmt.Sprintf("omitted %d", detail.OmittedPairs),
+				}
+				for _, wrapped := range wrapIndentedLine("  ", "  ", parts, " · ", width, dim) {
+					fmt.Fprintln(out, wrapped)
+				}
 			}
 			if usage.Error != "" {
-				fmt.Fprintf(out, "%s: unavailable: %s\n", usage.Name, usage.Error)
+				for _, wrapped := range wrapIndentedText("  ", "unavailable: ", usage.Error, width, nil, nil) {
+					fmt.Fprintln(out, wrapped)
+				}
 			}
 		}
 	}
@@ -122,17 +206,26 @@ func printTables(out io.Writer, usages []api.TableUsage, verbose bool) {
 			continue
 		}
 		fmt.Fprintf(out, "\n%s tables:\n", strings.ToUpper(scope[:1])+scope[1:])
-		printTable(out, table.Row{"NAME", "USED", "LIMIT", "USAGE%", "ON FULL"}, rows)
+		fmt.Fprintln(out, renderScopeTable(rows, width))
 		for _, usage := range shown {
 			if usage.Error != "" {
-				fmt.Fprintf(out, "%s: unavailable: %s\n", usage.Name, usage.Error)
+				for _, wrapped := range wrapIndentedText("  ", usage.Name+": unavailable: ", usage.Error, width, nil, nil) {
+					fmt.Fprintln(out, wrapped)
+				}
 			}
 			if usage.Name == "domain-kernel" {
 				omitted := "unavailable"
 				if usage.Error == "" {
 					omitted = fmt.Sprint(max(0, int64(usage.Candidates)-usage.Limit))
 				}
-				fmt.Fprintf(out, "%s: CANDIDATES %d; OMITTED %s; PENDING %d\n", usage.Name, usage.Candidates, omitted, usage.Pending)
+				parts := []string{
+					fmt.Sprintf("domain-kernel: candidates %d", usage.Candidates),
+					"omitted " + omitted,
+					fmt.Sprintf("pending %d", usage.Pending),
+				}
+				for _, wrapped := range wrapIndentedLine("  ", "  ", parts, " · ", width, dim) {
+					fmt.Fprintln(out, wrapped)
+				}
 			}
 		}
 	}
@@ -148,19 +241,9 @@ func nodeLabel(status api.NodeStatus, index int) string {
 	return fmt.Sprintf("#%d", index)
 }
 
-func annotatedNodeLabel(status api.NodeStatus, index int) string {
-	label := nodeLabel(status, index)
-	if selection := status.Selection; selection != nil {
-		if selection.Degraded {
-			if status.Health == api.NodeHealthHealthy {
-				label += fmt.Sprintf(" [recover %s/%s verified]", selection.RecoveryElapsed.Round(time.Millisecond), selection.FailureRecovery)
-			} else {
-				label += " [degraded]"
-			}
-		}
-	}
+func nodeAnnotationParts(status api.NodeStatus) []string {
 	if status.Annotation == nil {
-		return label
+		return nil
 	}
 	parts := make([]string, 0, 2)
 	if status.Annotation.Priority != nil {
@@ -180,91 +263,69 @@ func annotatedNodeLabel(status api.NodeStatus, index int) string {
 		}
 		parts = append(parts, latency)
 	}
+	return parts
+}
+
+func annotatedNodeLabel(status api.NodeStatus, index int) string {
+	label := nodeLabel(status, index)
+	if selection := status.Selection; selection != nil {
+		if selection.Degraded {
+			if status.Health == api.NodeHealthHealthy {
+				label += fmt.Sprintf(" [recover %s/%s verified]", selection.RecoveryElapsed.Round(time.Millisecond), selection.FailureRecovery)
+			} else {
+				label += " [degraded]"
+			}
+		}
+	}
+	parts := nodeAnnotationParts(status)
 	if len(parts) == 0 {
 		return label
 	}
 	return label + " [" + strings.Join(parts, ",") + "]"
 }
 
-func networkStatusRow(group api.GroupStatus, network api.NetworkIndex) table.Row {
+func compactAnnotatedNodeLabel(status api.NodeStatus, index int) string {
+	label := nodeLabel(status, index)
+	if selection := status.Selection; selection != nil && selection.Degraded {
+		if status.Health == api.NodeHealthHealthy {
+			label += fmt.Sprintf(" [recover %s/%s]", selection.RecoveryElapsed.Round(time.Millisecond), selection.FailureRecovery)
+		} else if status.Health != api.NodeHealthUnhealthy {
+			label += " [degraded]"
+		}
+	}
+	parts := nodeAnnotationParts(status)
+	if len(parts) == 0 {
+		return label
+	}
+	return label + " [" + strings.Join(parts, ",") + "]"
+}
+
+func networkRouteLabel(group api.GroupStatus, network api.NetworkIndex) (route string, selected bool) {
 	support := group.NetworkSupport(network)
-	route := colorNetworkSupport(support)
 	selectedID := group.SelectedNodeIDs[network]
-	for index, node := range group.Nodes {
-		if selectedID != "" && node.ID == selectedID {
-			route = colorSelected(nodeLabel(node, index), true)
-			break
+	if selectedID != "" {
+		for index, node := range group.Nodes {
+			if node.ID == selectedID {
+				return colorSelected(nodeLabel(node, index), true), true
+			}
 		}
+		return colorSelected(selectedID, true), true
 	}
-	if selectedID == "" && support == api.NetworkSupportConfirmed {
+	if support == api.NetworkSupportConfirmed {
 		if group.NetworkRoutable(network) {
-			route = colorize("available", text.FgGreen)
-		} else {
-			route = colorize("down", text.FgRed)
+			return colorize("available", text.FgGreen), false
 		}
+		return colorize("down", text.FgRed), false
 	}
+	return colorNetworkSupport(support), false
+}
+
+func networkStatusRow(group api.GroupStatus, network api.NetworkIndex) table.Row {
+	route, _ := networkRouteLabel(group, network)
 	return table.Row{
 		network.String(),
 		route,
 		formatConnCounts(group.Networks[network]),
-	}
-}
-
-type verboseNodeHealthCells struct {
-	state        string
-	latency      any
-	upRatio      any
-	upRatio24h   any
-	healthySince string
-	failure      any
-	lastCheck    string
-}
-
-func verboseNodeHealth(status api.NodeStatus) verboseNodeHealthCells {
-	cells := verboseNodeHealthCells{
-		state:        "-",
-		latency:      nodeLatency(status),
-		upRatio:      "-",
-		upRatio24h:   "-",
-		healthySince: "-",
-		failure:      "-",
-		lastCheck:    "-",
-	}
-	if status.ChecksConnectivity {
-		availability := status.Availability
-		cells.state = colorNodeState(nodeHealth(status), "")
-		if sleeping(status) {
-			cells.state = "dormant"
-		}
-		cells.upRatio = availabilityCell(availability.UpRatio, availability.ChecksFailed, availability.ChecksTotal).Decorate(func(value string) string { return colorRatio(availability.UpRatio, value) })
-		cells.upRatio24h = availabilityCell(availability.Recent24h.UpRatio, availability.Recent24h.ChecksFailed, availability.Recent24h.ChecksTotal).Decorate(func(value string) string { return colorRatio(availability.Recent24h.UpRatio, value) })
-		cells.healthySince = formatAgoWithChecks(availability.AliveSince, availability.ChecksSinceAlive)
-		cells.failure = failureCell(availability.LastFailureStartedAt, availability.LastFailureDuration)
-		cells.lastCheck = formatAgo(availability.LastCheckAt)
-	}
-	return cells
-}
-
-func nodeStatusRow(status api.NodeStatus, index int, selected api.NetworkValues[string], now time.Time) table.Row {
-	networks, isSelected := nodeNetworks(status, selected)
-	health := verboseNodeHealth(status)
-	return table.Row{
-		colorSelected(annotatedNodeLabel(status, index), isSelected),
-		emptyDash(status.Subtag),
-		emptyDash(status.Protocol),
-		emptyDash(nodeSessionState(status)),
-		health.state,
-		networks,
-		health.latency,
-		health.upRatio,
-		health.upRatio24h,
-		health.failure,
-		health.healthySince,
-		health.lastCheck,
-		formatAgo(status.Availability.LastConnFailAt),
-		formatConnCounts(status.Stats),
-		formatRecovery(status.Recovery, now),
-		formatRecoveryFailure(status.Failure),
 	}
 }
 
@@ -274,7 +335,7 @@ func sleeping(status api.NodeStatus) bool {
 	return status.Dormant && status.Health != api.NodeHealthUnhealthy
 }
 
-func nodeLatency(status api.NodeStatus) any {
+func nodeLatency(status api.NodeStatus) string {
 	if status.Latency == nil || nodeHealth(status) != nodeHealthHealthy && !sleeping(status) {
 		return "-"
 	}
@@ -282,16 +343,16 @@ func nodeLatency(status api.NodeStatus) any {
 	last := latency.Last.Seconds() * 1000
 	average := latency.Avg10.Seconds() * 1000
 	moving := latency.MovingAvg.Seconds() * 1000
-	formatted := clitable.Parts(fmt.Sprintf("%.0f", last), "/", fmt.Sprintf("%.0f", average), "/", fmt.Sprintf("%.0f", moving))
+	formatted := fmt.Sprintf("%.0f/%.0f/%.0f", last, average, moving)
 	if sleeping(status) && status.Selection != nil {
-		return formatted.Decorate(func(value string) string { return value + " @" + formatAgo(status.Selection.MeasuredAt) })
+		return formatted + " @" + formatAgo(status.Selection.MeasuredAt)
 	}
-	return formatted.Decorate(func(value string) string { return colorLatency(moving, value) })
+	return colorLatency(moving, formatted)
 }
 
 func compactNodeState(status api.NodeStatus, now time.Time) string {
 	if sleeping(status) {
-		return "dormant"
+		return dim("dormant")
 	}
 	state := nodeHealth(status)
 	if !status.ChecksConnectivity {
@@ -300,20 +361,31 @@ func compactNodeState(status api.NodeStatus, now time.Time) string {
 	var detail string
 	recovery := status.Recovery
 	if recovery.Phase != "" && recovery.Phase != api.RecoveryReady {
-		detail = formatRecovery(recovery, now)
+		detail = formatRecoveryCompact(recovery, now)
+	}
+	if state == nodeHealthConfirming && detail != "" {
+		state = "confirming"
 	}
 	return colorNodeState(state, detail)
 }
 
-func compactUpRatios(status api.NodeStatus) any {
+func verbosePrimaryNodeState(status api.NodeStatus) string {
+	if sleeping(status) {
+		return dim("dormant")
+	}
+	if !status.ChecksConnectivity {
+		return colorNodeState(nodeSessionState(status), "")
+	}
+	return colorNodeState(nodeHealth(status), "")
+}
+
+func compactUpRatios(status api.NodeStatus) string {
 	if nodeHealth(status) == nodeHealthUnknown {
 		return "-"
 	}
 	availability := status.Availability
-	formatted := clitable.Parts(fmt.Sprintf("%.1f", availability.UpRatio*100), "/", fmt.Sprintf("%.1f%%", availability.Recent24h.UpRatio*100))
-	return formatted.Decorate(func(value string) string {
-		return colorRatio(min(availability.UpRatio, availability.Recent24h.UpRatio), value)
-	})
+	formatted := fmt.Sprintf("%.1f/%.1f%%", availability.UpRatio*100, availability.Recent24h.UpRatio*100)
+	return colorRatio(min(availability.UpRatio, availability.Recent24h.UpRatio), formatted)
 }
 
 func recentFailureEpisode(status api.NodeStatus, now time.Time) bool {
@@ -337,7 +409,7 @@ func recentNodeFailure(status api.NodeStatus, now time.Time) bool {
 	return status.ChecksConnectivity && (status.Availability.Recent24h.ChecksFailed > 0 || recentFailureEpisode(status, now))
 }
 
-func compactFailure(status api.NodeStatus, now time.Time) any {
+func compactFailure(status api.NodeStatus, now time.Time) string {
 	if !recentNodeFailure(status, now) {
 		return "-"
 	}
@@ -345,11 +417,11 @@ func compactFailure(status api.NodeStatus, now time.Time) any {
 	if !recentFailureEpisode(status, now) {
 		return colorize(fmt.Sprintf("%dchk", availability.Recent24h.ChecksFailed), text.FgYellow)
 	}
-	formatted := clitable.Parts(failureDuration(now.Sub(availability.LastFailureStartedAt)), "/", failureDuration(availability.LastFailureDuration))
-	if nodeHealth(status) == nodeHealthUnhealthy {
-		return formatted.Decorate(func(value string) string { return colorize(value, text.FgRed) })
+	formatted := fmt.Sprintf("%s/%s", failureDuration(now.Sub(availability.LastFailureStartedAt)), failureDuration(availability.LastFailureDuration))
+	if status.Health == api.NodeHealthUnhealthy {
+		return colorize(formatted, text.FgRed)
 	}
-	return formatted.Decorate(func(value string) string { return colorize(value, text.FgYellow) })
+	return colorize(formatted, text.FgYellow)
 }
 
 func hasRecentNodeFailure(nodes []api.NodeStatus, now time.Time) bool {
@@ -361,11 +433,26 @@ func hasRecentNodeFailure(nodes []api.NodeStatus, now time.Time) bool {
 	return false
 }
 
+func pathCellWithGutter(label string, selected bool) string {
+	gutter := "  "
+	if selected {
+		gutter = colorSelected("* ", true)
+	}
+	return gutter + colorSelected(label, selected)
+}
+
+func truncatePathCell(value string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	return text.Snip(value, maxWidth, "…")
+}
+
 func compactNodeStatusRow(status api.NodeStatus, index int, selected api.NetworkValues[string], showFailure bool, now time.Time) table.Row {
-	networks, isSelected := nodeNetworks(status, selected)
+	networks, isSelected := nodeNetworksClean(status, selected)
 	row := table.Row{
-		colorSelected(annotatedNodeLabel(status, index), isSelected),
-		emptyDash(status.Protocol),
+		pathCellWithGutter(compactAnnotatedNodeLabel(status, index), isSelected),
+		compactProtocol(status.Protocol),
 		compactNodeState(status, now),
 		networks,
 		nodeLatency(status),
@@ -375,6 +462,19 @@ func compactNodeStatusRow(status api.NodeStatus, index int, selected api.Network
 		row = append(row, compactFailure(status, now))
 	}
 	return append(row, formatConnCounts(status.Stats))
+}
+
+func verboseNodePrimaryRow(status api.NodeStatus, index int, selected api.NetworkValues[string], now time.Time) table.Row {
+	networks, isSelected := nodeNetworksClean(status, selected)
+	return table.Row{
+		pathCellWithGutter(annotatedNodeLabel(status, index), isSelected),
+		verbosePrimaryNodeState(status),
+		networks,
+		nodeLatency(status),
+		compactUpRatios(status),
+		formatConnCounts(status.Stats),
+		formatRecovery(status.Recovery, now),
+	}
 }
 
 func uncheckedNetworkRows(group api.GroupStatus) []table.Row {
@@ -398,32 +498,76 @@ func checkedNetworkRows(group api.GroupStatus, verbose bool) []table.Row {
 }
 
 func nodeTable(group api.GroupStatus, verbose bool, now time.Time) (table.Row, []table.Row) {
-	rows := make([]table.Row, 0, len(group.Nodes))
 	if verbose {
+		rows := make([]table.Row, 0, len(group.Nodes))
 		for index, status := range group.Nodes {
-			rows = append(rows, nodeStatusRow(status, index, group.SelectedNodeIDs, now))
+			rows = append(rows, verboseNodePrimaryRow(status, index, group.SelectedNodeIDs, now))
 		}
 		return table.Row{
-			"PATH", "SUB", "PROTO", "SESSION", "HEALTH", "NETWORKS",
-			"LATENCY last/avg10/mov(ms)", "UP% (FAIL/CHK)", "24H UP% (FAIL/CHK)", "FAILURE (START/DURATION)",
-			"HEALTHY-SINCE", "LAST-CHECK", "LAST-CONN-FAIL", "CONNS(A/T)",
-			"RECOVERY", "CAUSE",
+			"  PATH", "STATE", "NET", "LAT(ms)", "UP/24H", "CONNS", "RECOVERY",
 		}, rows
 	}
 
 	showFailure := hasRecentNodeFailure(group.Nodes, now)
+	rows := make([]table.Row, 0, len(group.Nodes))
 	for index, status := range group.Nodes {
 		rows = append(rows, compactNodeStatusRow(status, index, group.SelectedNodeIDs, showFailure, now))
 	}
-	header := table.Row{"PATH", "PROTO", "STATE", "NETWORKS", "LAT L/A/M(ms)", clitable.Parts("UP", "/", "24H")}
+	header := table.Row{"  PATH", "PROTO", "STATE", "NET", "LAT(ms)", "UP/24H"}
 	if showFailure {
-		header = append(header, "FAIL A/D")
+		header = append(header, "FAIL/DUR")
 	}
 	header = append(header, "CONNS")
 	return header, rows
 }
 
+func compactPathColSpecs(showFailure bool) []statusColSpec {
+	cols := []statusColSpec{
+		{header: "  PATH", align: text.AlignLeft, minWidth: 28, hardMinWidth: 16, maxWidth: 46, truncate: truncatePathCell},
+		{header: "PROTO", align: text.AlignLeft, dropGroup: 1},
+		{header: "STATE", align: text.AlignLeft, hardMinWidth: 12},
+		{header: "NET", align: text.AlignLeft, dropGroup: 4},
+		{header: "LAT(ms)", align: text.AlignLeft, dropGroup: 5},
+		{header: "UP/24H", align: text.AlignLeft, dropGroup: 3},
+	}
+	if showFailure {
+		cols = append(cols, statusColSpec{header: "FAIL/DUR", align: text.AlignLeft, dropGroup: 2})
+	}
+	cols = append(cols, statusColSpec{header: "CONNS", align: text.AlignLeft})
+	return cols
+}
+
+func verbosePathColSpecs() []statusColSpec {
+	return []statusColSpec{
+		{header: "  PATH", align: text.AlignLeft, minWidth: 24, hardMinWidth: 16, maxWidth: 54, truncate: truncatePathCell},
+		{header: "STATE", align: text.AlignLeft, hardMinWidth: 11},
+		{header: "NET", align: text.AlignLeft, dropGroup: 3},
+		{header: "LAT(ms)", align: text.AlignLeft, dropGroup: 4},
+		{header: "UP/24H", align: text.AlignLeft, dropGroup: 2},
+		{header: "CONNS", align: text.AlignLeft},
+		{header: "RECOVERY", align: text.AlignLeft, minWidth: 14, dropGroup: 1},
+	}
+}
+
 func groupStatusMetadata(group api.GroupStatus) string {
+	policy := group.Policy
+	if policy == "" {
+		policy = "single path"
+	}
+	parts := []string{policy}
+	if group.TargetKind != "" && group.TargetKind != "group" {
+		parts = append(parts, group.TargetKind)
+	}
+	if group.CheckAsync {
+		parts = append(parts, "async")
+	}
+	if group.Critical {
+		parts = append(parts, "critical")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func startupGroupMetadata(group api.GroupStatus) string {
 	policy := group.Policy
 	if policy == "" {
 		policy = "single path"
@@ -454,43 +598,273 @@ func RenderStartupNodes(groups []api.GroupStatus) string {
 		if len(rows) == 0 {
 			continue
 		}
-		fmt.Fprintf(&out, "Paths of target %q [%s]\n", group.Name, groupStatusMetadata(group))
+		fmt.Fprintf(&out, "Paths of target %q [%s]\n", group.Name, startupGroupMetadata(group))
 		header := table.Row{"PATH", "PROTO", "STATE", "NETWORKS", "LAT L/A/M(ms)"}
 		fmt.Fprintln(&out, clitable.RenderLog(header, rows))
 	}
 	return strings.TrimSuffix(out.String(), "\n")
 }
 
-func printGroupStatus(out io.Writer, group api.GroupStatus, total api.PathStats, verbose bool) {
-	fmt.Fprintf(out, "\nGroup '%s' [%s]\n", group.Name, groupStatusMetadata(group))
-	status := "no connectivity checks"
-	if group.ChecksConnectivity {
-		upRatio := "-"
-		if group.Availability.Seen {
-			upRatio = colorRatio(group.Availability.UpRatio, formatRatio(group.Availability.UpRatio))
+type indexedNode struct {
+	index int
+	node  api.NodeStatus
+}
+
+func orderCompactNodes(group api.GroupStatus) []indexedNode {
+	var selected, active, inactive []indexedNode
+	for index, node := range group.Nodes {
+		isSelected := node.ID != "" && slices.Contains(group.SelectedNodeIDs[:], node.ID)
+		if isSelected {
+			selected = append(selected, indexedNode{index: index, node: node})
+			continue
 		}
-		status = fmt.Sprintf(
-			"%s · up %s · since %s · failure %s",
-			formatGroupConnectivityState(group),
-			upRatio,
-			formatAgo(group.Availability.AliveSince),
-			formatFailure(group.Availability.LastFailureStartedAt, group.Availability.LastFailureDuration),
-		)
+		sess := nodeSessionState(node)
+		isImportant := node.Stats.ActiveConnections > 0 ||
+			(node.ChecksConnectivity && node.Health == api.NodeHealthHealthy && !sleeping(node)) ||
+			(node.ChecksConnectivity && node.Health == api.NodeHealthConfirming) ||
+			node.Recovery.Phase == api.RecoveryBlocked ||
+			(!node.ChecksConnectivity && sess != "" && sess != "disconnected" && sess != "closed")
+		if isImportant {
+			active = append(active, indexedNode{index: index, node: node})
+		} else {
+			inactive = append(inactive, indexedNode{index: index, node: node})
+		}
 	}
-	fmt.Fprintf(out, "Status: %s\n", status)
-	writeStatusLine(out, fmt.Sprintf("Connections: %d active / %d total%s", group.Stats.ActiveConnections,
-		group.Stats.TotalConnections, connectionShare(group.Stats, total)), getStatusTerminalWidth())
+	ordered := make([]indexedNode, 0, len(group.Nodes))
+	ordered = append(ordered, selected...)
+	ordered = append(ordered, active...)
+	ordered = append(ordered, inactive...)
+	return ordered
+}
+
+func groupHeaderLine(group api.GroupStatus, total api.PathStats) string {
+	connPart := dim("no checks")
+	if group.ChecksConnectivity {
+		parts := []string{formatGroupConnectivityState(group)}
+		if group.Availability.Seen {
+			parts = append(parts, colorRatio(group.Availability.UpRatio, formatRatio(group.Availability.UpRatio)))
+		}
+		var parens []string
+		if !group.Availability.AliveSince.IsZero() {
+			parens = append(parens, strings.TrimSuffix(formatAgo(group.Availability.AliveSince), " ago"))
+		}
+		if !group.Availability.LastFailureStartedAt.IsZero() {
+			ago := strings.TrimSuffix(formatAgo(group.Availability.LastFailureStartedAt), " ago")
+			dur := failureDuration(group.Availability.LastFailureDuration)
+			diff := time.Since(group.Availability.LastFailureStartedAt) - group.Availability.LastFailureDuration
+			if diff < 0 {
+				diff = -diff
+			}
+			if group.Availability.AliveSince.IsZero() && (ago == dur || diff <= 2*time.Second) {
+				parens = append(parens, "fail "+dur)
+			} else {
+				parens = append(parens, "fail "+ago+"/"+dur)
+			}
+		}
+		if len(parens) > 0 {
+			parts = append(parts, dim("("+strings.Join(parens, ", ")+")"))
+		}
+		connPart = strings.Join(parts, " ")
+	}
+	connsPart := fmt.Sprintf("%d/%d%s", group.Stats.ActiveConnections, group.Stats.TotalConnections, formatOptionalShare(group.Stats, total))
+	return colorize(group.Name, text.Bold) + "  " + connPart + dim(" · ") + dim(groupStatusMetadata(group)) + dim(" · ") + connsPart
+}
+
+func printGroupNetworkSubLines(out io.Writer, group api.GroupStatus, verbose bool, width int) {
 	if !group.ChecksConnectivity {
-		printTable(out, table.Row{"NETWORK", "CONNS(A/T)"}, uncheckedNetworkRows(group))
+		parts := make([]string, api.NetworkTypeCount)
+		for index := range api.NetworkIndex(api.NetworkTypeCount) {
+			s := group.Networks[index]
+			parts[index] = fmt.Sprintf("%s %d/%d", index.String(), s.ActiveConnections, s.TotalConnections)
+		}
+		for _, line := range wrapIndentedLine("  "+dim("net")+"    ", "         ", parts, dim(" · "), width, nil) {
+			fmt.Fprintln(out, line)
+		}
 		return
 	}
-	if rows := checkedNetworkRows(group, verbose); len(rows) > 0 {
-		printTable(out, table.Row{"NETWORK", "ROUTE", "CONNS(A/T)"}, rows)
+
+	if verbose {
+		type key struct {
+			route string
+			act   int64
+			tot   int64
+		}
+		var keys []key
+		masks := make(map[key]uint8)
+		for index := range api.NetworkIndex(api.NetworkTypeCount) {
+			route, _ := networkRouteLabel(group, index)
+			s := group.Networks[index]
+			k := key{route: route, act: s.ActiveConnections, tot: s.TotalConnections}
+			if masks[k] == 0 {
+				keys = append(keys, k)
+			}
+			masks[k] |= 1 << index
+		}
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			netName := compactNetworksShort(masks[k])
+			parts = append(parts, fmt.Sprintf("%s: %s (%d/%d)", netName, k.route, k.act, k.tot))
+		}
+		for _, line := range wrapIndentedLine("  "+dim("net")+"    ", "         ", parts, dim(" · "), width, nil) {
+			fmt.Fprintln(out, line)
+		}
+		return
 	}
 
-	fmt.Fprintf(out, "\nPaths of target '%s':\n", group.Name)
-	header, rows := nodeTable(group, verbose, time.Now())
-	printTable(out, header, rows)
+	// Ordinary mode: print route line only when routes are split or confirmed-unselected.
+	var visible uint8
+	for index := range api.NetworkIndex(api.NetworkTypeCount) {
+		if group.NetworkSupport(index) == api.NetworkSupportConfirmed || group.SelectedNodeIDs[index] != "" {
+			visible |= 1 << index
+		}
+	}
+	if visible != 0 {
+		type routeKey struct {
+			id    string
+			route string
+		}
+		var order []routeKey
+		routeMasks := make(map[routeKey]uint8)
+		hasUnselected := false
+		for index := range api.NetworkIndex(api.NetworkTypeCount) {
+			if visible&(1<<index) == 0 {
+				continue
+			}
+			id := group.SelectedNodeIDs[index]
+			route, _ := networkRouteLabel(group, index)
+			if id == "" {
+				hasUnselected = true
+			}
+			rk := routeKey{id: id, route: route}
+			if routeMasks[rk] == 0 {
+				order = append(order, rk)
+			}
+			routeMasks[rk] |= 1 << index
+		}
+		if len(order) > 1 || hasUnselected {
+			parts := make([]string, 0, len(order))
+			for _, rk := range order {
+				if len(order) == 1 {
+					parts = append(parts, rk.route)
+				} else {
+					parts = append(parts, compactNetworksShort(routeMasks[rk])+": "+rk.route)
+				}
+			}
+			for _, line := range wrapIndentedLine("  "+dim("route")+"  ", "         ", parts, dim(" · "), width, nil) {
+				fmt.Fprintln(out, line)
+			}
+		}
+	}
+
+	hasNetworkConns := false
+	for index := range api.NetworkIndex(api.NetworkTypeCount) {
+		if group.Networks[index].ActiveConnections > 0 || group.Networks[index].TotalConnections > 0 {
+			hasNetworkConns = true
+			break
+		}
+	}
+	if hasNetworkConns {
+		var parts []string
+		for index := range api.NetworkIndex(api.NetworkTypeCount) {
+			s := group.Networks[index]
+			if s.ActiveConnections > 0 || s.TotalConnections > 0 || group.NetworkSupport(index) == api.NetworkSupportConfirmed {
+				parts = append(parts, fmt.Sprintf("%s %d/%d", index.String(), s.ActiveConnections, s.TotalConnections))
+			}
+		}
+		for _, line := range wrapIndentedLine("  "+dim("net")+"    ", "         ", parts, dim(" · "), width, nil) {
+			fmt.Fprintln(out, line)
+		}
+	}
+}
+
+func verboseNodeMetaParts(node api.NodeStatus, recoveryDropped bool, now time.Time) []string {
+	var meta []string
+	if node.Protocol != "" {
+		meta = append(meta, "proto "+node.Protocol)
+	}
+	if node.Subtag != "" {
+		meta = append(meta, "sub "+node.Subtag)
+	}
+	if sess := nodeSessionState(node); sess != "" {
+		meta = append(meta, "session "+sess)
+	}
+	if node.ChecksConnectivity && node.Availability.ChecksTotal > 0 {
+		chk := fmt.Sprintf("chk %d/%d", node.Availability.ChecksFailed, node.Availability.ChecksTotal)
+		if node.Availability.Recent24h.ChecksTotal != node.Availability.ChecksTotal ||
+			node.Availability.Recent24h.ChecksFailed != node.Availability.ChecksFailed {
+			chk += fmt.Sprintf(" (24h %d/%d)", node.Availability.Recent24h.ChecksFailed, node.Availability.Recent24h.ChecksTotal)
+		}
+		meta = append(meta, chk)
+	}
+	if !node.Availability.AliveSince.IsZero() {
+		meta = append(meta, "alive "+formatAgoWithChecks(node.Availability.AliveSince, node.Availability.ChecksSinceAlive))
+	}
+	if !node.Availability.LastFailureStartedAt.IsZero() {
+		meta = append(meta, "fail "+formatAgo(node.Availability.LastFailureStartedAt)+" / "+failureDuration(node.Availability.LastFailureDuration))
+	}
+	if !node.Availability.LastCheckAt.IsZero() {
+		meta = append(meta, "last-chk "+formatAgo(node.Availability.LastCheckAt))
+	}
+	if !node.Availability.LastConnFailAt.IsZero() {
+		meta = append(meta, "conn-fail "+formatAgo(node.Availability.LastConnFailAt))
+	}
+	if recoveryDropped {
+		if rec := formatRecovery(node.Recovery, now); rec != "" && rec != "-" {
+			meta = append(meta, "recovery "+rec)
+		}
+	}
+	return meta
+}
+
+func printGroupStatus(out io.Writer, group api.GroupStatus, total api.PathStats, verbose bool) {
+	width := getStatusTerminalWidth()
+	now := time.Now()
+	writeStatusLine(out, groupHeaderLine(group, total), width)
+	printGroupNetworkSubLines(out, group, verbose, width)
+
+	if len(group.Nodes) == 0 {
+		if group.ChecksConnectivity {
+			fmt.Fprintln(out, "  "+dim("no paths"))
+		}
+		return
+	}
+
+	if verbose {
+		cols := verbosePathColSpecs()
+		rows := make([]table.Row, 0, len(group.Nodes))
+		for index, node := range group.Nodes {
+			rows = append(rows, verboseNodePrimaryRow(node, index, group.SelectedNodeIDs, now))
+		}
+		layout := layoutAdaptiveTable(cols, rows, width)
+		fmt.Fprintln(out, layout.header)
+		for index, node := range group.Nodes {
+			fmt.Fprintln(out, layout.rows[index])
+			meta := verboseNodeMetaParts(node, layout.dropped[1], now)
+			for _, line := range wrapIndentedLine("    ", "    ", meta, " · ", width, dim) {
+				fmt.Fprintln(out, line)
+			}
+			if node.Failure != nil {
+				causeColor := text.FgYellow
+				if nodeHealth(node) == nodeHealthUnhealthy {
+					causeColor = text.FgRed
+				}
+				labelStyle := func(s string) string { return colorize(s, causeColor) }
+				bodyStyle := func(s string) string { return colorize(s, causeColor) }
+				for _, line := range wrapIndentedText("    ", "cause: ", formatRecoveryFailure(node.Failure), width, labelStyle, bodyStyle) {
+					fmt.Fprintln(out, line)
+				}
+			}
+		}
+		return
+	}
+
+	ordered := orderCompactNodes(group)
+	showFailure := hasRecentNodeFailure(group.Nodes, now)
+	rows := make([]table.Row, 0, len(ordered))
+	for _, item := range ordered {
+		rows = append(rows, compactNodeStatusRow(item.node, item.index, group.SelectedNodeIDs, showFailure, now))
+	}
+	fmt.Fprintln(out, renderAdaptiveTable(compactPathColSpecs(showFailure), rows, width))
 }
 
 func statusSummary(snapshot *api.StatusSnapshot) string {
@@ -523,38 +897,122 @@ func statusSummary(snapshot *api.StatusSnapshot) string {
 	return summary
 }
 
-func Print(out io.Writer, snapshot *api.StatusSnapshot, verbose bool) {
-	fmt.Fprintf(out,
-		"Daemon:      %s up %s (since %s)",
-		snapshot.Version,
-		formatUptime(snapshot.Uptime),
-		snapshot.StartedAt.Local().Format("2006-01-02 15:04:05"),
-	)
-	if !snapshot.LastReloadAt.IsZero() {
-		fmt.Fprintf(out, ", last reload %s", formatAgo(snapshot.LastReloadAt))
+func capitalizeLabel(name string) string {
+	if name == "" {
+		return ""
 	}
-	fmt.Fprintln(out)
-	fmt.Fprintf(out, "Status:      %s\n", statusSummary(snapshot))
+	return strings.ToUpper(name[:1]) + name[1:]
+}
+
+func printHeader(out io.Writer, snapshot *api.StatusSnapshot, verbose, recent bool) {
+	width := getStatusTerminalWidth()
+	health, tableReasons := statusTableHealth(snapshot)
+	healthColor := text.FgGreen
+	switch health {
+	case healthWarning:
+		healthColor = text.FgYellow
+	case healthDegraded:
+		healthColor = text.FgRed
+	}
+	line1 := fmt.Sprintf("dae %s  %s  up %s",
+		snapshot.Version,
+		colorize(strings.ToUpper(string(health)), healthColor),
+		formatUptime(snapshot.Uptime),
+	)
+	if verbose && !snapshot.StartedAt.IsZero() {
+		line1 += dim(fmt.Sprintf(" (since %s)", snapshot.StartedAt.Local().Format("2006-01-02 15:04:05")))
+	}
+	if !recent && !snapshot.LastReloadAt.IsZero() {
+		line1 += dim(" · reload " + formatAgo(snapshot.LastReloadAt))
+	}
+	writeStatusLine(out, line1, width)
+
+	alertPrefix := "Alerts  "
+	firstAlert := true
+	emitAlert := func(textLine string, style func(string) string) {
+		prefix := alertPrefix
+		if !firstAlert {
+			prefix = "        "
+		}
+		firstAlert = false
+		for _, wrapped := range wrapIndentedText("", prefix, textLine, width, nil, style) {
+			fmt.Fprintln(out, wrapped)
+		}
+	}
+
+	if !recent {
+		var degradedGroups, warningGroups []string
+		for _, group := range snapshot.Groups {
+			switch groupHealth(group) {
+			case healthDegraded:
+				degradedGroups = append(degradedGroups, group.Name)
+			case healthWarning:
+				warningGroups = append(warningGroups, group.Name)
+			}
+		}
+		if len(degradedGroups) > 0 {
+			emitAlert("degraded groups: "+strings.Join(degradedGroups, ", "), func(s string) string { return colorize(s, text.FgRed) })
+		}
+		if len(warningGroups) > 0 {
+			emitAlert("warning groups: "+strings.Join(warningGroups, ", "), func(s string) string { return colorize(s, text.FgYellow) })
+		}
+	}
+	for _, reason := range tableReasons {
+		emitAlert(reason, nil)
+	}
+
+	if recent {
+		connParts := []string{fmt.Sprintf("%d/%d userspace", snapshot.Stats.ActiveConnections, snapshot.Stats.TotalConnections)}
+		for _, group := range snapshot.Groups {
+			if group.TargetKind != "builtin" {
+				continue
+			}
+			part := fmt.Sprintf("%s %d/%d%s", group.Name, group.Stats.ActiveConnections, group.Stats.TotalConnections, formatOptionalShare(group.Stats, snapshot.Stats))
+			if group.Name == "direct" && snapshot.DirectFallbackConnections > 0 {
+				part += fmt.Sprintf(", fallback %d", snapshot.DirectFallbackConnections)
+			}
+			connParts = append(connParts, part)
+		}
+		for _, line := range wrapIndentedLine("Conns   ", "        ", connParts, dim(" · "), width, nil) {
+			fmt.Fprintln(out, line)
+		}
+		return
+	}
+
 	perNet := make([]string, api.NetworkTypeCount)
 	for index := range api.NetworkIndex(api.NetworkTypeCount) {
 		perNet[index] = fmt.Sprintf("%s %d", index.String(), snapshot.Networks[index].ActiveConnections)
 	}
-	fmt.Fprintf(out,
-		"Connections (userspace): %d active (%s), %d total",
+	connsSummary := fmt.Sprintf("%d/%d userspace (%s)",
 		snapshot.Stats.ActiveConnections,
-		strings.Join(perNet, ", "),
 		snapshot.Stats.TotalConnections,
+		strings.Join(perNet, ", "),
 	)
-	fmt.Fprintln(out)
+	for _, line := range wrapIndentedText("", "Conns   ", connsSummary, width, nil, nil) {
+		fmt.Fprintln(out, line)
+	}
+	printBuiltinStatus(out, snapshot, verbose)
+}
 
+func Print(out io.Writer, snapshot *api.StatusSnapshot, verbose bool) {
+	printHeader(out, snapshot, verbose, false)
 	printTables(out, snapshot.Tables, verbose)
 
-	printBuiltinStatus(out, snapshot, verbose)
+	firstGroup := true
+	width := getStatusTerminalWidth()
 	for _, group := range snapshot.Groups {
-		if group.TargetKind != "builtin" {
-			printGroupStatus(out, group, snapshot.Stats, verbose)
+		if group.TargetKind == "builtin" {
+			continue
 		}
+		if firstGroup {
+			fmt.Fprintf(out, "\n%s\n", sectionHeader("Groups", width))
+			firstGroup = false
+		} else {
+			fmt.Fprintln(out)
+		}
+		printGroupStatus(out, group, snapshot.Stats, verbose)
 	}
+
 	mode := trafficOrdinary
 	if verbose {
 		mode = trafficVerbose
@@ -572,20 +1030,32 @@ func writeStatusLine(out io.Writer, line string, width int) {
 }
 
 func printBuiltinStatus(out io.Writer, snapshot *api.StatusSnapshot, verbose bool) {
+	width := getStatusTerminalWidth()
 	for _, group := range snapshot.Groups {
 		if group.TargetKind != "builtin" {
 			continue
 		}
-		fmt.Fprintln(out)
-		line := fmt.Sprintf("%s: %d active · %d total", colorize(group.Name, text.Bold),
-			group.Stats.ActiveConnections, group.Stats.TotalConnections)
-		line += connectionShare(group.Stats, snapshot.Stats)
-		if group.Name == "direct" && snapshot.DirectFallbackConnections > 0 {
-			line += fmt.Sprintf(" · Fallback Total %d", snapshot.DirectFallbackConnections)
+		label := fmt.Sprintf("%-8s", capitalizeLabel(group.Name))
+		if len(label) == len(group.Name) {
+			label += " "
 		}
-		writeStatusLine(out, line, getStatusTerminalWidth())
-		if verbose {
-			printTable(out, table.Row{"NETWORK", "CONNS(A/T)"}, uncheckedNetworkRows(group))
+		base := fmt.Sprintf("%d/%d%s", group.Stats.ActiveConnections, group.Stats.TotalConnections, formatOptionalShare(group.Stats, snapshot.Stats))
+		if group.Name == "direct" && snapshot.DirectFallbackConnections > 0 {
+			base += fmt.Sprintf(" · fallback %d", snapshot.DirectFallbackConnections)
+		}
+		if !verbose {
+			writeStatusLine(out, label+base, width)
+			continue
+		}
+		parts := make([]string, 1, 1+api.NetworkTypeCount)
+		parts[0] = base
+		for index := range api.NetworkIndex(api.NetworkTypeCount) {
+			s := group.Networks[index]
+			parts = append(parts, fmt.Sprintf("%s %d/%d", index.String(), s.ActiveConnections, s.TotalConnections))
+		}
+		contPrefix := strings.Repeat(" ", len(label))
+		for _, line := range wrapIndentedLine(label, contPrefix, parts, dim(" · "), width, nil) {
+			fmt.Fprintln(out, line)
 		}
 	}
 }

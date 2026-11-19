@@ -18,7 +18,6 @@ import (
 
 func recentTimeline(group api.GroupStatus) string {
 	var timeline strings.Builder
-	timeline.WriteByte('[')
 	for _, state := range group.Availability.Recent.States {
 		plain, glyph, color := ".", "○", text.FgHiBlack
 		switch state {
@@ -33,7 +32,6 @@ func recentTimeline(group api.GroupStatus) string {
 			timeline.WriteString(plain)
 		}
 	}
-	timeline.WriteByte(']')
 	return timeline.String()
 }
 
@@ -70,7 +68,7 @@ func recentSelections(group api.GroupStatus) []string {
 		}
 		label = colorSelected(label, id != "")
 		if mask != visible {
-			label = strings.TrimPrefix(compactNetworks(mask), "all ") + ": " + label
+			label = compactNetworksShort(mask) + ": " + label
 		}
 		selections = append(selections, label)
 	}
@@ -81,7 +79,8 @@ func recentSelections(group api.GroupStatus) []string {
 }
 
 func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
-	header := table.Row{"GROUP", "STATE", "CONNS(A/T)", "24H", "1H", "SELECTED"}
+	width := getStatusTerminalWidth()
+	includeShare := width == 0 || width >= 80
 	rows := make([]table.Row, 0, len(groups))
 	for _, group := range groups {
 		if group.TargetKind == "builtin" {
@@ -99,44 +98,39 @@ func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 		for i, selection := range selections {
 			selections[i] = truncateStatusCell(selection, 32)
 		}
-		row := table.Row{group.Name, formatGroupConnectivityState(group),
-			fmt.Sprintf("%d/%d%s", group.Stats.ActiveConnections, group.Stats.TotalConnections, connectionShare(group.Stats, total)),
-			ratio, history, strings.Join(selections, "; ")}
-		rows = append(rows, row)
+		right := fmt.Sprint(group.Stats.TotalConnections)
+		if includeShare {
+			right += formatOptionalShare(group.Stats, total)
+		}
+		rows = append(rows, table.Row{
+			group.Name,
+			formatGroupConnectivityState(group),
+			ratio,
+			history,
+			fmt.Sprintf("%d/%s", group.Stats.ActiveConnections, right),
+			strings.Join(selections, "; "),
+		})
 	}
 	if len(rows) == 0 {
 		return ""
 	}
-	return renderStatusTable(header, rows, []table.ColumnConfig{
-		{Number: 1, WidthMax: 18, WidthMaxEnforcer: truncateStatusCell},
-	}, getStatusTerminalWidth())
+	cols := []statusColSpec{
+		{header: "GROUP", align: text.AlignLeft, minWidth: 10, maxWidth: 20},
+		{header: "STATE", align: text.AlignLeft},
+		{header: "24H", align: text.AlignLeft},
+		{header: "1H", align: text.AlignLeft, dropGroup: 2},
+		{header: "CONNS", align: text.AlignLeft, dropGroup: 1},
+		{header: "SELECTED", align: text.AlignLeft, minWidth: 14},
+	}
+	return renderAdaptiveTable(cols, rows, width)
 }
 
 func PrintRecent(out io.Writer, snapshot *api.StatusSnapshot) {
 	width := getStatusTerminalWidth()
-	health, reasons := statusTableHealth(snapshot)
-	color := text.FgGreen
-	switch health {
-	case healthWarning:
-		color = text.FgYellow
-	case healthDegraded:
-		color = text.FgRed
-	}
-	summary := []string{
-		"dae " + snapshot.Version,
-		colorize(strings.ToUpper(string(health)), color),
-		"up " + formatUptime(snapshot.Uptime),
-		fmt.Sprintf("%d active / %d total (userspace)", snapshot.Stats.ActiveConnections, snapshot.Stats.TotalConnections),
-	}
-	writeStatusLine(out, strings.Join(summary, "  "), width)
-	for _, reason := range reasons {
-		writeStatusLine(out, reason, width)
-	}
-
+	printHeader(out, snapshot, false, true)
 	printTables(out, snapshot.Tables, false)
-	printBuiltinStatus(out, snapshot, false)
 	if groups := renderRecentGroups(snapshot.Groups, snapshot.Stats); groups != "" {
-		fmt.Fprintf(out, "\n%s\n", groups)
+		fmt.Fprintf(out, "\n%s\n%s\n", sectionHeader("Groups", width), groups)
 	}
 	printTraffic(out, snapshot, trafficRecent)
 }

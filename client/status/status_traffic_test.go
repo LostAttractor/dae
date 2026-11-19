@@ -46,8 +46,8 @@ func TestTrafficTableRowsAndTotals(t *testing.T) {
 	}
 	for i, want := range map[int][]string{
 		1: {"ALL", "64.0K", "128K"},
-		2: {"proxy_jp (total) [日本高级 IEPL 专线 1]", "2.93K", "3.91K"},
-		3: {"proxy_hk (total) [日本高级 IEPL 专线 1]", "16.0K", "8.00K"},
+		2: {"proxy_jp · 日本高级 IEPL 专线 1", "2.93K", "3.91K"},
+		3: {"proxy_hk · 日本高级 IEPL 专线 1", "16.0K", "8.00K"},
 	} {
 		for _, label := range want {
 			if !strings.Contains(lines[i], label) {
@@ -55,10 +55,11 @@ func TestTrafficTableRowsAndTotals(t *testing.T) {
 			}
 		}
 	}
-	verbose := text.StripEscape(renderTraffic(snapshot, trafficVerbose))
-	if len(strings.Split(verbose, "\n")) != 8 || strings.Contains(verbose, "proxy_jp (total) [") ||
-		!strings.Contains(verbose, "proxy_jp (total)") || !strings.Contains(verbose, "idle-node") || !strings.Contains(verbose, "idle-group") {
-		t.Fatalf("verbose lost expanded or idle traffic rows:\n%s", verbose)
+	verboseRaw, idle := renderTrafficWithIdle(snapshot, trafficVerbose)
+	verbose := text.StripEscape(verboseRaw)
+	if len(strings.Split(verbose, "\n")) != 7 || strings.Contains(verbose, "proxy_jp · ") ||
+		!strings.Contains(verbose, "proxy_jp") || !strings.Contains(verbose, "1 idle") || !slices.Contains(idle, "idle-group (0)") {
+		t.Fatalf("verbose lost expanded or idle summary traffic rows:\n%s\nidle=%v", verbose, idle)
 	}
 }
 
@@ -83,32 +84,23 @@ func TestTrafficColumnsAlignAcrossScopes(t *testing.T) {
 			}
 			return text.StringWidthWithoutEscSequences(line[:position])
 		}
-		if column(lines[0], "MAX ↓") >= column(lines[0], "TOTAL ↑") || !strings.HasSuffix(lines[0], "TOTAL % ↑/↓") {
+		if column(lines[0], "AVG/MAX ↓") >= column(lines[0], "TOTAL ↑") || !strings.HasSuffix(lines[0], "TOTAL ↓") {
 			t.Fatalf("totals did not follow both rate columns:\n%s", got)
 		}
 		for _, tc := range []struct {
 			row              int
 			upload, download string
-		}{{1, "4.00K", "8.00K"}, {2, "2.93K", "3.91K"}, {3, "512", "2.00K"}, {5, "16.0K", "8.00K"}} {
-			if column(lines[tc.row], tc.upload) != column(lines[0], "TOTAL ↑") || column(lines[tc.row], tc.download) != column(lines[0], "TOTAL ↓") {
+		}{{1, "4.00K", "8.00K"}, {2, "2.93K", "3.91K"}, {3, "512B", "2.00K"}, {5, "16.0K", "8.00K"}} {
+			if column(lines[tc.row], tc.upload) != column(lines[0], "TOTAL ↑") ||
+				column(lines[tc.row], tc.download) != column(lines[0], "TOTAL ↓") {
 				t.Fatalf("scope totals shifted:\n%s", got)
 			}
 		}
-		var slashes []int
-		metricsStart := column(lines[0], "AVG")
-		metricsEnd := column(lines[0], "TOTAL ↑")
-		for i, line := range lines[:4] {
-			var current []int
-			for pos, r := range line {
-				if width := text.StringWidthWithoutEscSequences(line[:pos]); r == '/' && width >= metricsStart && width < metricsEnd {
-					current = append(current, text.StringWidthWithoutEscSequences(line[:pos]))
-				}
-			}
-			if i == 0 {
-				slashes = current
-			} else if !slices.Equal(current, slashes) {
-				t.Fatalf("rate subfields shifted:\n%s", got)
-			}
+		if column(lines[1], "800/800Kbps") != column(lines[0], "AVG/MAX ↑") ||
+			column(lines[1], "1.60/1.60Mbps") != column(lines[0], "AVG/MAX ↓") ||
+			column(lines[3], "1.60/2.40Kbps") != column(lines[0], "AVG/MAX ↑") ||
+			column(lines[3], "8.00/12.0Kbps") != column(lines[0], "AVG/MAX ↓") {
+			t.Fatalf("rate columns shifted:\n%s", got)
 		}
 	}
 }
@@ -128,21 +120,21 @@ func TestTrafficTableSingleLineNamesAndNarrowWidths(t *testing.T) {
 				if mode == trafficRecent {
 					wantRows = 3
 				} else if mode == trafficVerbose {
-					wantRows = 8
+					wantRows = 7
 				}
 				if len(strings.Split(got, "\n")) != wantRows || text.LongestLineLen(got) > width {
 					t.Fatalf("width=%d color=%v mode=%v: dialers wrapped or overflowed:\n%s", width, color, mode, got)
 				}
-				if !strings.Contains(text.StripEscape(got), "proxy jp (total)") {
-					t.Fatalf("width=%d color=%v mode=%v: group lost its total marker:\n%s", width, color, mode, got)
+				if !strings.Contains(text.StripEscape(got), "proxy jp") {
+					t.Fatalf("width=%d color=%v mode=%v: group name missing:\n%s", width, color, mode, got)
 				}
 			}
 		}
 	}
 	withStatusTerminalWidth(t, 0)
 	snapshot.Groups[0].Name = strings.Repeat("组", 30)
-	if got := text.StripEscape(renderTraffic(snapshot, trafficOrdinary)); !strings.Contains(got, "… (total)") {
-		t.Fatalf("long group name hid total marker:\n%s", got)
+	if got := text.StripEscape(renderTraffic(snapshot, trafficOrdinary)); !strings.Contains(got, "…") {
+		t.Fatalf("long group name was not elided:\n%s", got)
 	}
 }
 
@@ -157,17 +149,20 @@ func TestTrafficIsOneSharedBottomTable(t *testing.T) {
 		} else {
 			Print(&out, snapshot, mode == trafficVerbose)
 		}
-		before, after, found := strings.Cut(out.String(), "\nTraffic:\n")
-		if !found || strings.Contains(after, "Traffic:") || strings.Contains(before, "bps") || strings.Contains(before, "Total:") || strings.Contains(before, "TOTAL ↑") {
+		before, after, found := strings.Cut(out.String(), "\n"+sectionHeader("Traffic", 0)+"\n")
+		if !found || strings.Contains(after, "── Traffic") || strings.Contains(before, "bps") || strings.Contains(before, "Total:") || strings.Contains(before, "TOTAL ↑") {
 			t.Fatalf("mode=%v: traffic remained scattered:\n%s", mode, out.String())
 		}
 		if !strings.Contains(before, "idle-group") || !strings.Contains(after, "ALL") || !strings.Contains(after, "proxy_jp") || !strings.Contains(after, "日本高级 IEPL 专线 1") {
 			t.Fatalf("mode=%v: lost overview or per-dialer traffic:\n%s", mode, out.String())
 		}
-		if after != renderTraffic(snapshot, mode)+"\n" {
-			t.Fatalf("mode=%v: traffic did not use the shared renderer", mode)
+		if !strings.HasPrefix(after, renderTraffic(snapshot, mode)+"\n") {
+			t.Fatalf("mode=%v: traffic did not use the shared renderer:\n%s", mode, after)
 		}
-		if strings.Contains(after, "proxy_hk") == (mode == trafficRecent) {
+		if mode == trafficVerbose && !strings.Contains(after, "Idle (0B): idle-group (0)") {
+			t.Fatalf("mode=%v: verbose missing idle summary:\n%s", mode, after)
+		}
+		if mode != trafficVerbose && strings.Contains(after, "proxy_hk") == (mode == trafficRecent) {
 			t.Fatalf("mode=%v: wrong visibility for historical-only group:\n%s", mode, after)
 		}
 	}
@@ -191,28 +186,31 @@ func TestStatusSharesUseProcessTotalsAndMatchingSampleWindows(t *testing.T) {
 	Print(&ordinary, snapshot, false)
 	PrintRecent(&recent, snapshot)
 	for _, example := range []struct {
-		output, header, up, down string
-	}{{ordinary.String(), "TOTAL % ↑/↓", "50.0%", "40.0%"}, {recent.String(), "1M % ↑/↓", "25.0%", "75.0%"}} {
-		if !strings.Contains(example.output, example.header) || !strings.Contains(example.output, "20.0%/25.0%") {
-			t.Fatalf("missing traffic or connection share:\n%s", example.output)
+		output, up, down string
+	}{
+		{ordinary.String(), "500B (50%)", "800B (40%)"},
+		{recent.String(), "500B (50%)", "800B (40%)"},
+	} {
+		if !strings.Contains(example.output, "20.0%/25.0%") {
+			t.Fatalf("missing connection share:\n%s", example.output)
 		}
-		_, after, found := strings.Cut(example.output, "\nKernel direct")
+		_, after, found := strings.Cut(example.output, "\ndirect (kernel)")
 		line, _, _ := strings.Cut(after, "\n")
 		if !found || !strings.Contains(line, example.up) || !strings.Contains(line, example.down) {
-			t.Fatalf("missing kernel direct or wrong denominator:\n%s", example.output)
+			t.Fatalf("missing kernel direct or inline share:\n%s", example.output)
 		}
 	}
 	// Userspace sampled both windows; only the first has a matching kernel sample.
 	snapshot.Stats.History.IncompleteSamples = []bool{false, true}
 	snapshot.KernelDirect.History.IncompleteSamples = []bool{false, true}
 	got := renderTraffic(snapshot, trafficRecent)
-	_, after, _ := strings.Cut(got, "\nKernel direct")
+	_, after, _ := strings.Cut(got, "\ndirect (kernel)")
 	line, _, _ := strings.Cut(after, "\n")
 	if !strings.Contains(line, "█.") {
 		t.Fatalf("missing sample did not leave a gap in the trend:\n%s", got)
 	}
-	if !strings.HasSuffix(strings.Join(strings.Fields(line), ""), "25.0%/-") {
-		t.Fatalf("the incomplete download window changed the shares:\n%s", got)
+	if !strings.Contains(line, "500B (50%)") || !strings.Contains(line, "800B (40%)") {
+		t.Fatalf("incomplete sample broke cumulative totals/shares:\n%s", got)
 	}
 }
 
@@ -294,15 +292,15 @@ func TestTrafficKeepsActiveAndHistoricalDialers(t *testing.T) {
 			t.Fatalf("recent retained zero-rate dialer %q:\n%s", hidden, recent)
 		}
 	}
-	if len(strings.Split(recent, "\n")) != 5 || !strings.Contains(recent, "proxy (total)") ||
-		!strings.Contains(recent, "  recent") || !strings.Contains(recent, "  download-only") {
+	if len(strings.Split(recent, "\n")) != 5 || !strings.Contains(recent, "proxy") ||
+		!strings.Contains(recent, "  ├ recent") || !strings.Contains(recent, "  └ download-only") {
 		t.Fatalf("recent lost nonzero upload/download samples:\n%s", recent)
 	}
 	group := &snapshot.Groups[0]
 	clear(group.Nodes[4].Stats.History.DownloadBytesPerSecond)
 	clear(group.Stats.History.DownloadBytesPerSecond)
 	recent = renderTraffic(snapshot, trafficRecent)
-	if len(strings.Split(recent, "\n")) != 3 || !strings.Contains(recent, "proxy (total) [recent]") ||
+	if len(strings.Split(recent, "\n")) != 3 || !strings.Contains(recent, "proxy · recent") ||
 		!strings.Contains(recent, "4.00K") || !strings.Contains(recent, "8.00K") {
 		t.Fatalf("recent did not collapse the filtered singleton with group totals:\n%s", recent)
 	}
@@ -349,13 +347,13 @@ func TestTrafficCollapsesUniqueRelevantDialer(t *testing.T) {
 			if tc.collapsed {
 				wantRows = 3
 			}
-			if len(lines) != wantRows || strings.Contains(got, "proxy_jp (total) [lightsail]") != tc.collapsed {
+			if len(lines) != wantRows || strings.Contains(got, "proxy_jp · lightsail") != tc.collapsed {
 				t.Fatalf("wrong singleton decision:\n%s", got)
 			}
 			if !strings.Contains(lines[2], "4.00K") || !strings.Contains(lines[2], "8.00K") {
 				t.Fatalf("group history replaced by dialer counters:\n%s", got)
 			}
-			if !tc.collapsed && (!strings.Contains(lines[2], "proxy_jp (total)") || !strings.HasPrefix(lines[3], "  ")) {
+			if !tc.collapsed && (!strings.Contains(lines[2], "proxy_jp") || !strings.HasPrefix(lines[3], "  ├ ")) {
 				t.Fatalf("expanded hierarchy missing:\n%s", got)
 			}
 		})
@@ -364,5 +362,25 @@ func TestTrafficCollapsesUniqueRelevantDialer(t *testing.T) {
 	idle := &api.StatusSnapshot{Groups: []api.GroupStatus{{Name: "unused", SelectedNodeIDs: api.NetworkValues[string]{"a"}, Nodes: []api.NodeStatus{{ID: "a", Name: "lightsail"}}}}}
 	if got := renderTraffic(idle, trafficOrdinary); strings.Contains(got, "unused") {
 		t.Fatalf("selection added an idle group:\n%s", got)
+	}
+
+	// When the single relevant dialer shares or starts with the group's name, avoid repeating it.
+	sameNameSnap := &api.StatusSnapshot{Groups: []api.GroupStatus{
+		{
+			Name:            "tor",
+			SelectedNodeIDs: api.NetworkValues[string]{"tor", "tor"},
+			Stats:           api.PathStats{UploadBytes: 1024, DownloadBytes: 2048},
+			Nodes:           []api.NodeStatus{{ID: "tor", Name: "tor", Stats: api.PathStats{UploadBytes: 1024, DownloadBytes: 2048}}},
+		},
+		{
+			Name:            "lightsail",
+			SelectedNodeIDs: api.NetworkValues[string]{"cu", "cu"},
+			Stats:           api.PathStats{UploadBytes: 1024, DownloadBytes: 2048},
+			Nodes:           []api.NodeStatus{{ID: "cu", Name: "lightsail [interface=cu]", Stats: api.PathStats{UploadBytes: 1024, DownloadBytes: 2048}}},
+		},
+	}}
+	if got := renderTraffic(sameNameSnap, trafficOrdinary); !strings.Contains(got, "tor") || strings.Contains(got, "tor · tor") ||
+		!strings.Contains(got, "lightsail [interface=cu]") || strings.Contains(got, "lightsail · lightsail") {
+		t.Fatalf("duplicate dialer label was not collapsed cleanly:\n%s", got)
 	}
 }

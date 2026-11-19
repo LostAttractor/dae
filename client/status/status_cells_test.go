@@ -4,7 +4,6 @@ package status
 
 import (
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,17 +13,6 @@ import (
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
-
-func metricAnchors(line string) []int {
-	var positions []int
-	line = text.StripEscape(line)
-	for offset, r := range line {
-		if r == '/' || r == '↑' || r == '↓' {
-			positions = append(positions, text.StringWidthWithoutEscSequences(line[:offset]))
-		}
-	}
-	return positions
-}
 
 func TestStatusCompositeMetricsAlign(t *testing.T) {
 	withoutStatusColors(t)
@@ -44,6 +32,14 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 	first.Stats.UploadBytes, first.Stats.DownloadBytes = 8800000, 270000000
 	second.Stats.UploadBytes, second.Stats.DownloadBytes = 0, 1
 	group := api.GroupStatus{Nodes: []api.NodeStatus{first, second}}
+	column := func(line, label string) int {
+		line = text.StripEscape(line)
+		position := strings.Index(line, label)
+		if position < 0 {
+			t.Fatalf("missing %q in %q", label, line)
+		}
+		return text.StringWidthWithoutEscSequences(line[:position])
+	}
 	for _, verbose := range []bool{false, true} {
 		for _, color := range []bool{false, true} {
 			colorsEnabled = color
@@ -53,24 +49,27 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 			if len(lines) != 3 {
 				t.Fatalf("unexpected table lines: %s", rendered)
 			}
-			a, b := metricAnchors(lines[1]), metricAnchors(lines[2])
-			if len(a) < 5 || !reflect.DeepEqual(a, b) {
-				t.Fatalf("verbose=%t color=%t metrics shifted: %v vs %v\n%s", verbose, color, a, b, rendered)
+			for _, check := range []struct {
+				header string
+				row1   string
+				row2   string
+			}{
+				{"LAT(ms)", "9/1020/40", "10/20/30"},
+				{"UP/24H", "100.0/98.0%", "99.0/98.0%"},
+				{"CONNS", "47/89296", "8/402"},
+			} {
+				hCol := column(lines[0], check.header)
+				r1Col := column(lines[1], check.row1)
+				r2Col := column(lines[2], check.row2)
+				if hCol != r1Col || hCol != r2Col {
+					t.Fatalf("verbose=%t color=%t column %s misaligned (hdr=%d, r1=%d, r2=%d):\n%s",
+						verbose, color, check.header, hCol, r1Col, r2Col, rendered)
+				}
 			}
 			if !verbose {
-				column := func(line, label string) int {
-					line = text.StripEscape(line)
-					position := strings.Index(line, label)
-					if position < 0 {
-						t.Fatalf("missing %q in %q", label, line)
-					}
-					return text.StringWidthWithoutEscSequences(line[:position])
-				}
-				for i, node := range group.Nodes {
-					if column(lines[0], "UP") != column(lines[i+1], fmt.Sprintf("%.1f", node.Availability.UpRatio*100)) ||
-						column(lines[0], "24H") != column(lines[i+1], fmt.Sprintf("%.1f%%", node.Availability.Recent24h.UpRatio*100)) {
-						t.Fatalf("availability subheaders shifted:\n%s", rendered)
-					}
+				hCol := column(lines[0], "FAIL/DUR")
+				if column(lines[1], "31s/0s") != hCol || column(lines[2], "1m25s/1m25s") != hCol {
+					t.Fatalf("color=%t FAIL/DUR misaligned:\n%s", color, rendered)
 				}
 			}
 		}
@@ -83,7 +82,7 @@ func TestNetworkConnectionsAndUsageAlignParts(t *testing.T) {
 	group.Networks[0] = api.PathStats{ActiveConnections: 47, TotalConnections: 89296}
 	group.Networks[1] = api.PathStats{ActiveConnections: 8, TotalConnections: 402}
 	rows := clitable.AlignRows(uncheckedNetworkRows(group))
-	if rows[0][1] != "47/89296" || rows[1][1] != "8 /402  " {
+	if rows[0][1] != "47/89296" || rows[1][1] != "8/402" {
 		t.Fatalf("network counts: %+v", rows)
 	}
 	usage := []table.Row{
@@ -91,7 +90,7 @@ func TestNetworkConnectionsAndUsageAlignParts(t *testing.T) {
 		tableUsageRow(api.TableUsage{Name: "two", Used: 4}),
 	}
 	got := clitable.AlignRows(usage)
-	if got[0][1] != "20000" || got[1][1] != "4" {
+	if got[0][1] != "20000/unlimited" || got[1][1] != "4/unlimited" {
 		t.Fatalf("usage counts: %+v", got)
 	}
 }
@@ -113,16 +112,20 @@ func TestNodeTablesKeepHealthSeparateFromTraffic(t *testing.T) {
 					withStatusTerminalWidth(t, width)
 					var out strings.Builder
 					printGroupStatus(&out, group, api.PathStats{}, verbose)
-					_, rendered, found := strings.Cut(out.String(), "Paths of target 'proxy':\n")
-					if !found {
-						t.Fatalf("node table missing:\n%s", out.String())
+					output := out.String()
+					idx := strings.Index(output, "  PATH")
+					if idx < 0 {
+						t.Fatalf("node table missing:\n%s", output)
 					}
-					if strings.Contains(out.String(), "Traffic:") || strings.Contains(rendered, "TOTAL") || strings.Contains(rendered, "bps") {
-						t.Fatalf("health table retained traffic fields:\n%s", out.String())
+					rendered := strings.TrimSuffix(output[idx:], "\n")
+					if strings.Contains(output, "Traffic:") || strings.Contains(rendered, "TOTAL") || strings.Contains(rendered, "bps") {
+						t.Fatalf("health table retained traffic fields:\n%s", output)
 					}
-					rendered = strings.TrimSuffix(rendered, "\n")
-					if len(strings.Split(rendered, "\n")) != 3 || width > 0 && text.LongestLineLen(rendered) > width {
-						t.Fatalf("node rows wrapped or overflowed:\n%s", rendered)
+					if width > 0 && text.LongestLineLen(output) > width {
+						t.Fatalf("width=%d: lines overflowed terminal:\n%s", width, output)
+					}
+					if !verbose && len(strings.Split(rendered, "\n")) != 3 {
+						t.Fatalf("compact node rows wrapped:\n%s", rendered)
 					}
 					if width == 0 && (!strings.Contains(rendered, node.Name) || !strings.Contains(rendered, "CONNS") || !strings.Contains(rendered, "healthy")) {
 						t.Fatalf("health information missing:\n%s", rendered)

@@ -52,10 +52,10 @@ func TestRecentGroupOverviewAndTrends(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("want a header and one single-line group row:\n%s", got)
 	}
-	if header := strings.Join(strings.Fields(lines[0]), " "); header != "GROUP STATE CONNS(A/T) 24H 1H SELECTED" {
+	if header := strings.Join(strings.Fields(lines[0]), " "); header != "GROUP STATE 24H 1H CONNS SELECTED" {
 		t.Fatalf("unclear column labels: %s", header)
 	}
-	if overview := strings.Join(strings.Fields(lines[1]), " "); overview != "proxy UP 31/0 99.92% [+.x.......] HK-01" {
+	if overview := strings.Join(strings.Fields(lines[1]), " "); overview != "proxy UP 99.92% +.x....... 31/0 HK-01" {
 		t.Fatalf("selection or counters missing: %s", overview)
 	}
 	if text.StringWidthWithoutEscSequences(lines[1]) > 96 {
@@ -110,7 +110,7 @@ func TestRecentColumnsAlignAcrossGroups(t *testing.T) {
 				if groups[i].ChecksConnectivity {
 					ratio := fmt.Sprintf("%.2f%%", groups[i].Availability.Recent24h.UpRatio*100)
 					if column(line, strings.Index(line, ratio)) != column(header, strings.Index(header, "24H")) ||
-						column(line, strings.Index(line, "[")) != column(header, strings.Index(header, "1H")) {
+						column(line, strings.Index(line, text.StripEscape(recentTimeline(groups[i])))) != column(header, strings.Index(header, "1H")) {
 						t.Fatalf("percentages or history shifted between groups:\n%s", got)
 					}
 				}
@@ -118,8 +118,7 @@ func TestRecentColumnsAlignAcrossGroups(t *testing.T) {
 					t.Fatalf("node names shifted between groups:\n%s", got)
 				}
 				counts := fmt.Sprintf("%d/%d", groups[i].Stats.ActiveConnections, groups[i].Stats.TotalConnections)
-				if strings.Contains(line, " / ") || !strings.Contains(line, counts+" ") ||
-					column(line, strings.LastIndex(line, counts)) != column(header, strings.Index(header, "CONNS(A/T)")) {
+				if strings.Contains(line, " / ") || column(line, strings.Index(line, counts)) != column(header, strings.Index(header, "CONNS")) {
 					t.Fatalf("active counts shifted or gained fallback fields:\n%s", got)
 				}
 			}
@@ -201,7 +200,7 @@ func TestRecentUncheckedAndUnobservedGroups(t *testing.T) {
 	group.Connectivity = api.GroupStateChecking
 	group.SelectedNodeIDs = api.NetworkValues[string]{}
 	got = renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
-	if !strings.Contains(strings.Join(strings.Fields(got), " "), "CHECKING 31/0 -") || strings.Contains(got, "99.92%") {
+	if !strings.Contains(strings.Join(strings.Fields(got), " "), "CHECKING - +.x....... 31/0 -") || strings.Contains(got, "99.92%") {
 		t.Fatalf("unobserved group shows stale availability:\n%s", got)
 	}
 }
@@ -337,15 +336,15 @@ func TestPrintRecentSummaryFitsTerminal(t *testing.T) {
 	var out strings.Builder
 	PrintRecent(&out, &api.StatusSnapshot{Version: "unstable-20260913.r1231.4b60aea0", StartedAt: time.Now(),
 		Stats: recentTestGroup().Stats, Groups: []api.GroupStatus{recentTestGroup()}})
-	if lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"); len(lines) != 9 {
-		t.Fatalf("summary or group gained continuation lines:\n%s", out.String())
+	if lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"); len(lines) != 11 {
+		t.Fatalf("summary or group gained continuation lines (%d):\n%s", len(lines), out.String())
 	}
 	for line := range strings.SplitSeq(out.String(), "\n") {
 		if text.StringWidthWithoutEscSequences(line) > 64 {
 			t.Fatalf("recent summary overflows: %q", line)
 		}
 	}
-	for _, want := range []string{"HK-01", "Traffic:", "TOTAL ↑", "TOTAL ↓"} {
+	for _, want := range []string{"HK-01", "── Traffic", "TOTAL ↑", "TOTAL ↓"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("summary lost %q:\n%s", want, out.String())
 		}

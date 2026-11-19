@@ -36,10 +36,10 @@ func TestDormantStatusShowsOnlyHealthySleep(t *testing.T) {
 	node.Selection.Degraded, node.Selection.RecoveryElapsed, node.Selection.FailureRecovery = true, 5*time.Second, 30*time.Second
 	node.Recovery = api.RecoverySnapshot{Action: "verify", Phase: api.RecoveryBackoff, RetryAt: now.Add(10 * time.Second)}
 	rendered = clitable.RenderLog(nil, []table.Row{compactNodeStatusRow(node, 0, api.NetworkValues[string]{}, false, now)})
-	if !strings.Contains(rendered, "[degraded]") || strings.Contains(rendered, "dormant") || strings.Contains(rendered, "[recover") {
+	if !strings.Contains(annotatedNodeLabel(node, 0), "[degraded]") || strings.Contains(rendered, "dormant") || strings.Contains(rendered, "[recover") {
 		t.Fatalf("failed sleeping path hid its failure:\n%s", rendered)
 	}
-	if got := compactNodeState(node, now); got != "unavailable (recheck in 10.0s)" {
+	if got := compactNodeState(node, now); got != "unavailable (recheck 10s)" {
 		t.Fatalf("failed path hid its actual health and retry: %s", got)
 	}
 	if got := fmt.Sprint(nodeLatency(node)); got != "-" {

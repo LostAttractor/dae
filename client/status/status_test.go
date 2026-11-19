@@ -103,9 +103,9 @@ func TestTableUsageRow(t *testing.T) {
 		used, limit              int64
 		want                     []string
 	}{
-		{"bounded", "omit", "", 2, 4, []string{"bounded", "2", "4", "50.0%", "omit"}},
-		{"unlimited", "unlimited", "", 8, 0, []string{"unlimited", "8", "unlimited", "-", "unlimited"}},
-		{"failed", "evict", "read map failed", 0, 16, []string{"failed", "unavailable", "16", "-", "evict"}},
+		{"bounded", "omit", "", 2, 4, []string{"bounded", "2/4", "50.0%", "omit"}},
+		{"unlimited", "unlimited", "", 8, 0, []string{"unlimited", "8/unlimited", "-", "unlimited"}},
+		{"failed", "evict", "read map failed", 0, 16, []string{"failed", "unavailable/16", "-", "evict"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			row := tableUsageRow(api.TableUsage{Name: test.name, OnFull: test.onFull, Used: test.used, Limit: test.limit, Error: test.usageError})
@@ -128,7 +128,7 @@ func TestTableUsageRow(t *testing.T) {
 		{"omit", new(api.TableAlert{Level: healthDegraded, Message: "attention"}), colorize("table", text.FgRed)},
 	} {
 		row := tableUsageRow(api.TableUsage{Name: "table", Used: 4, Limit: 4, OnFull: test.full, Alert: test.alert})
-		if row[0] != test.want || row[3] != "100.0%" {
+		if row[0] != test.want || row[2] != "100.0%" {
 			t.Errorf("full %s usage = %v, want name %q and plain usage", test.full, row, test.want)
 		}
 	}
@@ -143,22 +143,21 @@ func TestDomainTableDetailsFitTerminal(t *testing.T) {
 		{Name: "domain-registry", Scope: "userspace", OnFull: "omit", Used: 1 << 20, Limit: 64 << 20, Breakdown: &api.TableUsageBreakdown{Pairs: 6896, Domains: 2000, IPs: 5000, IPv4: 4000, IPv6: 1000, GC: 123, IncompleteBuckets: 2, OmittedPairs: 5}},
 	}}, true)
 	output := out.String()
-	for _, label := range []string{"Kernel tables:", "NAME", "USED", "LIMIT", "USAGE%", "ON FULL", "domain-kernel: CANDIDATES 163; OMITTED 1; PENDING 3", "domain-registry (on full: omit):", "ESTIMATED MEMORY: 1 MiB / 64 MiB", "DOMAINS", "GC (PAIRS)", "INCOMPLETE BUCKETS: 2; PAIR OMISSIONS: 5"} {
+	for _, label := range []string{"Kernel tables:", "NAME", "USED/LIMIT", "USE%", "ON FULL", "domain-kernel: candidates 163 · omitted 1 · pending 3", "domain-registry  1 MiB / 64 MiB (1.6%, on full: omit)", "pairs 6896 · domains 2000 · IPs 5000 (v4 4000, v6 1000)", "gc 123", "incomplete 2 · omitted 5"} {
 		if !strings.Contains(output, label) {
 			t.Fatalf("missing %q:\n%s", label, output)
 		}
 	}
-	if strings.Index(output, "domain-registry (on full:") > strings.Index(output, "Kernel tables:") {
+	if strings.Index(output, "domain-registry ") > strings.Index(output, "Kernel tables:") {
 		t.Fatalf("kernel projection appeared before registry evidence:\n%s", output)
 	}
-	kernel, registry := false, false
+	kernel := false
 	for _, line := range strings.Split(output, "\n") {
 		cells := strings.Join(strings.Fields(line), " ")
-		kernel = kernel || cells == "domain-kernel 161 162 99.4% omit"
-		registry = registry || cells == "6896 2000 5000 4000 1000 123"
+		kernel = kernel || cells == "domain-kernel 161/162 99.4% omit"
 	}
-	if !kernel || !registry {
-		t.Fatalf("domain statistics were clipped or mislabeled:\n%s", output)
+	if !kernel {
+		t.Fatalf("domain kernel statistics were clipped or mislabeled:\n%s", output)
 	}
 	// Empty registries report real zeros. The cumulative GC counter retains its
 	// full uint64 precision and remains visible in an 80-column terminal.
@@ -168,11 +167,8 @@ func TestDomainTableDetailsFitTerminal(t *testing.T) {
 			{Name: "domain-kernel", Scope: "kernel", OnFull: "omit", Limit: 65536},
 			{Name: "domain-registry", Scope: "userspace", OnFull: "omit", Limit: 64 << 20, Breakdown: &api.TableUsageBreakdown{GC: gc}},
 		}}, true)
-		found := false
-		for _, line := range strings.Split(out.String(), "\n") {
-			found = found || strings.Join(strings.Fields(line), " ") == fmt.Sprintf("0 0 0 0 0 %d", gc)
-		}
-		if !found {
+		got := strings.Join(strings.Fields(out.String()), " ")
+		if !strings.Contains(got, "pairs 0 · domains 0 · IPs 0 (v4 0, v6 0)") || !strings.Contains(got, fmt.Sprintf("gc %d", gc)) {
 			t.Fatalf("empty registry/GC count changed:\n%s", out.String())
 		}
 	}
@@ -211,9 +207,9 @@ func TestCapacityTablesSharedAcrossStatusModes(t *testing.T) {
 	// Healthy LRU and pool usage stays out of ordinary views.
 	brief := strings.Join(strings.Fields(attention), " ")
 	for _, want := range []string{
-		"domain-kernel unavailable 16 - omit", "udp-reply-sockets 7 10 70.0% reject",
-		"domain-kernel: CANDIDATES 3; OMITTED unavailable; PENDING 2",
-		"domain-registry: unavailable: registry unavailable",
+		"domain-kernel unavailable/16 - omit", "udp-reply-sockets 7/10 70.0% reject",
+		"domain-kernel: candidates 3 · omitted unavailable · pending 2",
+		"unavailable: registry unavailable",
 	} {
 		if !strings.Contains(brief, want) {
 			t.Errorf("ordinary view missing %q:\n%s", want, attention)
@@ -232,11 +228,13 @@ func TestCapacityTablesSharedAcrossStatusModes(t *testing.T) {
 	tables := all
 	output := strings.Join(strings.Fields(tables), " ")
 	for _, want := range []string{
-		"tcp_flow_map 16 16 100.0% evict", "domain-kernel unavailable 16 - omit",
-		"Userspace tables:", "udp-sources 4 8 50.0% reject",
+		"tcp_flow_map 16/16 100.0% evict", "domain-kernel unavailable/16 - omit",
+		"Userspace tables:", "udp-sources 4/8 50.0% reject",
 		"domain-kernel: unavailable: read map: permission denied",
-		"domain-kernel: CANDIDATES 3; OMITTED unavailable; PENDING 2",
-		"ESTIMATED MEMORY: unavailable / 4 KiB", "8 3 5 4 1 2", "domain-registry: unavailable: registry unavailable",
+		"domain-kernel: candidates 3 · omitted unavailable · pending 2",
+		"domain-registry unavailable / 4 KiB (on full: omit)",
+		"pairs 8 · domains 3 · IPs 5 (v4 4, v6 1) · gc 2",
+		"unavailable: registry unavailable",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q:\n%s", want, tables)
@@ -324,18 +322,25 @@ func TestNodeRowsUseRawState(t *testing.T) {
 	node := testNodeStatus(now)
 	selected := api.NetworkValues[string]{"node-id", "node-id", "", ""}
 
-	verbose := nodeStatusRow(node, 0, selected, now)
+	verbose := verboseNodePrimaryRow(node, 0, selected, now)
 	checks := map[int]string{
-		0:  "node-a [p=2*,+30ms]",
-		3:  "connected",
-		4:  "healthy",
-		5:  "all tcp(*)",
-		6:  "10/20/30",
-		13: "2/3",
+		0: "* node-a [p=2*,+30ms]",
+		1: "healthy",
+		2: "tcp",
+		3: "10/20/30",
+		4: "99.0/98.0%",
+		5: "2/3",
+		6: "-",
 	}
 	for index, expected := range checks {
 		if got := fmt.Sprint(verbose[index]); got != expected {
-			t.Errorf("nodeStatusRow()[%d] = %q, want %q", index, got, expected)
+			t.Errorf("verboseNodePrimaryRow()[%d] = %q, want %q", index, got, expected)
+		}
+	}
+	meta := strings.Join(verboseNodeMetaParts(node, false, now), " · ")
+	for _, want := range []string{"proto ss", "sub sub", "session connected", "chk 1/20 (24h 1/10)"} {
+		if !strings.Contains(meta, want) {
+			t.Errorf("verboseNodeMetaParts() missing %q: %s", want, meta)
 		}
 	}
 
@@ -370,7 +375,7 @@ func TestNodeStateUsesHealthWhenChecksEnabled(t *testing.T) {
 	}
 	node.SessionDetail.State = "connected"
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryConnecting, Action: "replenish", Attempt: 1}
-	if got := compactNodeState(node, time.Now()); got != "connected (replenishing capacity #1)" {
+	if got := compactNodeState(node, time.Now()); got != "connected (replenishing #1)" {
 		t.Fatalf("unchecked capacity state = %q", got)
 	}
 }
@@ -503,9 +508,11 @@ func TestStatusModesUseServerTableAlerts(t *testing.T) {
 }
 
 func TestDomainRegistryErrorWithoutBreakdownUsesIEC(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 80)
 	var out strings.Builder
 	printTables(&out, []api.TableUsage{{Name: "domain-registry", Scope: "userspace", Limit: 64 << 20, Error: "read failed", Alert: new(api.TableAlert{Level: healthWarning, Message: "usage unavailable"})}}, false)
-	if output := out.String(); !strings.Contains(output, "ESTIMATED MEMORY: unavailable / 64 MiB") || strings.Contains(output, "GC (PAIRS)") {
+	if output := out.String(); !strings.Contains(output, "unavailable / 64 MiB") || strings.Contains(output, "gc ") {
 		t.Fatalf("registry read error lost its byte unit or rendered missing details:\n%s", output)
 	}
 }
@@ -545,8 +552,8 @@ func TestCompactFailureFollowsAvailability(t *testing.T) {
 		SelectedNodeIDs: api.NetworkValues[string]{node.ID, node.ID, "", ""},
 	}
 	header, rows := nodeTable(group, false, now)
-	if got := fmt.Sprint(header[6]); got != "FAIL A/D" {
-		t.Fatalf("column after UP/24H = %q, want FAIL A/D", got)
+	if got := fmt.Sprint(header[6]); got != "FAIL/DUR" {
+		t.Fatalf("column after UP/24H = %q, want FAIL/DUR", got)
 	}
 	if len(rows) != 1 || len(rows[0]) != len(header) {
 		t.Fatalf("compact table dimensions = header %d, rows %+v", len(header), rows)
@@ -573,13 +580,13 @@ func TestTrafficFormatting(t *testing.T) {
 	if row := trafficRow("", value); row[5] != "3.00K" || row[6] != "5.00K" {
 		t.Fatalf("traffic totals: %v", row)
 	}
-	if got, want := trafficRateCell(1_250_000, 12_500_000).String(), "10.0/100Mbps"; got != want {
+	if got, want := trafficRateCell(1_250_000, 12_500_000), "10.0/100Mbps"; got != want {
 		t.Fatalf("rate threshold pair = %q, want %q", got, want)
 	}
-	if got, want := trafficRateCell(100, 110).String(), "800/880bps"; got != want {
+	if got, want := trafficRateCell(100, 110), "800/880bps"; got != want {
 		t.Fatalf("same-unit rate pair = %q, want %q", got, want)
 	}
-	if got, want := trafficRateCell(100, 1_250_000).String(), "800bps/10.0Mbps"; got != want {
+	if got, want := trafficRateCell(100, 1_250_000), "800bps/10.0Mbps"; got != want {
 		t.Fatalf("mixed-unit rate pair = %q, want %q", got, want)
 	}
 	maximum := ^uint64(0)

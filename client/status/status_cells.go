@@ -10,8 +10,8 @@ import (
 	"github.com/daeuniverse/dae/pkg/clitable"
 )
 
-func formatConnCounts(value api.PathStats) clitable.Cell {
-	return clitable.Parts(fmt.Sprint(value.ActiveConnections), "/", fmt.Sprint(value.TotalConnections))
+func formatConnCounts(value api.PathStats) string {
+	return fmt.Sprintf("%d/%d", value.ActiveConnections, value.TotalConnections)
 }
 
 func formatShare(value, total float64) string {
@@ -21,12 +21,34 @@ func formatShare(value, total float64) string {
 	return formatRatio(value / total)
 }
 
+func formatInlineShare(value, total float64) string {
+	if value <= 0 || total <= 0 {
+		return ""
+	}
+	pct := value * 100 / total
+	switch {
+	case pct < 0.05:
+		return " (<0.1%)"
+	case pct < 10:
+		return fmt.Sprintf(" (%.1f%%)", pct)
+	default:
+		return fmt.Sprintf(" (%.0f%%)", pct)
+	}
+}
+
 func connectionShare(value, total api.PathStats) string {
 	if total.ActiveConnections == 0 && total.TotalConnections == 0 {
 		return ""
 	}
 	return " (" + formatShare(float64(value.ActiveConnections), float64(total.ActiveConnections)) + "/" +
 		formatShare(float64(value.TotalConnections), float64(total.TotalConnections)) + ")"
+}
+
+func formatOptionalShare(value, total api.PathStats) string {
+	if value.ActiveConnections == 0 && value.TotalConnections == 0 {
+		return ""
+	}
+	return connectionShare(value, total)
 }
 
 func availabilityCell(ratio float64, failed, total int64) clitable.Cell {

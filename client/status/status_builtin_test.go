@@ -35,7 +35,11 @@ func TestBuiltinStatusHasDedicatedConnectionSummary(t *testing.T) {
 						Print(&out, snapshot, verbose)
 					}
 					got := text.StripEscape(out.String())
-					if !strings.Contains(got, "direct: 6 active · 20 total · Fallback Total 2\n") || strings.Count(got, "Fallback Total") != 1 {
+					wantDirect := "Direct  6/20 · fallback 2"
+					if recent {
+						wantDirect = "direct 6/20, fallback 2"
+					}
+					if !strings.Contains(got, wantDirect) || strings.Count(got, "fallback 2") != 1 {
 						t.Fatalf("lost or duplicated direct fallback summary:\n%s", got)
 					}
 					if strings.Contains(got, "Group 'direct'") || strings.Contains(got, "N/A") || strings.Contains(got, "FALLBACK TOTAL") || strings.Contains(got, "(fb ") {
@@ -66,7 +70,7 @@ func TestBuiltinStatusOmitsZeroFallbackAndBlockHealth(t *testing.T) {
 	}}
 	var out strings.Builder
 	printBuiltinStatus(&out, snapshot, false)
-	if got := out.String(); got != "\ndirect: 0 active · 0 total\n\nblock: 0 active · 0 total\n" {
+	if got := out.String(); got != "Direct  0/0\nBlock   0/0\n" {
 		t.Fatalf("unexpected builtin summary: %q", got)
 	}
 	if got := renderRecentGroups(snapshot.Groups, snapshot.Stats); got != "" {

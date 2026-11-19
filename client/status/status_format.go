@@ -149,6 +149,10 @@ func colorize(value string, colors ...text.Color) string {
 	return text.Escape(value, text.Colors(colors).EscapeSeq())
 }
 
+func dim(value string) string {
+	return colorize(value, text.FgHiBlack)
+}
+
 func colorHealth(health healthStatus) string {
 	switch health {
 	case healthHealthy:
@@ -264,6 +268,39 @@ func compactNetworks(mask uint8) string {
 	return strings.Join(parts, ",")
 }
 
+func compactNetworksShort(mask uint8) string {
+	return strings.TrimPrefix(compactNetworks(mask), "all ")
+}
+
+func compactProtocol(proto string) string {
+	if proto == "" {
+		return "-"
+	}
+	parts := strings.Split(proto, " -> ")
+	for i, part := range parts {
+		parts[i] = shortenProtocolHop(part)
+	}
+	return strings.Join(parts, "→")
+}
+
+func shortenProtocolHop(hop string) string {
+	name, suffix, hasSuffix := strings.Cut(hop, "(")
+	switch name {
+	case "shadowsocks":
+		name = "ss"
+	case "shadowsocksr":
+		name = "ssr"
+	case "hysteria2":
+		name = "hy2"
+	case "wireguard":
+		name = "wg"
+	}
+	if hasSuffix {
+		return name + "(" + suffix
+	}
+	return name
+}
+
 func nodeNetworks(status api.NodeStatus, selected api.NetworkValues[string]) (string, bool) {
 	var support, selection uint8
 	for network, state := range status.Support {
@@ -290,6 +327,31 @@ func nodeNetworks(status api.NodeStatus, selected api.NetworkValues[string]) (st
 		selectionText = strings.Join(parts, ",")
 	}
 	return colorSelected(base+"("+selectionText+")", true), true
+}
+
+func nodeNetworksClean(status api.NodeStatus, selected api.NetworkValues[string]) (string, bool) {
+	var support, selection uint8
+	for network, state := range status.Support {
+		// A failing network keeps its capability but serves nothing.
+		if state == api.NetworkSupportConfirmed && !status.Failing[network] {
+			support |= 1 << network
+		}
+		if status.ID != "" && selected[network] == status.ID {
+			selection |= 1 << network
+		}
+	}
+	base := compactNetworksShort(support)
+	if selection == 0 {
+		return base, false
+	}
+	if selection == support {
+		return colorSelected(base, true), true
+	}
+	selText := compactNetworksShort(selection) + "*"
+	if support == 0 {
+		return colorSelected(selText, true), true
+	}
+	return colorSelected(base+"("+selText+")", true), true
 }
 
 func emptyDash(value string) string {

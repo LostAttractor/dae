@@ -21,9 +21,9 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 	for _, verbose := range []bool{false, true} {
 		_, rows := nodeTable(group, verbose, now)
 		column := 2
-		want := "unavailable (retry #3 in 1.7s)"
+		want := "unavailable (retry #3, 1.7s)"
 		if verbose {
-			column = 14
+			column = 6
 			want = "retry #3 in 1.7s"
 		}
 		if got := rows[0][column]; got != want {
@@ -40,12 +40,12 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 		want    string
 		color   string
 	}{
-		{true, true, "replenish", api.RecoveryBackoff, "healthy (replenish capacity in 1.7s)", "\x1b[32m"},
-		{true, true, "replenish", api.RecoveryConnecting, "healthy (replenishing capacity #2)", "\x1b[32m"},
+		{true, true, "replenish", api.RecoveryBackoff, "healthy (replenish 1.7s)", "\x1b[32m"},
+		{true, true, "replenish", api.RecoveryConnecting, "healthy (replenishing #2)", "\x1b[32m"},
 		{true, true, "", api.RecoveryReady, "healthy", "\x1b[32m"},
-		{true, true, "verify", api.RecoveryVerifying, "healthy (verifying connectivity)", "\x1b[32m"},
-		{true, true, "verify", api.RecoveryBackoff, "healthy (recheck in 1.7s)", "\x1b[32m"},
-		{false, true, "connect", api.RecoveryBackoff, "unavailable (retry #3 in 1.7s)", "\x1b[31m"},
+		{true, true, "verify", api.RecoveryVerifying, "healthy (verifying)", "\x1b[32m"},
+		{true, true, "verify", api.RecoveryBackoff, "healthy (recheck 1.7s)", "\x1b[32m"},
+		{false, true, "connect", api.RecoveryBackoff, "unavailable (retry #3, 1.7s)", "\x1b[31m"},
 		{false, false, "connect", api.RecoveryConnecting, "not tested (connecting #2)", "\x1b[33m"},
 	} {
 		status := node
@@ -67,6 +67,14 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 	if got := formatRecovery(node.Recovery, now.Add(time.Minute)); got != "retry #3 in 0.0s" {
 		t.Fatalf("elapsed deadline = %q", got)
 	}
+	rec30s := api.RecoverySnapshot{Phase: api.RecoveryBackoff, Attempt: 2, RetryAt: now.Add(30 * time.Second)}
+	if got := formatRecovery(rec30s, now); got != "retry #3 in 30s" {
+		t.Fatalf("30s backoff = %q, want %q", got, "retry #3 in 30s")
+	}
+	rec6m := api.RecoverySnapshot{Phase: api.RecoveryBackoff, Attempt: 2, RetryAt: now.Add(6 * time.Minute)}
+	if got := formatRecovery(rec6m, now); got != "retry #3 in 6m0s" {
+		t.Fatalf("6m backoff = %q, want %q", got, "retry #3 in 6m0s")
+	}
 	node.Recovery.Action = "verify"
 	if got := formatRecovery(node.Recovery, now); got != "recheck in 1.7s" {
 		t.Fatalf("health verification shown as physical reconnect: %q", got)
@@ -80,7 +88,7 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 		t.Fatalf("unchecked recovery = %q", got)
 	}
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryBlocked, Action: "replenish", BlockedBy: "auth"}
-	if got := compactNodeState(node, now); got != "unavailable (blocked: auth; check configuration)" {
+	if got := compactNodeState(node, now); got != "unavailable (blocked: auth)" {
 		t.Fatalf("blocked recovery = %q", got)
 	}
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryQueued, Action: "replenish", BlockedBy: "connectivity_slot"}
@@ -92,15 +100,15 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 	node.ConfirmingFailure = true
 	node.Health = api.NodeHealthConfirming
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryQueued, Action: "verify", BlockedBy: "failure_confirmation"}
-	if got := compactNodeState(node, now); got != "confirming failure (recheck queued)" {
+	if got := compactNodeState(node, now); got != "confirming (recheck queued)" {
 		t.Fatalf("pending failure confirmation was hidden: %q", got)
 	}
 	node.Recovery.BlockedBy = "connectivity_slot"
-	if got := compactNodeState(node, now); got != "confirming failure (queued for check slot)" {
+	if got := compactNodeState(node, now); got != "confirming (check queued)" {
 		t.Fatalf("failure confirmation waiting for a slot was hidden: %q", got)
 	}
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryVerifying, Action: "verify"}
-	if got := compactNodeState(node, now); got != "confirming failure (verifying connectivity)" {
+	if got := compactNodeState(node, now); got != "confirming (verifying)" {
 		t.Fatalf("active failure confirmation was hidden: %q", got)
 	}
 }
