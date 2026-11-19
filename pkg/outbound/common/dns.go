@@ -17,18 +17,6 @@ import (
 // through those proxies. Embedders may install it before concurrent work starts.
 var BootstrapResolver = net.DefaultResolver
 
-func ResolveIPAddrWithResolver(resolver *net.Resolver, address string) (*net.IPAddr, error) {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	addrs, err := resolver.LookupIPAddr(context.Background(), host)
-	if err != nil {
-		return nil, err
-	}
-	return &addrs[0], nil
-}
-
 // ResolveUDPAddrContext resolves within one address family (ip, ip4 or ip6)
 // using a lookup such as net.Resolver.LookupNetIP.
 func ResolveUDPAddrContext(ctx context.Context, lookup func(context.Context, string, string) ([]netip.Addr, error), network, address string) (*net.UDPAddr, error) {

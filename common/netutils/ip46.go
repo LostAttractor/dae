@@ -20,19 +20,6 @@ func (i *Ip46) IsValid() bool {
 	return i.Ip4.IsValid() || i.Ip6.IsValid()
 }
 
-func ParseOrResolveIp46Context(ctx context.Context, host string) (*Ip46, error) {
-	if addr, err := netip.ParseAddr(host); err == nil {
-		ipv46 := new(Ip46)
-		if addr.Is4() || addr.Is4In6() {
-			ipv46.Ip4 = addr
-		} else if addr.Is6() {
-			ipv46.Ip6 = addr
-		}
-		return ipv46, nil
-	}
-	return ResolveIp46Context(ctx, host)
-}
-
 func ResolveIp46Context(ctx context.Context, host string) (ipv46 *Ip46, err error) {
 	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
