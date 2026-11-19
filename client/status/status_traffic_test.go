@@ -383,4 +383,16 @@ func TestTrafficCollapsesUniqueRelevantDialer(t *testing.T) {
 		!strings.Contains(got, "lightsail [interface=cu]") || strings.Contains(got, "lightsail · lightsail") {
 		t.Fatalf("duplicate dialer label was not collapsed cleanly:\n%s", got)
 	}
+	oldColor := colorsEnabled
+	colorsEnabled = true
+	gotColor := renderTraffic(sameNameSnap, trafficOrdinary)
+	wantLabel := colorize("lightsail", text.Bold) + " " + dim("[interface=cu]")
+	badSuffix := colorSelected("[interface=cu]", true)
+	colorsEnabled = oldColor
+	if strings.Contains(gotColor, badSuffix) {
+		t.Fatalf("collapsed suffix should not be highlighted with selected color:\n%q", gotColor)
+	}
+	if !strings.Contains(gotColor, wantLabel) {
+		t.Fatalf("collapsed suffix should be dimmed after bold group name:\n%q", gotColor)
+	}
 }

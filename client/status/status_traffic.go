@@ -190,8 +190,7 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 			dialerName := strings.Join(strings.Fields(nodeLabel(group.Nodes[nodeIdx], nodeIdx)), " ")
 			if suffix, ok := strings.CutPrefix(dialerName, name+" "); ok {
 				if remaining := trafficLabelWidth - text.StringWidthWithoutEscSequences(label) - 1; remaining > 0 {
-					selected := slices.Contains(group.SelectedNodeIDs[:], group.Nodes[nodeIdx].ID)
-					label += " " + truncateStatusCell(colorSelected(suffix, selected), remaining)
+					label += " " + dim(truncateStatusCell(suffix, remaining))
 				}
 			} else if dialerName != name {
 				sepWidth := text.StringWidthWithoutEscSequences(trafficLabelSep)
