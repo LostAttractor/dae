@@ -74,6 +74,7 @@ type Group struct {
 	CheckIntervalMax   time.Duration `mapstructure:"check_interval_max"`
 	CheckTolerance     time.Duration `mapstructure:"check_tolerance"`
 	CheckAsync         bool          `mapstructure:"check_async"`
+	SkipWhileNoalive   bool          `mapstructure:"skip_while_noalive"`
 	TrackAll           bool          `mapstructure:"track_all"`
 	ReselectBehavior   string        `mapstructure:"reselect_behavior"`
 	FailureRecovery    time.Duration `mapstructure:"failure_recovery"`

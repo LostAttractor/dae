@@ -362,8 +362,11 @@ group {
         #check_interval_max: 1h
         # Override check_tolerance in global
         #check_tolerance: 50ms
-        # Skip startup waiting for this entire group. Defaults to true if all routing uses
-        # have skip_while_noalive (also if unused); a fallback reference defaults to false.
+        # Ordinary routes to steam can skip it when unavailable. Override per rule with
+        # -> steam(skip_while_noalive: false). A fallback to steam never skips it.
+        #skip_while_noalive: true
+        # Skip startup waiting. Defaults to true when every active reference can skip steam;
+        # a non-skipping rule, a fallback to steam or a plugin requiring it defaults to false.
         #check_async: true
     }
 }

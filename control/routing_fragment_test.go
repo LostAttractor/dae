@@ -58,7 +58,7 @@ wg0: tunnel }`)
 		})
 	}
 	prepared.bypassAPI(8081, []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)}})
-	b, err := prepared.compileRouting(map[string]uint8{"direct": 0, "block": 1, "proxy": 2}, nil, nil)
+	b, err := prepared.compileRouting(map[string]uint8{"direct": 0, "block": 1, "proxy": 2}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -61,19 +61,22 @@ func (b *RulesBuilder) RegisterFunctionParser(funcName string, parser FunctionPa
 	b.parsers[funcName] = parser
 }
 
-func (b *RulesBuilder) Apply(rules []*config_parser.RoutingRule) (err error) {
+func (b *RulesBuilder) Apply(rules []*config_parser.RoutingRule) error {
 	for _, rule := range rules {
-		log.WithField("rule", rule.String(true, false, false)).Trace("Compiling routing rule")
-		outbound, err := ParseOutbound(&rule.Outbound)
-		if err != nil {
-			return err
-		}
-
-		if err := b.ApplyPredicate(rule.AndFunctions, outbound); err != nil {
+		if err := b.ApplyRule(rule, false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (b *RulesBuilder) ApplyRule(rule *config_parser.RoutingRule, defaultSkipWhileNoalive bool) error {
+	log.WithField("rule", rule.String(true, false, false)).Trace("Compiling routing rule")
+	outbound, err := parseOutbound(&rule.Outbound, defaultSkipWhileNoalive)
+	if err != nil {
+		return err
+	}
+	return b.ApplyPredicate(rule.AndFunctions, outbound)
 }
 
 // ApplyPredicate shares predicate parsing and logical edges with non-routing
@@ -98,17 +101,11 @@ func (b *RulesBuilder) ApplyPredicate(functions []*config_parser.Function, outbo
 		paramValueGroups, keyOrder := groupParamValuesByKey(f.Params)
 		for jMatchSet, key := range keyOrder {
 			paramValueGroup := paramValueGroups[key]
-			// Preprocess the outbound.
-			overrideOutbound := &Outbound{
-				Name:             consts.OutboundLogicalOr.String(),
-				Mark:             outbound.Mark,
-				SkipWhileNoalive: outbound.SkipWhileNoalive,
-			}
-			if jMatchSet == len(keyOrder)-1 {
+			overrideOutbound := *outbound
+			if jMatchSet < len(keyOrder)-1 {
+				overrideOutbound.Name = consts.OutboundLogicalOr.String()
+			} else if iFunc < len(functions)-1 {
 				overrideOutbound.Name = consts.OutboundLogicalAnd.String()
-				if iFunc == len(functions)-1 {
-					overrideOutbound.Name = outbound.Name
-				}
 			}
 
 			{
@@ -120,7 +117,7 @@ func (b *RulesBuilder) ApplyPredicate(functions []*config_parser.Function, outbo
 				log.Tracef("\t%v%v(%v) -> %v", symNot, f.Name, key, overrideOutbound.Name)
 			}
 
-			if err := functionParser(f, key, paramValueGroup, overrideOutbound); err != nil {
+			if err := functionParser(f, key, paramValueGroup, &overrideOutbound); err != nil {
 				return fmt.Errorf("failed to parse '%v': %w", f.String(false, false, false), err)
 			}
 		}
@@ -139,8 +136,12 @@ func groupParamValuesByKey(params []*config_parser.Param) (keyToValues map[strin
 	return groups, keyOrder
 }
 
-func ParseOutbound(rawOutbound *config_parser.Function) (outbound *Outbound, err error) {
-	outbound = &Outbound{Name: rawOutbound.Name}
+func ParseOutbound(rawOutbound *config_parser.Function) (*Outbound, error) {
+	return parseOutbound(rawOutbound, false)
+}
+
+func parseOutbound(rawOutbound *config_parser.Function, defaultSkipWhileNoalive bool) (outbound *Outbound, err error) {
+	outbound = &Outbound{Name: rawOutbound.Name, SkipWhileNoalive: defaultSkipWhileNoalive}
 	for _, p := range rawOutbound.Params {
 		switch p.Key {
 		case consts.OutboundParam_Mark:

@@ -50,6 +50,7 @@ type routingRuleSetKey struct {
 
 type routingCompiler struct {
 	validationOutbounds map[string]uint8
+	groups              map[string]*config.Group
 	builder             *RoutingMatcherBuilder
 	sets                map[string]config.RoutingRuleSet
 	setKinds            map[string]config.RoutingRuleSetKind
@@ -62,7 +63,7 @@ type routingCompiler struct {
 
 // compileRouting consumes prepared rules only: external data and optimizer
 // passes finish before construction, and BPF writes remain deferred to activation.
-func (p *preparedRules) compileRouting(outbounds map[string]uint8, bpf *BPFState, ifmgr *network.InterfaceScope) (*RoutingMatcherBuilder, error) {
+func (p *preparedRules) compileRouting(outbounds map[string]uint8, groups map[string]*config.Group, bpf *BPFState, ifmgr *network.InterfaceScope) (*RoutingMatcherBuilder, error) {
 	builder := newRoutingMatcherBuilder(outbounds, bpf, ifmgr)
 	sets := make(map[string]config.RoutingRuleSet, len(p.routing.RuleSets))
 	for _, set := range p.routing.RuleSets {
@@ -73,7 +74,7 @@ func (p *preparedRules) compileRouting(outbounds map[string]uint8, bpf *BPFState
 		return nil, err
 	}
 	compiler := routingCompiler{
-		builder: builder, sets: sets, setKinds: kinds,
+		builder: builder, groups: groups, sets: sets, setKinds: kinds,
 		resolved:            make(map[routingRuleSetKey]resolvedRoutingBlock),
 		flows:               make(map[routingRuleSetKey]resolvedFlowBlock),
 		profileDestinations: make(map[uint32][]*destinationFragment),
@@ -242,8 +243,13 @@ func validateEmptyRoutingUse(condition []*config_parser.Function) error {
 
 func (c *routingCompiler) compileRuleBatch(rules []*config_parser.RoutingRule, owner string) (routingSpan, error) {
 	start := uint32(len(c.builder.rules))
-	if err := c.builder.applyRules(rules, owner); err != nil {
-		return routingSpan{}, err
+	for _, rule := range rules {
+		ruleStart := uint32(len(c.builder.rules))
+		group := c.groups[rule.Outbound.Name]
+		if err := c.builder.rulesBuilder.ApplyRule(rule, group != nil && group.SkipWhileNoalive); err != nil {
+			return routingSpan{}, err
+		}
+		c.builder.rememberRule(ruleStart, rule, owner, "routing")
 	}
 	if len(c.builder.rules) > consts.MaxMatchSetLen {
 		return routingSpan{}, fmt.Errorf("too many physical routing match sets: %d > %d", len(c.builder.rules), consts.MaxMatchSetLen)
@@ -292,8 +298,8 @@ func (c *routingCompiler) newValidator() *routingCompiler {
 		outbounds = c.builder.outboundName2Id
 	}
 	return &routingCompiler{
-		builder: newRoutingMatcherBuilder(outbounds, nil, c.builder.ifmgr),
-		sets:    c.sets, setKinds: c.setKinds, resolved: make(map[routingRuleSetKey]resolvedRoutingBlock),
+		builder: newRoutingMatcherBuilder(outbounds, nil, c.builder.ifmgr), groups: c.groups,
+		sets: c.sets, setKinds: c.setKinds, resolved: make(map[routingRuleSetKey]resolvedRoutingBlock),
 		flows: make(map[routingRuleSetKey]resolvedFlowBlock), profileDestinations: make(map[uint32][]*destinationFragment),
 	}
 }

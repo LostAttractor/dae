@@ -245,7 +245,7 @@ func (g *DialerGroup) releaseStartupReady(available bool) {
 	}
 	g.startupReadyOnce.Do(func() {
 		if !available {
-			log.WithField("group", g.Name).Warn("Initial checks found no usable node; startup continues with no_connectivity_behavior")
+			log.WithField("group", g.Name).Warn("Initial checks found no usable node; startup continues")
 		}
 		close(g.startupReady)
 	})
@@ -398,7 +398,7 @@ func (g *DialerGroup) recordAvailability(previous, available bool) {
 		if available {
 			log.WithField("group", g.Name).Info("Group is available")
 		} else {
-			log.WithField("group", g.Name).Warn("Group has no usable node; using no_connectivity_behavior")
+			log.WithField("group", g.Name).Warn("Group has no usable node")
 		}
 	}
 	g.availabilityKnown = true

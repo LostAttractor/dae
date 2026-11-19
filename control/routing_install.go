@@ -14,7 +14,11 @@ import (
 // loading and after its declarations have been added. Kernel writes remain
 // deferred to activation; connectivity barriers belong to the startup phase.
 func (c *ControlPlane) installRouting(rules *preparedRules, outbounds map[string]uint8, groups []config.Group, required []string) error {
-	builder, err := rules.compileRouting(outbounds, c.core.bpf, c.core.ifmgr)
+	groupByName := make(map[string]*config.Group, len(groups))
+	for i := range groups {
+		groupByName[groups[i].Name] = &groups[i]
+	}
+	builder, err := rules.compileRouting(outbounds, groupByName, c.core.bpf, c.core.ifmgr)
 	if err != nil {
 		return fmt.Errorf("compile routing: %w", err)
 	}
@@ -33,7 +37,7 @@ func (c *ControlPlane) installRouting(rules *preparedRules, outbounds map[string
 	matcher.outboundUsable = c.outboundAvailable
 	c.routingMatcher, c.routingState = matcher, matcher.routingState
 	c.criticalOutbounds = critical
-	c.outboundCheckAsync = configureOutboundChecks(c.outbounds, groups, critical)
+	c.outboundCheckAsync = configureOutboundChecks(c.outbounds, groupByName, critical)
 	if c.sniffingTimeout <= 0 && builder.requiresSniffing() {
 		c.sniffingTimeout = time.Second
 	}

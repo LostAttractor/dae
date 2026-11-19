@@ -9,6 +9,7 @@ import (
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/config"
 )
 
 func TestBorrowedGroupStartupPolicyIsCandidateLocal(t *testing.T) {
@@ -34,7 +35,7 @@ routing { fallback: stable }`, async))
 		critical := make([]bool, len(builder.outbounds))
 		index := builder.nameToID["stable"]
 		critical[index] = true
-		policy := configureOutboundChecks(builder.outbounds, conf.Group, critical)
+		policy := configureOutboundChecks(builder.outbounds, map[string]*config.Group{"stable": &conf.Group[0]}, critical)
 		return builder.outbounds[index], policy[index]
 	}
 	first, firstAsync := build(true)

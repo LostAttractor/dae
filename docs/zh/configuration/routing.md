@@ -101,7 +101,20 @@ group {
 
 启动完成前，延迟策略会忽略 `check_tolerance`；每个新确认的模式也会额外忽略一次，使后续新连接能够修正选择。已有连接仍保留原 outbound。
 
-`check_async: true` 使整个 group 的首次检查都不阻塞启动。所有生效路由引用都配置 `skip_while_noalive` 时默认开启；存在任何未配置该参数的生效引用（包括 `fallback`）时默认关闭。显式 `true` 或 `false` 覆盖默认值。直接作为路由目标的节点使用相同默认规则。`group(name)` 不继承此设置，仅作为模板的 group 不能配置它。
+在 group 中设置 `skip_while_noalive: true`，指向它的普通路由就会在该组不可用时继续匹配下一条。默认是 `false`。规则集和插件添加的普通路由也使用这个默认值；策略的 `fallback` 不继承它，其他组通过 `group(name)` 引用其路径时也不继承。
+
+```shell
+group { game_proxy { policy: failover skip_while_noalive: true } }
+routing {
+    dport(443) -> game_proxy(skip_while_noalive: false)
+    dport(80) -> game_proxy
+    fallback: block
+}
+```
+
+当 `game_proxy` 不可用时，80 端口的流量落到 `block`；443 端口仍选中该组，按原有的 `no_connectivity_behavior` 处理。注意后续规则：如果落到 `direct`，被跳过的流量就会直连。
+
+`check_async: true` 使整个 group 的首次检查不阻塞启动。所有生效引用都会跳过不可用组时，它默认开启，无论跳过来自组默认值还是规则显式配置。只要存在不跳过的生效路由、指向该组的 `fallback`，或插件明确要求该出站，默认就关闭。显式设置 `check_async` 可覆盖此推导。直接作为路由目标的节点使用同样的默认规则。`group(name)` 不继承此设置，仅作为模板的 group 不能配置它。
 
 只有默认策略、接口绑定策略、它们递归 `use` 的 `rule_set` 或插件路由引用的 group 和直接路由节点才会创建运行时出站。仅被未启用定义引用的目标仍会校验，但不会创建运行时出站、启动健康检查，也不会出现在状态和 selector API 中。模板依赖展开到生效目标的完整路径中。是否使用按配置引用判定，与当前流量或连通性无关；reload 时重新计算，并保留手动 selector 选择，以便重新启用时恢复。
 
@@ -355,7 +368,7 @@ dip(ext:"yourdatfile.dat:yourtag")->direct
 domain(geosite:disney) -> direct(mark: 0x800)
 
 ### 目标 group 不存活时跳过规则
-# 如果一条规则带有 "skip_while_noalive" 注解，那么只有当目标 group 可用时，该规则才
+# 如果规则显式启用 "skip_while_noalive" 或从组继承该设置，那么只有当目标 group 可用时，该规则才
 # 生效。当 group 不可用时，该规则被视为未命中，路由继续向下匹配后续规则（直至
 # fallback）。
 # 当你希望特定流量走特定出口、但这并非必需时很有用：出口故障时流量会透明地降级到
@@ -364,10 +377,10 @@ domain(geosite:disney) -> direct(mark: 0x800)
 domain(geosite:category-games) -> game_proxy(skip_while_noalive)
 domain(geosite:category-games) -> game_proxy(skip_while_noalive: true)
 # 注意：
-# - 目标不可用时立即跳过规则，包括目标选举中以及 reroute_mode 为 "while_possible" 时；未带该注解的规则仍按
+# - 若目标对当前协议和 IP 地址族已发布为不可用，立即跳过规则，选举期间或 reroute_mode 为 "while_possible" 时也如此。未启用跳过的规则仍按
 #   no_connectivity_behavior 降级。
 # - 只允许用于用户自定义 group 和直接节点目标。"direct" 和 "block" 不参与连通性检查，对它们使用该注解会导致配置错误。
-# - 不能用于 fallback 规则。
+# - fallback 不继承组默认值；在 fallback 上显式启用跳过会报配置错误。
 # - 可以与其他参数组合，例如 -> my_group(mark: 0x1000, skip_while_noalive)。
 
 ```

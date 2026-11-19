@@ -236,7 +236,7 @@ func TestConditionalUsePreparesGeodataAndAliases(t *testing.T) {
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
-	b, err := p.compileRouting(map[string]uint8{"direct": 0}, nil, nil)
+	b, err := p.compileRouting(map[string]uint8{"direct": 0}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

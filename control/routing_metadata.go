@@ -97,14 +97,3 @@ func (m *RoutingMatcher) inactiveSteps(profile uint32, names map[uint8]string) [
 	}
 	return steps
 }
-
-func (b *RoutingMatcherBuilder) applyRules(rules []*config_parser.RoutingRule, owner string) error {
-	for _, rule := range rules {
-		start := uint32(len(b.rules))
-		if err := b.rulesBuilder.Apply([]*config_parser.RoutingRule{rule}); err != nil {
-			return err
-		}
-		b.rememberRule(start, rule, owner, "routing")
-	}
-	return nil
-}

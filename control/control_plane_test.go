@@ -42,15 +42,15 @@ node {
 }
 group {
 	unused { policy: random }
-	skipped { policy: random }
-	foo { check_async: false }
-	bar { check_async: true }
+	skipped { policy: random skip_while_noalive: true }
+	foo { check_async: false skip_while_noalive: true }
+	bar { check_async: true skip_while_noalive: true }
 }
 routing {
 	dport(80) -> implicit(skip_while_noalive)
-	dport(81) -> foo(skip_while_noalive)
+	dport(81) -> foo
 	dport(82) -> ordinary
-	dport(83) -> skipped(skip_while_noalive)
+	dport(83) -> skipped
 	dport(84) -> ordinary(skip_while_noalive)
 	fallback: bar
 }

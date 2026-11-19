@@ -101,7 +101,20 @@ Capabilities are learned node facts: a confirmed or unsupported mode stays so ac
 
 Latency selection ignores `check_tolerance` until startup completes and once for each newly confirmed mode, so late support can correct selection for new connections. Existing connections remain on their original outbound.
 
-`check_async: true` makes initial checks for the entire group run without blocking startup. It defaults to `true` when every active routing reference uses `skip_while_noalive`; any active reference without it, including `fallback`, makes the default `false`. Explicit `true` or `false` overrides this default. Directly routed nodes use the same default. `group(name)` does not inherit this setting, and groups used only as templates cannot configure it.
+Set `skip_while_noalive: true` in a group to make ordinary routes to that group fall through when it is unavailable. The default is `false`. This also applies inside rule sets and to plugin-added routes. It does not affect a policy's `fallback`, or another group that imports the group's paths with `group(name)`.
+
+```shell
+group { game_proxy { policy: failover skip_while_noalive: true } }
+routing {
+    dport(443) -> game_proxy(skip_while_noalive: false)
+    dport(80) -> game_proxy
+    fallback: block
+}
+```
+
+When `game_proxy` is unavailable, port 80 falls through to `block`; port 443 still selects the group and uses the normal `no_connectivity_behavior`. Choose the following rules carefully: a later `direct` route can send skipped traffic directly.
+
+`check_async: true` makes initial checks for the entire group run without blocking startup. It defaults to `true` when every active reference skips an unavailable group, whether inherited or explicit. A non-skipping route, a `fallback` to the group, or a plugin that requires the outbound makes the default `false`. Explicit `check_async` overrides this default. Directly routed nodes use the same default. `group(name)` does not inherit this setting, and groups used only as templates cannot configure it.
 
 Groups and directly routed nodes are instantiated only when referenced by the default policy, an interface-bound policy, their recursively included `rule_set`s, or plugin routes. Targets referenced only by inactive definitions are validated but have no runtime outbound, connectivity checks, or status/selector API entry. Template dependencies are expanded into the active target's paths. Usage is determined from configuration, regardless of current traffic or availability, and is recalculated on reload; saved manual selector choices are retained for reactivation.
 
@@ -367,7 +380,7 @@ dip(ext:"yourdatfile.dat:yourtag")->direct
 domain(geosite:disney) -> direct(mark: 0x800)
 
 ### Skip rules while the target group is not alive
-# If a rule is annotated with "skip_while_noalive", it only applies while the target
+# If "skip_while_noalive" is enabled on a rule or inherited from its group, it only applies while the target
 # group is available. When the group is unavailable, the rule is treated as not hit
 # and routing falls through to the following rules (and finally the fallback).
 # This is useful when you prefer a specific egress for specific traffic, but do not
@@ -376,12 +389,12 @@ domain(geosite:disney) -> direct(mark: 0x800)
 domain(geosite:category-games) -> game_proxy(skip_while_noalive)
 domain(geosite:category-games) -> game_proxy(skip_while_noalive: true)
 # Notes:
-# - An unavailable target is skipped immediately, including while it elects a node and when
-#   reroute_mode is "while_possible". Rules without this annotation still degrade by
+# - A target published as unavailable for the flow's protocol and IP family is skipped immediately, including while it elects a node and when
+#   reroute_mode is "while_possible". Rules with skipping disabled still degrade by
 #   no_connectivity_behavior.
 # - It only works with user-defined groups and direct node targets. Using it with "direct" or "block" is a
 #   configuration error because built-in outbounds do not participate in connectivity checks.
-# - It cannot be used on the fallback rule.
+# - A fallback never inherits the group default; explicitly enabling skipping on it is an error.
 # - It can be combined with other parameters, e.g. -> my_group(mark: 0x1000, skip_while_noalive).
 
 ```

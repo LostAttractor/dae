@@ -32,7 +32,7 @@ fallback: direct`)
 		t.Fatal(err)
 	}
 	rules := prepared.copy()
-	if _, err := rules.compileRouting(map[string]uint8{"direct": 0}, nil, nil); err != nil {
+	if _, err := rules.compileRouting(map[string]uint8{"direct": 0}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }

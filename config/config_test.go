@@ -644,7 +644,7 @@ routing { fallback: target }
 	}
 }
 
-func TestGroupCheckAsyncRoundTrip(t *testing.T) {
+func TestGroupRoutingDefaultsRoundTrip(t *testing.T) {
 	for _, value := range []string{"", "true", "false"} {
 		name := value
 		if name == "" {
@@ -653,7 +653,7 @@ func TestGroupCheckAsyncRoundTrip(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			setting := ""
 			if value != "" {
-				setting = "check_async: " + value
+				setting = "check_async: " + value + " skip_while_noalive: " + value
 			}
 			conf := parseConfig(t, `
 global {}
@@ -662,6 +662,9 @@ routing { fallback: target }
 `)
 			if conf.Group[0].CheckAsync != (value == "true") || conf.Group[0].Present["check_async"] != (value != "") {
 				t.Fatalf("unexpected check_async value or presence: %+v", conf.Group[0])
+			}
+			if conf.Group[0].SkipWhileNoalive != (value == "true") || conf.Group[0].Present["skip_while_noalive"] != (value != "") {
+				t.Fatalf("unexpected skip_while_noalive value or presence: %+v", conf.Group[0])
 			}
 			marshaled, err := conf.Marshal(2)
 			if err != nil {

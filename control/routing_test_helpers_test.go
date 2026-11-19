@@ -35,7 +35,7 @@ func compileTestRouting(input preparedRules, outbounds map[string]uint8, bpf *BP
 		return nil, err
 	}
 	input.routing = conf
-	return input.compileRouting(outbounds, bpf, ifmgr)
+	return input.compileRouting(outbounds, nil, bpf, ifmgr)
 }
 
 // Convert byte-oriented packet fixtures to the shared routing input.

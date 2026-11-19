@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -118,6 +119,60 @@ routing {
 	for _, group := range plane.StatusSnapshot("test").Groups {
 		if _, ok := want[group.Name]; !ok {
 			t.Errorf("unused target exposed in status: %q", group.Name)
+		}
+	}
+}
+
+func TestGroupSkipWhileNoaliveRouting(t *testing.T) {
+	conf := outboundUsageConfig(t, `
+global {}
+node { proxy: 'socks5://127.0.0.1:1' }
+group {
+ proxy { skip_while_noalive: true }
+ wrapper { group(proxy) }
+}
+routing {
+ rule_set { shared { dport(80,81) -> proxy(mark:11) } }
+ use: shared
+ dport(80,81) -> block
+ dport(82) -> proxy(skip_while_noalive: false, mark:22)
+ dport(83) -> wrapper(mark:33)
+ fallback: proxy(mark:44)
+}`)
+	plane := outboundUsagePlane(t, conf, nil, nil)
+	m := *plane.routingMatcher
+	names := make(map[uint8]string)
+	for index, group := range plane.outbounds {
+		names[uint8(index)] = group.Name
+	}
+	for _, tc := range []struct {
+		port    uint16
+		alive   bool
+		want    string
+		mark    uint32
+		skipped bool
+	}{
+		{80, true, "proxy", 11, false},
+		{81, false, "block", 0, true},
+		{82, false, "proxy", 22, false},
+		{83, false, "wrapper", 33, false},
+		{84, false, "proxy", 44, false},
+	} {
+		m.outboundUsable = func(uint8, consts.L4ProtoType, consts.IpVersionType) bool { return tc.alive }
+		input := routingInput{src: netip.MustParseAddrPort("192.0.2.1:12345"),
+			dst: netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), tc.port), l4proto: consts.L4ProtoType_TCP}
+		got, steps, _, _, err := m.explainSpans(t.Context(), m.profiles[m.defaultProfileID], input, nil, names, "kernel")
+		if err != nil || names[uint8(got.outbound)] != tc.want || got.mark != tc.mark {
+			t.Errorf("port %d: route = %+v, %v; want %s mark %d", tc.port, got, err, tc.want, tc.mark)
+		}
+		skipped := false
+		for _, step := range steps {
+			if step.Outbound == "proxy" && step.Status == "skipped" && step.Reason == "outbound_unavailable" {
+				skipped = true
+			}
+		}
+		if skipped != tc.skipped {
+			t.Errorf("port %d: explain skipped proxy = %t, want %t", tc.port, skipped, tc.skipped)
 		}
 	}
 }
@@ -276,14 +331,14 @@ global {}
 node { base: 'socks5://127.0.0.1:1' }
 group {
  unused { policy: selector }
- plugin_only { policy: random }
- plugin_sync { policy: random }
+ plugin_only { policy: random skip_while_noalive: true }
+ plugin_sync { policy: random skip_while_noalive: true }
 }
 
 routing { dport(80) -> base(skip_while_noalive)
           fallback: direct }
 `)
-	routes := planRulesForTest(t, "dport(81) -> plugin_only(skip_while_noalive)\ndport(82) -> plugin_sync\ndport(83) -> base")
+	routes := planRulesForTest(t, "dport(81) -> plugin_only\ndport(82) -> plugin_sync(skip_while_noalive: false)\ndport(83) -> base")
 	load := func(*http.Client) (PreparedMITM, error) {
 		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Plugin: &controlTestPlugin{plan: plugin.Plan{Routes: routes}}})
 		if err != nil {
@@ -314,7 +369,7 @@ global {}
 node { base: 'socks5://127.0.0.1:1' }
 group {
  unused { policy: selector }
- script_only { policy: selector }
+ script_only { policy: selector skip_while_noalive: true }
 }
 routing { fallback: direct }
 `)
