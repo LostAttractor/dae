@@ -1564,6 +1564,8 @@ export interface components {
             kind?: "flow" | "dns" | "domain" | "outbound" | "plugins";
             network?: string;
             outbound?: string;
+            /** @description When true and destination.ip is omitted for a flow with a hostname, auto-fill a destination IP from cached domain records or DNS lookup without modifying live routing state. */
+            resolve?: boolean;
         };
         ExplainResponse: {
             compared?: components["schemas"]["ExplainResult"];
@@ -1590,6 +1592,11 @@ export interface components {
             id: string;
             mark?: number;
             match: string;
+            /**
+             * @description Identifies dae-injected internal or plugin rules; absent for user-configured rules.
+             * @enum {string}
+             */
+            origin?: "internal" | "plugin";
             outbound?: string;
             parent?: string;
             /** @description Routing policy for this occurrence; absent for a global system or plugin membership reference. */

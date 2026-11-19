@@ -198,9 +198,17 @@ func (m *RoutingMatcher) explainClause(predicates *routingPredicates, spanIndex 
 		}
 		clause.value = max(clause.value, result)
 		if consts.MatchType(match.Type) == consts.MatchType_DomainSet && predicates.input.kernel {
-			value += ": " + diagnosticMatch(result)
+			mapped := strings.Join(predicates.input.diagnosticDomains, ", ")
 			if predicates.input.domainBitmap == nil {
-				value = "no resident domain-IP mapping"
+				if mapped != "" {
+					value = mapped + " (not resident in kernel domain map)"
+				} else {
+					value = "no resident domain-IP mapping"
+				}
+			} else if mapped != "" {
+				value = mapped + " (kernel DNS-IP mapping): " + diagnosticMatch(result)
+			} else {
+				value += ": " + diagnosticMatch(result)
 			}
 		}
 		actual = append(actual, value)
@@ -245,6 +253,7 @@ type diagnosticBlock struct {
 	end                                   uint32
 	knownMiss, ambiguous, unknown, denied bool
 	reason                                string
+	stepID                                string
 	missing                               []string
 	conditions                            []api.ExplainCondition
 }
@@ -295,10 +304,23 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			}
 			metadata := m.ruleMetadata[start]
 			tail := m.matches[end]
-			step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", stage, occurrence, start), Parent: m.diagnosticPolicy(input), Policy: m.diagnosticPolicy(input), Section: metadata.section, Stage: stage,
+			if tail.Action == uint8(consts.MatchActionMiss) {
+				start = end + 1
+				continue
+			}
+			origin := ""
+			switch {
+			case metadata.owner == "api_bypass" || metadata.owner == "flow_control" || tail.Action == uint8(consts.MatchActionFlowEnd):
+				origin = "internal"
+			case span.Global && (metadata.owner == "destination" || metadata.owner == "plugin_early" || metadata.owner == "plugin_late"):
+				origin = "plugin"
+			}
+			step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", stage, occurrence, start), Parent: m.diagnosticPolicy(input), Policy: m.diagnosticPolicy(input), Section: metadata.section, Origin: origin, Stage: stage,
 				Expression: metadata.expression, Sources: metadata.sources, Action: diagnosticAction(tail.Action), Status: "not_reached", Match: "match", Reason: "earlier_terminal_rule"}
 			occurrence++
-			if metadata.owner != "" && metadata.owner != step.Parent {
+			if parent.stepID != "" {
+				step.Parent = parent.stepID
+			} else if metadata.owner != "" && metadata.owner != step.Parent {
 				step.Parent += "/" + metadata.owner
 			}
 			if tail.Action == uint8(consts.MatchActionRoute) {
@@ -309,13 +331,27 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			}
 			if parent.denied && !parent.unknown {
 				step.Status, step.Match, step.Reason = "skipped", "unknown", parent.reason
-				steps = append(steps, step)
+				if tail.Action == uint8(consts.MatchActionConditionalJump) {
+					httpAdmission := tail.Type == uint8(consts.MatchType_HTTPClient)
+					blockStepID := parent.stepID
+					if !httpAdmission {
+						steps = append(steps, step)
+						blockStepID = step.ID
+					}
+					blocks = append(blocks, diagnosticBlock{
+						end: position + end - start + tail.Mark, denied: true, reason: parent.reason, stepID: blockStepID,
+					})
+				} else if tail.Action != uint8(consts.MatchActionFlowEnd) {
+					steps = append(steps, step)
+				}
 				start = end + 1
 				continue
 			}
 			visited := false
 			ruleMissing := slices.Clone(parent.missing)
-			step.Conditions = slices.Clone(parent.conditions)
+			if parent.stepID == "" {
+				step.Conditions = slices.Clone(parent.conditions)
+			}
 			knownMiss, ambiguous, unknown := parent.knownMiss, parent.ambiguous, parent.unknown
 			for clauseStart := start; clauseStart <= end; {
 				clauseEnd := clauseStart
@@ -353,6 +389,9 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 					step.Status, step.Reason = "skipped", "outbound_unavailable"
 				} else if tail.Action != uint8(consts.MatchActionConditionalJump) && execution.last == (routingTracePosition{spanIndex, end}) && step.Match != "miss" {
 					step.Status, step.Reason = "selected", "terminal_decision"
+					if step.Match == "ambiguous" {
+						step.Reason = "ambiguous_handoff"
+					}
 					selectedID = step.ID
 				}
 			}
@@ -362,14 +401,19 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 				if httpAdmission {
 					reason = "client_not_allowed"
 				}
-				blocks = append(blocks, diagnosticBlock{
-					end: position + end - start + tail.Mark, knownMiss: knownMiss, ambiguous: ambiguous, unknown: unknown,
-					denied: parent.denied || visited && (knownMiss || unknown), reason: reason,
-					missing: ruleMissing, conditions: step.Conditions,
-				})
-				if !httpAdmission {
+				blockStepID := parent.stepID
+				var blockConditions []api.ExplainCondition
+				if httpAdmission {
+					blockConditions = step.Conditions
+				} else {
+					blockStepID = step.ID
 					steps = append(steps, step)
 				}
+				blocks = append(blocks, diagnosticBlock{
+					end: position + end - start + tail.Mark, knownMiss: knownMiss, ambiguous: ambiguous, unknown: unknown,
+					denied: parent.denied || visited && (knownMiss || unknown), reason: reason, stepID: blockStepID,
+					missing: ruleMissing, conditions: blockConditions,
+				})
 				start = end + 1
 				continue
 			}
@@ -383,6 +427,14 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			}
 			if uncertain {
 				step.Status, step.Reason = "conditional", "missing_context"
+			}
+			if tail.Action == uint8(consts.MatchActionFlowEnd) {
+				if step.Status != "selected" {
+					start = end + 1
+					continue
+				}
+				step.Expression = "flow rules -> userspace handoff"
+				step.Reason = "flow_control_handoff"
 			}
 			steps = append(steps, step)
 			start = end + 1

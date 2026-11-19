@@ -18,7 +18,7 @@ import (
 )
 
 type diagnosticFlags struct {
-	self                                                                                       bool
+	self, resolve                                                                              bool
 	mac, source, iface, policy, origin, protocol, sni, targetIP, target, input, network, qtype string
 	sport, dscp                                                                                int
 	join, leave                                                                                []string
@@ -36,6 +36,7 @@ func (f *diagnosticFlags) bind(flags *pflag.FlagSet) {
 	flags.StringVar(&f.protocol, "protocol", "tcp", "Transport protocol: tcp or udp")
 	flags.StringVar(&f.sni, "sni", "", "TLS hostname (an explicit empty value means absent)")
 	flags.StringVar(&f.targetIP, "dst-ip", "", "Destination IP, without resolving a hostname")
+	flags.BoolVar(&f.resolve, "resolve", false, "Auto-fill missing destination IP from cached domain records or DNS")
 	flags.StringVar(&f.target, "target", "", "Optional IP:port, domain:port or HTTP(S) URL")
 	flags.StringVar(&f.input, "input", "", "Read the complete request JSON from a file, or - for stdin")
 	flags.StringVar(&f.network, "network", "", "Outbound network: tcp4, tcp6, udp4 or udp6")
@@ -45,7 +46,7 @@ func (f *diagnosticFlags) bind(flags *pflag.FlagSet) {
 }
 
 func (f *diagnosticFlags) request(cmd *cobra.Command, kind, target string) (api.ExplainRequest, error) {
-	request := api.ExplainRequest{Kind: kind, Context: api.DiagnosticContext{MAC: f.mac, SourceIP: f.source, Interface: f.iface, Policy: f.policy, Origin: f.origin}, Flow: api.DiagnosticFlow{Protocol: f.protocol}, Network: f.network, Detail: "predicates"}
+	request := api.ExplainRequest{Kind: kind, Context: api.DiagnosticContext{MAC: f.mac, SourceIP: f.source, Interface: f.iface, Policy: f.policy, Origin: f.origin}, Flow: api.DiagnosticFlow{Protocol: f.protocol}, Network: f.network, Detail: "predicates", Resolve: f.resolve}
 	if f.input != "" {
 		request = api.ExplainRequest{}
 		var reader io.Reader = cmd.InOrStdin()

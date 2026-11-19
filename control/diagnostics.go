@@ -280,6 +280,148 @@ func (s *diagnosticState) assumed(assumptions api.DiagnosticAssumptions, mac [6]
 	return &next, nil
 }
 
+func (c *ControlPlane) resolveDiagnosticDestination(ctx context.Context, request *api.ExplainRequest) (source, host string, chosen netip.Addr, candidates []netip.Addr, note string) {
+	if !request.Resolve || request.Kind != "flow" || request.Flow.Destination.IP != "" {
+		return "", "", netip.Addr{}, nil, ""
+	}
+	host = strings.TrimSuffix(strings.ToLower(cmp.Or(request.Flow.Destination.Domain, diagnosticHostname(*request))), ".")
+	if host == "" {
+		return "", "", netip.Addr{}, nil, ""
+	}
+	family := "ip"
+	if request.Context.Origin != "daemon" && request.Context.SourceIP != "" {
+		if src, err := diagnosticAddress(request.Context.SourceIP); err == nil {
+			if src.Is4() {
+				family = "ip4"
+			} else {
+				family = "ip6"
+			}
+		}
+	}
+	matchesFamily := func(ip netip.Addr) bool {
+		ip = ip.Unmap()
+		if !ip.IsValid() || ip.Zone() != "" {
+			return false
+		}
+		switch family {
+		case "ip4":
+			return ip.Is4()
+		case "ip6":
+			return ip.Is6()
+		default:
+			return true
+		}
+	}
+	fqdn := host + "."
+	if c.core != nil && c.core.domainRegistry != nil {
+		snap := c.core.domainRegistry.Snapshot(nil, fqdn)
+		if record, ok := snap.names[fqdn]; ok {
+			type cachedEntry struct {
+				ip       netip.Addr
+				resident bool
+			}
+			var cached []cachedEntry
+			for ip, pair := range record.pairs {
+				ip = ip.Unmap()
+				if matchesFamily(ip) {
+					cached = append(cached, cachedEntry{ip: ip, resident: pair.resident})
+				}
+			}
+			slices.SortFunc(cached, func(a, b cachedEntry) int {
+				if a.resident != b.resident {
+					if a.resident {
+						return -1
+					}
+					return 1
+				}
+				if a.ip.Is4() != b.ip.Is4() {
+					if a.ip.Is4() {
+						return -1
+					}
+					return 1
+				}
+				return a.ip.Compare(b.ip)
+			})
+			if len(cached) != 0 {
+				for _, entry := range cached {
+					candidates = append(candidates, entry.ip)
+				}
+				chosen = cached[0].ip
+				request.Flow.Destination.IP = chosen.String()
+				return "cache", host, chosen, candidates, ""
+			}
+		}
+	}
+	lookup := c.diagnosticLookupIP
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := lookup(lookupCtx, family, host)
+	if err != nil {
+		return "", host, netip.Addr{}, nil, fmt.Sprintf("Automatic IP lookup for %s failed: %v", host, err)
+	}
+	seen := make(map[netip.Addr]bool, len(addrs))
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if !matchesFamily(addr) || seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		candidates = append(candidates, addr)
+	}
+	if len(candidates) == 0 {
+		return "", host, netip.Addr{}, nil, fmt.Sprintf("Automatic IP lookup for %s returned no matching addresses.", host)
+	}
+	chosen = candidates[0]
+	request.Flow.Destination.IP = chosen.String()
+	return "dns", host, chosen, candidates, fmt.Sprintf("Resolved %s to %s via DNS and simulated its domain-to-IP mapping for this check without modifying live state.", host, chosen)
+}
+
+func (s *diagnosticState) applyResolvedBinding(host string, chosen netip.Addr, candidates []netip.Addr) {
+	fqdn := strings.TrimSuffix(strings.ToLower(host), ".") + "."
+	bitmap := s.matcher.domainMatcher.MatchDomainBitmap(fqdn)
+	if existing := s.domains[chosen]; existing.resident {
+		bump := slices.Clone(existing.bump)
+		routing := slices.Clone(existing.routing)
+		for i, word := range bitmap {
+			if i < len(bump) {
+				bump[i] |= word
+			}
+			if i < len(routing) {
+				routing[i] &= word
+			}
+		}
+		s.domains[chosen] = diagnosticDomain{resident: true, bump: bump, routing: routing}
+	} else {
+		s.domains[chosen] = diagnosticDomain{resident: true, bump: slices.Clone(bitmap), routing: slices.Clone(bitmap)}
+	}
+	pairs := maps.Clone(s.paired[fqdn])
+	if pairs == nil {
+		pairs = make(map[netip.Addr]DomainVerification)
+	}
+	if !pairs[chosen].Paired && chosen.Is4() == s.registryIPv4 {
+		s.registeredCount[fqdn]++
+		s.registered[fqdn] = true
+	}
+	pairs[chosen] = DomainVerification{Registered: true, Paired: true}
+	s.paired[fqdn] = pairs
+	hasEvidence := func(ip string) bool {
+		return slices.ContainsFunc(s.evidence, func(e api.DomainEvidence) bool {
+			return strings.EqualFold(e.Domain, fqdn) && e.IP == ip
+		})
+	}
+	for _, ip := range candidates {
+		if !hasEvidence(ip.String()) {
+			s.evidence = append(s.evidence, api.DomainEvidence{Domain: fqdn, IP: ip.String(), Resident: ip == chosen, Source: "dns"})
+		}
+	}
+	slices.SortFunc(s.evidence, func(a, b api.DomainEvidence) int {
+		return cmp.Or(strings.Compare(a.Domain, b.Domain), strings.Compare(a.IP, b.IP))
+	})
+}
+
 // Explain evaluates a pinned control-plane generation. Every comparison uses
 // the same copied rule tables, memberships, domain evidence and health samples.
 func (c *ControlPlane) Explain(ctx context.Context, request api.ExplainRequest, inherited bool) (*api.ExplainResponse, error) {
@@ -287,6 +429,7 @@ func (c *ControlPlane) Explain(ctx context.Context, request api.ExplainRequest, 
 	if err := prepareDiagnosticRequest(&request); err != nil {
 		return nil, err
 	}
+	resolvedSource, resolvedHost, resolvedIP, resolvedCandidates, resolveNote := c.resolveDiagnosticDestination(ctx, &request)
 	if c.routingMatcher == nil {
 		return nil, fmt.Errorf("routing is unavailable")
 	}
@@ -302,6 +445,16 @@ func (c *ControlPlane) Explain(ctx context.Context, request api.ExplainRequest, 
 	if err != nil {
 		return nil, err
 	}
+	if resolvedSource != "" {
+		for i := range fields {
+			if fields[i].Name == "destination.ip" {
+				fields[i].Source = resolvedSource
+			}
+		}
+		if resolvedSource == "dns" {
+			state.applyResolvedBinding(resolvedHost, resolvedIP, resolvedCandidates)
+		}
+	}
 	response := &api.ExplainResponse{Schema: api.DiagnosticsSchemaVersion, Generation: c.routingGeneration, ObservedAt: time.Now(), Context: append(fields, state.fields...)}
 	if inherited {
 		for i := range response.Context {
@@ -315,6 +468,9 @@ func (c *ControlPlane) Explain(ctx context.Context, request api.ExplainRequest, 
 	if err != nil {
 		return nil, err
 	}
+	if resolveNote != "" {
+		response.Current.Notes = append(response.Current.Notes, resolveNote)
+	}
 	if request.Compare != nil {
 		next, err := state.assumed(*request.Compare, input.mac)
 		if err != nil {
@@ -323,6 +479,9 @@ func (c *ControlPlane) Explain(ctx context.Context, request api.ExplainRequest, 
 		compared, err := c.explainState(ctx, request, next, input, missing)
 		if err != nil {
 			return nil, err
+		}
+		if resolveNote != "" {
+			compared.Notes = append(compared.Notes, resolveNote)
 		}
 		response.Compared = &compared
 		response.Compared.Assumptions = request.Compare
@@ -397,6 +556,17 @@ func (c *ControlPlane) explainFlow(ctx context.Context, request api.ExplainReque
 	input.domain = "" // A supplied SNI is never kernel DNS evidence.
 	if domain := s.domains[input.dst.Addr()]; domain.resident {
 		input.domainBitmap, input.domainBumpBitmap = domain.routing, domain.bump
+	}
+	if !missing["destination.ip"] {
+		dstIP := input.dst.Addr().String()
+		for _, evidence := range s.evidence {
+			if evidence.IP == dstIP {
+				name := strings.TrimSuffix(evidence.Domain, ".")
+				if !slices.Contains(input.diagnosticDomains, name) {
+					input.diagnosticDomains = append(input.diagnosticDomains, name)
+				}
+			}
+		}
 	}
 	if missing["destination.ip"] {
 		missing["domain_mapping"] = true

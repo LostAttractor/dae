@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,8 +35,9 @@ type ControlPlane struct {
 	planeHTTP
 	planeAPI
 
-	dnsRelay          *dnsRelay
-	domainRegistryDir string
+	dnsRelay           *dnsRelay
+	domainRegistryDir  string
+	diagnosticLookupIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
 	kernelReady            bool
 	routingGeneration      uint32

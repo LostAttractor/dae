@@ -80,6 +80,7 @@ type ExplainRequest struct {
 	Network  string                 `json:"network,omitempty"`
 	Compare  *DiagnosticAssumptions `json:"compare,omitempty"`
 	Detail   string                 `json:"detail,omitempty"` // rules or predicates
+	Resolve  bool                   `json:"resolve,omitzero"` // auto-fill missing destination IP from cache or DNS
 }
 
 type DiagnosticField struct {
@@ -115,6 +116,7 @@ type ExplainStep struct {
 	Policy      string             `json:"policy,omitempty"`
 	PolicyMatch string             `json:"policy_match,omitempty"` // match, miss, unknown
 	Section     string             `json:"section,omitempty"`
+	Origin      string             `json:"origin,omitempty"` // internal, plugin; omitted for user rules
 	Stage       string             `json:"stage"`
 	Expression  string             `json:"expression"`
 	Sources     []DiagnosticSource `json:"sources,omitempty"`

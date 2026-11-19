@@ -5,6 +5,7 @@ package control
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
@@ -675,5 +676,242 @@ fallback: block`)
 	fallbackStep := response.Current.Steps[2]
 	if fallbackStep.Expression != "fallback -> block" {
 		t.Fatalf("fallback expression = %q, want fallback -> block", fallbackStep.Expression)
+	}
+}
+
+func TestDiagnosticsControlFlowTreeLinksNestedConditionalUse(t *testing.T) {
+	conf := parseStructuredTestConfig(t, `rule_set {
+ leaf { dport(443) -> block }
+ outer { l4proto(tcp) -> use(leaf) }
+}
+sip(192.0.2.0/24) -> use(outer)
+fallback: direct`)
+	c := diagnosticPreparedPlane(t, preparedRules{routing: &conf.Routing})
+	for _, tc := range []struct {
+		name, sourceIP, childStatus string
+	}{
+		{"entered", "192.0.2.10", "selected"},
+		{"skipped", "198.51.100.1", "skipped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := diagnosticRequest()
+			req.Context.SourceIP = tc.sourceIP
+			response, err := c.Explain(t.Context(), req, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var outer, leaf, block *api.ExplainStep
+			for i := range response.Current.Steps {
+				step := &response.Current.Steps[i]
+				switch {
+				case strings.Contains(step.Expression, `use("outer")`):
+					outer = step
+				case strings.Contains(step.Expression, `use("leaf")`):
+					leaf = step
+				case step.Outbound == "block":
+					block = step
+				}
+			}
+			if outer == nil || leaf == nil || block == nil {
+				t.Fatalf("missing nested steps: %+v", response.Current.Steps)
+			}
+			if leaf.Parent != outer.ID {
+				t.Fatalf("leaf.Parent = %q, want outer.ID %q", leaf.Parent, outer.ID)
+			}
+			if block.Parent != leaf.ID {
+				t.Fatalf("block.Parent = %q, want leaf.ID %q", block.Parent, leaf.ID)
+			}
+			if block.Status != tc.childStatus {
+				t.Fatalf("block.Status = %q, want %q", block.Status, tc.childStatus)
+			}
+		})
+	}
+}
+
+func TestDiagnosticsFlowEndOmittedOnPassthroughAndShownOnHandoff(t *testing.T) {
+	c := diagnosticPlane(t, "dport(443) -> direct", "dport(8443) -> bump")
+	// Port 443 does not match bump, so flow_end is a pass-through barrier and should not appear.
+	pass, err := c.Explain(t.Context(), diagnosticRequest(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range pass.Current.Steps {
+		if step.Action == "flow_end" {
+			t.Fatalf("unexpected pass-through flow_end step: %+v", step)
+		}
+	}
+	// Port 8443 matches bump, so flow_end hands off to userspace and should be shown clearly.
+	req := diagnosticRequest()
+	req.Flow.Destination.Port = 8443
+	req.Flow.SNI = new("example.com")
+	handoff, err := c.Explain(t.Context(), req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, step := range handoff.Current.Steps {
+		if step.Action == "flow_end" && step.Status == "selected" && step.Reason == "flow_control_handoff" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected flow_control_handoff step on bump, got %+v", handoff.Current.Steps)
+	}
+}
+
+func TestDiagnosticsResolveAutoFillCacheAndDNS(t *testing.T) {
+	c := diagnosticPlane(t, "domain(full: target.example) -> block\ndip(198.51.100.77) -> direct", "")
+	lookupCalls := 0
+	var lookupErr error
+	lookupIPs := []netip.Addr{
+		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("198.51.100.42"),
+		netip.MustParseAddr("198.51.100.43"),
+	}
+	c.diagnosticLookupIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		lookupCalls++
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return lookupIPs, nil
+	}
+
+	baseReq := func(resolve bool) api.ExplainRequest {
+		req := diagnosticRequest()
+		req.Flow.Destination = api.DiagnosticTarget{Port: 443}
+		req.Flow.HTTP = &api.DiagnosticHTTP{URL: "https://target.example", Method: "GET"}
+		req.Resolve = resolve
+		return req
+	}
+
+	// Resolve=false never calls DNS and leaves destination.ip missing.
+	resp, err := c.Explain(t.Context(), baseReq(false), false)
+	if err != nil || resp.Current.Decision.Complete || !slices.Contains(resp.Current.Decision.Missing, "destination.ip") || lookupCalls != 0 {
+		t.Fatalf("resolve=false: complete=%v missing=%v calls=%d err=%v", resp.Current.Decision.Complete, resp.Current.Decision.Missing, lookupCalls, err)
+	}
+
+	// Resolve=true with empty cache resolves via DNS, picks IPv4 for IPv4 source,
+	// simulates the domain-IP binding so domain() matches, and leaves live registry untouched.
+	resp, err = c.Explain(t.Context(), baseReq(true), false)
+	if err != nil || !resp.Current.Decision.Complete || resp.Current.Decision.Verdict != "drop" || lookupCalls != 1 {
+		t.Fatalf("resolve=true DNS: decision=%+v calls=%d err=%v", resp.Current.Decision, lookupCalls, err)
+	}
+	var ipField api.DiagnosticField
+	for _, f := range resp.Context {
+		if f.Name == "destination.ip" {
+			ipField = f
+		}
+	}
+	if ipField.Value != "198.51.100.42" || ipField.Source != "dns" {
+		t.Fatalf("destination.ip context = %+v, want 198.51.100.42 [dns]", ipField)
+	}
+	if len(resp.Current.Domains) != 2 || resp.Current.Domains[0].Source != "dns" {
+		t.Fatalf("expected both IPv4 DNS candidates in domains, got %+v", resp.Current.Domains)
+	}
+	if usage := c.core.domainRegistry.Usage(); usage.UserUsed != 0 || usage.KernelUsed != 0 {
+		t.Fatalf("DNS resolve mutated live domain registry: %+v", usage)
+	}
+
+	// Resolve=true with DNS failure degrades gracefully to incomplete result with a note.
+	lookupErr = errors.New("no such host")
+	resp, err = c.Explain(t.Context(), baseReq(true), false)
+	if err != nil || resp.Current.Decision.Complete || !slices.Contains(resp.Current.Decision.Missing, "destination.ip") {
+		t.Fatalf("resolve=true DNS error: %+v %v", resp.Current.Decision, err)
+	}
+	if !slices.ContainsFunc(resp.Current.Notes, func(n string) bool { return strings.Contains(n, "no such host") }) {
+		t.Fatalf("expected DNS error note, got %v", resp.Current.Notes)
+	}
+
+	// Resolve=true with cached domainRegistry entry uses cache without calling DNS.
+	lookupErr = nil
+	callsBefore := lookupCalls
+	cachedIP := netip.MustParseAddr("198.51.100.77")
+	c.core.domainRegistry.ObserveDNS([]domainObservation{
+		{name: "target.example.", ips: []netip.Addr{cachedIP}, bitmap: testBitmap(0), ttl: 120},
+	}, time.Now())
+	resp, err = c.Explain(t.Context(), baseReq(true), false)
+	if err != nil || !resp.Current.Decision.Complete || lookupCalls != callsBefore {
+		t.Fatalf("resolve=true cache: decision=%+v calls=%d/%d err=%v", resp.Current.Decision, lookupCalls, callsBefore, err)
+	}
+	for _, f := range resp.Context {
+		if f.Name == "destination.ip" {
+			ipField = f
+		}
+	}
+	if ipField.Value != "198.51.100.77" || ipField.Source != "cache" {
+		t.Fatalf("cached destination.ip context = %+v, want 198.51.100.77 [cache]", ipField)
+	}
+}
+
+func TestDiagnosticsMarksInjectedRulesAndKeepsMultiKeyDomainSingleStep(t *testing.T) {
+	prepared := prepareFlowRulesForTest(t, "", "domain(full: a.example, suffix: b.example, keyword: c.example) -> block\ndport(443) -> direct")
+	prepared.apiPort = 9080
+	prepared.apiBypass = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:9080")}
+	prepared.capture = &routingCapture{requestRouting: []plugin.Scope{{{Host: "capture.example", Ports: []uint16{443}}}}}
+	c := diagnosticPreparedPlane(t, prepared)
+	resp, err := c.Explain(t.Context(), diagnosticRequest(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var internalCount, domainCount int
+	for _, step := range resp.Current.Steps {
+		if step.Origin == "internal" {
+			internalCount++
+		}
+		if strings.Contains(step.Expression, "a.example") {
+			domainCount++
+			if step.Origin != "" {
+				t.Fatalf("user domain rule marked with origin %q: %+v", step.Origin, step)
+			}
+		}
+	}
+	if internalCount < 2 {
+		t.Fatalf("expected api_bypass and http_request capture to carry origin=internal, got %d in %+v", internalCount, resp.Current.Steps)
+	}
+	if domainCount != 1 {
+		t.Fatalf("multi-key domain(A, B, C) split into %d steps, want 1: %+v", domainCount, resp.Current.Steps)
+	}
+}
+
+func TestDiagnosticsMergesPluginRulesAndExplainsCachedKernelDomain(t *testing.T) {
+	engine := moduleRuleEngine(t)
+	mitmPrepared, err := PrepareMITMPlan(t.Context(), engine.Plan(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := prepareFlowRulesForTest(t, "", "dport(80) -> direct")
+	prepared.enableMITMPlan(mitmPrepared.plan)
+	c := diagnosticPreparedPlane(t, prepared)
+	ip := netip.MustParseAddr("198.51.100.10")
+	// Observe a domain that matches no domain rules so it stays cached but non-resident in kernel.
+	c.core.domainRegistry.ObserveDNS([]domainObservation{
+		{name: "google.com.", ips: []netip.Addr{ip}, bitmap: nil, ttl: 120},
+	}, time.Now())
+	resp, err := c.Explain(t.Context(), diagnosticRequest(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	biliSteps := 0
+	for _, step := range resp.Current.Steps {
+		if step.Action == "capture" {
+			continue
+		}
+		if strings.Contains(step.Expression, "biliapi") {
+			biliSteps++
+			if step.Origin != "plugin" {
+				t.Fatalf("plugin_early rule missing origin=plugin: %+v", step)
+			}
+			for _, host := range []string{"api.biliapi.com", "app.biliapi.com", "api.biliapi.net", "app.biliapi.net"} {
+				if !strings.Contains(step.Expression, host) {
+					t.Fatalf("merged plugin_early rule missing %s: %q", host, step.Expression)
+				}
+			}
+			if len(step.Conditions) == 0 || !strings.Contains(step.Conditions[0].Actual, "google.com") {
+				t.Fatalf("kernel domain condition did not mention cached domain: %+v", step.Conditions)
+			}
+		}
+	}
+	if biliSteps != 1 {
+		t.Fatalf("expected 4 consecutive Surge biliapi block rules to merge into 1, got %d in %+v", biliSteps, resp.Current.Steps)
 	}
 }

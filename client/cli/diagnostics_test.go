@@ -58,6 +58,22 @@ func TestExplainJSONReplacesFlagDefaults(t *testing.T) {
 	}
 }
 
+func TestExplainCLIResolveFlag(t *testing.T) {
+	command := &cobra.Command{}
+	var flags diagnosticFlags
+	flags.bind(command.Flags())
+	if err := command.ParseFlags([]string{"--resolve"}); err != nil {
+		t.Fatal(err)
+	}
+	request, err := flags.request(command, "flow", "https://example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !request.Resolve || request.Flow.HTTP == nil || request.Flow.HTTP.URL != "https://example.com" {
+		t.Fatalf("resolve flag not applied: %+v", request)
+	}
+}
+
 func TestClientCLIAdministratorMembership(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PUT" || r.URL.Path != "/api/clients/work/members/02:00:00:00:00:10" || r.Header.Get("X-Dae-API") != "1" {

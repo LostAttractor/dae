@@ -94,8 +94,9 @@ type routingInput struct {
 	kernel           bool
 	// The destination has already been selected. Skip ingress spans, keeping
 	// API bypass and destination capture tied to the original ingress tuple.
-	stage routingStage
-	trace *routingExecution
+	stage             routingStage
+	trace             *routingExecution
+	diagnosticDomains []string
 }
 
 type routingStage uint8
