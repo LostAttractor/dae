@@ -16,3 +16,6 @@
 /* CSPProvider stops Base UI from injecting this rule under dae's style-src 'self'. */
 .base-ui-disable-scrollbar { scrollbar-width: none; }
 .base-ui-disable-scrollbar::-webkit-scrollbar { display: none; }
+
+/* Keep informative labels and empty-state text selectable across Kumo wrappers. */
+label, [data-kumo-component="Empty"] * { user-select: text; }

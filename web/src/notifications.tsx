@@ -22,9 +22,9 @@ export function createNotifications(container: HTMLElement, layer: HTMLElement) 
     }
     const options = {
       priority: tone === "error" ? "high" : "low", timeout: tone === "success" ? 5000 : 0,
-      content: <div className="toast-message flex items-center gap-2 pr-4">
+      content: <div className="toast-message flex items-center gap-2 pr-4 select-text" onPointerDown={event => event.stopPropagation()}>
         <NoticeIcon tone={tones[tone]} size={16} />
-        <Toast.Title className="min-w-0 text-[0.975rem] leading-5 font-medium">
+        <Toast.Title className="min-w-0 cursor-text text-[0.975rem] leading-5 font-medium select-text">
           <span id="message" className={`whitespace-pre-line ${toneText(tones[tone])}`} data-tone={tone}>{text}</span>
         </Toast.Title>
       </div>,

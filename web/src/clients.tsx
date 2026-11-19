@@ -168,7 +168,7 @@ function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: 
           <div className="managed-client-fields min-w-0 flex-[1_1_16rem]">
             <Input id="managed-client-mac" name="mac" label="Device MAC" placeholder="02:00:00:00:00:10" autoCapitalize="none" spellCheck={false} required className="w-full" />
           </div>
-          <Button type="submit" value="show">Show settings</Button>
+          <Button type="submit" variant="primary" value="show">Show settings</Button>
         </fieldset>
       </form>
       <div id="managed-client-result" className="empty:hidden" aria-live="polite" aria-busy={lookup.pending}>
@@ -179,9 +179,9 @@ function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: 
           <section className="mt-5 border-t border-kumo-hairline pt-5" aria-labelledby="managed-routing-title">
             {/* Editing the MAC clears these settings, so the field above names their device. */}
             <h3 id="managed-routing-title" className={groupLabel}>Routing Rules</h3>
-            {device.sets.length ? <div className="managed-sets mt-1.5 divide-y divide-kumo-hairline">{device.sets.map((set, index) => {
+            {device.sets.length ? <div className="managed-sets mt-1.5">{device.sets.map((set, index) => {
               const label = set.description || set.name, id = `managed-set-${index}`;
-              return <div key={set.name} className="managed-set grid grid-cols-[minmax(0,1fr)_max-content_max-content] items-center gap-x-3 py-1" data-name={set.name}>
+              return <div key={set.name} className="managed-set grid grid-cols-[minmax(0,1fr)_max-content_max-content] items-center gap-x-3 border-t border-kumo-hairline py-1 first:border-t-0" data-name={set.name}>
                 <strong className="min-w-0 font-medium">{label}</strong>
                 <span className={`managed-set-state w-[3ch] text-center text-sm ${set.joined ? "text-kumo-default" : "text-kumo-subtle"}`} aria-hidden="true">{set.joined ? "On" : "Off"}</span>
                 <label className="flex h-11 w-12 cursor-pointer items-center justify-center"><Switch id={id} aria-label={label} checked={set.joined} onCheckedChange={() => toggle(set, id)} /></label>
@@ -195,7 +195,7 @@ function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: 
               description="Otherwise its HTTPS connections fail while HTTPS modules are on." />
             <div className="mt-3"><MITMChoiceRow id="managed-mitm-choice" value={mitmChoice(device.mitm_override)} defaultLabel="Router default" onChange={choose} /></div>
             <p className="mt-2 text-sm text-kumo-subtle">Its router default depends on the source IP the device connects from.</p>
-          </section> : <p className={`mt-3 ${note}`}>HTTPS modules are not enabled on this router.</p>}
+          </section> : <p className={`mt-2 border-t border-kumo-hairline pt-4 ${note}`}>HTTPS modules are not enabled on this router.</p>}
         </fieldset>}
       </div>
     </LayerCard.Primary>

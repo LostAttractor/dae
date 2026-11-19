@@ -2,10 +2,11 @@ import { Badge, KUMO_BADGE_BASE_STYLES } from "@cloudflare/kumo/components/badge
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
+import { ArrowsClockwiseIcon } from "@phosphor-icons/react";
 import { createView } from "./react-view.ts";
 import { loginAvailable } from "./api.ts";
 import { CertificateDownload, CertificatePanel } from "./certificate-panel.tsx";
-import { cardTitle, codeBlock, framed, groupLabel } from "./ui.ts";
+import { cardTitle, codeBlock, framed, framedOutline, groupLabel } from "./ui.ts";
 
 // The header, content and footer share one centered frame inside the page gutter.
 export const frame = "mx-auto w-full max-w-[1384px]";
@@ -22,8 +23,8 @@ function Shell() {
     <div className="shell flex min-h-dvh flex-col" data-view="overview">
       <fieldset id="controls" className="min-w-0" aria-label="Network controls">
         <div className={`border-b border-kumo-line bg-kumo-base ${gutter}`}>
-          <header className={`page-header ${frame} grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3 py-3 md:flex md:flex-wrap md:gap-x-4`}>
-            <div className="page-heading col-start-1 row-start-1 min-w-0 md:w-min md:flex-none">
+          <header className={`page-header group/header ${frame} grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3 py-3 md:flex md:flex-wrap md:gap-x-4`}>
+            <div className="page-heading col-start-1 row-start-1 col-span-2 group-has-[#logout:not([hidden])]/header:col-span-1 min-w-0 md:col-span-1 md:max-w-[26rem] md:flex-none">
               <div className="page-title-row flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 md:w-max md:flex-nowrap">
                 <h1 id="page-title" className="text-lg font-semibold outline-none" tabIndex={-1}>Network Panel</h1>
                 <Badge variant="secondary"><span id="access-title">Guest</span></Badge>
@@ -32,19 +33,23 @@ function Shell() {
               {!loginAvailable && <p className="mt-3 text-sm text-kumo-subtle">Open this page over HTTPS to log in. HTTP only supports anonymous setup.</p>}
             </div>
             <nav id="page-navigation" className="col-start-1 row-start-2 min-w-0 max-w-full justify-self-start" aria-label="Pages"></nav>
-            <div className="page-tools contents md:flex md:min-w-0 md:max-w-full md:flex-auto md:flex-wrap md:items-center md:justify-end md:gap-x-3 md:gap-y-3 md:max-lg:basis-full">
-              <dl id="device-identity" className="device-identity col-start-1 row-start-3 flex min-w-0 max-w-full flex-wrap items-baseline gap-x-4 gap-y-1 text-xs md:max-xl:mr-auto" aria-label="This device">
+            <div className="page-tools contents md:flex md:min-w-0 md:max-w-full md:flex-auto md:flex-wrap md:items-center md:justify-end md:gap-x-4 md:gap-y-3 md:max-lg:basis-full">
+              <dl id="device-identity" className="device-identity col-start-1 row-start-3 flex min-w-0 max-w-full flex-wrap items-baseline gap-x-3 gap-y-1 text-xs md:max-xl:mr-auto" aria-label="This device">
                 <div className="flex min-w-0 items-baseline gap-1.5"><dt className="whitespace-nowrap text-kumo-subtle">IP</dt><dd id="identity" className="min-w-0 break-all font-mono">Identifying…</dd></div>
                 <div className="flex min-w-0 items-baseline gap-1.5"><dt className="whitespace-nowrap text-kumo-subtle">MAC</dt><dd id="device-mac" className="min-w-0 font-mono">Identifying…</dd></div>
               </dl>
               <div className="refresh-status contents md:flex md:min-w-0 md:max-w-full md:items-center md:justify-end md:gap-2">
                 <span id="updated" className="col-start-2 row-start-3 min-w-0 max-w-16 justify-self-end text-right text-xs text-kumo-subtle md:max-w-48"></span>
-                <Button id="refresh" type="button" className="col-start-2 row-start-2 justify-self-end">Refresh</Button>
+                <Button id="refresh" type="button" variant="ghost" className="col-start-2 row-start-2 justify-self-end md:px-2.5">
+                  <ArrowsClockwiseIcon className="hidden size-3.5 text-kumo-subtle min-[360px]:block" aria-hidden />
+                  Refresh
+                </Button>
               </div>
+              <span aria-hidden="true" className="hidden h-5 w-px bg-kumo-hairline md:-mx-1.5 md:group-has-[#login-form:not([hidden])]/header:block md:group-has-[#logout:not([hidden])]/header:block" />
               <Button id="logout" type="button" className="col-start-2 row-start-1 justify-self-end" hidden>Log out</Button>
-              <form id="login-form" className="col-span-2 flex w-full min-w-0 items-center gap-2 md:w-64" hidden>
+              <form id="login-form" className="col-span-2 flex w-full min-w-0 items-center gap-2 md:w-56 2xl:w-64" hidden>
                 <Input id="api-key" name="api-key" type="password" aria-label="API key" placeholder="API key" autoComplete="current-password" spellCheck={false} required disabled={!loginAvailable} className="min-w-0 flex-1" />
-                <Button id="login" type="submit" disabled={!loginAvailable}>Login</Button>
+                <Button id="login" type="submit" variant="primary" disabled={!loginAvailable}>Login</Button>
               </form>
             </div>
           </header>
@@ -86,10 +91,10 @@ function Shell() {
                   {/* The disclosure trigger's own 8px padding completes the 20px below the divider. */}
                   <section id="certificate-panel" className="certificate-panel mt-5 border-t border-kumo-hairline pt-3" hidden>
                     <CertificatePanel>
-                      <div className="certificate-content grid gap-4">
-                        <section className="certificate-install grid gap-3" aria-label="Certificate installation">
+                      <div className={`certificate-content ${framedOutline}`}>
+                        <section className="certificate-install grid gap-3 p-4" aria-label="Certificate installation">
                           <div className="flex flex-wrap items-center justify-between gap-3">
-                            <strong id="certificate-name" className="min-w-0 font-semibold"></strong>
+                            <strong id="certificate-name" className="min-w-0 text-base font-semibold"></strong>
                             <CertificateDownload />
                           </div>
                           <div id="certificate" className="certificate-identity grid min-w-0 gap-1.5">
@@ -98,13 +103,13 @@ function Shell() {
                             <p className="text-sm text-kumo-subtle">Verify this fingerprint on your router, then install and trust the local CA for API HTTPS and enabled HTTPS modules.</p>
                           </div>
                         </section>
-                        <section id="certificate-test-panel" className={`grid gap-3 ${framed}`} aria-labelledby="certificate-test-title" hidden>
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div className="grid min-w-0 flex-[1_1_16rem] gap-1">
-                              <h4 id="certificate-test-title" className="text-base font-semibold">Browser verification</h4>
-                              <p className="text-sm text-kumo-subtle">Verification requires a direct API connection; a proxy’s TLS connection does not prove this browser trusts the dae CA.</p>
+                        <section id="certificate-test-panel" className="grid gap-3 border-t border-kumo-hairline p-4" aria-labelledby="certificate-test-title" hidden>
+                          <div className="grid gap-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <h4 id="certificate-test-title" className="min-w-0 text-base font-semibold">Browser verification</h4>
+                              <Button id="test-certificate" type="button">Test certificate</Button>
                             </div>
-                            <Button id="test-certificate" type="button">Test certificate</Button>
+                            <p className="text-sm text-kumo-subtle">Verification requires a direct API connection; a proxy’s TLS connection does not prove this browser trusts the dae CA.</p>
                           </div>
                           <dl className="certificate-results grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-x-6 gap-y-3" aria-live="polite">
                             <div className="min-w-0"><dt className="text-sm text-kumo-subtle">CA trust</dt><dd className="mt-1.5"><span id="certificate-trust-result" className={result}>Not tested</span></dd></div>

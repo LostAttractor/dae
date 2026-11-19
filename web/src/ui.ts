@@ -8,9 +8,10 @@ export const groupLabel = "text-sm font-medium text-kumo-subtle";
 // A block framed inside a card uses the same outline as Kumo's cards and controls.
 // Subtle text keeps 4.5:1 contrast only on the base surface, so frames are not filled.
 const outline = "rounded-lg ring ring-kumo-line";
-export const framed = `${outline} p-4`;
-// One frame around a list; rows are divided by hairlines and share the frame's inset.
-export const framedList = `${outline} divide-y divide-kumo-hairline`;
+export const framedOutline = outline;
+export const framed = `${framedOutline} p-4`;
+// One frame around a list; rows are divided by top hairlines between visible siblings.
+export const framedList = `${framedOutline} [&>:not([hidden])~*:not([hidden])]:border-t [&>:not([hidden])~*:not([hidden])]:border-kumo-hairline`;
 // Details that belong to the row above, ruled like Kumo's nested collapsible panel.
 export const nested = "border-l-2 border-kumo-fill pl-4";
 

@@ -102,7 +102,7 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
           : <span className="selection-source" hidden={!selector.default_node_id && !saved} title={saved ? `Saved: ${saved.name}` : ""}><Badge variant="secondary">{selector.overridden ? "Custom" : "Default"}</Badge></span>}
       </div>
     </div>
-    <div ref={control} className={`selector-control grid gap-2 ${compact || selector.track_all ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
+    <div ref={control} className={`selector-control grid gap-2 ${!administrator || compact || selector.track_all ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
       <Popover open={open} onOpenChange={next => {
         if (next) {
           setQuery("");
@@ -158,7 +158,7 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
     </div>}
     {!compact && <div className="selector-actions mt-3 flex flex-wrap items-center gap-2 [&:not(:has(>:not([hidden])))]:hidden">
       <span className="tracking-status text-kumo-subtle" title="All nodes are monitored automatically" hidden={!selector.track_all}>Monitoring all nodes</span>
-      <div className="selector-buttons button-row flex flex-wrap gap-2" hidden={selector.track_all && !selector.default_node_id}>
+      <div className="selector-buttons button-row flex flex-wrap gap-2" hidden={!administrator || (selector.track_all && !selector.default_node_id)}>
         <Button className="test-all" type="button" hidden={!administrator || selector.track_all} disabled={!selector.nodes.length || selector.nodes.every(node => node.checking)}
           aria-label={`Test all nodes in ${selector.name}`} onClick={() => probe()}>Test All</Button>
         <Button className="reset" type="button" hidden={!administrator || !selector.default_node_id} disabled={!selector.overridden}

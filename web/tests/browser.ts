@@ -2186,7 +2186,7 @@ try {
       }],
     } };
     await visit("explain");
-    assert.equal(await js('document.querySelector(".diagnostic-advanced > button").getAttribute("aria-expanded")'), "false");
+    assert.equal(await js('document.querySelector(".diagnostic-advanced > .disclosure-trigger").getAttribute("aria-expanded")'), "false");
     assert.deepEqual(await js('(() => { const form = new FormData(document.querySelector("#diagnostic-form")); return [form.get("sni"), form.get("overrides")]; })()'), ["", "{}"], "collapsed advanced fields still participate in FormData");
     await js('document.querySelector("#diagnostic-target").value = "198.51.100.10:443"; document.querySelector("#diagnostic-form").requestSubmit()');
     await until('document.querySelector(".trace-rule-list .count")?.textContent === "1000 rules"');
@@ -2707,6 +2707,12 @@ try {
       assert.match(await js('document.querySelector("#daemon-version").textContent'), /test-daemon/);
       assert.equal(await js('document.querySelector("#managed-clients-view").hidden'), true);
       await visit("selector");
+      assert.equal(await js(`(() => {
+        const row = document.querySelector("#selectors .selector-row");
+        const control = row.querySelector(".selector-control").getBoundingClientRect();
+        const picker = row.querySelector(".node-picker").getBoundingClientRect();
+        return Math.abs(picker.right - control.right) < 1 && !row.querySelector(".selector-actions").checkVisibility();
+      })()`), true, "non-admin selectors collapse empty action space and align full width");
       await js('document.querySelector("#selectors .node-picker").click()');
       await until('document.querySelector(".node-search input") !== null');
       assert.equal(await js('[...document.querySelectorAll(".select-node")].every(button => button.disabled)'), true);
@@ -2747,6 +2753,18 @@ try {
           && (innerWidth < 1280 || Math.abs(center(login) - center(rect("#page-navigation"))) < 1);
       })()`), true, `login stays together at the toolbar edge at ${width}px`);
       await elementShot(".page-header", `dae-web-login-${width}`);
+      if (width >= 768) {
+        assert.equal(await js(`(() => {
+          const el = document.querySelector("#access-description");
+          return el.getBoundingClientRect().height < parseFloat(getComputedStyle(el).lineHeight) * 1.6;
+        })()`), true, `access description stays on one line at ${width}px`);
+      } else {
+        assert.equal(await js(`(() => {
+          const title = document.querySelector("#page-title").getBoundingClientRect();
+          const badge = document.querySelector("#access-title").getBoundingClientRect();
+          return Math.abs(title.top - badge.top) < 6;
+        })()`), true, `title and access badge share one row at ${width}px`);
+      }
     }
   });
 
@@ -3002,6 +3020,22 @@ try {
     await js('window.openGroup = document.querySelector("#global-groups .status-entry"); openGroup.querySelector(".disclosure-trigger").click(); openGroup.querySelector(".disclosure-trigger").focus()');
     await until('openGroup.querySelectorAll(".status-nodes li").length === 80');
     assert.match(await js<string>('openGroup.querySelector(".connection-metrics").textContent'), /\(100%\)/, "group metrics display inline traffic share percentages");
+    assert.equal(await js(`(() => {
+      const row = openGroup.querySelector(".status-nodes li"), text = row.firstElementChild, count = row.querySelector(".status-node-count");
+      const center = rect => (rect.top + rect.bottom) / 2;
+      return Math.abs(center(text.getBoundingClientRect()) - center(count.getBoundingClientRect())) < 2;
+    })()`), true, "active connection count is vertically centered on its node row");
+    assert.equal(await js(`(() => {
+      const items = [...openGroup.querySelectorAll(".status-nodes li")];
+      return items.every(li => {
+        const s = getComputedStyle(li);
+        return s.borderTopWidth === "0px" && s.borderBottomWidth === "0px";
+      });
+    })()`), true, "scrollable node rows rely on vertical spacing so scroll clipping never leaves a stray hairline");
+    assert.equal(await js(`(() => {
+      const groups = [...document.querySelectorAll("#global-groups > .status-entry")];
+      return getComputedStyle(groups[0]).borderTopWidth === "0px" && getComputedStyle(groups[1]).borderTopWidth === "1px";
+    })()`), true, "grouped entries render top hairline separators between visible siblings");
     assert.equal(await js('(() => { const list = document.querySelector("#global-groups .status-nodes"); return list.scrollHeight > list.clientHeight && list.clientHeight <= 320; })()'), true);
     assert.equal(await js('(() => { const device = document.querySelector("#device-status").getBoundingClientRect(); const global = document.querySelector("#global-status").getBoundingClientRect(); return device.bottom < global.top && device.left === global.left; })()'), true);
     await js('document.querySelector("#global-groups .status-nodes").scrollTop = 120');
@@ -3164,6 +3198,14 @@ try {
       }
       await setDisclosure(".certificate-disclosure");
       assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `expanded settings fit at ${width}px`);
+      if (width === 1280 && height === 960) {
+        assert.equal(await js(`(() => {
+          const rect = selector => document.querySelector(selector).getBoundingClientRect();
+          const center = r => (r.top + r.bottom) / 2;
+          const name = rect("#certificate-name"), dl = rect("#certificate-download"), title = rect("#certificate-test-title"), test = rect("#test-certificate");
+          return Math.abs(dl.right - test.right) < 1 && Math.abs(name.left - title.left) < 1 && Math.abs(center(title) - center(test)) < 2;
+        })()`), true, "certificate heading and action buttons align on both edges");
+      }
       if (process.env.SCREENSHOT_DIR && (width === 390 && height === 844 || width === 1280 && height === 960)) {
         const clip = await js<Protocol.Page.Viewport>('(() => { const rect = document.querySelector("#https-title").closest("section").getBoundingClientRect(); return { x: rect.x + scrollX, y: rect.y + scrollY, width: rect.width, height: rect.height, scale: 1 }; })()');
         const certificateImage = await call("Page.captureScreenshot", { captureBeyondViewport: true, clip });
@@ -3195,6 +3237,20 @@ try {
       for (const section of ["connection-details", "outbounds-section", "tables-section", "plugins-section"]) await setDisclosure(`#global-traffic .${section}`);
       await setDisclosure('#global-groups .status-entry[data-name="proxy_jp"]');
       assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `expanded status fits at ${width}px`);
+      if (width === 1280 && height === 960) {
+        await delay(250);
+        assert.equal(await js(`(() => {
+          const group = document.querySelector('#global-groups .status-entry[data-name="proxy_jp"]');
+          const section = group.querySelector(".status-node-section").getBoundingClientRect();
+          const row = group.querySelector(".status-nodes li"), text = row.firstElementChild.getBoundingClientRect(), count = row.querySelector(".status-node-count").getBoundingClientRect();
+          const center = r => (r.top + r.bottom) / 2;
+          const buffer = document.querySelector("#global-traffic .plugins-section .buffer-memory");
+          const compiled = buffer.nextElementSibling;
+          return Math.abs(section.right - count.right) < 2
+            && Math.abs(center(text) - center(count)) < 2
+            && getComputedStyle(buffer).fontSize === getComputedStyle(compiled).fontSize;
+        })()`), true, "non-scrolling node rows align flush right and plugin summary lines match font sizes");
+      }
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await delay(250);
         await js('document.querySelector("#global-status").scrollIntoView({ block: "start" })');

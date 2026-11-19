@@ -25,7 +25,7 @@ export function createNavigation(onChange: (page: Page, section?: SettingSection
     render(<ul className="page-nav flex h-9 rounded-lg bg-kumo-recessed p-0.5 font-medium ring ring-kumo-hairline/70">
       {([["overview", "Overview", "overview"], ["setting", "Setting", settingRoute]] as const).map(([key, label, target]) => <li key={key} className="flex">
         <a href={`#${target}`} aria-current={page === key ? "page" : undefined}
-          className={`flex items-center rounded-md px-2.5 text-base text-kumo-default no-underline outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand ${page === key ? "bg-kumo-base shadow-sm ring ring-kumo-line" : "hover:bg-kumo-tint"}`}>{label}</a>
+          className={`flex items-center rounded-md px-2.5 text-base text-kumo-default no-underline outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand ${page === key ? "bg-kumo-control shadow-sm ring ring-kumo-line" : "hover:bg-kumo-tint"}`}>{label}</a>
       </li>)}
     </ul>);
     document.title = `Network Panel · ${title}`;
