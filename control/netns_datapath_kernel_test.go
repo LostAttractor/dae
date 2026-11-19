@@ -156,6 +156,8 @@ func withInternalLinkDatapath(t *testing.T, linkType string, lan bool, run func(
 
 	spec, err := loadBpf()
 	must(err)
+	builder, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "dport(4444) -> must", "dport(4444) -> proxy(mark:37)"))
+	must(builder.specializeRouting(t.Context(), spec))
 	must(spec.Variables["proxy_netns_id"].Set(ns.ID()))
 	must(spec.Variables["PARAM"].Set(bpfDaeParam{
 		ControlPlanePid: uint32(os.Getpid()), Dae0Ifindex: uint32(primary.Attrs().Index),
@@ -167,8 +169,7 @@ func withInternalLinkDatapath(t *testing.T, linkType string, lan bool, run func(
 	objects := new(bpfObjects)
 	must(spec.LoadAndAssign(objects, nil))
 	defer objects.Close()
-	builder, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "dport(4444) -> must", "dport(4444) -> proxy(mark:37)"))
-	builder.bpf = &BPFState{bpfObjects: objects}
+	builder.bpf = &BPFState{bpfObjects: objects, compiledRouting: true}
 	must(builder.BuildKernspace())
 	for _, family := range []uint8{4, 6} {
 		for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {

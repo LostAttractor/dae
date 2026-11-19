@@ -90,7 +90,7 @@ Preview, Next, daily, release, and prerelease builds all run through `seed-build
 gh workflow run seed-build.yml --ref next
 ```
 
-After downloading a binary, run `chmod +x dae-linux-x86_64`, supply your config, and install Geo data [when the configuration references it](#optional-geo-data-files).
+After downloading a binary, run `chmod +x dae-linux-x86_64`, supply your config, and install Geo data [when the configuration references it](#optional-geo-data-files). The daemon specializes routing policies without an external compiler.
 
 ## Surge JavaScript runtime
 
@@ -162,7 +162,7 @@ scripts/check-static.sh dae
 
 ### Docker
 
-The Dockerfile builds static musl binaries in an Ubuntu/Clang 23 stage (caching toolchain downloads separately from source) and copies only the `dae` binary into a minimal Alpine image—no config, service files, or Geo data are bundled. Local `go.work` and `plugins.cfg` are excluded from the build context. Pass `--build-arg VERSION=...` to set the embedded version.
+The Dockerfile builds static musl binaries in an Ubuntu/Clang 23 stage and copies only the daemon into the final Alpine image. No config, service files, or Geo data are bundled. Local `go.work` and `plugins.cfg` are excluded from the build context. Pass `--build-arg VERSION=...` to set the embedded version.
 
 Default entrypoint command is `dae run -c /etc/dae/config.dae`. Mount your config (and optional Geo data) from the host:
 

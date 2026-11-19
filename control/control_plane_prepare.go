@@ -7,6 +7,8 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +17,8 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/internal/routingabi"
 	log "github.com/sirupsen/logrus"
 )
@@ -26,15 +30,30 @@ type ControlPlanePreparation struct {
 	isReload bool
 }
 
-// PrepareControlPlane prepares private kernel resources independently of rule
-// and subscription loading. NewControlPlane receives both prepared inputs.
-func PrepareControlPlane(
+// PrepareKernelBindings loads the classifiers specialized for this plane
+// without attaching them to traffic interfaces.
+func (c *ControlPlane) PrepareKernelBindings(ctx context.Context, runtime *Runtime) error {
+	if c.routingMatcher == nil {
+		return errors.New("compiled routing is required for kernel preparation")
+	}
+	preparation, err := prepareControlPlane(ctx, runtime, c.soMarkFromDae, c.routingMatcher)
+	if err != nil {
+		return err
+	}
+	if err := c.BindKernel(preparation); err != nil {
+		return errors.Join(err, preparation.Close())
+	}
+	return nil
+}
+
+func prepareControlPlane(
 	ctx context.Context,
 	runtime *Runtime,
 	soMarkFromDae uint32,
+	routing *RoutingMatcher,
 ) (*ControlPlanePreparation, error) {
 	started := time.Now()
-	bpf, err := prepareBPF(ctx, runtime, soMarkFromDae)
+	bpf, err := prepareBPF(ctx, runtime, soMarkFromDae, routing)
 	if err != nil {
 		return nil, err
 	}
@@ -42,8 +61,12 @@ func PrepareControlPlane(
 	return &ControlPlanePreparation{bpf: bpf, isReload: runtime.IsReload()}, nil
 }
 
-func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32) (_ *BPFState, err error) {
+func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32, routing *RoutingMatcher) (_ *BPFState, err error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	spec, err := prepareRoutingSpec(ctx, routing)
+	if err != nil {
 		return nil, err
 	}
 	if err := runtime.waitForRetirement(ctx); err != nil {
@@ -107,10 +130,11 @@ func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32) (_ 
 	}
 	runtime.nextGeneration++
 	bpf := &BPFState{bpfObjects: new(bpfObjects), Runtime: runtime, routingGeneration: runtime.nextGeneration}
-	kernelPID, err := fullLoadBpfObjects(bpf.bpfObjects, collectionOpts)
+	kernelPID, err := fullLoadBpfObjects(bpf.bpfObjects, collectionOpts, spec)
 	if err != nil {
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}
+	bpf.compiledRouting = routing != nil
 	// The full generation now owns the socket map descriptor; pinned links keep
 	// the early writers alive without retaining their preparation descriptors.
 	if err := runtime.socketIdentity.Close(); err != nil {
@@ -150,6 +174,38 @@ func prepareBPF(ctx context.Context, runtime *Runtime, soMarkFromDae uint32) (_ 
 	}
 	log.Debug("Loaded eBPF programs and maps")
 	return bpf, nil
+}
+
+func prepareRoutingSpec(ctx context.Context, routing *RoutingMatcher) (*ebpf.CollectionSpec, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	spec, err := loadBPFSpec()
+	if err != nil || routing == nil {
+		return spec, err
+	}
+	if err := routing.specializeRouting(ctx, spec); err != nil {
+		return nil, fmt.Errorf("generate eBPF routing: %w", err)
+	}
+	return spec, ctx.Err()
+}
+
+// Replacement runs the same executable with sealed inputs. Match immediates
+// and symbolic relocations before the successor can publish its generation.
+func checkRoutingReplay(ctx context.Context, body asm.Instructions) error {
+	if !resource.HasInputs(ctx) {
+		return ctx.Err()
+	}
+	h := sha256.New()
+	for _, ins := range body {
+		if _, err := ins.Marshal(h, binary.LittleEndian); err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%s\x00%s\x00", ins.Symbol(), ins.Reference())
+	}
+	key := fmt.Sprintf("routing/asm/v1:%x", h.Sum(nil))
+	_, err := resource.ReadInput(ctx, key, func(context.Context) ([]byte, error) { return nil, nil })
+	return err
 }
 
 func (p *ControlPlanePreparation) take() (*BPFState, bool, error) {

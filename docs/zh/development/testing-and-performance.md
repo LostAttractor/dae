@@ -108,6 +108,17 @@ python3 scripts/entry-egress-ablation.py --suite loopback-dns
 
 ### 内核路由与转发基准
 
+比较运行时生成器与参考解释器时，基准使用相同的规则和私有 map，在不挂载网卡的情况下运行生产分类器：
+
+```sh
+go test -c -o /tmp/dae-routing.test ./control
+sudo /tmp/dae-routing.test -test.run '^$' -test.bench '^BenchmarkKernelRoutingCodegen' -test.benchtime 100ms -test.count 3
+```
+
+端口和域名未命中样本使用 TCP SYN。域名 HIT 和 MAYBE 样本使用 IPv4 首片，路由选出 mark 或代理交接时会丢弃首片。基准在计时区间外按五元组核对实际路由和 mark，并检查连接和代理交接缓存均为空。`bpf-ns/op` 是内核报告的每包时间，`verified-insns` 是 verifier 实际处理的指令数，`jit-bytes` 是整个分类器的本机机器码大小。
+
+直接运行 `go test` 使用构建时生成的 BPF 对象，不需要传入运行时工具路径。
+
 `control/kern/tests` 的 C 用例各自加载独立 maps，Go 回归直接检查内核返回值与交接状态（不以最终出站名为 direct 代替内核直通）。fixture、功能回归与基准分别位于 `routing_test_helpers_test.go`、`routing_flow_test.go`、`routing_flow_benchmark_test.go`；`make ebpf-lint` 同时检查内核 C 与路由头文件。
 
 ```sh
@@ -120,7 +131,7 @@ sudo /tmp/dae-kernel.test -test.run '^$' -test.bench 'Benchmark(RoutingFlow|Rout
 
 ### BPF 程序指标与 Map 内存
 
-`scripts/routing-program-metrics.go` 测量生产 ELF 的验证指令数、程序大小和加载耗时；`scripts/routing-map-memory.go` 从 ELF 读取真实类型、容量和标志并逐表查询 `fdinfo.memlock`。两者均创建隔离 maps，不复用 daemon pins、不挂网卡。
+`scripts/routing-program-metrics.go` 测量嵌入 ELF 模板的验证指令数、程序大小和加载耗时，不包含特定配置生成的程序；`scripts/routing-map-memory.go` 从 ELF 读取类型、容量和标志并逐表查询 `fdinfo.memlock`。两者均创建隔离 maps，不复用 daemon pins、不挂网卡。
 
 ```sh
 make ebpf

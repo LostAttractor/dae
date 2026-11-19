@@ -52,6 +52,21 @@ func dnsKernelGeneration(t *testing.T, shared map[string]*ebpf.Map, generation u
 	return routingKernelFixture(t, shared, generation, nil)
 }
 
+func compiledKernelGeneration(t *testing.T, m *RoutingMatcher, shared map[string]*ebpf.Map, generation uint32) *ebpf.Collection {
+	t.Helper()
+	collection, state := routingKernelFixture(t, shared, generation, func(spec *ebpf.CollectionSpec) {
+		if err := m.specializeRouting(t.Context(), spec); err != nil {
+			t.Fatal(err)
+		}
+	})
+	state.compiledRouting = true
+	m.bpf = state
+	if err := m.BuildKernspace(); err != nil {
+		t.Fatal(err)
+	}
+	return collection
+}
+
 func routingKernelFixture(t testing.TB, shared map[string]*ebpf.Map, generation uint32, configure func(*ebpf.CollectionSpec)) (*ebpf.Collection, *BPFState) {
 	t.Helper()
 	if os.Geteuid() != 0 {

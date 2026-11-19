@@ -2652,6 +2652,40 @@ int testcheck_skip_while_noalive_dead(struct __sk_buff *skb)
 				      19233, 80);
 }
 
+SEC("tc/test_route_connectivity_snapshot")
+int test_route_connectivity_snapshot(struct __sk_buff *skb)
+{
+	struct route_params params = {
+		.l4proto_type = L4ProtoType_TCP,
+		.ipversion_type = IpVersionType_4,
+	};
+	struct route_state state = {};
+	const __u32 skip = MatchAction_Route | (MATCH_FLAG_SKIP_NOALIVE << ROUTE_ACTION_FLAGS_SHIFT);
+	const __u8 dead = OUTBOUND_USER_DEFINED_MIN;
+	const __u8 alive = dead + 1;
+	__u8 status = daemon_status();
+	bool was_offline = status == DAEMON_STARTING || status == DAEMON_OFFLINE;
+	__u8 next = was_offline ? DAEMON_ONLINE : DAEMON_OFFLINE;
+
+	set_outbound_connectivity_dead_userspace(dead);
+	set_outbound_connectivity(alive);
+	if (route_apply(&state, &params, skip | ((__u32)dead << ROUTE_ACTION_OUTBOUND_SHIFT), 0) != ROUTE_CONTINUE ||
+	    !state.skipped_noalive || state.offline != was_offline)
+		return TC_ACT_SHOT;
+
+	/* Make a lifecycle race deterministic: reevaluation uses the original
+	 * snapshot, and the post-route check can still see the transition.
+	 */
+	if (bpf_map_update_elem(&exited_map, &zero_key, &next, BPF_ANY))
+		return TC_ACT_SHOT;
+	enum route_step_result result = route_apply(&state, &params, skip | ((__u32)alive << ROUTE_ACTION_OUTBOUND_SHIFT), 0);
+
+	if (result != (was_offline ? ROUTE_CONTINUE : ROUTE_STOP) ||
+	    state.offline != was_offline || route_connectivity_offline() == state.offline)
+		return TC_ACT_SHOT;
+	return TC_ACT_OK;
+}
+
 SEC("tc/pktgen/noalive_userspace")
 int testpktgen_noalive_userspace(struct __sk_buff *skb)
 {

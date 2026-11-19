@@ -40,6 +40,7 @@ type BPFState struct {
 	*bpfObjects
 	*Runtime
 	routingGeneration          uint32
+	compiledRouting            bool
 	closeOnce                  sync.Once
 	closeErr                   error
 	routingRegistrationCancels []func()
@@ -74,11 +75,7 @@ func detectCgroupPath() (string, error) {
 	return "", errors.New("cgroup2 not mounted")
 }
 
-func loadBpfObjectsWithConstants(obj any, opts *ebpf.CollectionOptions, constants map[string]any) error {
-	spec, err := loadBPFSpec()
-	if err != nil {
-		return err
-	}
+func loadBpfObjectsWithConstants(obj any, opts *ebpf.CollectionOptions, constants map[string]any, spec *ebpf.CollectionSpec) error {
 	for name, value := range constants {
 		variable, ok := spec.Variables[name]
 		if !ok {
@@ -127,6 +124,7 @@ func KernelProcessID() (uint32, error) {
 func fullLoadBpfObjects(
 	bpf *bpfObjects,
 	opts *ebpf.CollectionOptions,
+	spec *ebpf.CollectionSpec,
 ) (uint32, error) {
 	hasBpfGetCurrentTask, err := probeBPFCurrentTask()
 	if err != nil {
@@ -137,7 +135,7 @@ func fullLoadBpfObjects(
 		return 0, err
 	}
 	constants := map[string]any{
-		"proxy_netns_id": GetDaeNetns().ID(),
+		"proxy_netns_id":      GetDaeNetns().ID(),
 		"PARAM": bpfDaeParam{
 			ControlPlanePid:      kernelPID,
 			Dae0Ifindex:          uint32(GetDaeNetns().Dae0().Attrs().Index),
@@ -146,7 +144,7 @@ func fullLoadBpfObjects(
 			HasBpfGetCurrentTask: hasBpfGetCurrentTask,
 		},
 	}
-	if err = loadBpfObjectsWithConstants(bpf, opts, constants); err != nil {
+	if err = loadBpfObjectsWithConstants(bpf, opts, constants, spec); err != nil {
 		return 0, explainBPFLoadError(err)
 	}
 	return kernelPID, nil

@@ -14,7 +14,6 @@ import (
 )
 
 func TestPolicyFlowKernelIsolation(t *testing.T) {
-	collection, state := dnsKernelCollection(t)
 	conf := parseStructuredTestConfig(t, `policy {
  main {
   rules {
@@ -37,13 +36,10 @@ func TestPolicyFlowKernelIsolation(t *testing.T) {
 	for i := range m.profileInfo {
 		m.profileInfo[i].InterfaceNames = nil
 	}
-	m.bpf = state
-	if err := m.BuildKernspace(); err != nil {
-		t.Fatal(err)
-	}
+	collection := compiledKernelGeneration(t, m, nil, 1)
 	sequence := uint16(45000)
 	for _, name := range []string{"main", "tor"} {
-		if err := state.RoutingInterfaceMap.Update(uint32(loopback.Index), ids[name], ebpf.UpdateAny); err != nil {
+		if err := m.bpf.RoutingInterfaceMap.Update(uint32(loopback.Index), ids[name], ebpf.UpdateAny); err != nil {
 			t.Fatal(err)
 		}
 		for _, port := range []uint16{443, 53, 9443, 80} {

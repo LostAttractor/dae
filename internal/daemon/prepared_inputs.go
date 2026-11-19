@@ -60,9 +60,6 @@ func prepareReplacementInputs(ctx context.Context, path string, request prefligh
 	if err := control.CheckKernelFeatures(ctx); err != nil {
 		return nil, err
 	}
-	if err := control.CheckProductionBPF(ctx); err != nil {
-		return nil, err
-	}
 	resolver, err := InstallDefaultResolver(conf.Global.SoMarkFromDae, conf.Global.DNSResolver)
 	if err != nil {
 		return nil, err
@@ -87,7 +84,7 @@ func prepareReplacementInputs(ctx context.Context, path string, request prefligh
 	if err != nil {
 		return nil, err
 	}
-	if err := plane.Close(); err != nil {
+	if err := errors.Join(plane.CheckProductionBPF(ctx), plane.Close()); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {

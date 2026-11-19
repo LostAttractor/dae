@@ -11,87 +11,41 @@
  * packet fields and the outbound connectivity map.
  */
 
-static __always_inline bool equal16(const __be32 x[4], const __be32 y[4])
-{
-	return x[0] == y[0] && x[1] == y[1] &&
-	       x[2] == y[2] && x[3] == y[3];
-}
-
-/* Pointer-free input lets the verifier check route() independently of packet
- * parsing and connection state. profile_id is filled by policy selection.
- */
-struct route_params {
-	__be32 saddr[4];
-	__be32 daddr[4];
-	__be32 pname[4];
-	__u32 ifindex;
-	__u32 profile_id;
-	__u32 physinif;
-	__be16 sport;
-	__be16 dport;
-	__u8 mac[6];
-	__u8 l4proto_type;
-	__u8 ipversion_type;
-	__u8 dscp;
-	bool isdns;
-	bool has_pname;
-	bool wan_egress;
-};
-
-enum match_result {
-	MATCH_MISS,
-	MATCH_MAYBE,
-	MATCH_HIT,
-};
-
-/* Loop control only; the routing decision is stored in route_state.result. */
-enum route_step_result {
-	ROUTE_CONTINUE,
-	ROUTE_STOP,
-};
-
 enum http_client_admission {
 	HTTP_CLIENT_UNCHECKED,
 	HTTP_CLIENT_DENIED,
 	HTTP_CLIENT_ALLOWED,
 };
 
-/* Pointer-free control state is verified independently of predicate caches. */
-struct route_state {
-	/* Packed routing decision; negative until a terminal action succeeds. */
-	__s64 result;
-	__u32 position;
-	/* Nested forward blocks need one ambiguity boundary, not a scope stack. */
-	__u32 uncertain_until;
-	__u8 clause_result;
-	__u8 must;
-	__u8 capture_flags;
-	bool rule_uncertain;
-	bool flow_bump;
-	bool skipped_noalive;
-	bool offline;
-};
-
-struct route_ctx {
-	const struct route_params *params;
-	const struct routing_profile *profile;
-	const struct domain_routing *domain;
-	struct route_state *state;
-	bool domain_loaded;
-	__u8 http_client_admission;
-};
-
 #include "http_clients.h"
+
+__noinline int route_api_ingress(const struct route_params *params, __u32 index)
+{
+	if (!params || params->wan_egress)
+		return MATCH_MISS;
+	return api_ingress_matches(index, params->ifindex) ? MATCH_HIT : MATCH_MISS;
+}
+
+__noinline int route_http_client(const struct route_params *params, struct route_state *state)
+{
+	if (!params || !state)
+		return -EFAULT;
+	if (state->http_client_admission == HTTP_CLIENT_UNCHECKED)
+		state->http_client_admission = http_client_allowed(params) ?
+			HTTP_CLIENT_ALLOWED : HTTP_CLIENT_DENIED;
+	return state->http_client_admission == HTTP_CLIENT_ALLOWED ? MATCH_HIT : MATCH_MISS;
+}
 
 /* Keep lookup keys in a separate frame so the inline rule walker leaves
  * enough stack for HTTP admission and the packet classifier.
  */
-static __noinline int route_match_lpm(const struct route_params *params,
-				      const struct match_set *match)
+__noinline int route_match_lpm(const struct route_params *params, __u32 type, __u32 index)
 {
 	struct lpm_key key = { .trie_key.prefixlen = IPV6_BYTE_LENGTH * 8 };
 
-	switch (match->type) {
+	if (!params)
+		return -EFAULT;
+	switch (type) {
 	case MatchType_Mac:
 		__builtin_memcpy((__u8 *)key.data + IPV6_BYTE_LENGTH - ETH_ALEN,
 				 params->mac, ETH_ALEN);
@@ -105,12 +59,30 @@ static __noinline int route_match_lpm(const struct route_params *params,
 	default:
 		return -EINVAL;
 	}
-	struct map_lpm_type *lpm = bpf_map_lookup_elem(&lpm_array_map, &match->index);
+	struct map_lpm_type *lpm = bpf_map_lookup_elem(&lpm_array_map, &index);
 
 	if (unlikely(!lpm))
 		return -EFAULT;
 	return bpf_map_lookup_elem(lpm, &key) ? MATCH_HIT : MATCH_MISS;
 }
+
+static __always_inline bool route_ifindex_matches(const struct route_params *params, __u32 ifindex)
+{
+	return ifindex && (params->ifindex == ifindex || params->physinif == ifindex);
+}
+
+static __always_inline bool equal16(const __be32 x[4], const __be32 y[4])
+{
+	return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
+}
+
+struct route_ctx {
+	const struct route_params *params;
+	const struct routing_profile *profile;
+	const struct domain_routing *domain;
+	struct route_state *state;
+	bool domain_loaded;
+};
 
 /* OR accumulates MISS < MAYBE < HIT. A MAYBE means only some of the names
  * mapped to this destination match, so the exact domain is needed.
@@ -122,20 +94,13 @@ static __always_inline int route_predicate(struct route_ctx *ctx,
 
 	switch (match_set->type) {
 	case MatchType_APIIngress:
-		if (ctx->params->wan_egress)
-			return MATCH_MISS;
-		return api_ingress_matches(match_set->index, ctx->params->ifindex) ?
-			MATCH_HIT : MATCH_MISS;
+		return route_api_ingress(ctx->params, match_set->index);
 	case MatchType_HTTPClient:
-		if (ctx->http_client_admission == HTTP_CLIENT_UNCHECKED)
-			ctx->http_client_admission = http_client_allowed(ctx->params) ?
-				HTTP_CLIENT_ALLOWED : HTTP_CLIENT_DENIED;
-		return ctx->http_client_admission == HTTP_CLIENT_ALLOWED ?
-			MATCH_HIT : MATCH_MISS;
+		return route_http_client(ctx->params, ctx->state);
 	case MatchType_Mac:
 	case MatchType_IpSet:
 	case MatchType_SourceIpSet:
-		return route_match_lpm(ctx->params, match_set);
+		return route_match_lpm(ctx->params, match_set->type, match_set->index);
 	case MatchType_Port:
 		if (match_set->port_range.port_start <= bpf_ntohs(ctx->params->dport) &&
 		    bpf_ntohs(ctx->params->dport) <= match_set->port_range.port_end) {
@@ -190,9 +155,7 @@ static __always_inline int route_predicate(struct route_ctx *ctx,
 			return MATCH_HIT;
 		break;
 	case MatchType_IfIndex:
-		if (match_set->ifindex &&
-		    (ctx->params->ifindex == match_set->ifindex ||
-		     ctx->params->physinif == match_set->ifindex))
+		if (route_ifindex_matches(ctx->params, match_set->ifindex))
 			return MATCH_HIT;
 		break;
 	case MatchType_Dscp:
@@ -238,16 +201,18 @@ static __always_inline __s64 route_result_encode(__u8 outbound, __u32 mark, bool
  * independently of predicate branches and loop-carried condition state.
  */
 __noinline enum route_step_result route_apply(struct route_state *state,
-					      const struct match_set *match,
-					      const struct route_params *params)
+					      const struct route_params *params,
+					      __u32 action_word, __u32 mark)
 {
-	if (!state || !match || !params)
+	if (!state || !params)
 		return ROUTE_STOP;
+	__u8 flags = action_word >> ROUTE_ACTION_FLAGS_SHIFT;
+	__u8 outbound = action_word >> ROUTE_ACTION_OUTBOUND_SHIFT;
 
 	/* Controls accumulate until FlowEnd. Ambiguous capture/bump rules are
 	 * candidates; ambiguous must cannot override a later definite must.
 	 */
-	switch (match->action) {
+	switch ((__u8)action_word) {
 	case MatchAction_Must:
 		if (!state->rule_uncertain)
 			state->must = MATCH_HIT;
@@ -258,7 +223,7 @@ __noinline enum route_step_result route_apply(struct route_state *state,
 		state->flow_bump = true;
 		return ROUTE_CONTINUE;
 	case MatchAction_Capture:
-		state->capture_flags |= MATCH_CAPTURE_FLAGS(match);
+		state->capture_flags |= (flags >> MATCH_CAPTURE_SHIFT) & 0x07;
 		/* Destination rules run before flow controls and routing. Their exact
 		 * target is selected in userspace; never commit a route for the old IP.
 		 */
@@ -275,10 +240,14 @@ __noinline enum route_step_result route_apply(struct route_state *state,
 		return ROUTE_STOP;
 	}
 
-	if ((match->flags & MATCH_FLAG_SKIP_NOALIVE) &&
-	    !route_outbound_alive(params, match->outbound, state->offline)) {
-		state->skipped_noalive = true;
-		return ROUTE_CONTINUE;
+	if (flags & MATCH_FLAG_SKIP_NOALIVE) {
+		/* Only a skipped action can reach another connectivity check. */
+		if (!state->skipped_noalive)
+			state->offline = route_connectivity_offline();
+		if (!route_outbound_alive(params, outbound, state->offline)) {
+			state->skipped_noalive = true;
+			return ROUTE_CONTINUE;
+		}
 	}
 
 	/* An ambiguous terminal cannot commit its mark or must bit. */
@@ -286,15 +255,27 @@ __noinline enum route_step_result route_apply(struct route_state *state,
 		goto to_userspace;
 	bool must = state->must == MATCH_HIT;
 
-	if (!must && params->isdns && !(match->flags & MATCH_FLAG_BYPASS))
+	if (!must && params->isdns && !(flags & MATCH_FLAG_BYPASS))
 		state->capture_flags |= CAPTURE_DNS;
-	state->result = route_result_encode(match->outbound, match->mark, must);
+	state->result = route_result_encode(outbound, mark, must);
 	return ROUTE_STOP;
 
 to_userspace:
 	state->result = route_result_encode(OUTBOUND_CONTROL_PLANE_ROUTING, 0,
 					    state->must == MATCH_HIT);
 	return ROUTE_STOP;
+}
+
+/* Single-policy generated programs write their constant ID instead. */
+__noinline __u32 route_select_profile(struct route_params *params)
+{
+	if (!params)
+		return 0;
+	__u32 *selected_id =
+		bpf_map_lookup_elem(&routing_interface_map, &params->ifindex);
+
+	params->profile_id = selected_id ? *selected_id : default_routing_profile;
+	return params->profile_id;
 }
 
 /* Keep conditions and forward jumps inline. Only a matched terminal needs
@@ -363,7 +344,10 @@ static __always_inline enum route_step_result route_step(struct route_ctx *ctx)
 	}
 	state->rule_uncertain |= position < state->uncertain_until;
 
-	if (route_apply(state, match, ctx->params) == ROUTE_STOP)
+	__u32 action_word = match->action | ((__u32)match->flags << ROUTE_ACTION_FLAGS_SHIFT) |
+			    ((__u32)match->outbound << ROUTE_ACTION_OUTBOUND_SHIFT);
+
+	if (route_apply(state, ctx->params, action_word, match->mark) == ROUTE_STOP)
 		return ROUTE_STOP;
 finish_rule:
 	state->rule_uncertain = false;
@@ -375,19 +359,14 @@ advance:
 	return ROUTE_CONTINUE;
 }
 
-/* Keep this global: static subprograms inherit each caller's verifier states,
- * multiplying the routing iterator's paths by the packet classifier's paths.
- */
-__noinline __s64 route(struct route_params *params, struct route_state *state)
+/* The generic matcher remains a reference for kernel tests. */
+__noinline int route_rules(struct route_params *params, struct route_state *state)
 {
 	struct route_ctx ctx = {};
 
 	if (!params || !state)
 		return -EFAULT;
-	__u32 *selected_id =
-		bpf_map_lookup_elem(&routing_interface_map, &params->ifindex);
-
-	params->profile_id = selected_id ? *selected_id : default_routing_profile;
+	route_select_profile(params);
 	const struct routing_profile *profile =
 		bpf_map_lookup_elem(&routing_profile_map, &params->profile_id);
 
@@ -396,15 +375,26 @@ __noinline __s64 route(struct route_params *params, struct route_state *state)
 		return -EFAULT;
 	ctx.profile = profile;
 	ctx.params = params;
-	__builtin_memset(state, 0, sizeof(*state));
-	state->offline = daemon_offline() && !stopping();
-	state->result = -EFAULT;
 	ctx.state = state;
 
 	bpf_repeat(MAX_MATCH_SET_LEN) {
 		if (route_step(&ctx) == ROUTE_STOP)
 			break;
 	}
+	return 0;
+}
+
+/* Keep this global: static subprograms inherit the caller's verifier states. */
+__noinline __s64 route(struct route_params *params, struct route_state *state)
+{
+	if (!params || !state)
+		return -EFAULT;
+	__builtin_memset(state, 0, sizeof(*state));
+	state->result = -EFAULT;
+	int ret = route_rules(params, state);
+
+	if (ret < 0)
+		return ret;
 	if (state->result >= 0) {
 		state->result |= (__s64)state->capture_flags << ROUTE_RESULT_CAPTURE_SHIFT;
 		if (state->skipped_noalive)

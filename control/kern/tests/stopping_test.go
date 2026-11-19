@@ -310,6 +310,25 @@ func TestStoppingDoesNotSkipProxyToDirect(t *testing.T) {
 	}
 }
 
+func TestRouteConnectivitySnapshot(t *testing.T) {
+	obj, err := loadTestObjects(t, "TestRouteConnectivitySnapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []uint8{
+		routingabi.DAEMON_ONLINE, routingabi.DAEMON_STARTING,
+		routingabi.DAEMON_OFFLINE, routingabi.DAEMON_STOPPING,
+	} {
+		if err := obj.ExitedMap.Update(uint32(0), state, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+		ret, _, err := obj.TestRouteConnectivitySnapshot.Test(make([]byte, 64))
+		if err != nil || ret != 0 {
+			t.Fatalf("state %d: retained-connectivity snapshot verdict %d, err %v", state, ret, err)
+		}
+	}
+}
+
 func TestStoppingBindingPrecedesDNSBypass(t *testing.T) {
 	obj, err := loadTestObjects(t, "TproxyWanEgressL2", "TestpktgenUdpRouteCacheMiss")
 	if err != nil {

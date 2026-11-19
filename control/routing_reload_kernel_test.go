@@ -14,16 +14,11 @@ import (
 )
 
 func TestReloadKernelPreservesEstablishedTCP(t *testing.T) {
-	collection, state := dnsKernelCollection(t)
-	state.RoutingGeneration = collection.Variables["routing_generation"]
 	prepared := prepareFlowRulesForTest(t, "dport(8443) -> must", "dport(8443) -> direct(mark:37)")
 	prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "198.51.100.1", Ports: []uint16{443}}, {Host: "service.example", Ports: []uint16{443}}}, PreserveRoute: true}}})
 	prepared.bypassAPI(443, []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)}})
 	builder, _ := routingMatcherForTest(t, prepared)
-	builder.bpf = state
-	if err := builder.BuildKernspace(); err != nil {
-		t.Fatal(err)
-	}
+	collection := compiledKernelGeneration(t, builder, nil, 0)
 	type flow struct {
 		name          string
 		syn, ack      []byte
@@ -70,17 +65,13 @@ func TestReloadKernelPreservesEstablishedTCP(t *testing.T) {
 	for _, f := range flows {
 		t.Run("establish/"+f.name, func(t *testing.T) { run(t, collection, f.syn, f.verdict, f.mark) })
 	}
-	next, nextState := dnsKernelGeneration(t, map[string]*ebpf.Map{
-		"tcp_flow_map":       collection.Maps["tcp_flow_map"],
-		"routing_tuples_map": collection.Maps["routing_tuples_map"],
-	}, 1)
 	// Publish an intentionally incompatible new policy while attachments remain
 	// active. Established flows must not consult either old or partial new rules.
 	replacement, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", "l4proto(tcp) -> block"))
-	replacement.bpf = nextState
-	if err := replacement.BuildKernspace(); err != nil {
-		t.Fatal(err)
-	}
+	next := compiledKernelGeneration(t, replacement, map[string]*ebpf.Map{
+		"tcp_flow_map":       collection.Maps["tcp_flow_map"],
+		"routing_tuples_map": collection.Maps["routing_tuples_map"],
+	}, 1)
 	for _, f := range flows {
 		t.Run("prepared/"+f.name, func(t *testing.T) {
 			run(t, collection, f.ack, f.verdict, f.mark)
@@ -115,13 +106,8 @@ func TestReloadKernelPreservesEstablishedTCP(t *testing.T) {
 }
 
 func TestReloadKernelRejectsStaleUDPCache(t *testing.T) {
-	collection, state := dnsKernelCollection(t)
-	state.RoutingGeneration = collection.Variables["routing_generation"]
 	builder, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", ""))
-	builder.bpf = state
-	if err := builder.BuildKernspace(); err != nil {
-		t.Fatal(err)
-	}
+	collection := compiledKernelGeneration(t, builder, nil, 0)
 	packet, _ := routingKernelPacket(netip.MustParseAddrPort("192.0.2.1:43000"), netip.MustParseAddrPort("198.51.100.1:443"), consts.L4ProtoType_UDP)
 	run := func(collection *ebpf.Collection, want uint32) {
 		t.Helper()
@@ -131,12 +117,8 @@ func TestReloadKernelRejectsStaleUDPCache(t *testing.T) {
 		}
 	}
 	run(collection, ^uint32(0))
-	next, nextState := dnsKernelGeneration(t, map[string]*ebpf.Map{"udp_routing_cache_map": collection.Maps["udp_routing_cache_map"]}, 1)
 	replacement, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", "l4proto(udp) -> block"))
-	replacement.bpf = nextState
-	if err := replacement.BuildKernspace(); err != nil {
-		t.Fatal(err)
-	}
+	next := compiledKernelGeneration(t, replacement, map[string]*ebpf.Map{"udp_routing_cache_map": collection.Maps["udp_routing_cache_map"]}, 1)
 	run(collection, ^uint32(0)) // Candidate preparation leaves the old generation usable.
 	run(next, 2)                // No explicit cache sweep: a late old-generation insertion is stale too.
 }

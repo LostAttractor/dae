@@ -49,6 +49,9 @@ const (
 	MATCH_FLAG_SKIP_NOALIVE                 = 4
 	MATCH_CAPTURE_SHIFT                     = 3
 	MATCH_FLAG_BYPASS                       = 64
+	MATCH_MISS                              = 0
+	MATCH_MAYBE                             = 1
+	MATCH_HIT                               = 2
 	MatchTypeDomainSet                      = 0
 	MatchTypeIpSet                          = 1
 	MatchTypeSourceIpSet                    = 2
@@ -74,10 +77,14 @@ const (
 	OUTBOUND_CONTROL_PLANE_ROUTING          = 253
 	OUTBOUND_LOGICAL_OR                     = 254
 	OUTBOUND_LOGICAL_AND                    = 255
+	ROUTE_ACTION_FLAGS_SHIFT                = 8
+	ROUTE_ACTION_OUTBOUND_SHIFT             = 16
 	ROUTE_RESULT_MARK_SHIFT                 = 8
 	ROUTE_RESULT_MUST_SHIFT                 = 40
 	ROUTE_RESULT_SKIPPED_NOALIVE            = 2199023255552
 	ROUTE_RESULT_CAPTURE_SHIFT              = 42
+	ROUTE_CONTINUE                          = 0
+	ROUTE_STOP                              = 1
 	ROUTING_MAX_MATCH_SET_LEN               = 1024
 	MAX_INTERFACE_NUM                       = 256
 	MAX_HTTP_CLIENT_ENTRIES                 = 8192

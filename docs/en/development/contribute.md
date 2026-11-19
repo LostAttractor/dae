@@ -30,6 +30,8 @@ Test affected Go packages first during iteration, and omit `-count=1` unless you
 
 - [Build guide](../user-guide/build-by-yourself.md) for parser generation, third-party forks, and external plugin workspaces.
 - [Testing and performance guide (Chinese)](../../zh/development/testing-and-performance.md) for DNS registry tests, direct activity benchmarks, and KVM kernel checks.
+- To compare the generated router with the reference interpreter, build `go test -c -o /tmp/dae-routing.test ./control` and run `sudo /tmp/dae-routing.test -test.run '^$' -test.bench '^BenchmarkKernelRoutingCodegen' -test.benchtime 100ms -test.count 3`. Both use the same rules and private maps. Port trials and domain misses use TCP SYNs. Domain HIT and MAYBE trials time IPv4 first fragments, which are dropped when routing selects a mark or proxy handoff. The benchmark checks the timed tuple's route and mark outside the timed interval and verifies that neither a flow nor a proxy handoff was cached. Compare packet time, verifier work and classifier JIT size separately.
+- Direct `go test` uses the BPF object generated at build time; no runtime tool paths are needed.
 - [Queueing goals and validation](queueing-tests.md) for matched queueing benchmarks and ablation checks.
 
 ## Pinned Kernel State and ABI

@@ -94,11 +94,14 @@ func (m *RoutingMatcher) BuildKernspace() error {
 	if err := m.bpf.ApiIngressSlot.Set(slot); err != nil {
 		return fmt.Errorf("publish API ingress slot: %w", err)
 	}
-	if err := m.uploadRoutingPool(); err != nil {
-		return err
-	}
-	if err := m.uploadRoutingProfiles(); err != nil {
-		return err
+	if !m.bpf.compiledRouting {
+		// The embedded reference evaluator is used by kernel test fixtures.
+		if err := m.uploadRoutingPool(); err != nil {
+			return err
+		}
+		if err := m.uploadRoutingProfiles(); err != nil {
+			return err
+		}
 	}
 	if err := m.activateInterfaceRulePatches(); err != nil {
 		return fmt.Errorf("initialize interface routing rules: %w", err)

@@ -28,7 +28,6 @@ func (c *ControlPlane) kernelTableStatuses() []api.TableUsage {
 		{"api_client_map", b.ApiClientMap},
 		{"fallback_lease_map", b.FallbackLeaseMap},
 		{"outbound_connectivity_map", b.OutboundConnectivityMap},
-		{"routing_profile_map", b.RoutingProfileMap},
 		{"routing_interface_map", b.RoutingInterfaceMap},
 	}
 	var tables []api.TableUsage
@@ -53,6 +52,9 @@ func (c *ControlPlane) kernelTableStatuses() []api.TableUsage {
 	}
 	for _, target := range targets {
 		add(target.name, target.m, true)
+	}
+	if !b.compiledRouting {
+		add("routing_profile_map", b.RoutingProfileMap, true)
 	}
 	if b.DeviceRoutesMap != nil {
 		var devices *ebpf.Map
@@ -83,7 +85,16 @@ func (c *ControlPlane) kernelTableStatuses() []api.TableUsage {
 	// Arrays are allocated in full; report compiled slots, not allocated cells.
 	if m := c.routingMatcher; m != nil && m.routingState != nil {
 		if b.RoutingMap != nil {
-			tables = append(tables, api.TableUsage{Name: "routing_map", Scope: "kernel", Used: int64(m.routing.end), Limit: int64(b.RoutingMap.MaxEntries()), OnFull: "reject"})
+			used := m.routing.end
+			if b.compiledRouting {
+				used = 0
+				for _, patch := range m.interfaceRulePatches {
+					if patch.matchIndex < m.routing.end {
+						used++
+					}
+				}
+			}
+			tables = append(tables, api.TableUsage{Name: "routing_map", Scope: "kernel", Used: int64(used), Limit: int64(b.RoutingMap.MaxEntries()), OnFull: "reject"})
 		}
 		if b.LpmArrayMap != nil {
 			tables = append(tables, api.TableUsage{Name: "lpm_array_map", Scope: "kernel", Used: int64(m.kernelLpmLen), Limit: int64(b.LpmArrayMap.MaxEntries()), OnFull: "reject"})

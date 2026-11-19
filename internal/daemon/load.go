@@ -175,12 +175,12 @@ func sameControlConfig(previous, next *config.Config) bool {
 
 // Prepare routed inputs with host identity only, then bind one business
 // generation and construct its live services. All startup paths use this order.
-func newControlPlane(ctx context.Context, datapath *control.Runtime, conf *config.Config, inputs *controlInputs, runtimeSettings *settings.Store, loadMITM func(*http.Client) (control.PreparedMITM, error)) (*control.ControlPlane, error) {
+func newControlPlane(ctx, initCtx context.Context, datapath *control.Runtime, conf *config.Config, inputs *controlInputs, runtimeSettings *settings.Store, loadMITM func(*http.Client) (control.PreparedMITM, error)) (*control.ControlPlane, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	// Constructors may retain their context for transport or VM lifetimes.
-	// Only the resource loader closure may carry initialization inputs.
+	// Only resource loading and synchronous kernel preparation may replay inputs.
 	if resource.HasInputs(ctx) {
 		return nil, errors.New("live control plane context must not retain initialization inputs")
 	}
@@ -196,12 +196,7 @@ func newControlPlane(ctx context.Context, datapath *control.Runtime, conf *confi
 	if err != nil {
 		return nil, err
 	}
-	preparation, err := control.PrepareControlPlane(ctx, datapath, conf.Global.SoMarkFromDae)
-	if err != nil {
-		return nil, errors.Join(err, c.Close())
-	}
-	defer preparation.Close()
-	if err := c.BindKernel(preparation); err != nil {
+	if err := c.PrepareKernelBindings(initCtx, datapath); err != nil {
 		return nil, errors.Join(err, c.Close())
 	}
 	if err := c.BuildServices(ctx); err != nil {

@@ -54,12 +54,18 @@ func CheckKernelFeatures(ctx context.Context) error {
 	return checkKernelFeatures(ctx, netlink.LinkAdd)
 }
 
-// CheckProductionBPF loads and immediately closes the embedded production eBPF
-// collection with unpinned maps so replacement preflight validates kernel
-// verifier acceptance before blocking the predecessor.
-func CheckProductionBPF(ctx context.Context) error {
+// CheckProductionBPF verifies this plane's specialized programs before
+// replacement can block the predecessor. It neither pins nor attaches them.
+func (c *ControlPlane) CheckProductionBPF(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if c.routingMatcher == nil {
+		return errors.New("kernel preflight: compiled routing is required")
+	}
+	spec, err := prepareRoutingSpec(ctx, c.routingMatcher)
+	if err != nil {
+		return fmt.Errorf("kernel preflight: %w", err)
 	}
 	hasBpfGetCurrentTask, err := probeBPFCurrentTask()
 	if err != nil {
@@ -67,14 +73,14 @@ func CheckProductionBPF(ctx context.Context) error {
 	}
 	var objects bpfObjects
 	if err := loadBpfObjectsWithConstants(&objects, nil, map[string]any{
-		"proxy_netns_id": int32(-1),
+		"proxy_netns_id":      int32(-1),
 		"PARAM": bpfDaeParam{
 			ControlPlanePid:      1,
 			Dae0Ifindex:          1,
 			Dae0peerIfindex:      2,
 			HasBpfGetCurrentTask: hasBpfGetCurrentTask,
 		},
-	}); err != nil {
+	}, spec); err != nil {
 		return fmt.Errorf("kernel preflight: verify production eBPF programs: %w", explainBPFLoadError(err))
 	}
 	return objects.Close()

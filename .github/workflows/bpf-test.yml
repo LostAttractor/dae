@@ -10,6 +10,10 @@ on:
       - ".gitmodules"
       - "Makefile"
       - "control/kern/tests/*.go"
+      - "control/routing_codegen*.go"
+      - "control/routing_asm*.go"
+      - "control/routing_policy*.go"
+      - "control/control.go"
       - ".github/workflows/bpf-test.yml"
       - ".github/actions/setup-llvm/**"
       - "scripts/setup-llvm.sh"
@@ -25,6 +29,10 @@ on:
       - ".gitmodules"
       - "Makefile"
       - "control/kern/tests/*.go"
+      - "control/routing_codegen*.go"
+      - "control/routing_asm*.go"
+      - "control/routing_policy*.go"
+      - "control/control.go"
       - ".github/workflows/bpf-test.yml"
       - ".github/actions/setup-llvm/**"
       - "scripts/setup-llvm.sh"
@@ -70,6 +78,7 @@ jobs:
       - name: Build BPF tests
         run: |
           make ebpf-test-build
+          GOWORK=off CGO_ENABLED=0 go test -tags surge_nodejs ./control -run '^Test(RoutingCodegenLinksClassifier|ReplacementChecksGeneratedRouting)$' -count=1
           mv build/ebpf-test/kernel.test build/ebpf-test/bpf-tests-clang-${{ matrix.llvm }}
 
       - name: Save BPF tests

@@ -44,11 +44,11 @@ func (p *preparedPlane) discard() error {
 }
 
 func (a *application) preparePlane(ctx context.Context, conf *config.Config, inputs *controlInputs, load func(*http.Client) (control.PreparedMITM, error)) (*preparedPlane, error) {
-	return a.assemblePlane(ctx, conf, inputs, load)
+	return a.assemblePlane(ctx, ctx, conf, inputs, load)
 }
 
-func (a *application) assemblePlane(ctx context.Context, conf *config.Config, inputs *controlInputs, load func(*http.Client) (control.PreparedMITM, error)) (*preparedPlane, error) {
-	plane, err := newControlPlane(ctx, a.datapath, conf, inputs, a.settings, load)
+func (a *application) assemblePlane(ctx, initCtx context.Context, conf *config.Config, inputs *controlInputs, load func(*http.Client) (control.PreparedMITM, error)) (*preparedPlane, error) {
+	plane, err := newControlPlane(ctx, initCtx, a.datapath, conf, inputs, a.settings, load)
 	if err != nil {
 		return nil, fmt.Errorf("prepare control plane: %w", err)
 	}

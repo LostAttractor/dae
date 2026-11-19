@@ -33,6 +33,7 @@ As the successor to [v2rayA](https://github.com/v2rayA/v2rayA), dae drops `v2ray
 Follow the [Quick Start Guide](./docs/en/README.md) to install and configure `dae`.
 
 - **Kernel requirement**: Linux 6.13+ with dae's required [kernel features and runtime environment](./docs/en/README.md#kernel-configurations). Run `sudo dae check-kernel` before starting the daemon. Geo data files are only required when referenced by rules.
+- The daemon generates routing instructions itself. Clang and bpftool are not required to load or reload a configuration.
 - **Building from source**: Requires Go 1.27.2+, cgo, a target C compiler, and Clang/LLVM for eBPF. See the [Build Guide](./docs/en/user-guide/build-by-yourself.md) for static musl and cross-compilation instructions.
 - **Configuration & plugins**: Start from [example.dae](./example.dae), which demonstrates ordered `plugins` instances and `rules` flow controls / DNAT. Core [DNS](./docs/en/configuration/dns.md) acts as a transparent relay with persistent domain evidence; advanced resolvers and caches are separate plugins. The default build includes Surge. To add external Go plugins, copy [plugins.cfg.example](./plugins.cfg.example) to `plugins.cfg` and [build them with dae](./docs/en/user-guide/build-by-yourself.md#external-plugins).
 - **State directory**: `DAE_LOCATION_CACHE` sets the [writable state directory (Chinese)](./docs/zh/configuration/cache-directory.md) for certificates, subscription caches, and Surge resources (default `/var/lib/dae`).

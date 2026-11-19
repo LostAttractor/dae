@@ -3,6 +3,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -10,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/resource"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -63,18 +66,87 @@ func TestKernelChecksStopOnCancellation(t *testing.T) {
 func TestCheckProductionBPFHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := CheckProductionBPF(ctx); !errors.Is(err, context.Canceled) {
+	c := &ControlPlane{}
+	if err := c.CheckProductionBPF(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("CheckProductionBPF ignored canceled context: %v", err)
+	}
+}
+
+func TestReplacementChecksGeneratedRouting(t *testing.T) {
+	matcher, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", "dport(443) -> block"))
+	ctx, inputs := resource.WithInputRecording(t.Context())
+	first, err := prepareRoutingSpec(ctx, matcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	if err := inputs.Encode(&archive); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := resource.DecodeInputs(&archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := resource.WithInputReplay(t.Context(), decoded)
+	second, err := prepareRoutingSpec(replay, matcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := first.Programs["lan_ingress_l2"], second.Programs["lan_ingress_l2"]; a.Instructions.String() != b.Instructions.String() {
+		t.Fatal("replayed classifier differs from preflight")
+	}
+	changed, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", "dport(444) -> block"))
+	if _, err := prepareRoutingSpec(replay, changed); !errors.Is(err, resource.ErrInputReplay) {
+		t.Fatalf("changed policy passed the preflight fingerprint: %v", err)
+	}
+}
+
+func TestRoutingReplayChecksMapRelocation(t *testing.T) {
+	ctx, inputs := resource.WithInputRecording(t.Context())
+	body := asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference("domain_routing_map")}
+	if err := checkRoutingReplay(ctx, body); err != nil {
+		t.Fatal(err)
+	}
+	body[0] = body[0].WithReference("routing_map")
+	if err := checkRoutingReplay(resource.WithInputReplay(t.Context(), inputs), body); !errors.Is(err, resource.ErrInputReplay) {
+		t.Fatalf("different map relocation passed preflight: %v", err)
+	}
+}
+
+func TestProductionBPFRequiresCompiledRouting(t *testing.T) {
+	c := &ControlPlane{}
+	for _, err := range []error{c.CheckProductionBPF(t.Context()), c.PrepareKernelBindings(t.Context(), nil)} {
+		if err == nil || !strings.Contains(err.Error(), "compiled routing is required") {
+			t.Fatalf("missing routing was not rejected before kernel access: %v", err)
+		}
 	}
 }
 
 func TestKernelFeaturePreflightIntegration(t *testing.T) {
 	testKernelFeaturePreflight(t, func() error {
-		if err := CheckKernelFeatures(t.Context()); err != nil {
-			return err
-		}
-		return CheckProductionBPF(t.Context())
+		return CheckKernelFeatures(t.Context())
 	})
+}
+
+func TestProductionBPFSpecializedVerifierLoad(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root is required for isolated BPF verifier tests")
+	}
+	c := &ControlPlane{routingMatcher: new(RoutingMatcher)}
+	if err := c.CheckProductionBPF(t.Context()); err == nil || !strings.Contains(err.Error(), "generate eBPF routing") {
+		t.Fatalf("invalid routing did not fail generation during preflight: %v", err)
+	}
+	builder, err := compileTestRouting(preparedRules{}, map[string]uint8{"direct": 0}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.routingMatcher, err = builder.BuildUserspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CheckProductionBPF(t.Context()); err != nil {
+		t.Fatalf("preflight failed to verify the specialized collection: %+v", err)
+	}
 }
 
 func TestKernelFeaturePreflightVethIntegration(t *testing.T) {

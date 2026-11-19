@@ -18,6 +18,7 @@ Check your kernel version with `uname -r`.
 > dae requires **Linux 6.13 or newer** on a supported little-endian architecture. If your kernel is older, see the [Kernel Upgrade Guide](user-guide/kernel-upgrade.md).
 
 - Containers share the host kernel and must run on a compatible host.
+- Released binaries load and reload routing policies without Clang, bpftool, or kernel headers on the daemon host.
 - The standalone [API client](configuration/api-client.md) runs on other operating systems and does not need these kernel features.
 
 Both interface binding modes require Linux 6.13+:
@@ -135,7 +136,7 @@ Images are published to `ghcr.io/lostattractor/dae`:
 docker pull ghcr.io/lostattractor/dae:next
 ```
 
-The image ships only the daemon binary. Mount `/etc/dae/config.dae` (and any Geo data files) from the host. See the [Docker guide](user-guide/build-by-yourself.md#docker) for details.
+The image includes the daemon. Mount `/etc/dae/config.dae` (and any Geo data files) from the host. See the [Docker guide](user-guide/build-by-yourself.md#docker) for details.
 
 Or build and run with Docker Compose:
 

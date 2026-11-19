@@ -117,7 +117,7 @@ func TestPrepareBPFRejectsChangedSoMark(t *testing.T) {
 	state := NewRuntime()
 	state.soMarkFromDae = 0x100
 	state.shared["initialized"] = nil
-	if _, err := prepareBPF(context.Background(), state, 0x101); err == nil {
+	if _, err := prepareBPF(t.Context(), state, 0x101, nil); err == nil {
 		t.Fatal("changed so_mark_from_dae was accepted")
 	}
 }

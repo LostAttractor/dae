@@ -14,7 +14,6 @@ import (
 )
 
 func TestConditionalUseKernelIntegration(t *testing.T) {
-	collection, state := dnsKernelCollection(t)
 	prepared := prepareFlowRulesForTest(t, `domain(full: target.example) && dport(443) -> must`, `
  rule_set {
   ports { dport(443) -> proxy(mark:37) }
@@ -24,10 +23,7 @@ func TestConditionalUseKernelIntegration(t *testing.T) {
 	prepared.enableMITMPlan(mitmRoutingPlugin("mitm.example").Plan())
 	prepared.bypassAPI(443, []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)}})
 	m, _ := routingMatcherForTest(t, prepared)
-	m.bpf = state
-	if err := m.BuildKernspace(); err != nil {
-		t.Fatal(err)
-	}
+	collection := compiledKernelGeneration(t, m, nil, 0)
 	for i, test := range []struct {
 		name, source, destination, domain string
 		proxy, http, must                 bool

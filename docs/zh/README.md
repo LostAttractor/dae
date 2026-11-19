@@ -19,6 +19,7 @@
 > dae 要求 **Linux 6.13 或更新版本**，且目标平台为受支持的小端架构。版本偏低请参考[内核升级指南（英文）](../en/user-guide/kernel-upgrade.md)。
 
 - 容器共享宿主机内核，需确保宿主机满足要求。
+- 使用发行版二进制时，守护进程加载和重载路由策略均不需要 Clang、bpftool 或内核头文件。
 - 独立 [API 客户端](configuration/api-client.md)可运行在其他操作系统，不依赖上述内核特性。
 
 绑定 LAN 或 WAN 接口均要求 Linux 6.13+：
@@ -136,7 +137,7 @@ CI 产物、Release 二进制和 Docker 镜像都不附带 Geo 数据文件，�
 docker pull ghcr.io/lostattractor/dae:next
 ```
 
-镜像只包含程序本身，不含配置文件和 Geo 数据，请从宿主机挂载 `/etc/dae/config.dae`（及所需 Geo 数据）。详情见[容器构建文档（英文）](../en/user-guide/build-by-yourself.md#docker)。
+镜像包含 dae，不含配置文件和 Geo 数据。请从宿主机挂载 `/etc/dae/config.dae`（及所需 Geo 数据）。详情见[容器构建文档（英文）](../en/user-guide/build-by-yourself.md#docker)。
 
 也可以使用 Docker Compose 构建并启动：
 

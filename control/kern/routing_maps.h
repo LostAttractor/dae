@@ -4,7 +4,7 @@
 #ifndef DAE_ROUTING_MAPS_H
 #define DAE_ROUTING_MAPS_H
 
-#include "routing_abi.h"
+#include "routing_policy.h"
 
 /* Predicate/profile map layouts shared with the Go compiler.
  * Included after the kernel headers and capacity limits in tproxy.c.
@@ -108,8 +108,6 @@ struct match_set {
 	enum MatchAction action;
 };
 
-#define MATCH_CAPTURE_FLAGS(m) (((m)->flags >> MATCH_CAPTURE_SHIFT) & 0x07)
-
 _Static_assert(sizeof(struct match_set) == 24, "match_set ABI must remain compact");
 _Static_assert(__builtin_offsetof(struct match_set, action) == 23,
 	       "match_set action ABI offset");
@@ -146,26 +144,6 @@ struct {
 	__uint(max_entries, MAX_INTERFACE_NUM + 1);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 } routing_profile_map SEC(".maps");
-
-struct domain_routing {
-	__u32 bump[MAX_MATCH_SET_LEN / 32];
-	__u32 routing[MAX_MATCH_SET_LEN / 32];
-};
-
-// domain_routing_map is fully managed by user space (control plane). Keep both
-// bitmaps in one value so readers observe an atomic aggregate update. Use
-// BPF_MAP_TYPE_HASH (not LRU) so the kernel never silently evicts entries;
-// entries are inserted/removed only with the corresponding registry state.
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__type(key, __be32[4]);
-	__type(value, struct domain_routing);
-	__uint(max_entries, MAX_DOMAIN_ROUTING_NUM);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	/// NOTICE: No persistence.
-	// __uint(pinning, LIBBPF_PIN_BY_NAME);
-} domain_routing_map SEC(".maps");
-// Previously about 21.63 MB was preallocated; memory now grows with occupancy.
 
 struct domain_activity_slot {
 	__u64 token;

@@ -96,6 +96,24 @@ enum match_flags {
 	MATCH_FLAG_BYPASS = 1 << 6,
 };
 
+/* Shared by the generated matcher and its C action subprogram. */
+enum route_action_arg {
+	ROUTE_ACTION_FLAGS_SHIFT = 8,
+	ROUTE_ACTION_OUTBOUND_SHIFT = 16,
+};
+
+enum match_result {
+	MATCH_MISS,
+	MATCH_MAYBE,
+	MATCH_HIT,
+};
+
+/* The actual decision is returned in route_state.result. */
+enum route_step_result {
+	ROUTE_CONTINUE,
+	ROUTE_STOP,
+};
+
 enum __attribute__((packed)) MatchType {
 	MatchType_DomainSet,
 	MatchType_IpSet,

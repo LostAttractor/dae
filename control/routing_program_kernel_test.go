@@ -19,7 +19,6 @@ import (
 // Exercise configuration -> compiler -> map publication -> actual classifier.
 // All maps are private; programs run with BPF_PROG_TEST_RUN and never attach.
 func TestRoutingProgramsKernelIntegration(t *testing.T) {
-	collection, state := dnsKernelCollection(t)
 	for _, laterMust := range []bool{false, true} {
 		controls := `domain(full: one.example) && dport(443) -> must
 domain(full: bump.example) && dport(443) -> bump
@@ -31,20 +30,16 @@ domain(full: one.example) && dport(443) -> dnat(198.51.100.20)`
 		prepared.enableMITMPlan(mitmRoutingPlugin("one.example").Plan())
 		prepared.destinations = append(prepared.destinations, destinationRulesForTest(t, "dip(192.0.2.20) -> dnat(198.51.100.20)")...)
 		prepared.bypassAPI(443, []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)}})
-		matcher, builder := routingMatcherForTest(t, prepared)
+		matcher, _ := routingMatcherForTest(t, prepared)
 		unused := downloadTestDialer(func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed })
 		plane := &ControlPlane{routingMatcher: matcher, sniffVerifyMode: consts.SniffVerifyMode_None,
 			core:      &controlPlaneCore{domainRegistry: newRoutingDomainRegistry()},
 			outbounds: []*outbound.DialerGroup{downloadTestGroup(t, "direct", unused), downloadTestGroup(t, "block", unused), downloadTestGroup(t, "proxy", unused)}}
-		matcher.bpf = state
-		if err := matcher.BuildKernspace(); err != nil {
-			t.Fatal(err)
-		}
-		// Read back a new table slot beyond kernel end: exact destination
-		// predicates must not have been uploaded. Kernel length only grows here.
-		var extra bpfMatchSet
-		if err := state.RoutingMap.Lookup(uint32(builder.routing.end), &extra); err != nil || extra != (bpfMatchSet{}) {
-			t.Fatalf("userspace destination instructions leaked into kernel: %+v, %v", extra, err)
+		collection := compiledKernelGeneration(t, matcher, nil, 0)
+		// A profile with no interface-name predicates uploads no instruction table.
+		var slot bpfMatchSet
+		if err := matcher.bpf.RoutingMap.Lookup(uint32(0), &slot); err != nil || slot != (bpfMatchSet{}) || matcher.bpf.RoutingMap.MaxEntries() != 1 {
+			t.Fatalf("unexpected routing table: %+v, %v", slot, err)
 		}
 		for _, test := range []struct {
 			name, source, destination string

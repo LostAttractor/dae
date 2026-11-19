@@ -608,6 +608,13 @@ static __always_inline bool daemon_offline(void)
 	return daemon_status() != DAEMON_ONLINE;
 }
 
+static __always_inline bool route_connectivity_offline(void)
+{
+	__u8 status = daemon_status();
+
+	return status != DAEMON_ONLINE && status != DAEMON_STOPPING;
+}
+
 // Functions:
 
 static __always_inline __u8 ipv4_get_dscp(const struct iphdr *iph)
@@ -1146,7 +1153,6 @@ static __noinline int read_udp_route(struct udp_routing_cache_key *key,
 {
 	struct udp_routing_cache_value *value =
 		bpf_map_lookup_elem(&udp_routing_cache_map, key);
-	__u64 now = bpf_ktime_get_ns();
 	bool expired;
 
 	if (!value)
@@ -1166,6 +1172,7 @@ static __noinline int read_udp_route(struct udp_routing_cache_key *key,
 	bool stale = (device && device->epoch != value->result.route_epoch) ||
 		value->result.generation != routing_generation ||
 		!fallback_live(fallback);
+	__u64 now = bpf_ktime_get_ns();
 
 	bpf_spin_lock(&value->lock);
 	if (!value->cached_until) {
@@ -1921,7 +1928,7 @@ static __always_inline int do_tproxy_first_fragment(
 
 	if (route_result < 0 ||
 	    ((route_result & ROUTE_RESULT_SKIPPED_NOALIVE) &&
-	     (daemon_offline() && !stopping()) != scratch->state.offline) ||
+	     route_connectivity_offline() != scratch->state.offline) ||
 	    (route_result >> ROUTE_RESULT_CAPTURE_SHIFT))
 		return TCX_DROP;
 	struct routing_result decoded = {};
@@ -2160,10 +2167,9 @@ static __always_inline int do_tproxy_unfragmented(
 
 	if (route_ret < 0 ||
 	    ((route_ret & ROUTE_RESULT_SKIPPED_NOALIVE) &&
-	     (daemon_offline() && !stopping()) != scratch->state.offline))
+	     route_connectivity_offline() != scratch->state.offline))
 		return TCX_DROP;
 	decode_route_result(routing_result, route_ret);
-	fill_route_metadata(routing_result, params, generation, route_epoch, is_wan);
 
 	if (routing_result->outbound == OUTBOUND_BLOCK ||
 	    (stopping() && !(routing_result->flow_flags & FLOW_EXPLICIT_DIRECT)))
@@ -2171,6 +2177,7 @@ static __always_inline int do_tproxy_unfragmented(
 	if (!stopping() && !routing_result->capture_flags &&
 	    degrade_unavailable(routing_result, protocol, l4proto, &fallback))
 		return TCX_DROP;
+	fill_route_metadata(routing_result, params, generation, route_epoch, is_wan);
 	if (routing_result->outbound == OUTBOUND_DIRECT && !routing_result->capture_flags)
 		routing_result->flow_flags |= FLOW_OBSERVABLE_DIRECT;
 	if (l4proto == IPPROTO_UDP && (!isdns || routing_result->must)) {
