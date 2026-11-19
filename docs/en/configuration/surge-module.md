@@ -1,10 +1,12 @@
 # Surge Module
 
-The built-in `surge` plugin selects its JavaScript backend at build time: QuickJS-NG through [buke/quickjs-go](https://github.com/buke/quickjs-go) by default, or Node.js in an alternative build. The plugin focuses on Surge request/response scripts for MITM, with module rewrites, storage, DNS, cron, and generic scripts as supporting features. HTTPS uses a local CA, and the feature is disabled by default. See [supported features](../../zh/configuration/surge-module-support.md) and the [build guide](../user-guide/build-by-yourself.md#surge-javascript-runtime).
+The built-in `surge` plugin runs Surge HTTP request/response scripts in MITM flows, with module rewrites, persistent storage, DNS Host entries, `cron`, and `generic` scripts as supporting features. Its JavaScript backend is chosen at build time: QuickJS-NG via [buke/quickjs-go](https://github.com/buke/quickjs-go) by default, or Node.js in an alternative build. HTTPS interception uses a local CA and is off by default.
 
-## Configuration and Operation
+See [supported features](../../zh/configuration/surge-module-support.md) for API coverage and differences, and the [build guide](../user-guide/build-by-yourself.md#surge-javascript-runtime) to choose a JavaScript backend.
 
-Add the following settings to the main configuration. dae automatically initializes a persistent CA; have clients [install and trust the certificate](certificate.md) before adding them to `client_source_address`:
+## Configuration and operation
+
+Add the following settings to your main configuration. dae creates a persistent CA automatically; have clients [install and trust the certificate](certificate.md) before adding them to `client_source_address`:
 
 ```text
 global {
@@ -20,50 +22,76 @@ plugins {
   surge {
     module {
       demo: 'file:modules/demo.sgmodule'
-      # The name is optional; declaration order determines matching priority:
+      # Name is optional; declaration order sets matching priority:
       # 'https://example.com/module.sgmodule'
     }
   }
 }
 ```
 
-Plugin instances belong in `plugins {}`. See [plugin configuration](mitm-plugins.md) for multiple instances.
+Plugin instances belong in `plugins {}`; see [plugin configuration](mitm-plugins.md) for running multiple instances.
 
-Declare modules as `name: 'source'` or an anonymous `'source'`; argument configuration is covered in the next section. Names must be unique. The display name uses the configured name first, then `#!name`, then the filename.
+### Module sources and trust boundaries
+
+Declare modules as `name: 'source'` or an anonymous `'source'` (argument syntax is covered below). Names must be unique. The display name uses the configured name first, then `#!name`, then the filename.
 
 | Source | Behavior |
 | --- | --- |
-| `file:modules/demo.sgmodule` | Relative to `DAE_LOCATION_CACHE`, which defaults to `/var/lib/dae` |
+| `file:modules/demo.sgmodule` | Relative to `DAE_LOCATION_CACHE` (default `/var/lib/dae`) |
 | `file:///opt/dae/demo.sgmodule` | Absolute path |
-| `http://`, `https://` | Tries the network first; when `global.resource_cache` is enabled, saves a complete snapshot of the module and its dependencies and falls back to that snapshot as a whole on failure |
+| `http://`, `https://` | Fetches from network first; when `global.resource_cache` is enabled, saves a complete snapshot of the module and its dependencies and falls back to that snapshot as a whole on failure |
 
-Use the top-level `certificate` section for a custom CA; relative `ca_cert` and `ca_key` paths use `DAE_LOCATION_CACHE`. Persistent script storage is enabled by default and automatically saved to `plugins/<instanceID>/surge-store.json` under that directory. Relative script and Map Local paths within a module resolve against the module directory or the final URL after redirects. Remote modules cannot read local files, and HTTPS downloads cannot downgrade to HTTP. `global.resource_cache` is enabled by default for all HTTP(S) modules and dependencies; local files always use their current contents. Cache entries are distinguished by source and explicit arguments, not by name. See [cache directories](../../zh/configuration/cache-directory.md#全局资源缓存) for write and directory rules.
+Key path, caching, and security rules:
 
-Modules and scripts are trusted configuration and can access the local network through dae. `http_policies` declares outbounds to preload; it is not a permission allowlist. Load only trusted sources. When a module or dependency uses HTTP, logs and module status warn that the content can be tampered with in transit; an HTTP-to-HTTPS redirect or cache fallback does not remove this warning. HTTPS modules cannot reference HTTP dependencies, and HTTPS downloads of modules or dependencies cannot redirect to HTTP. HTTPS protects transport, not the trustworthiness of the module's author or content.
+- **Paths and CA**: Configure a custom CA in the top-level `certificate` section (relative `ca_cert` / `ca_key` paths resolve against `DAE_LOCATION_CACHE`). Persistent script storage defaults to `plugins/<instanceID>/surge-store.json` under that directory. Relative script and Map Local paths inside a module resolve against the module directory or final redirected URL.
+- **Caching**: `global.resource_cache` is on by default for all HTTP(S) modules and dependencies; local files always read live disk contents. Cache entries are keyed by source and explicit arguments, not module name. See [cache directories](../../zh/configuration/cache-directory.md#全局资源缓存).
+- **Transport restrictions**: Remote modules cannot read local files. HTTPS modules cannot reference HTTP dependencies, and HTTPS downloads cannot redirect to HTTP. Plain HTTP modules or dependencies emit a tamper warning in logs and module status (an HTTP-to-HTTPS redirect or cache fallback does not clear this warning).
+- **Trust boundary**: Modules and scripts are trusted configuration that can access the local network through dae. `http_policies` preloads outbounds — it is **not** a permission allowlist. HTTPS protects transport only, not module author trustworthiness. Load only trusted sources.
 
-At startup or reload, dae waits for the initial node connectivity checks to finish, resolves module hosts with the system resolver, downloads modules through normal routing, and takes over traffic after loading completes. Initial checks wait at most 60 seconds; on timeout, startup continues under the existing offline policy. The module list shares a two-minute refresh budget, and each module's own rules take effect only after it loads. Loading fails when neither a source nor a cache is available; a failed reload keeps the old instance. Reload stops new requests to the old instance and drains its requests within a five-second budget; ordinary TCP/UDP connections follow their own lifecycles. Remote scripts are checked automatically according to `script-update-interval` in seconds, default `86400`, with `0` disabling checks. Modules, subscriptions, and ordinary dependencies use `global.resource_update_interval`. Reload and the [resource refresh API](api.md#resource-refresh) attempt an immediate refresh.
+### Startup, reload, and refresh lifecycle
+
+- **Startup**: dae waits up to 60 seconds for initial node connectivity checks (continuing under the offline policy on timeout), resolves module hosts via the system resolver, downloads modules over normal routing, and takes over traffic once loading finishes.
+- **Refresh budget and failure**: The module list shares a 2-minute refresh budget, and each module's own rules take effect only after it loads. Loading fails if neither a live source nor a valid cache is available; a failed reload keeps the running instance.
+- **Draining on reload**: Reload stops new requests to the old instance and drains in-flight requests within a 5-second budget; ordinary TCP/UDP connections follow their own lifecycles.
+- **Automatic updates**: Remote scripts refresh according to `script-update-interval` (seconds, default `86400`, `0` disables). Modules, subscriptions, and other dependencies use `global.resource_update_interval`. `dae reload` and the [resource refresh API](api.md#resource-refresh) attempt an immediate refresh.
+
+### Instance settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `node_path` | `node` | Accepted only by Node.js builds: an executable path or a name in PATH; command-line arguments are not accepted |
-| `script_timeout` | `5s` | Default execution budget per stage; HTTP stages include body decoding, rewriting, and in-script HTTP requests, but exclude reading the original body and waiting for an instance execution slot. DNS and background tasks still include queueing. An explicit script `timeout` in seconds takes precedence |
-| `memory_limit` | `134217728` | QuickJS heap limit per invocation; for Node.js, the V8 old-generation limit per worker process, rounded down to MiB; specified in bytes |
+| `node_path` | `node` | Accepted only by Node.js builds: executable path or name in `PATH` (no CLI arguments) |
+| `script_timeout` | `5s` | Default per-stage budget; HTTP stages include body decoding, rewrites, and script HTTP calls, excluding original body reads and slot waits (DNS and background tasks include queueing). Explicit script `timeout` (seconds) takes precedence |
+| `memory_limit` | `134217728` | QuickJS heap limit per invocation, or Node.js V8 old-generation limit per worker (rounded down to MiB); in bytes |
 | `max_body_size` | `33554432` | Body buffering limit in bytes; scripts can lower it further |
 | `max_concurrent_scripts` | `16` | Shared concurrency slots for rule matching, rewrites, scripts, and diagnostics |
-| `http_policies` | Empty | Comma-separated outbound groups to preload for script-initiated requests, such as `proxy,api`; does not add capture or routing rules |
-| `isolate_lan` | `true` | Isolates LAN script state by trusted MAC by default; dae module descriptors can override this per module or script. Local execution always uses the local partition |
-| `store` | `true` | Whether to persist `$persistentStore`; `false` keeps it only in instance memory. The filename is determined automatically |
+| `http_policies` | Empty | Comma-separated outbound groups to preload for script HTTP requests (e.g., `proxy,api`); adds no capture or routing rules |
+| `isolate_lan` | `true` | Isolates LAN script state by trusted MAC by default; overridable per module or script. Local execution always uses the local partition |
+| `store` | `true` | Persists `$persistentStore` to disk; `false` keeps it in instance memory only. Filename is chosen automatically |
 
-Each script invocation creates an independent execution context. The default script `max-size` is 1 MiB; modules are limited to 4 MiB, individual dependencies to 16 MiB, and all dependencies together to 64 MiB. JavaScript heap limits are not process memory limits. Node.js `memory_limit` constrains only V8's old generation; workers also have the cgroup limits described below. jq has its own process memory limits.
+### Execution budgets and limits
 
-### Node.js Backend
+Each script invocation runs in an independent context. JavaScript heap limits are not process RSS limits (Node.js workers also have cgroup limits, and `jq` has its own worker memory limits).
 
-Build dae with `make SURGE_RUNTIME=nodejs` and install Node.js 22.13 or later on the system running dae. This build defaults to `CGO_ENABLED=0` and does not compile or link QuickJS. To specify the Node.js path, set it in the plugin instance:
+| Resource | Limit |
+| --- | --- |
+| Script default `max-size` | 1 MiB |
+| Module file size | 4 MiB |
+| Single dependency / all dependencies | 16 MiB / 64 MiB |
+| URL / header regex replacement output | 1 MiB (body replacements follow `max_body_size` and shared body budget) |
+| Regular expressions per module | 1024 (for HTTP matching and replacement) |
+| Regex budget per HTTP request + response (and diagnostics) | 250 ms cumulative time and 4096 operations |
+
+- **Regex budget details**: Timing covers regex execution only (not upstream waits or body reads). Each regex also has its own timeout, so the final step can slightly overshoot the cumulative budget due to timeout-check granularity. Exhaustion or timeout stops the current step; diagnostics return incomplete results marked `regex_budget` rather than assuming non-matches.
+- **HTTP slot queueing**: A `max_concurrent_scripts` slot is acquired before HTTP rule matching (queueing respects cancellation and does not burn script timeout), released while reading the network body and forwarding upstream, and re-acquired before starting the decode/rewrite/script budget. Slow uploads and downloads therefore do not starve other requests.
+
+### Node.js backend
+
+Build with `make SURGE_RUNTIME=nodejs` (defaults to `CGO_ENABLED=0`, excluding QuickJS) and install **Node.js 22.13 or later** on the host. Each binary embeds one script backend for all Surge instances (there is no runtime switch in config; `make SURGE_RUNTIME=quickjs` builds the QuickJS backend, which needs no Node.js).
 
 ```text
 plugins {
   surge {
-    node_path: '/usr/bin/node' # Use the installed path; if omitted, dae looks for node in its PATH
+    node_path: '/usr/bin/node' # Optional; defaults to looking up node in PATH
     module {
       demo: 'file:modules/demo.sgmodule'
     }
@@ -71,31 +99,36 @@ plugins {
 }
 ```
 
-Node.js runs as an external process, with no npm packages or additional script files required. Once module resources are ready, only instances containing scripts create and prewarm a runtime using `node_path`; failure rejects the candidate configuration and preserves the running instance. Modules containing only Host entries, rewrites, or other non-script features do not need a JavaScript runtime. Each binary contains one script backend, used by every Surge instance; the configuration does not offer runtime switching. `make SURGE_RUNTIME=quickjs` builds the QuickJS backend, which does not require Node.js to run scripts.
+- **No extra packages**: Runs as an external Node.js process with no npm packages or extra script files. Only instances containing scripts create and prewarm a runtime (non-script modules such as Host-only or rewrite-only modules need no JS runtime). Prewarm failure rejects the candidate config and keeps the active instance.
+- **Worker pool lifecycle**: Preparation prewarms one worker (protocol init + shared bootstrap, no user scripts). Additional workers spawn on demand up to `max_concurrent_scripts`. Every 5 seconds, maintenance reaps excess workers idle for 60 seconds while keeping the most recently used idle worker (workers executing scripts or waiting on HTTP/timers are not idle). Each invocation gets a fresh context. Timeout, cancellation, exception, or crash discards that worker for replacement on the next call; instance close terminates and reaps all workers.
+- **Performance tradeoff**: Cold starts, cross-process body copies, and synchronous host calls add overhead. V8 helps CPU-heavy scripts, but short scripts may not be faster, and Node.js workers typically use more memory than QuickJS.
+- **API parity and security**: Shares the same Surge APIs, storage, timers, Go HTTP client, outbound policies, and body budgets as QuickJS; `$environment['dae-runtime']` reports `quickjs` or `nodejs`. Node.js workers hide `process`, `require`, native modules, files, and direct network APIs, and ignore `NODE_OPTIONS` and `NODE_PATH`. They use isolated contexts and Node's permission model, but [node:vm is not a security sandbox](https://nodejs.org/api/vm.html) — load only trusted scripts.
 
-Each module may contain at most 1024 regular expressions for HTTP matching and replacement. An HTTP request and its response share a cumulative regex execution budget of 250 ms and a limit of 4096 regex operations; diagnostic queries use the same budget. Timing covers only regex execution, not upstream network waits or body reads. Each regex also has its own timeout, so the final operation may exceed the cumulative budget because of the underlying timeout-check granularity. Budget exhaustion or an individual regex timeout stops the current processing. Diagnostics return incomplete results marked `regex_budget`, rather than treating unevaluated conditions as definite non-matches.
+#### cgroup v2 memory limits and systemd setup
 
-An execution slot is acquired before HTTP rule matching. Queueing respects request cancellation and does not consume the script execution budget. The slot is released while reading a body from the network; after the read completes, the request queues again for a slot, then starts the budget for body decoding, rewrites, and scripts. The slot is also released during upstream forwarding. Slow uploads or downloads therefore do not occupy execution slots needed by other requests. URL/header regex replacement results are limited to 1 MiB; body replacements remain subject to body-size and shared-memory limits.
+Node.js prewarming requires a writable cgroup v2 hierarchy with the `memory` controller delegated. Insufficient delegation fails loading rather than falling back to unlimited execution.
 
-Instances containing scripts prewarm one worker during preparation, completing protocol initialization and compilation of the shared bootstrap without executing user scripts. Prewarm failure rejects the startup or reload without affecting the currently running configuration. Instances containing only rewrites, Hosts, or routing rules do not create a JavaScript runtime. Additional processes start on demand as concurrency increases, up to `max_concurrent_scripts`. Maintenance runs every five seconds and reclaims excess workers after 60 seconds of idleness, retaining the most recently used idle worker. Processes executing scripts or waiting for script HTTP requests or timers are not reclaimed as idle. Every script execution uses a fresh, independent context. Closing an instance terminates and reaps its processes. A script timeout, cancellation, execution exception, or process crash discards that worker; a later invocation creates a replacement. Cold starts during expansion or replacement, cross-process body copying, and synchronous host calls add overhead. CPU-intensive scripts may benefit from V8, but short scripts are not guaranteed to be faster. Node.js workers typically use more memory than QuickJS.
+| Scope | Memory limit | Swap limit |
+| --- | --- | --- |
+| Per worker | `memory.max = 2 × memory_limit + 64 MiB` | `memory.swap.max = 0` |
+| Instance parent pool | `worker_limit × (max_concurrent_scripts + 1)` | `0` |
 
-Node.js prewarming requires writable cgroup v2 with the memory controller delegated. Each worker has `memory.max` set to `2 × memory_limit + 64 MiB` and `memory.swap.max` set to 0. The parent group's limit is that amount multiplied by `max_concurrent_scripts + 1`; the extra allowance covers kernel accounting that has not yet been released for exiting processes. These limits cover heaps, ArrayBuffers, native allocations, and related kernel memory charged to the cgroup. They are not equivalent to RSS/PSS and do not cover bridge buffers in the dae host. Processes enter their groups directly at creation. Reclamation terminates processes in the group, waits for them to exit, and deletes the group; the parent's reclamation allowance avoids turning delayed accounting updates into a wait on every script invocation. The fixed runtime allowance needs calibration for the target Node version and workload. Each instance, including old and new runtimes overlapping during reload, has its own parent-group allowance.
+- **Accounting**: The extra worker allowance on the parent pool absorbs delayed kernel accounting for exiting processes so slot reuse does not stall. Limits cover V8 heaps, ArrayBuffers, native allocations, and charged kernel memory (not equivalent to RSS/PSS, and excluding dae host bridge buffers; fixed headroom may need calibration for your Node version and workload). Each instance — including old and new generations overlapping during reload — has its own parent pool budget.
+- **systemd and other supervisors**: The repository's systemd unit sets `Delegate=memory` and `DelegateSubgroup=daemon` (requires **systemd 254+**); custom units must set both. Node and `jq` cgroups stay inside their owning service and never cross service, scope, or slice boundaries, so the service's `MemoryMax` still bounds dae, all workers, and reload overlaps. Other process managers must place dae in a leaf group under a writable parent with `memory` enabled; dae does not move its host process.
+- **Process lifecycle and OOM**: Workers join their cgroup at creation. Retirement kills the group, waits for exit, and deletes the group. If cleanup fails, the pool retains ownership, retries in the background, and pauses new work until cleanup finishes (unless shutting down). A kernel OOM kill returns an explicit script error (it may stem from the worker limit, an ancestor limit, or host-wide memory pressure); a replacement spawns after reclamation.
+- **Metrics and status**: `dae plugins surge status` and `dae plugins status --verbose` report busy/idle pool counts, capacity, start/reuse/reclaim/failure counts, RSS/PSS, and cgroup current/peak/limit/OOM-kill stats with sample age. Memory is sampled in the background every 5 seconds into a cache shared with Prometheus (`dae_plugin_surge_nodejs_*`; see [metrics reference](metrics.md#surge)); queries read the cache only. Unsampled processes do not mean zero usage; PSS is better than summed RSS for pool memory. Startup probes use a separate disposable pool excluded from operational counts; the retained prewarmed worker counts as an operational start, and shutdown does not count as failure or idle reclamation.
 
-The repository's systemd unit uses `Delegate=memory` and `DelegateSubgroup=daemon`, requiring systemd 254 or later; custom services must also set both. Node and jq resource groups always remain inside their owning service and never cross a service, scope, or slice boundary in search of permissions. The service's `MemoryMax` therefore still covers dae, all workers within the service, and old and new instances overlapping during reload. Other process managers must place dae in a leaf group in advance and provide a writable parent group with the memory controller enabled; dae does not move its host process. Insufficient delegation causes loading to fail rather than falling back to unlimited execution. A kernel OOM kill is returned as an explicit script execution error. It can be triggered by a worker limit, an ancestor-group limit, or system-wide memory pressure, so the event alone does not prove that the worker reached its own limit. A replacement can be created after the failed process and its descendants are reclaimed. Failed cleanup retains resource ownership and retries in the background, pausing new work for that pool in the meantime. The pool resumes accepting work after cleanup, unless it has entered final shutdown.
+### Persistent storage
 
-`dae plugins surge status` and `dae plugins status --verbose` show busy/idle pool counts, capacity, startup/reuse/reclamation/failure counts, and RSS/PSS. They also show cgroup current usage, peak, limit, kernel OOM-kill count, and sample age; these values share a cache with Prometheus. Memory is sampled in the background every five seconds, and queries only read the cache. Output includes the number of sampled processes and the oldest sample's age; an unsampled process does not imply zero usage. PSS apportions shared pages proportionally and is more suitable for observing pool memory than simply summing RSS. Prometheus exposes equivalent `dae_plugin_surge_nodejs_*` metrics; see the [metrics reference](metrics.md#surge). Startup probes use a separate temporary pool and are excluded from operational process counts. The prewarmed worker retained during preparation counts as an operational startup; instance shutdown does not count as failure or idle reclamation.
+Storage is partitioned by **instance × effective execution scope × key**. Isolation precedence is **script override > module override > instance default** (unspecified values inherit from the parent), applying uniformly to HTTP, DNS, `cron`, and `generic` scripts without modifying `.sgmodule` files, JavaScript, or keys.
 
-Both backends use the same Surge APIs, storage, timers, and Go HTTP client. Script-initiated requests remain subject to dae outbound policies and body budgets. Scripts can read `quickjs` or `nodejs` from `$environment['dae-runtime']`. The Node.js backend does not expose `process`, `require`, native modules, files, or direct network APIs, and does not inherit process environment settings such as `NODE_OPTIONS` or `NODE_PATH`. It uses isolated contexts and Node's permission model, but [node:vm is not a security sandbox](https://nodejs.org/api/vm.html). Load only trusted scripts.
+| Effective scope | When used | Storage behavior |
+| --- | --- | --- |
+| Local | All local invocations, and LAN invocations when isolation is disabled (`isolate_lan: false`) | Shares the instance's reserved local partition |
+| Isolated LAN | LAN invocations with `isolate_lan: true` and host-confirmed direct MAC | Dedicated partition keyed by canonical device MAC |
+| Unknown | LAN invocations with `isolate_lan: true` whose direct MAC cannot be confirmed | `read` returns `null`, `write` and delete return `false` (never infers local from IP, gateway MAC, or zero MAC) |
 
-### Persistent Storage
-
-Storage is partitioned by **instance × effective execution scope × key**. Local invocations always share the instance's local partition. The instance-level `isolate_lan` defaults to `true`; dae module descriptors can set module-level `isolate_lan` or override individual scripts with `script { name: 'script-name' isolate_lan: false }`. Precedence is **script override > module override > instance default**, with unspecified values inherited at each level. This applies to HTTP request/response, DNS, cron, and generic scripts. No changes to sgmodule files, JavaScript, or persistent keys are needed. Isolated LAN invocations use a separate partition identified by the host-confirmed MAC of the directly connected device. When the source is unknown or its LAN identity cannot be confirmed, `read` returns null, and `write` and deletion return false; an IP, gateway MAC, or zero MAC is not used to infer a local identity. Disabling isolation makes all sources share the local partition. A default filename is `/var/lib/dae/plugins/surge/surge-store.json`; renaming an instance uses a new file and leaves the old file intact. `store: false` controls persistence only, not isolation. It neither reads nor modifies an existing file; in-memory data is lost on reload, and re-enabling persistence restores the data on first access.
-
-Construction may resolve path metadata but does not read the store. Warmup, scripts that never access storage, and shutdown do not create the directory or lock file, load JSON, or flush it. The first read or write loads the latest snapshot, preserving other keys even on a first write. A malformed or inaccessible file fails that access without being overwritten; the same runtime can retry after repair.
-
-The JSON structure within a file is `partitions → keys → strings`, with a reserved partition name for local execution and canonical MACs for devices. All partitions together are limited to 64 MiB, and each value to 4 MiB. Within the same instance and effective execution scope, HTTP, DNS, cron, and generic scripts share the original keys, without further partitioning by script or module. Omitting a key uses the resolved script-path, so identical paths share the default entry. Explicit keys must be nonempty strings without path separators. Values must be strings; null deletes an entry. Writes use a cross-process `surge-store.json.lock` in the same directory, merge the latest data, and replace the file atomically. Reads check file identity, size, and modification time, reloading JSON only when these change. Lock waits are bounded by the script timeout, and data and lock files use mode `0600`. Individual key writes are concurrency-safe; multiple read/write operations do not form a transaction.
-
-A capture script that saves a Cookie and the cron/generic script that reads it must use the same isolation policy and effective execution scope to access the same state. For example, in a dae Surge instance, make the module's capture and job scripts shared while leaving other scripts isolated by the module default:
+To override isolation per module or per script (for example, sharing a capture script and its background job while keeping other scripts isolated):
 
 ```text
 module {
@@ -108,44 +141,45 @@ module {
 }
 ```
 
-If the entire module needs shared state, set the module's `isolate_lan: false` directly instead of listing every script. The `script` descriptor can be repeated, but every entry must contain a nonempty name and a boolean isolate_lan, with no duplicate names. Names match script names exactly after module argument substitution and condition filtering, and may contain Chinese characters, dots, and spaces. No match or multiple matching definitions cause loading to fail. Identically named scripts in different modules do not affect one another. Descriptors can coexist with `arguments {}` and do not add Surge arguments or header metadata. Remote module updates do not overwrite local policies, but renaming or removing a script requires updating its descriptor.
+- **Descriptor rules**: Set `isolate_lan: false` on the module itself to share all its scripts. Repeat `script { name: '...' isolate_lan: <bool> }` as needed with unique, nonempty names. Names match exact script names after argument substitution and condition filtering (Chinese characters, dots, and spaces are supported); missing or ambiguous matches fail loading. Identically named scripts in different modules stay independent. Descriptors coexist with `arguments {}` and survive remote module updates (unless the script is renamed or removed).
+- **Files and persistence toggle**: Default file path is `/var/lib/dae/plugins/surge/surge-store.json` (renaming an instance creates a new file and leaves the old one untouched). `store: false` disables disk persistence only (not isolation): it never reads or modifies the file, loses memory on reload, and restores disk data on first access if re-enabled.
+- **Lazy I/O**: Runtime construction may normalize paths/symlinks but never reads data. Warmup, scripts that do not touch storage, and shutdown never create directories, JSON files, or lock files. The first read or write loads the latest snapshot (a first write still preserves other keys). Malformed JSON, FIFOs, or permission errors fail that access without overwriting the file; repairing the file allows retries on the same runtime.
+- **Format, limits, and locking**: One JSON file structured as `partitions → keys → strings` (64 MiB total across all partitions, 4 MiB per value). Within one instance and scope, HTTP, DNS, `cron`, and `generic` scripts share keys directly; omitting a key uses the resolved `script-path`. Explicit keys must be nonempty strings without path separators; values must be strings (`null` deletes). Writes acquire cross-process `surge-store.json.lock` (mode `0600` for data and lock), merge the latest snapshot, and atomically replace the file; lock waits are bounded by the script timeout. Reads reload only when file identity, size, or mtime changes. Single key writes are concurrency-safe, but multi-step read–modify–write sequences are not atomic transactions.
+- **Operational caveats**: A Cookie-capture script and the `cron`/`generic` script reading it must use the same isolation policy and effective scope. Disabling isolation intentionally shares Cookies/tokens across clients and the local host (later writes overwrite earlier ones). Changing isolation does not migrate, merge, or delete existing partitions. A MAC identifies a device, not an authenticated user; changing or reusing a MAC changes or inherits its partition.
 
-Disabling isolation intentionally shares Cookies/tokens between clients and the local host; later writes may overwrite another account's data. Changing isolation settings changes only the partition accessed, without automatically migrating, merging, or deleting existing partitions. A MAC is a device identifier, not an authentication credential; changing or reusing a MAC changes or inherits its partition.
+### Migrating data after a MAC change
 
-### Migrating Data After a MAC Change
-
-After a device changes its MAC, move its entire script-storage partition through the running daemon:
+When a device changes its MAC address, move its entire script-storage partition through the running daemon:
 
 ```bash
 dae plugins surge store migrate 02:00:00:00:00:11 02:00:00:00:00:22 --instance surge
-# Add --json for automation; standalone dae-client uses the same plugins subcommand.
+# Add --json for automation; standalone dae-client supports the same subcommand.
 ```
 
-The positional arguments are the old and new MAC, in that order. First stop traffic from the old MAC and revoke its eligibility for background execution, then verify the new address and destination partition before migrating. Neither device needs to be online or currently MITM-enabled; the command requires administrative access. Without `--instance`, exactly one Surge instance must exist; the command does not process multiple instances in bulk.
+Pass the old MAC first and the new MAC second. Before migrating, stop traffic from the old MAC, revoke its background execution eligibility, stop any other process writing the same store file, and verify that the new MAC belongs to the intended device (migration may transfer Cookies/tokens) and has no existing partition. Neither device needs to be online or MITM-enabled. Admin access is required; omit `--instance` only when exactly one Surge instance exists (no bulk migration).
 
-- Migration preserves all keys and values and deletes the old partition on success. It does not split data by script or module and does not touch the local partition.
-- A missing source partition returns `404`; an existing destination partition, even an empty one, returns `409`. There is no overwrite, merge, or force mode. An invalid MAC or identical source and destination MACs return `400`.
-- If a script is executing for either MAC, the command returns `409` without interrupting it. Retry after the script has fully cleaned up. Executions for unrelated devices, the local scope, or unknown scope do not cause this conflict. Disk writes reuse the existing lock and atomic replacement; lock waits are bounded by the server's five-second context budget, while filesystem I/O is not guaranteed to be immediately interruptible.
-- On success, device-scoped DNS script caches using the same store are invalidated; local caches are unchanged. Responses already in flight and external DNS caches cannot be recalled.
-- Migration does not move notifications, task history, MITM authorization, client sets, or routing rules, and does not rewrite queued tasks' MACs. It is not a permanent alias: new executions for the old MAC may recreate the old partition. Device authorization must be adjusted separately.
-- With `store: false`, only the running instance's in-memory data is moved; there is no disk access or added retention across reloads. An instance without a script runtime returns `503` and does not open historical files.
+- **Atomicity and scope**: Preserves all keys and values and deletes the old partition on success. Does not split by script/module and never touches the local partition.
+- **Error codes**:
+  - `400`: Invalid MAC or identical source and destination MACs.
+  - `404`: Source partition does not exist.
+  - `409`: Destination partition already exists (even if empty; no overwrite, merge, or force mode), or a script is currently executing for either MAC (covers overlapping reload generations; retry after cleanup; unrelated devices, local, and unknown scopes do not conflict).
+  - `503`: Instance has no script runtime (does not open historical files), or the 5-second server context budget for lock acquisition expires (filesystem I/O itself is not guaranteed immediately interruptible).
+- **Caches and untouched state**: Invalidates device-scoped DNS script caches sharing the same store (local caches, in-flight responses, and external DNS caches stay unchanged). Does **not** migrate notifications, task history, MITM authorization, client sets, routing rules, or queued tasks' MACs, and creates no permanent alias (later runs for the old MAC can recreate its partition). With `store: false`, only in-memory data moves without touching disk.
+- **Output and partial failures**: Prints `keys_moved` (`--json` outputs `instance`, canonical `from_mac`, `to_mac`, and `keys_moved`, never values). A `500` error stating that the migration was published but durability is unconfirmed means the data has already moved — **do not auto-retry**. Timeouts and disconnects also do not prove the data stayed unchanged; the CLI never retries automatically. Cross-process file locks serialize individual updates, not another process's full read–compute–write script run.
 
-Success returns the number of keys moved. `--json` includes `instance`, canonical `from_mac` and `to_mac`, and `keys_moved`, without exposing stored values. If atomic replacement completes but directory synchronization fails, the command returns `500` and explicitly states that the migration has been published but durability is unconfirmed. The data has already moved, so do not retry automatically. A timeout or connection loss also does not prove that the data is unchanged; the CLI does not retry automatically.
+## Module arguments and interactive configuration
 
-Execution-time protection covers the current daemon and reload generations sharing the same path. The cross-process file lock protects only individual updates, not another process's entire script read–compute–write sequence. If another process accesses the same store, stop its writes before migration. A MAC is not authentication; migration may transfer Cookies/tokens, so administrators must confirm that the new MAC belongs to the intended device.
-
-## Module Arguments and Interactive Configuration
-
-Modules declare arguments with `#!arguments=name:default,...` and reference them in the body as `{{{name}}}`. Chinese names are supported, and names are case-sensitive. Substitution is literal, without automatic JSON encoding. Unknown or duplicate arguments, missing required arguments, and values containing newlines or NUL cause errors.
+Modules declare arguments with `#!arguments=name:default,...` and substitute them literally via `{{{name}}}` (case-sensitive, Chinese names supported, no automatic JSON encoding). Unknown/duplicate arguments, missing required values, and values containing newlines or NUL fail validation.
 
 ```sh
 dae plugins surge configure 'file:modules/youtube.sgmodule' \
   --name youtube > youtube-module.dae
 ```
 
-The command displays the module description and arguments. Press Enter to inherit a default, enter an explicit value to pin it, or use `""` for an empty string. Arguments without defaults require a value. Only explicit argument and isolation overrides are written to the configuration; with neither, the command generates the shorthand form. `--name` defaults to `module`.
+- **Prompts and output**: Prompts go to stderr; the generated `module` block goes to stdout (paste it into your Surge instance under `plugins`). Press Enter to inherit a default, enter a value to pin it, or enter `""` for an empty string (required arguments need a value). Only explicit argument and isolation overrides are emitted (with neither, shorthand is generated). `--name` defaults to `module`.
+- **What `configure` reads**: Fetches the module and enabled scripts after argument substitution and condition filtering (relative to final URL/dir, deduplicated). Skips Host sets and Map Local files, never executes scripts or reads source maps, and writes no config, store, or disk cache. Uses host networking (`HTTP_PROXY`/`HTTPS_PROXY`) with normal size and timeout limits. Any script fetch error aborts without outputting a fragment.
 
-Prompts go to stderr. Place the `module` section written to stdout inside the corresponding Surge instance in `plugins`. For example:
+Example output (you can also write `'name=value'` or `'name='` for empty values manually):
 
 ```text
 module {
@@ -159,13 +193,12 @@ module {
 }
 ```
 
-You can also enter `'name=value'` manually; `'name='` specifies an empty value. The command reads the module and its enabled scripts after argument substitution and condition filtering. Relative script paths use the module's final URL or local directory, and repeated script URLs are read only once. Other resources, such as Host sets and Map Local files, are not loaded. Scripts are never executed, source maps are not read, and no configuration, script storage, or disk cache is written. Reads use the host network and `HTTP_PROXY` / `HTTPS_PROXY`, with the existing resource limits and timeout budgets. Source syntax is the same as in the table above. A script read failure stops generation without a configuration fragment.
+### Storage isolation prompts
 
-### Storage Isolation Prompts
+`configure` shows isolation prompts only when static syntax analysis finds an unshadowed `$persistentStore.read(...)` or `.write(...)` call (including `"read"` / `"write"` string-literal subscripts).
 
-Isolation settings appear only when syntax analysis recognizes an unshadowed `$persistentStore.read(...)` or `.write(...)` call, including a `"read"` or `"write"` string-literal subscript. Comments, strings, regular expressions, and same-name local bindings do not count. This is evidence of a call expression, not proof that its branch executes. Aliases, dynamic property names, and generated code may remain unconfirmed; `eval`, `with`, or apparent API replacement can also prevent confirmation. Unsupported syntax produces a warning rather than a claim that the script is stateless. `$prefs` and Web Storage are not dae storage interfaces. No confirmed calls means no isolation prompts or generated isolation overrides; existing inheritance remains intact.
-
-When at least one script has a confirmed call, choose a module policy, then optionally select individual scripts:
+- **Detection limits**: Ignores comments, strings, regexes, and shadowed local variables. Proves call syntax only, not runtime reachability. Aliases, dynamic keys, generated code, `eval`, `with`, or apparent API overrides may stay unconfirmed; unsupported syntax emits a warning rather than claiming the script is stateless. `$prefs` and Web Storage are not dae storage APIs. With no confirmed calls, prompts are skipped and inheritance stays intact.
+- **Interactive selection**: When at least one script matches, choose a module policy first, then optionally override individual confirmed scripts (sorted by name; ambiguity is checked against *all* scripts so ambiguous names cannot get per-script overrides):
 
 ```text
 Module isolation [inherit/isolate/share, Enter=inherit, cancel]: share
@@ -177,11 +210,10 @@ Policy for "capture" (inherit from module) [inherit/isolate/share, Enter=inherit
 Script override [Enter=done, list, <number>, cancel]:
 ```
 
-The script list contains only confirmed names, sorted by name. Ambiguity is checked against all scripts, including unconfirmed ones; an ambiguous name cannot receive an individual override. `inherit` removes an override, `isolate` writes `isolate_lan: true`, and `share` writes `isolate_lan: false`. Explicit choices are retained even when they match a parent setting. Revisit a script to change it; Enter keeps its current policy. Enter at the script selector finishes, while `cancel` at an isolation prompt cancels the entire fragment. EOF before completion is an error, not a default answer. The argument stage still treats `cancel` as an ordinary value.
+- **Choices and controls**: `inherit` removes an override, `isolate` writes `isolate_lan: true`, and `share` writes `isolate_lan: false` (explicit picks stay even if matching the parent). Revisit any script to change it; press Enter to keep a script's policy or finish at the selector. Typing `cancel` at an isolation prompt cancels the entire fragment (during argument prompts, `cancel` is a normal value). EOF before completion is an error.
+- **Scope**: The module policy applies to **every script in the module**, including unconfirmed ones; manual `script` descriptors still work for unconfirmed scripts. Choosing `share` warns once on first selection and never migrates, merges, or deletes data. `configure` does not read or modify instance config.
 
-The module policy applies to **every script in the module**, including unconfirmed scripts; filtering only controls the interactive choices. `share` uses the same script state for LAN clients and local execution, potentially sharing cookies and tokens. The command warns when sharing is first selected, but never migrates, merges, or deletes existing data. Local execution remains local. Instance settings are not read or edited: module inheritance uses the instance setting when the fragment is loaded. Manually written descriptors remain available for scripts whose storage use cannot be confirmed statically.
-
-For a module named `accounts`, the selections above generate:
+For a module named `accounts`, the selections above emit:
 
 ```text
 module {
@@ -196,13 +228,13 @@ module {
 }
 ```
 
-## Module Conditions and Comments
+## Module conditions and comments
 
-Supported forms include `#!system`, `#!requirement`, leading `#!REQUIREMENT expression directive`, and trailing `#!REQUIREMENT expression` / `//!REQUIREMENT expression`. Enclose a leading expression containing spaces in double quotes. Comparisons, AND/OR/NOT, parentheses, and BEGINSWITH/ENDSWITH/CONTAINS/LIKE/MATCHES are supported.
+Supported directives: `#!system`, `#!requirement`, leading `#!REQUIREMENT expression directive` (quote expressions containing spaces), and trailing `#!REQUIREMENT expression` / `//!REQUIREMENT expression`. Expressions support comparisons, `AND`/`OR`/`NOT`, parentheses, and `BEGINSWITH`/`ENDSWITH`/`CONTAINS`/`LIKE`/`MATCHES`.
 
-In conditions, SYSTEM is `linux`, SYSTEM_VERSION is the kernel version, and DEVICE_MODEL, DEVICE_NAME, and LANGUAGE come from the host. iOS/macOS/tvOS ONLY conditions are not enabled. CORE_VERSION comparisons are ignored rather than emulating a Surge version; compound expressions retain only the remaining conditions, and expressions containing only version conditions are considered satisfied. For example, `CORE_VERSION>=20 OR SYSTEM='iOS'` still depends solely on SYSTEM. Other unknown variables produce a warning and skip the corresponding line or module. A module whose conditions are not satisfied has status `disabled`, with no dependencies loaded or capture rules registered.
-
-Sections support `#`, `;`, and `//` comments. Trailing comment markers must be outside quotes and separated by whitespace. For example:
+- **Host environment**: `SYSTEM` is `linux`, `SYSTEM_VERSION` is the kernel version, and `DEVICE_MODEL`, `DEVICE_NAME`, and `LANGUAGE` come from the host. iOS/macOS/tvOS `ONLY` conditions are disabled.
+- **Version and unknown variables**: `CORE_VERSION` comparisons are ignored rather than emulating a Surge version — compound expressions keep only the remaining conditions, and version-only expressions evaluate as satisfied (for example, `CORE_VERSION>=20 OR SYSTEM='iOS'` depends solely on `SYSTEM`). Other unknown variables warn and skip the line or module. Unsatisfied modules show status `disabled` without loading dependencies or capture rules.
+- **Comments**: Sections support `#`, `;`, and `//` comments; trailing markers must sit outside quotes and be preceded by whitespace:
 
 ```ini
 [MITM]
@@ -211,28 +243,30 @@ hostname = example.com # Host scope
 DOMAIN,example.com,DIRECT #!REQUIREMENT SYSTEM='linux'
 ```
 
-## Host and Module Scope
+## Host and module scope
 
-Modules declare the hosts they process. Put exclusions before wildcard entries:
+Declare target hosts under `[MITM]`, placing `-` exclusions before wildcards (`*`, `?`; first match wins):
 
 ```ini
 [MITM]
 hostname = %APPEND% -private.example.com, *.example.com
 ```
 
-`*`, `?`, and `-` exclusions are supported, with the first matching entry deciding the result. The default HTTPS port is 443; use `example.com:8443` for another port or `example.com:0` for all ports. Plaintext HTTP on port 80 is also processed for matching hosts.
+- **Ports**: Default HTTPS port is 443; specify custom ports with `example.com:8443` or all ports with `example.com:0`. Plaintext HTTP on port 80 is also handled for matching hosts.
+- **Per-module isolation**: Each module computes its hostname list independently (`%APPEND%` appends, `%INSERT%` prepends, no marker replaces). Connections match modules using their initial host and port; URL/Host rewrites never activate other modules. Hostname-less modules still execute supported `[Rule]` and `[Host]` entries without a CA. Overlapping modules run in declaration order, with only the first matching script running in each direction.
 
-Each module computes its hostname list independently: `%APPEND%` appends, `%INSERT%` prepends, and no marker replaces the list. A connection uses only modules matching its initial host and port; URL/Host rewrites do not activate other modules. Modules without hostname entries execute supported `[Rule]` and `[Host]` entries without requiring a CA. Overlapping modules are processed in declaration order, and only the first matching script runs in each direction.
+### DNS Host and IP destination rewrites
 
-### DNS Host and IP Destination Rewrites
+Domain and wildcard entries in `[Host]` handle DNS, while literal IP-to-IP entries compile into native destination rules.
 
-Domain/wildcard entries in `[Host]` handle DNS. Responses support multiple mixed IPv4/IPv6 addresses, `*`/`?`, aliases, `server:`, `script:`, and `DOMAIN-SET:`/`RULE-SET:`. The first match in module and entry order wins. Aliases trigger another lookup, with cycle and depth limits. DNS scripts use `$domain` and `$done({address|addresses|server|servers, ttl?})`, with only one result form allowed; `$done({})` invokes subsequent handlers.
+#### Domain `[Host]` entries (DNS)
 
-Static addresses are returned according to the A/AAAA/ANY query type; other types receive an empty response. `server:IP[:port]` redirects the original request. Multiple plain IP servers support concurrent resolution and return a successful response while preserving capture identity; encrypted servers are provided by the optional `dns-router` plugin. On Linux, `system`, `syslib`, and `force-syslib` use dae's internal Go resolver: address lookups support `/etc/hosts`, and default DNS servers come from `/etc/resolv.conf`, overridable with [`global.dns_resolver`](dns.md#internal-dns-server-override). This does not emulate macOS split-domain system resolvers or libc-only NSS. Domain sets and rule sets use module dependency downloads and the global resource cache.
+Supports multiple mixed IPv4/IPv6 addresses, `*`/`?`, aliases (with cycle/depth limits; alias replies must match the alias query before rewriting), `server:`, `script:`, and `DOMAIN-SET:`/`RULE-SET:`. First match in module and entry order wins.
 
-System queries preserve absolute domain names without appending local search domains. When Go address lookups cannot distinguish NXDOMAIN from NODATA, the same internal DNS Dial service obtains a protocol response to preserve the rcode and authority section. Alias responses must match the actual alias query before rewriting.
-
-When a set URL contains `=`, put spaces or tabs around the assignment operator to distinguish it from URL query parameters. For example:
+- **Static addresses**: Answered for `A`, `AAAA`, and `ANY` queries with a 60-second TTL (other query types get an empty response).
+- **Explicit servers**: `server:IP[:port]` redirects the query; multiple plain IP servers race concurrently while keeping capture identity. Encrypted servers require the optional `dns-router` plugin.
+- **System resolver (`system`, `syslib`, `force-syslib`)**: On Linux, uses dae's internal Go resolver (`/etc/hosts` and `/etc/resolv.conf`, overridable via [`global.dns_resolver`](dns.md#internal-dns-server-override); no macOS split-DNS or libc-only NSS). Preserves absolute names without appending search domains, and uses the internal DNS Dial service to preserve rcode and authority when Go address lookups cannot distinguish NXDOMAIN from NODATA. Default TTL is 0.
+- **Domain/rule sets**: Downloaded via module dependencies and cached by `global.resource_cache`. If a set URL contains `=`, put spaces or tabs around the assignment `=` so it is not confused with query parameters:
 
 ```ini
 [Host]
@@ -240,36 +274,35 @@ DOMAIN-SET:https://lists.example/domains?token=abc = 192.0.2.1
 RULE-SET:https://lists.example/rules?token=abc = server:https://dns.example/query?token=def
 ```
 
-DNS script budgets include waiting for an execution slot. `$httpClient` preserves the original DNS client's routing identity, supports binary bodies, and uses a connection pool limited to that DNS invocation.
+- **DNS scripts**: Receive `$domain` and return one form via `$done({address|addresses|server|servers, ttl?})` (`$done({})` passes to the next handler). Budgets include slot waits; `$httpClient` preserves client routing identity, supports binary bodies, and uses an invocation-scoped connection pool. Default TTL is 0.
+- **DNS script caching**: Positive-TTL address answers are cached per **effective scope + script + domain + plugin chain** (up to 4096 entries/instance, using the shared bounded LRU separately from upstream answers). Local and unisolated calls share the local cache; isolated LAN results key by trusted MAC regardless of device IP/port changes. Cache hits return remaining TTL; `unknown` scope or TTL `0` bypasses the cache. Invalidated on expiry or plugin instance/order changes, preserved on routing-only reloads.
+- **Proxy interaction**: Domain `[Host]` entries never generate DNAT or expand HTTP capture. `use-local-host-item-for-proxy` (default `false`) controls whether already-captured proxy connections keep the static Host DNS IP; `direct` connections always keep it.
 
-Domain Host entries do not generate DNAT or expand HTTP capture. `use-local-host-item-for-proxy` controls whether an already captured proxy connection retains the static Host DNS IP, defaulting to false; direct connections retain that IP. Literal IP-to-IP mappings generate native destination rules, for example:
+#### Literal IP destination rewrites
 
 ```ini
 [Host]
 192.0.2.1 = 198.51.100.1,198.51.100.2
 ```
 
-Host-only modules do not require a CA or client MITM enablement. Literal IP mappings use the first match in module and entry order and preserve the original port; subsequent routing uses the rewritten destination. With multiple targets, one is selected randomly per connection. UDP retains the session's target and restores reply source addresses.
+- Host-only modules need neither a CA nor client MITM enablement.
+- First match in module and entry order wins, preserving the original port. Multiple targets pick one randomly per connection; UDP pins the target per session and restores reply source addresses.
+- Shares destination rules with native [rules / DNAT](../../zh/configuration/destination-rules.md) (native rules precede plugin rules). Only traffic matching the full filter enters userspace, and `block` rules on the rewritten destination still apply.
+- Applies to both `direct` and `proxy`, takes precedence over `dial_target_override`, and never affects a proxy server's own address. See [DNS](dns.md) for transparent DNS forwarding and `DomainRegistry`.
 
-Literal IP Host entries and native [rules / DNAT](../../zh/configuration/destination-rules.md) share destination rules, with native rules preceding plugin contributions. Only traffic matching the complete filter enters userspace, and block rules for the new destination still apply. See [DNS](dns.md) for transparent DNS forwarding and persistent domain registration.
+### Restricting client sources
 
-Literal IP mappings apply to both direct and proxy connections, take precedence over `dial_target_override`, and do not affect the proxy server's own address. Static DNS entries for domains have a TTL of 60 seconds; system and script results default to 0. When a script returns addresses and a positive TTL, results are cached by effective execution scope, script, domain, and plugin chain. Local execution and scripts with isolation disabled share the local cache; isolated LAN results are separated by trusted MAC, independent of the device's IP or port changes. Cache hits return the remaining TTL. An unknown effective scope or a TTL of 0 bypasses the cache and executes the script every time. Each instance holds at most 4096 entries. Scripts rerun after expiration or changes to plugin instances or order; routing-only reloads retain results. Storage reuses the common bounded LRU, but synthetic results are not mixed with upstream answers.
-
-### Restricting Client Sources
-
-`client_source_address` supports IPv4/IPv6, CIDR, MAC, `all`, and `-` exclusions. Comma-separated entries and repeated fields are concatenated in order, and the first match determines the result. IP and MAC matching are independent. Clients are disabled if the setting is absent or no entry matches; enabling everyone requires an explicit `all`, for example:
+`client_source_address` accepts IPv4/IPv6, CIDR, MAC, `all`, and `-` exclusions. Comma-separated entries and repeated fields concatenate in order, with the first match winning (IP and MAC match independently). Clients are denied when omitted or unmatched — enabling everyone requires an explicit `all`:
 
 ```text
 client_source_address: '-02:00:00:00:00:10,all'
 ```
 
-You can also select **On** or **Off** for a device in the **HTTPS Modules** area of the [global page/API](api.md). Device overrides take precedence over configuration; **Router default** clears the override. See the [certificate guide](certificate.md) for installation steps.
+You can also toggle **On**, **Off**, or **Router default** (clears override) per device in **HTTPS Modules** on the [management page/API](api.md); device overrides beat config. Enable only devices that trust the CA — dae does not probe trust or fall back to passthrough after TLS errors. Disabled clients pass through normally, and unknown MACs can still match IP/CIDR rules. See the [certificate guide](certificate.md).
 
-Enable only devices that trust the CA. dae does not detect trust or retry with passthrough after a TLS failure. Disabled clients pass through along their original route. An unknown MAC can be matched by IP/CIDR in the configuration.
+## Body rewrites
 
-## Body Rewrites
-
-`[Body Rewrite]` supports request/response regex replacement and jq. Replacement pairs on a line and successive rules execute in order, then pass the result to the script for that direction.
+`[Body Rewrite]` runs regex and `jq` rewrites in order (both inline pairs and successive rules) before passing the result to the script for that direction:
 
 ```ini
 [Body Rewrite]
@@ -278,33 +311,30 @@ http-response ^https://api\.example\.com/ "(item)-([0-9]+)" "$1:$2"
 http-response-jq ^https://api\.example\.com/ ".enabled = true"
 ```
 
-Use `http-request-jq` for request-side jq. Regex bodies must be valid UTF-8; `^` / `$` match per line, and replacements may be empty. jq processes one JSON document; empty output or execution failure preserves the previous step's body. Requests using chunked transfer or `Expect: 100-continue` skip body rewriting. Exceeding read or decompression limits returns 413 for requests and replays the original content for responses. Locally synthesized responses do not enter the response rewrite chain.
+- **Regex and `jq` rules**: Use `http-request-jq` for request-side `jq`. Regex bodies must be valid UTF-8 (`^`/`$` match per line; empty replacements allowed). `jq` processes one JSON document; empty output or errors keep the previous step's body. Requests with chunked transfer or `Expect: 100-continue` skip body rewrites. Exceeding read or decompression limits returns `413` for requests and replays original content for responses. Locally synthesized responses skip the response chain.
+- **Internal `jq` workers**: Powered by built-in `gojq` in internal worker processes spawned from the dae binary (no external `jq` needed). All Surge instances (including reload overlaps) share at most **4 processes** (1 active task each) and **16 queued tasks**, caching up to 32 compiled expressions per worker (64 KiB max each). After reading the body and acquiring a `max_concurrent_scripts` slot, decoding, queueing, and `jq` execution share `script_timeout`; full queues, timeouts, crashes, or limits preserve the previous body. Cancellation terminates and reaps the worker. Transfers respect `max_body_size` and count against the host shared body budget.
+- **cgroup v2 limits for `jq`**: Modules with `jq` rules require a writable cgroup v2 `memory` controller: **128 MiB** `memory.max` per worker, **512 MiB** for the pool, and `memory.swap.max = 0`. Loading verifies limits and compiles expressions inside a constrained worker (failure blocks load; unused `jq` creates no resources). Limits cover parsed/intermediate objects and process overhead (not an instantaneous RSS cap; complex queries or large bodies can still exhaust memory and fall back to the prior body). Workers and cgroups are reclaimed when the last `jq` instance closes.
 
-The Surge plugin performs jq parsing, compilation, JSON decoding, and execution in internal workers launched from the same dae binary, using gojq without an external jq installation. All Surge instances, including old and new instances during reload, share at most four processes. Each process runs one task at a time, with at most 16 additional waiting tasks. After the network body has been read and the instance's `max_concurrent_scripts` slot acquired, body decoding, jq worker queueing, and execution share `script_timeout`. A full queue, timeout, worker exit, or exceeded limit preserves the previous step's body. Cancellation terminates and reaps the worker; later tasks create new workers on demand. Each worker caches at most 32 compiled expressions, each limited to 64 KiB. Body transfer is bounded by `max_body_size`, and returned bodies still count toward the host's shared body budget.
+## Forwarding and protocols
 
-Modules containing jq rules require a writable cgroup v2 memory controller. Each worker's `memory.max` is 128 MiB, the whole pool's limit is 512 MiB, and `memory.swap.max` is 0. Loading verifies these limits and compiles expressions in a constrained process; failure to establish limits causes an error. These resources are not created when jq is unused. Limits cover parsed objects, intermediate evaluation objects, and process overhead. The kernel permits temporary overages in some circumstances, so this is not an instantaneous RSS ceiling. Complex expressions or large bodies can exhaust process memory and preserve the original content even within the body-size limit. Workers and their cgroups are reclaimed when the last instance using jq closes.
-
-## Forwarding and Protocols
-
-When HTTP scope is enabled, only TCP/UDP candidate connections matching a module's positive hostname entries and corresponding ports are captured. Actual hostname matching, exclusions, and client enablement then decide whether to decrypt. Unrelated direct traffic remains on the eBPF kernel fast path. Modules containing scripts, URL Rewrite, or Map Local perform HTTP processing first, then evaluate the final destination in this order: destination rules → flow → module pre-matching rejection → explicit dae rules → ordinary module rules → fallback. A block on the original destination does not preempt these admitted requests; a block on the new destination rejects them. Clients not admitted still use ordinary connection routing.
-
-HTTP forwarding and script `$httpClient` calls share request routing. The original host and port use the intercepted IP, with proxy connections sending the domain according to `dial_target_override`; other destinations are resolved through the system resolver, with destination rules and routing applied independently to each address while preserving client source, interface, and policy. Request-routing modules determine routing after HTTP processing; inspection-only modules preserve the original route. Changes to outbound, node, mark, or actual destination separate connection pools. A 302/307 response tells the client to request the new destination; reject and Map Local can synthesize responses directly.
-
-HTTP/1.1, TLS HTTP/2, and HTTP/3 (QUIC v1/v2) are supported. HTTP/3 automatically uses the existing CA, client settings, and hostname scope. Decryption occurs only when a complete ClientHello includes `h3` in ALPN; other QUIC/UDP traffic remains forwarded. Both the client and upstream sides use HTTP/3, with multiple connections and reconnects supported for the same source/destination/domain. An upstream handshake failure does not automatically retry over TCP. HTTP/3 upstream routing matches UDP rules against the final destination. A block prevents the upstream connection, while a module's local response can still be returned directly.
-
-To reject HTTP/3 upstream connections for a particular destination, add a corresponding rule near the beginning of the existing `routing` section. Whether the client retries over TCP is up to the client. For example:
+- **Capture and routing order**: Only positive hostname + port candidates enter userspace; actual hostname, exclusions, and client admission decide decryption, while unrelated direct traffic stays in eBPF. Request-routed modules (scripts, URL Rewrite, Map Local) process HTTP first, then route the final destination in order: `destination rules → flow → module pre-matching rejection → explicit dae rules → ordinary module rules → fallback`. A `block` on the original target does not preempt admitted requests, while a `block` on the new target rejects them. Pure inspection preserves the original route; unadmitted clients follow normal routing.
+- **Shared routing and pools**: HTTP forwarding and `$httpClient` share request routing. The original host/port uses the intercepted IP (proxy connections apply `dial_target_override`); new targets use the system resolver and evaluate destination/routing rules per address while preserving client source, interface, and policy. Outbound, node, mark, or target changes isolate connection pools. `302`/`307` redirects the client; `reject` and Map Local synthesize local responses.
+- **HTTP/1.1, TLS HTTP/2, and HTTP/3 (QUIC v1/v2)**: HTTP/3 automatically reuses the CA, client switch, and hostname scope, decrypting only after a complete ClientHello advertises `h3` in ALPN (other QUIC/UDP passes through). Both client and upstream legs use HTTP/3, supporting multiple connections and reconnects for the same tuple; upstream handshake failures do not auto-retry over TCP. HTTP/3 upstream routing matches UDP rules against the final destination (a `block` prevents upstream dialing while local responses still work).
+- **Blocking HTTP/3 for specific domains**: Add a UDP 443 rule near the top of `routing` (whether the client retries over TCP is up to the client):
 
 ```text
 domain(httpbin.org) && l4proto(udp) && dport(443) -> block
 ```
 
-Kernel domain capture depends on existing DNS domain-to-IP mappings. Missing mappings do not trigger a catch-all TCP/UDP capture or capture based only on HTTPS ports; otherwise-direct traffic continues through the kernel. Connections already brought into userspace by other rules can still use SNI/Host. Shared IPs may introduce extra candidates, but final matching and ordinary outbound routing remain subject to their respective scopes and domain-verification policies. An unavailable hostname, ECH, or certificate pinning may cause processing to fail. HTTP/2 and HTTP/3 allow cross-host authority reuse on the same port; ordinary forwarding keeps the original ingress destination. TLS HTTP/2 returns 421 for `:scheme=http`; see [request scheme](../../zh/design/mitm-http.md#请求-scheme). HTTP/3 does not currently support cross-address migration, 0-RTT, or WebTransport/CONNECT-UDP. Only H3 Alt-Svc advertisements for the same upstream host and port are retained. WebSocket processing covers only the HTTP/1 handshake.
+- **Protocol and capture boundaries**: Kernel domain capture relies on existing DNS domain-to-IP mappings (no catch-all or port-only capture; connections already in userspace can still use SNI/Host). Unsniffable hosts, ECH, or certificate pinning can fail interception. HTTP/2 and HTTP/3 allow same-port cross-host coalescing while keeping the original ingress target; TLS HTTP/2 returns `421` on `:scheme=http` (see [request scheme](../../zh/design/mitm-http.md#请求-scheme)). HTTP/3 does not support cross-address migration, 0-RTT, or WebTransport/CONNECT-UDP, and retains only same-host/port H3 `Alt-Svc`. WebSocket handling covers only the HTTP/1 handshake.
 
-## Script HTTP Requests
+## Script HTTP requests
 
-`$httpClient` and basic `fetch` use host routing, normal TLS verification, and the shared body budget. `policy` accepts `DIRECT`, `REJECT`, or a currently loaded dae outbound group name. Groups used only by scripts must be listed in plugin settings as `http_policies: proxy,api`; otherwise, groups not referenced by routing are not loaded. This setting overrides only the outbound for script-initiated requests, preserves destination rules, client identity, and mark, and carries across redirects. Unknown or unavailable groups return errors. `policy-descriptor` and `insecure: true` explicitly fail; `insecure: false` retains normal TLS verification.
+`$httpClient` and basic `fetch` share host routing, normal TLS verification, and the shared body budget:
 
-Automatic redirects reject HTTPS-to-HTTP downgrades at every hop, including a return to HTTP after an HTTP-to-HTTPS upgrade. Rejections report an error through the original callback or Promise. Cross-domain redirects, direct HTTP requests, and HTTP-to-HTTPS upgrades are allowed. `$httpClient` with `auto-redirect: false` and fetch with `redirect: "manual"` still return the original 30x response.
+- **Outbound `policy`**: Accepts `DIRECT`, `REJECT`, or any loaded dae outbound group. Preload groups used only by scripts via `http_policies: proxy,api` (groups unreferenced by routing are not loaded otherwise). `policy` overrides only the outbound (keeping destination rules, client identity, and mark across redirects); unknown or unavailable groups fail. `policy-descriptor` and `insecure: true` return errors (`insecure: false` keeps normal TLS checks).
+- **Downgrade protection**: Automatic redirects reject HTTPS-to-HTTP downgrades at every hop (including HTTP → HTTPS → HTTP), reporting an error to the callback or Promise. Cross-domain redirects, direct HTTP requests, and HTTP-to-HTTPS upgrades are allowed. `auto-redirect: false` and `redirect: "manual"` return the raw 30x response.
+- **`fetch` support**: Provides `Headers`, `Request`, `Response`, `text()` / `json()` / `arrayBuffer()` / `bytes()`, cloning, `bodyUsed`, `AbortController`, and `AbortSignal.abort()` / `timeout()` (canceling only that request). Responses are fully buffered; `timeout` (seconds) can tighten the remaining script budget (defaults to remaining budget). Cookies are not sent unless `credentials: "include"` (uses current script's CookieJar); `redirect: "manual"` returns 30x and `"error"` refuses redirects. No streaming bodies, `Blob`/`FormData`, CORS, or cache/origin controls; unsupported options fail.
 
 ```javascript
 (async () => {
@@ -315,54 +345,51 @@ Automatic redirects reject HTTPS-to-HTTP downgrades at every hop, including a re
 })().catch(console.error).finally(() => $done());
 ```
 
-fetch provides Headers, Request, Response, and `text()` / `json()` / `arrayBuffer()` / `bytes()`, with cloning and one-time body consumption. Responses are delivered after full buffering. `timeout` is in seconds and can further constrain the script's remaining budget. Cookies are not sent automatically by default; `credentials: "include"` uses the current script's CookieJar. `redirect: "manual"` returns the actual 30x response, while `"error"` refuses to follow it. `AbortController` and `AbortSignal.abort()` / `timeout()` are supported; cancellation stops only the corresponding request. Without an explicit fetch `timeout`, the remaining script budget applies. Streaming bodies, Blob/FormData, browser CORS, and cache/origin controls are unavailable; unsupported options return errors.
+## Execution and debug logging
 
-## Execution and Debug Logging
-
-After initialization, each module's load result is logged at `info`. Detailed module status is queried on demand instead of repeatedly printing tables in logs.
-
-Query the current modules while dae is running:
+After initialization, each module's load result is logged at `info`. Query live status on demand via the Unix status service (no `api.listen` needed):
 
 ```sh
 ./dae plugins surge status
 ```
 
-The query reuses the daemon's status service and does not require `api.listen`. `disabled` means module conditions are not satisfied; `loaded` means resources are loaded; `cached` means the entire module uses the last complete snapshot; `cached dependencies` means some dependencies use cached content. Loading failures report specific causes, and `debug` shows each module's loaded, failed, or pending progress. Queries after a failed reload still show the old running instance. Load status does not imply that a script has matched or executed.
+### Status columns and task states
 
-`MAP` (JSON `host_mappings`) shows the number of IP mapping entries. Inspect actual rewrites in `debug` routing logs: `destination_ip` is the original destination, `destination` is the dial target, and `outbound` is the outbound.
+- **Load states**: `disabled` (conditions unsatisfied), `loaded`, `cached` (full module snapshot), or `cached dependencies` (partial dependency fallback). `debug` logs show per-module load progress; failed reloads keep showing the running old instance. Loading successfully does not prove a script matched or ran.
+- **Columns**:
+  - `MAP` (`host_mappings`): Literal IP mapping count (inspect actual rewrites in `debug` routing logs via `destination_ip`, `destination`, `outbound`).
+  - `WARN` (`warnings`): Parse, load, and cache-fallback warning count (full messages print below the table; excludes TLS and script runtime logs).
+  - `TASK`: Count of `cron` + `generic` definitions (also included in `SCR`/`scripts`, counted once regardless of scopes; all-zero columns are omitted unless every module is empty, single zeros render as `·`).
+- **`Surge tasks` table** (also in `./dae plugins status -v` and JSON `details.modules[].tasks`): Lists one `local` row first for every script, followed by `device MAC …` rows sorted by MAC when isolated. `SCOPE` distinguishes `local`, `device`, and `unknown` (empty MAC never means local; `unknown` is non-executable; JSON sets `scope: "local"|"device"` and device-only `mac`). Columns `SCHEDULE`, `STATE`, `NEXT RUN`, and `LAST RUN` show type, expression, time zone, timeout, state, next run, and latest attempt (`last_trigger`: `cron` or `http-api`, `-` if never run).
+- **Task states and results**: States are `unavailable` (LAN query failed), `pending`, `ready` (idle `generic`), `scheduled`, `waiting` (slot queue), `running`, `unscheduled` (e.g., Feb 31), and `stopped`. `last_result` is `success` (`$done` called, not a guarantee of business success), `failed`, or `skipped` (overlap, revoked device, or pre-run query failure; metrics still count skipped when JS never ran). `last_error` reports categories (`timeout`, `canceled`, `error`, `device_disabled`, `device_query_failed`; details are in logs).
+- **LAN discovery lifecycle**: Refreshes at startup, cron ticks, and explicit-MAC manual triggers (at most one async auto-query in flight; local tasks never wait; `status`/`list` read snapshots with no discovery I/O; eligibility is always rechecked before running). Discovery failures never block local runs or dispatch stale LAN targets: known idle device rows show `unavailable/device_query_failed` (or module warnings when no rows exist), while running tasks keep real state. A per-task timeout/cancel during recheck marks only that task `failed/timeout` or `failed/canceled`; canceled manual admission and shutdown are not discovery failures. Recovery clears warnings without wiping history; confirmed-removed idle devices drop from the list. Skipped entirely when all scripts disable isolation.
 
-`WARN` (JSON `warnings`) counts module parsing, loading, and cache-fallback warnings; the command lists their full text by module below the table. TLS handshake failures and script runtime logs are not included in this column.
-
-`TASK` counts cron and generic script definitions, also included in the `SCR` (`scripts`) total, without counting multiple execution scopes more than once (all-zero module count columns are omitted unless every module has zero entries, and individual zeros render as `·`). `Surge tasks` displays effective execution scopes in one combined table: every script always has a local row, and device rows exist only when isolation is enabled. The local row comes first, followed by devices sorted by MAC. `SCOPE` explicitly distinguishes `local`, `device MAC …`, and `unknown`; an empty MAC must not be interpreted as local, and unknown is not an executable task target. `SCHEDULE`, `STATE`, `NEXT RUN`, and `LAST RUN` show type, expression, time zone, timeout, current status, next execution time, and the latest attempt's result, duration, run/failure/skip counts, trigger, and timestamp (or `-` if never run). Skips include overlaps during discovery or waiting/running, device revocation, and pre-execution device-query failures. `last_trigger` is `cron` or `http-api`. The JSON field is `details.modules[].tasks`, with explicit `scope: "local"|"device"` on every row and `mac` only for device rows. `./dae plugins status -v` also shows this information.
-
-When LAN targets are needed, the target list refreshes at plugin startup, scheduled deadlines, and manual triggers for a specified MAC. Startup and scheduled discovery are asynchronous, with at most one automatic query in flight; local task admission and dispatch do not wait for it. status/list read only the latest snapshot and perform no device-discovery I/O. Display snapshots do not authorize new device tasks; eligibility is checked again before execution. A failed LAN query neither blocks local execution nor dispatches tasks using stale LAN targets. Known non-busy device rows show `unavailable/device_query_failed`; when there are no device rows, module Warnings report the failure. Running tasks retain their actual state. If a task's eligibility recheck ends because its own budget expires or it is canceled, only that task is recorded as `failed/timeout` or `failed/canceled`; other devices are not marked unavailable. Canceled manual admission and worker shutdown also do not count as discovery failures. Recovery clears discovery warnings without erasing execution history. Devices confirmed removed by a normal snapshot are deleted from the list once they have no ongoing tasks; their counts are not retained as persistent history. LAN targets are not queried when all scripts disable isolation.
-
-States include `unavailable` (LAN target query failed), `pending` (waiting for plugin activation), `ready` (generic can be run manually), `scheduled`, `waiting` (waiting for a shared slot), `running`, `unscheduled` (cron has no computable next time, such as February 31), and `stopped`. Local execution is unaffected by LAN discovery state, and normal local rows remain even when there are no devices. Execution records are created only after bulk LAN discovery finishes and confirms targets. Start/end times and timeouts include shared-slot queueing after admission and the pre-execution eligibility recheck, but not the earlier bulk discovery. `last_error` exposes only categories such as `timeout`, `canceled`, `error`, `device_disabled`, and `device_query_failed`; detailed exceptions are logged. `last_result` is `success`, `failed`, or `skipped`. `skipped` means an admitted task was skipped before execution because its device was revoked or an actual query failure occurred; operation metrics still record skipped when JS never ran. `success` means only that the script called `$done` normally, not that its business operation succeeded.
+### Log levels, script parameters, and trace events
 
 ```sh
 journalctl -u dae -f -o cat
 ```
 
-Download routing, client bypasses, and individual request failures use `debug`; automatic execution steps use `trace`. Degraded behavior, such as forwarding original content after script failure or skipping processing because of a limit, uses `warn`. Normal cancellation and explicit script aborts do not warn. `console.log/info/debug/warn/error` preserve the script's selected level, with log mapped to info, and `$notification.post` logs at info. `global.log_level` filters logs but does not affect recent-notification status records.
-
-The script parameter `enable=false` disables loading and execution of that script. `full-header-mode=true` passes headers as field arrays to preserve duplicate values. `debug=true` rereads local scripts before each run, applying the script type's normal failure behavior if reading fails; it does not provide Surge's request-notes interface. `img-url` and `wake-system` are ignored and logged only at `trace`. Unknown parameters and behavior-affecting warnings still use `warning`, and invalid values for supported parameters still cause loading to fail.
+- **Log levels**: `debug` covers download routing, client bypasses, and individual request failures; `trace` logs automatic execution steps; `warn` logs degraded behavior (original-content fallback, limit skips; normal cancellation and script aborts do not warn). `console.*` preserves level (`log` → `info`) and `$notification.post` logs at `info`. `global.log_level` filters logs without affecting recent-notification records.
+- **Script parameters**: `enable=false` skips loading/execution; `full-header-mode=true` passes header arrays to keep duplicates; `debug=true` rereads local scripts before each run (normal failure behavior on read error; no Surge request-notes UI); `img-url` and `wake-system` are ignored and logged only at `trace`. Unknown parameters warn; invalid values for supported parameters fail loading.
 
 | Log event | Meaning |
 | --- | --- |
-| `upstream_dial` | Actual outbound, node, mark, and destination used by HTTP forwarding, script requests, or background downloads; includes source for client-originated traffic |
-| `mitm_bypass` | Host matched, but the client has not enabled MITM |
-| `request_begin` → `script_match` → `script_start` → `script_end` | Request, match, execution, and result |
+| `upstream_dial` | Actual outbound, node, mark, and destination for HTTP forwarding, script requests, or downloads (`source` included for client traffic) |
+| `mitm_bypass` | Host matched, but client MITM is disabled |
+| `request_begin` → `script_match` → `script_start` → `script_end` | Request ingress, match, execution, and outcome |
 | `*_rewrite_match` / `map_local_match` | Static rule matched |
 | `request_failed` | Surge request processing failed |
-| `task_start` / `task_end` | cron/generic script start and end; includes module, script name and type, result, and duration |
+| `task_start` / `task_end` | `cron`/`generic` start and end (module, script, type, result, duration) |
 
-At `trace`, Surge request and script events use a structured `event` field and are correlated by `connection_id` and `request_id`. A script event's `scope` reports its effective execution scope, with a MAC only for device scope; shared-mode LAN requests show local. `script_end` includes the script, stage, duration, and outcome. Successful loading does not prove execution, and execution success does not guarantee the intended application effect. If `request_begin` is absent, check client source enablement, hostname, TCP/QUIC, TLS trust, domain-verification policy, and interface binding, in that order. Automatic events do not log URL paths, query parameters, authentication headers, or bodies; content explicitly printed by scripts is not subject to this restriction.
+At `trace`, events carry a structured `event` field correlated by `connection_id` and `request_id`. `scope` reports effective scope (shared LAN shows `local`, MAC only on `device`). If `request_begin` is missing, check client enablement, hostname, TCP/QUIC, TLS trust, domain verification, and interface binding in order. Automatic events never log URL paths, queries, auth headers, or bodies (script `console.*` output is not filtered).
 
-### Recent Notifications
+### Recent notifications
 
-When a script calls `$notification.post(title, subtitle, body)`, the current instance retains **up to 50 notifications per effective execution scope and script** in memory in addition to the info log. Groups are keyed by scope, MAC, module name, script name, and type. HTTP request/response, DNS, cron, and generic scripts are supported. `scope` is explicitly `local`, `device`, or `unknown`, with `mac` only for device scope; local and unknown sources never share a group. This shows the effective execution scope, not the original source: a LAN request with isolation disabled shows local, without implying that its source has been authenticated as local. Ordinary `console.log` output is not included.
+In addition to `info` logging, `$notification.post(title, subtitle, body)` retains notifications in instance memory for HTTP, DNS, `cron`, and `generic` scripts (ordinary `console.log` is excluded):
 
-Each instance also has a **1 MiB conservative JSON-encoding budget**, including scope and MAC, with text charged at its worst-case escaped length. When exceeded, the oldest record is removed first from the scope-and-script group with the most records; ties remove the oldest record. High-frequency groups shorten their own histories first. If the groups still exceed the overall budget, older individual records are also evicted. As a result, a group may retain fewer than 50 records; verbose/JSON output returns all records within the budget. MACs are not added to Prometheus metric labels.
+- **Retention and eviction**: Up to **50 notifications per `(scope, mac, module, script, script_type)`**, sharing a **1 MiB conservative JSON budget per instance** (counting scope/MAC bytes and worst-case escaping). When over budget, the oldest record in the longest group is evicted first (ties evict the oldest record overall), so groups may hold fewer than 50 records. `scope` is explicitly `local`, `device`, or `unknown` (effective scope — shared LAN shows `local`, never mixing `local` and `unknown`). MACs are not Prometheus labels.
+- **Viewing**: Text output under `Recent Surge notifications` shows the **latest 3 per scope and script** (newest first, noting hidden count); `--verbose` (`-v`) and `dae plugins status -v` show all retained entries. `--json` returns all entries in `details.notifications` (also at `plugins[].details.notifications` in `GET /api/status`, omitted when empty):
 
 ```sh
 dae plugins surge status --instance surge
@@ -370,10 +397,6 @@ dae plugins surge status --instance surge --verbose
 dae plugins surge status --instance surge --json
 dae plugins status -v
 ```
-
-Text output under `Recent Surge notifications` defaults to **the latest three records per execution scope and script**, newest first, with time, instance/module/script, execution scope and device MAC, type, and body. It reports the hidden count when records are omitted. `--verbose` (`-v`) and `dae plugins status -v` show all retained notifications. Identically named scripts in different instances, scopes, or modules are counted separately.
-
-`--json` always returns all retained records in the instance's `details.notifications`, also available from `plugins[].details.notifications` in `GET /api/status`. The field is omitted when there are no notifications. More than 50 records for the same scope and script evict the oldest records; reload/restart clears them. For example:
 
 ```json
 {
@@ -390,67 +413,58 @@ Text output under `Recent Surge notifications` defaults to **the latest three re
 }
 ```
 
-`id` increases per instance; history and numbering reset on reload/restart and are not written to `$persistentStore`. Module name, script name, title, and subtitle are each limited to 1024 UTF-8 bytes, and the body to 4096 bytes. Overlong values are truncated at character boundaries and return `truncated: true`. Once posted, a notification remains even if the script subsequently fails.
+- **Limits and sanitization**: `id` increments per instance, resets on reload/restart, and is never written to `$persistentStore`. Module name, script name, title, and subtitle cap at 1024 UTF-8 bytes each; body caps at 4096 bytes (truncated on character boundaries with `truncated: true`). Posted notifications stay even if the script fails later. CLI strips terminal control characters while JSON keeps raw text (preserving line breaks); access uses standard admin status permissions. Extra notification options are ignored; no OS popup or push notification is sent.
 
-Notification content is text explicitly submitted by scripts, preserves line breaks, and uses existing administrative status-access permissions. The CLI removes terminal control characters for display, while JSON preserves the original text. Additional notification options remain ignored; no system popup or phone push notification is generated.
+## Scheduled cron scripts
 
-## Scheduled cron Scripts
-
-The following demonstration module, `modules/cron-demo.sgmodule`, only writes a log:
+Example module `modules/cron-demo.sgmodule` and sibling `cron.js`:
 
 ```ini
 [Script]
 demo.cron = type=cron,cronexp="5 9 * * *",script-path=cron.js
 ```
 
-Create `cron.js` in the same directory as the module:
-
 ```javascript
 console.log("Cron demo: " + $cronexp);
 $done();
 ```
 
-Add this to the Surge instance's `module` section:
+Register it in your Surge instance's `module` block:
 
 ```text
 cron_demo: 'file:modules/cron-demo.sgmodule'
 ```
 
-`cronexp` is required. Its five fields are minute, hour, day of month, month, and day of week; the six-field form adds seconds at the beginning. It supports `*`, comma-separated lists, ranges, steps, and English month/weekday names. Weekdays use `0–6`, with Sunday as 0. Scheduling uses the **daemon's local time zone**: for example, `5 9 * * *` runs daily at 09:05, and `*/10 * * * * *` runs every ten seconds. The time zone comes from the daemon's system environment, not the phone.
+- **Schedule syntax**: `cronexp` is required — 5 fields (`min hour dom mon dow`) or 6 fields (leading `sec`). Supports `*`, lists, ranges, steps, and English month/weekday names (`0–6`, Sunday = `0`). Runs in the **daemon's local time zone** (not the client device's), e.g., `5 9 * * *` daily at 09:05 or `*/10 * * * * *` every 10 seconds.
+- **Execution scopes**: Next future run is scheduled after plugin activation (no run during preparation, no startup catch-up). Each occurrence runs **once locally**, plus once per **currently MITM-enabled LAN device MAC** when isolation is enabled (shared scripts run once locally only). LAN targets require host MITM enabled and a ready CA; local execution does not depend on device services, LAN targets, MITM, or CA.
+- **Device candidate discovery**: Candidates come from MACs in the current MITM policy, published routing and its referenced clientsets, and the LAN neighbor table (never from script storage or traffic stats). Unreferenced offline clientset members used only for ipset/nftset export are not candidates. IP-less candidates run only if eligibility does not depend on an IP; an explicit MAC or device override `On` does not require the device to be online. `all` and CIDR enumerate only host-known LAN devices and never trigger active scanning; explicit device `Off` overrides config.
+- **Coalescing, budgets, and reload**: While automatic discovery is in flight, each script keeps at most one pending LAN run (repeated ticks coalesce as `skipped`; later scripts trigger a fresh query). Missed ticks during execution trigger at most once per scope before scheduling the next future run. Overlapping scheduled triggers for the same task and scope are `skipped`; manual triggers return a conflict. All tasks share `max_concurrent_scripts` (no priority slots for local). Budgets start at admission (including slot wait, eligibility recheck, JS, and HTTP, excluding earlier bulk discovery) using `timeout` or `script_timeout`. Reload/stop cancels tasks, discovery, and HTTP requests and waits for cleanup; new instances reschedule and reset history/counts.
+- **Runtime environment**: Exposes `$script.type = "cron"`, `$cronexp`, and `$argument` (no `$request`/`$response`). Scripts must call `$done()` (return value ignored). Shares `$persistentStore` per instance and effective scope (`store: false` disables persistence). Background `$httpClient` uses daemon routing (selected MAC determines state ownership only, not network source). Cron-only modules need no MITM hostname or capture rules (LAN Cookie capture still requires hostname, CA trust, device enablement, and DNS mapping). Output goes to daemon logs and [recent notifications](#recent-notifications).
 
-The next future execution is scheduled after plugin activation. Tasks do not run during module preparation, and startup does not catch up on historical runs. Each scheduled occurrence always executes **once locally**. If the script's effective isolation is enabled, it additionally runs once per MAC for **currently MITM-enabled LAN devices**. With isolation disabled, all sources share local state and the script runs only once locally. LAN eligibility requires host MITM enablement and a ready CA. Explicitly enabled MACs need not be online; `all`, IP, and CIDR entries enumerate only LAN devices known to the host, and explicit device disablement overrides configuration. Local execution does not depend on the device service, LAN targets, MITM enablement, or CA readiness; slow or failed queries do not block local admission or dispatch. While automatic discovery is pending, each script retains only one pending LAN run. Repeated deadlines are coalesced as skipped, without replaying each occurrence; other scripts that become due later use a subsequent fresh query. If multiple deadlines are missed while running, each due task triggers at most once per execution scope, then schedules a future time. When the same task is already waiting/running in the same effective scope, scheduled triggers count as skipped and manual triggers return a conflict. Overlapping executions that finish during discovery are not replayed later; other scopes remain independent. All tasks share `max_concurrent_scripts`, with no separate or priority slots for local execution. The budget starts at actual admission and includes shared-slot queueing, the pre-execution eligibility recheck, JS, and HTTP, but excludes earlier bulk discovery. Tasks inherit `script_timeout` unless the script specifies `timeout`. Reload/stop cancels tasks, automatic discovery, and HTTP requests, then waits for cleanup. New instances reschedule tasks and reset run history and counts.
+## Manual generic scripts
 
-Device candidates come from MACs in the current MITM policy, published routing and its referenced clientset MACs, and the LAN neighbor table, not from script storage or traffic statistics. Offline clientset members used only for ipset/nftset export and not referenced by routing are not candidates on that basis alone. Candidates without an IP can run only when eligibility is determined without depending on an IP. A device override of On does not require the device to be online. `all` or CIDR cannot enumerate devices the host has never identified and does not trigger active scanning.
+`generic` scripts have no automatic trigger and run only on demand via CLI or API. Omitting `type` defaults to `generic` (name and `script-path` are still required; enabled `cron`/`generic` names must be unique per module).
 
-The runtime provides `$script.type = "cron"`, `$cronexp`, and the configured `$argument`, without `$request`/`$response`. Scripts must call `$done()`; its return value is ignored. HTTP/DNS/generic scripts in the same instance and effective scope share `$persistentStore`; capture and cron isolation settings must agree. `store: false` disables persistence. Background `$httpClient` uses daemon routing; the selected MAC determines state ownership only, without simulating the device's network source. Cron-only modules need no MITM hostname and add no capture rules; local tasks need no MITM/CA. LAN Cookie capture still requires the hostname, certificate trust, device enablement, and DNS mapping conditions to be satisfied.
-
-`console.log` and `$notification.post` write to daemon logs; the latter also appears in status under [recent notifications](#recent-notifications).
-
-## Manual generic Scripts
-
-`generic` has no automatic trigger and runs only when invoked by name through the CLI/API. Example module `modules/tools.sgmodule`:
+Example `modules/tools.sgmodule` and sibling `tool.js`:
 
 ```ini
 [Script]
 demo.tool = type=generic,script-path=tool.js,argument=hello,timeout=10
 ```
 
-Omitting `type` also means generic; the script still needs a name and `script-path`. Enabled cron/generic task names must be unique within a module. Create `tool.js` in the module's directory:
-
 ```javascript
 $notification.post("Generic demo", $argument, "Triggered by " + $trigger);
 $done();
 ```
 
-Add `tools: 'file:modules/tools.sgmodule'` to the instance's `module` section, reload, and execute locally with `dae plugins surge run demo.tool --instance surge --module tools`.
+Add `tools: 'file:modules/tools.sgmodule'`, reload, and run locally with `dae plugins surge run demo.tool --instance surge --module tools`.
 
-The runtime provides `$script.type = "generic"`, `$trigger = "http-api"`, and the configured `$argument`, without type-specific input. Scripts must call `$done()`; manual execution ignores its return value and waits for a timeout if it is not called. Each execution uses an independent VM.
+- **Runtime**: Provides `$script.type = "generic"`, `$trigger = "http-api"`, and `$argument` in a fresh VM per run. Scripts must call `$done()` (return value ignored; omitting it waits for timeout).
+- **Shared executor**: Shares the background executor, effective-scope store and notifications, daemon-routed HTTP client, and `max_concurrent_scripts` slots (timeout includes queueing) with `cron`. Duplicate triggers while waiting/running in the same scope are rejected. Local targets stay `ready` after activation (independent of MITM, CA, or device services); isolated device targets require current MITM eligibility. Stop/reload cancels and cleans up. Generic-only modules need no MITM hostname or capture rules.
 
-generic and cron share the background executor, effective-scope storage and notifications, daemon-routed HTTP client, and execution slots. Timeouts include queueing. Repeated triggers are rejected while the same task is waiting/running in the same scope. After plugin activation, the local target is idle and `ready`, independent of MITM, CA, or device services; isolated device targets must still meet current MITM eligibility. Stop/reload cancels execution and waits for cleanup. Generic-only modules need no MITM hostname and create no capture rules.
+## Manual triggers
 
-## Manual Triggers
-
-With the daemon running, first list cron and generic scripts that support manual execution, then trigger one using its `SCRIPT` name:
+List runnable `cron` and `generic` scripts on a running daemon, then invoke one by its `SCRIPT` name:
 
 ```sh
 dae plugins surge list
@@ -462,16 +476,28 @@ dae plugins surge run demo.tool --instance surge --module tools --mac 02:00:00:0
 dae plugins surge status --instance surge
 ```
 
-`list` shows instance, module, script name, scope/device MAC, type, status, and cron expression by effective scope, along with usage guidance. It reads only the daemon's loaded cron/generic task snapshot; HTTP and DNS scripts are not in the manual list. `--instance` and `--module` can be combined as filters. `--json` returns a flat array containing `instance`, `module`, `scope`, optional device `mac`, and task fields, or `[]` when no definitions match. Every definition has a local row; multiple scope rows for the same instance/module/name do not make the name ambiguous.
+- **`list`**: Reads the loaded `cron`/`generic` snapshot (HTTP and DNS scripts are excluded), showing instance, module, script name, scope/MAC, type, status, and cron expression. Supports `--instance` and `--module` filters; `--json` returns a flat array (`[]` when empty). Every script has a local row (multiple scope rows for one definition do not create name ambiguity). Waiting/running tasks and `unscheduled` cron tasks remain listed (`unscheduled` cron tasks can still run manually). Quote names with spaces, e.g., `run 'Demo task'`.
+- **`run`**: Omit `--module` if unique in the instance, and `--instance` if globally unique. **Omitting `--mac` always runs once locally** (never auto-picks a sole LAN device). `--mac` is valid only for isolated scripts on a currently MITM-enabled device — passing a MAC on a non-isolated script returns `400` instead of silently running locally. Returns the effective scope (`status.scope`, plus `status.mac` for device scope in `--json`) and `run` number (matches `runs` in that scope for the current instance lifecycle). Execution continues in the daemon, does not alter cron schedules, and injects `$trigger = "http-api"` (not injected on scheduled runs).
 
-Waiting or running tasks remain listed, but triggering the same task in the same scope again returns a conflict. An `unscheduled` cron task can still run manually. Quote names containing spaces, for example `run 'Demo task'`.
+### Administrative HTTP API
 
-Omit `--module` when the script name is unique, and omit `--instance` when it is also unique across instances. **Omitting `--mac` always executes once locally** and never automatically selects a sole LAN device. `--mac` is only for isolated scripts and selects a currently MITM-enabled device. Explicitly specifying a MAC when isolation is disabled returns `400` and asks for the MAC to be omitted, rather than silently switching to local execution. The command returns the effective execution scope and run number; the task continues in the daemon, and its result is available through status. In `--json`, `status.scope` identifies the execution scope, with `status.mac` only for device scope. `run` corresponds to this task's `runs` in that scope and is valid only for the current instance lifecycle. Status keeps the latest attempt, and reload resets it. Manual execution does not change the schedule. `$trigger` is `http-api` for manual execution and is not injected for scheduled execution.
+Endpoint: `POST /api/plugins/{instanceID}/scripts/run` (requires admin auth and `X-Dae-API: 1`; no script text or argument overrides).
 
-The corresponding administrative API is `POST /api/plugins/{instanceID}/scripts/run`. A local request body is `{"module":"tools","script":"demo.tool"}`; device execution adds `"mac":"02:00:00:00:00:50"`. Administrative access and `X-Dae-API: 1` are required. Success returns `202`, a missing script returns `404`, an ambiguous name, invalid MAC, or MAC supplied for a non-isolated script returns `400`, a disabled device or busy task in the same scope returns `409`, and an inactive/stopped worker, unavailable device-discovery service, or canceled/timed-out admission returns `503`. Device admission queries respect cancellation from the request, worker shutdown, and the host drain deadline, with an independent effective script timeout: `script_timeout` by default, overridden by the script's `timeout`. This query does not count toward `runs`, execution history, or the post-admission execution budget. After acceptance, the task remains owned by the worker; completion or cancellation of the HTTP request does not stop it. The API does not accept script text or argument overrides.
+- Local body: `{"module":"tools","script":"demo.tool"}`
+- Device body: add `"mac":"02:00:00:00:00:50"`
+
+| Status | Meaning |
+| --- | --- |
+| `202` | Accepted; task continues in the daemon worker even if the HTTP request finishes or disconnects |
+| `400` | Ambiguous name, invalid MAC, or MAC supplied for a non-isolated script |
+| `404` | Missing instance or script |
+| `409` | Device disabled, or same task already waiting/running in the same scope |
+| `503` | Inactive/stopped worker, unavailable device discovery, or canceled/timed-out device admission query |
+
+Device admission queries respect request cancellation, worker shutdown, and the host drain deadline, with an independent timeout equal to the script's `timeout` (or `script_timeout`). Admission queries do not count toward `runs`, execution history, or the post-admission execution budget.
 
 ## Example
 
-Place [`demo.sgmodule`](../../../examples/surge/demo.sgmodule), [`request.js`](../../../examples/surge/request.js), and [`response.js`](../../../examples/surge/response.js) in `/var/lib/dae/modules/`, then use the first configuration example. From a client that trusts the CA, visit `https://httpbin.org/get`. The request gains `X-Dae-Runtime` and the response gains `dae.runtime`, with a value of `quickjs` or `nodejs` according to the build-time backend. `/dae-redirect` tests a 302 response.
+Copy [`demo.sgmodule`](../../../examples/surge/demo.sgmodule), [`request.js`](../../../examples/surge/request.js), and [`response.js`](../../../examples/surge/response.js) to `/var/lib/dae/modules/` and use the first configuration example above. From a client that trusts the CA, open `https://httpbin.org/get`: the request gains `X-Dae-Runtime` and the response gains `dae.runtime` (`quickjs` or `nodejs` per build backend). Visit `/dae-redirect` to test a `302` redirect.
 
-See [supported features](../../zh/configuration/surge-module-support.md) for API coverage, behavior differences, and limitations.
+See [supported features](../../zh/configuration/surge-module-support.md) for full API coverage, behavior differences, and limitations.

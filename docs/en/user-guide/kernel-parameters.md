@@ -1,14 +1,19 @@
 # Configure Kernel Parameters
 
+When acting as a router or gateway (`lan_interface` configured), Linux needs IP forwarding enabled and ICMP redirects disabled.
+
 > **Note**
-> Parameters will be automatically configured if `global.auto_config_kernel_parameter` is `true`.
-> dae does not save or restore previous host values when it exits or when automatic configuration is disabled by a reload. To restore host-owned values, keep them in the system sysctl configuration and reapply it after either event, for example with `sudo sysctl --system`.
+> Setting `global.auto_config_kernel_parameter: true` configures these host parameters automatically. dae does not restore previous host values when it exits or when automatic configuration is disabled on reload—store your desired defaults in `/etc/sysctl.d/` and run `sudo sysctl --system` if you need to restore them.
 
-Parameters on dae's internal `dae0`/`dae0peer` interfaces are always managed by dae, independently of `global.auto_config_kernel_parameter`. This includes loose, mark-aware reverse-path validation and local-source acceptance needed for raw UDP DNS replies when a transparent DNS response socket cannot bind its source address.
+Parameters on dae's internal `dae0`/`dae0peer` interfaces are always managed by dae regardless of `auto_config_kernel_parameter` (including loose, mark-aware reverse-path filtering and local-source acceptance for raw UDP DNS replies).
 
-If you set up dae as a router or other intermediate device and bind it to LAN interfaces, you need to adjust some Linux kernel parameters to make everything work fine. By default, the latest Linux distributions have IP Forwarding `disabled`. In the case where we need to up a Linux router/gateway or a VPN server or simply a plain dial-in server, then we need to enable forwarding. Moreover, in order to keep our gateway position and keep correct downstream route table, we should disable `send-redirects`. Do the followings to adjust Linux kernel parameters:
+## Manual Configuration
 
-For every LAN interfaces you want to proxy:
+If you prefer managing sysctls manually (`auto_config_kernel_parameter: false`), apply the following settings.
+
+### 1. Enable forwarding and disable redirects on each LAN interface
+
+Replace `docker0` with each LAN interface you want to proxy:
 
 ```shell
 export lan_ifname=docker0
@@ -21,36 +26,36 @@ EOF
 sudo sysctl --system
 ```
 
-The kernel sends redirects out of an interface when either `conf/all` or the interface's `send_redirects` is on, so also disable the `all` node:
+### 2. Disable global `send_redirects`
+
+The kernel sends ICMP redirects whenever either `conf/all` or the per-interface `send_redirects` is enabled, so disable `all` as well:
 
 ```shell
 echo "net.ipv4.conf.all.send_redirects = 0" | sudo tee /etc/sysctl.d/60-dae-send-redirects.conf
 sudo sysctl --system
 ```
 
-It is also recommended to enable IPv4 and IPv6 forward to avoid weird situations:
+### 3. Enable global IPv4 and IPv6 forwarding
 
 ```shell
-echo "net.ipv4.ip_forward = 1" | sudo tee /etc/sysctl.d/60-ip-forward.conf
-echo "net.ipv6.conf.all.forwarding = 1" | sudo tee /etc/sysctl.d/60-ip-forward.conf
+sudo tee /etc/sysctl.d/60-ip-forward.conf << EOF
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+EOF
 sudo sysctl --system
 ```
 
-Please modify `docker0` to your LAN interface.
+### 4. Keep IPv6 Router Advertisements working on WAN
 
-For your WAN interfaces that accept RA:
+Enabling `net.ipv6.conf.all.forwarding = 1` suppresses IPv6 Router Advertisements (RA) when `accept_ra` is `1`. On WAN interfaces that rely on RA, set `accept_ra = 2` (replace `eth0` with your WAN interface; see <https://sysctl-explorer.net/net/ipv6/accept_ra>):
 
 ```shell
 export wan_ifname=eth0
 
-if [ "$(cat /proc/sys/net/ipv6/conf/$wan_ifname/accept_ra)" == "1" ]; then
+if [ "$(cat /proc/sys/net/ipv6/conf/$wan_ifname/accept_ra)" = "1" ]; then
     sudo tee /etc/sysctl.d/60-dae-wan-$wan_ifname.conf << EOF
 net.ipv6.conf.$wan_ifname.accept_ra = 2
 EOF
     sudo sysctl --system
 fi
 ```
-
-Please modify `eth0` to your WAN interface.
-
-Setting accept_ra to 2 if it is 1 because `net.ipv6.conf.all.forwarding = 1` will suppress it. See <https://sysctl-explorer.net/net/ipv6/accept_ra> for more information.

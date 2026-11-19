@@ -1,16 +1,20 @@
 # 在 Alpine Linux 上运行
 
-**注意：**
+[**简体中文**](run-on-alpine.md) | [**English**](../../en/tutorials/run-on-alpine.md)
 
-1. dae 要求 Linux 6.13+，以及守护进程所需的[内核能力和挂载](../README.md#内核配置选项)，包括 BTF、cgroup BPF，以及 Netkit 或 veth；缺少 Netkit 支持时自动使用 veth + TCX。
-2. `linux-virt`、`linux-lts`、`linux-edge` 等包名不能证明兼容性。安装后用 `dae check-kernel` 检查实际运行的内核，必要时选择或构建具有所需能力的内核。
-3. 本教程使用 OpenRC。Alpine 在容器中运行时，内核由宿主提供，宿主必须允许所需操作。
+本教程介绍如何在基于 OpenRC 的 Alpine Linux 上安装并运行 dae。
 
-## 启用 Community Repo
+> **前提条件**
+>
+> - 需要 Linux 6.13+ 以及 dae 所需的[内核配置与挂载](../README.md#内核配置选项)（含 BTF、cgroup BPF 以及 Netkit 或 veth；缺少 Netkit 时自动回落到 veth + TCX）。
+> - `linux-virt`、`linux-lts`、`linux-edge` 等内核包名不能证明能力完整。安装后请运行 `dae check-kernel` 实测，必要时更换或自行编译内核。
+> - 容器场景下内核由宿主机提供，宿主机需放行所需权限与挂载。
 
-运行 `setup-apkrepos` 命令，然后你会看到这样的菜单列表：
+## 1. 启用 Community 仓库
 
-```
+运行 `setup-apkrepos`，在菜单中输入 `c` 启用社区仓库：
+
+```text
  (f)    Find and use fastest mirror
  (s)    Show mirrorlist
  (r)    Use random mirror
@@ -19,9 +23,7 @@
  (skip) Skip setting up apk repositories
 ```
 
-然后输入 `c` 启用社区仓库。
-
-## 启用 cgroup v2
+## 2. 启用 cgroup v2
 
 在 `/etc/rc.conf` 中设置统一 cgroup 模式：
 
@@ -29,40 +31,37 @@
 rc_cgroup_mode="unified"
 ```
 
-启用并启动 `cgroups` 服务；如果系统已经使用其他 cgroup 布局启动，需要重启以应用模式变更。
+启用并启动 `cgroups` 服务（如果系统当前以旧版 cgroup 布局启动，需重启生效）：
 
 ```sh
 rc-update add cgroups boot
 rc-service cgroups start
 ```
 
-## 挂载 bpffs
+## 3. 挂载 bpffs
 
-如果 `/sys/fs/bpf` 尚未挂载 bpffs，在 `/etc/fstab` 中添加：
+如果 `/sys/fs/bpf` 尚未挂载，在 `/etc/fstab` 中添加：
 
 ```text
 bpffs /sys/fs/bpf bpf defaults 0 0
 ```
 
-然后以 root 挂载：
+以 root 挂载（须允许 dae 写入；`check-kernel` 还会检查 BTF 与 tracepoint 元数据）：
 
 ```sh
 mkdir -p /sys/fs/bpf
 mount /sys/fs/bpf
 ```
 
-该文件系统必须允许 dae 写入。预检查还会检查 BTF 和 tracepoint 信息的访问，
-可根据报错补齐挂载或内核能力。
+## 4. 安装 dae 并创建 OpenRC 服务
 
-## 安装 dae
-
-从 [Releases](https://github.com/LostAttractor/dae/releases) 下载对应架构的 `dae-<target>` 可执行文件，并以 root 安装，例如：
+从 [Releases](https://github.com/LostAttractor/dae/releases) 下载对应架构的 `dae-<target>` 并以 root 安装：
 
 ```sh
 install -m 755 dae-linux-x86_64 /usr/local/bin/dae
 ```
 
-创建 OpenRC 服务脚本 `/etc/init.d/dae`：
+创建 `/etc/init.d/dae`：
 
 ```sh
 #!/sbin/openrc-run
@@ -85,14 +84,14 @@ start_pre() {
 }
 ```
 
-为脚本添加执行权限，在 `/etc/dae/config.dae` 中添加一个配置文件，然后将其权限设置为 600 或 640：
+将配置文件放到 `/etc/dae/config.dae`，并设置权限（配置文件权限须为 `600` 或 `640`）：
 
 ```sh
 chmod 755 /etc/init.d/dae
 chmod 640 /etc/dae/config.dae
 ```
 
-以 root 检查内核支持和配置，然后启动 dae：
+以 root 检查内核支持与配置，然后启动服务：
 
 ```sh
 dae check-kernel
@@ -100,9 +99,7 @@ dae validate -c /etc/dae/config.dae
 rc-service dae start
 ```
 
-## 随系统启动
-
-使用 `rc-update` 启用 dae 服务：
+## 5. 设置开机自启
 
 ```sh
 rc-update add dae

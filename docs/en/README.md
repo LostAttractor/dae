@@ -2,64 +2,50 @@
 
 [**简体中文**](../zh/README.md) | [**English**](README.md)
 
-The [full configuration example](../../example.dae) includes the [management API](configuration/api.md), optional [plugin instances](configuration/mitm-plugins.md) with [Surge compatibility](configuration/surge-module.md), [DNS relay/plugins](configuration/dns.md), and [destination overrides (Chinese)](../zh/configuration/destination-rules.md). External plugins use the [public Go contract](../../component/plugin/README.md).
+This guide covers kernel prerequisites, installation, and a minimal working configuration. For the full set of features, start from [example.dae](../../example.dae) and explore:
+
+- [Management API](configuration/api.md): device sets, manual node selection, and MITM controls.
+- [MITM plugins](configuration/mitm-plugins.md) and [Surge Module](configuration/surge-module.md): named plugin instances and the [compatibility subset (Chinese)](../zh/configuration/surge-module-support.md).
+- [DNS relay and plugins](configuration/dns.md), [destination overrides (Chinese)](../zh/configuration/destination-rules.md), and the [external plugin Go contract](../../component/plugin/README.md).
 
 ## Linux Kernel Requirement
 
 ### Kernel Version
 
-Use `uname -r` to check the kernel version on your machine.
+Check your kernel version with `uname -r`.
 
 > **Note**
-> Linux 6.13 or newer is required. Follow the [**Upgrade Guide**](user-guide/kernel-upgrade.md) if your kernel is older.
+> dae requires **Linux 6.13 or newer** on a supported little-endian architecture. If your kernel is older, see the [Kernel Upgrade Guide](user-guide/kernel-upgrade.md).
 
-`Bind to LAN: >= 6.13`
+- Containers share the host kernel and must run on a compatible host.
+- The standalone [API client](configuration/api-client.md) runs on other operating systems and does not need these kernel features.
 
-You need bind dae to LAN interface, if you want to provide network service for LAN as an intermediate device.
+Both interface binding modes require Linux 6.13+:
 
-This feature requires Linux 6.13 or newer.
+| Mode | Config key | Traffic covered | Traffic not covered |
+| --- | --- | --- | --- |
+| Bind to LAN | `lan_interface` | Traffic forwarded from LAN clients (router / gateway mode) | Local programs on the dae host |
+| Bind to WAN | `wan_interface` | Traffic originated by local programs on the dae host | Traffic arriving from other interfaces |
 
-Note that if you bind dae to LAN only, dae only provide network service for traffic from LAN, and not impact local programs.
-
-`Bind to WAN: >= 6.13`
-
-You need bind dae to WAN interface, if you want dae to provide network service for local programs.
-
-This feature requires Linux 6.13 or newer.
-
-Note that if you bind dae to WAN only, dae only provide network service for local programs and not impact traffic coming in from other interfaces.
-
-The daemon runs on Linux with a supported little-endian target architecture.
-Containers use the host kernel. The standalone [API client](configuration/api-client.md)
-can run on other operating systems without these kernel features.
+Set both `lan_interface` and `wan_interface` if you want dae to handle both local and LAN traffic.
 
 ## Kernel Configurations
 
-`dae run` checks kernel support before waiting for the network, loading rule
-resources or downloading subscriptions. To check independently without a config:
+`dae run` automatically probes kernel support before waiting for the network, loading rule resources, or downloading subscriptions. You can run the same check standalone without a config file:
 
 ```shell
 sudo dae check-kernel
 ```
 
-Checks cover the Linux version, BTF, production eBPF programs/maps/helpers,
-writable bpffs, cgroup v2 hooks, Netkit/veth, TCX, SK_LOOKUP, the process-exit tracepoint,
-IPv4/IPv6 policy routing, transparent sockets and host UDP conntrack. The conntrack
-probe exchanges loopback datagrams in the serving namespace and queries their
-directions without attaching a program or changing firewall rules. Network
-attachment probes use a temporary namespace; cgroup probes only allow traffic. Probe resources
-are released on completion. Missing required support or privileges stops startup;
-the optional long-process-name helper retains its fallback path,
-and unavailable IPv6 policy routing produces a warning.
-Interface state, sysctls and configuration-specific requirements are checked during
-normal startup.
+What `check-kernel` verifies:
+
+- **Probed capabilities**: Linux version, BTF, production eBPF programs/maps/helpers, writable bpffs, cgroup v2 hooks, Netkit/veth, TCX, `SK_LOOKUP`, process-exit tracepoint, IPv4/IPv6 policy routing, transparent sockets, and host UDP conntrack.
+- **Safe execution**: Network attachment probes run in a temporary namespace, cgroup probes only pass traffic, and the conntrack probe exchanges loopback datagrams in the serving namespace without attaching programs or touching firewall rules. All probe resources are cleaned up on exit.
+- **Pass/warn behavior**: Missing required capabilities or privileges fail startup. Missing long-process-name helper falls back to truncated task names; unavailable IPv6 policy routing logs a warning. Interface state, sysctls, and config-specific requirements are checked during normal startup.
 
 ### Core kernel configuration
 
-For a custom kernel, check the following configuration. Kconfig selects some of
-these symbols through dependencies; a version number alone does not establish
-support. `check-kernel` probes the running kernel even when its config file is
-unavailable.
+If you build a custom kernel, ensure these options are enabled (some are auto-selected by Kconfig dependencies). A version number alone does not guarantee support; `check-kernel` probes the running kernel directly even if its config file is absent.
 
 ```text
 CONFIG_BPF=y
@@ -85,32 +71,14 @@ CONFIG_KPROBE_EVENTS=y
 CONFIG_BPF_EVENTS=y
 ```
 
-`CONFIG_BPF_SYSCALL` selects `NET_XGRESS`, which selects `NET_INGRESS` and
-`NET_EGRESS`. The internal link requires either `CONFIG_NETKIT=y` or
-`CONFIG_VETH=y`/`m` with the veth module available. dae prefers a Netkit L2 pair;
-when the kernel reports Netkit unsupported, it automatically uses a veth pair
-with TCX ingress programs on both ends. Permission, name-conflict and resource
-errors are reported rather than interpreted as missing Netkit support.
+Key kernel notes:
 
-UDP direction requires system conntrack and its `bpf_skb_ct_lookup` / `bpf_ct_release`
-kfuncs. `CONFIG_NF_CONNTRACK=m` is also supported when the module is already loaded
-and its BTF is available (`CONFIG_DEBUG_INFO_BTF_MODULES=y`). The serving namespace
-must actually track IPv4/IPv6 flows; loading the module alone does not enable its
-hooks. Startup and replacement preparation fail when this check fails. The probe
-checks the default zone and loopback path, not interface-specific NOTRACK or custom
-zones; dae does not enable tracking by changing the host firewall.
+- **Internal link (`Netkit` or `veth`)**: Enable `CONFIG_NETKIT=y` or `CONFIG_VETH=y`/`m` (loadable). dae prefers a Netkit L2 pair and falls back to veth with TCX ingress hooks only when the kernel reports Netkit unsupported. Permission, name-conflict, and resource errors are surfaced as real errors.
+- **Host UDP conntrack**: Required for UDP direction tracking via `bpf_skb_ct_lookup` / `bpf_ct_release` kfuncs. `CONFIG_NF_CONNTRACK=m` works if the module is loaded and module BTF is available (`CONFIG_DEBUG_INFO_BTF_MODULES=y`). The serving namespace must actively track IPv4/IPv6 flows—loading the module alone is not enough, and dae never modifies the host firewall to enable tracking. Startup and replacement preparation fail if this check fails. (The probe tests loopback in the default zone, not interface-specific `NOTRACK` or custom zones.)
+- **No legacy TC qdisc or stream parser needed**: Host interfaces use TCX links and internal links use Netkit or veth TCX. `CONFIG_NET_CLS_BPF`, `CONFIG_NET_SCH_INGRESS`, `CONFIG_NET_CLS_ACT`, and `CONFIG_BPF_STREAM_PARSER` are not required. (`CONFIG_BPF_SYSCALL` automatically selects `NET_XGRESS`, `NET_INGRESS`, and `NET_EGRESS`.)
+- **BTF and tracing**: Enable the debug-info dependencies required by your kernel's `DEBUG_INFO_BTF`. `KPROBES`/`KPROBE_EVENTS` provide the usual path to `BPF_EVENTS` (the daemon uses BPF helpers and a process-exit tracepoint; `dae trace` also attaches kprobes).
 
-Host interfaces use TCX links. Internal interfaces use native Netkit hooks or
-veth TCX links; dae does not require the TC classifier/qdisc options `CONFIG_NET_CLS_BPF`,
-`CONFIG_NET_SCH_INGRESS` or `CONFIG_NET_CLS_ACT`. `CONFIG_BPF_STREAM_PARSER` is not
-required by the listener SOCKMAP and SK_LOOKUP ingress path.
-
-Enable the debug-info options required by your kernel's `DEBUG_INFO_BTF` Kconfig
-dependencies. The KPROBES/KPROBE_EVENTS settings above provide the usual path to
-`BPF_EVENTS`; the daemon uses BPF helpers and a process-exit tracepoint, while
-`dae trace` also attaches kprobes.
-
-To inspect the installed kernel configuration in a POSIX shell:
+Inspect your installed kernel config in a POSIX shell:
 
 ```sh
 zcat /proc/config.gz 2>/dev/null || cat "/boot/config-$(uname -r)" /boot/config 2>/dev/null
@@ -118,71 +86,58 @@ zcat /proc/config.gz 2>/dev/null || cat "/boot/config-$(uname -r)" /boot/config 
 
 ### Runtime environment
 
-- Mount bpffs read-write at `/sys/fs/bpf` and make it writable by dae.
-- Mount cgroup v2 and permit BPF attachment to it.
-- Expose kernel BTF (normally `/sys/kernel/btf/vmlinux`) and tracefs tracepoint
-  metadata (normally `/sys/kernel/tracing` or `/sys/kernel/debug/tracing`).
-- Run with the privileges needed for BPF, network namespace/device creation,
-  network administration, sockets and perf events; the supplied service runs as
-  root. Container capabilities, mounts and syscall policy must allow these operations.
-- Keep IPv4 and IPv6 kernel networking available for the internal namespace;
-  this does not require an IPv6 Internet connection. Interface forwarding and
-  related sysctls are described in [kernel parameters](user-guide/kernel-parameters.md).
+- **bpffs**: Mount read-write at `/sys/fs/bpf` and make it writable by dae.
+- **cgroup v2**: Mount cgroup v2 and permit BPF program attachment.
+- **BTF and tracefs**: Expose kernel BTF (typically `/sys/kernel/btf/vmlinux`) and tracepoint metadata (typically `/sys/kernel/tracing` or `/sys/kernel/debug/tracing`).
+- **Privileges**: Grant privileges for BPF, network namespace/device creation, network administration, sockets, and perf events (the provided service runs as root). Container capabilities, mounts, and seccomp/syscall policies must permit these operations.
+- **IPv4 and IPv6 stack**: Keep both enabled in the kernel for the internal namespace (an IPv6 Internet connection is not required). For forwarding and sysctl tuning, see [Kernel Parameters](user-guide/kernel-parameters.md).
 
 ### Optional and configuration-specific features
 
 | Feature | Requirement and behavior |
 | --- | --- |
-| IPv6 interception policy routing | `CONFIG_IPV6_MULTIPLE_TABLES`; missing support produces a warning and prevents the corresponding IPv6 interception route/rule from being installed. |
+| IPv6 interception policy routing | `CONFIG_IPV6_MULTIPLE_TABLES`; missing support logs a warning and skips installing the IPv6 interception route/rule. |
 | Long process names | `bpf_get_current_task` in cgroup socket-address programs; otherwise process-name routing uses truncated task names. |
-| TCP splice acceleration | Native TCP direct relay uses Go `io.Copy` and Linux `splice(2)`. Unsupported sockets or kernel counters use buffered copying; no additional BPF program or build tag is required. |
-| `dae trace` | Linux 6.13+, kprobes and accessible kernel symbols/BTF. `make` includes it on `amd64`, `arm64`, `riscv64`, `loong64` and `ppc64le`; other supported daemon targets omit the command. Trace targets are checked by `dae trace`, not by `check-kernel`. |
-| Bridge-member matching | [Routing](configuration/routing.md) describes `CONFIG_BRIDGE_NETFILTER` and the bridge netfilter settings needed for member metadata. |
+| TCP splice acceleration | Native TCP direct relay uses Go `io.Copy` and Linux `splice(2)`. Unsupported sockets or missing kernel counters fall back to buffered copying; no extra BPF program or build tag is needed. |
+| `dae trace` | Linux 6.13+, kprobes, and accessible kernel symbols/BTF. Included by `make` on `amd64`, `arm64`, `riscv64`, `loong64`, and `ppc64le`; omitted on other daemon targets. Checked by `dae trace`, not `check-kernel`. |
+| Bridge-member matching | See [Routing](configuration/routing.md) for `CONFIG_BRIDGE_NETFILTER` and bridge netfilter settings. |
 | Client-set export | Configured [ipset/nftset exports](configuration/api.md) require their kernel facilities and network-administration privileges. |
 
 ### Geo data files
 
-`geoip.dat` and `geosite.dat` are needed only when rules reference them. They are
-loaded independently, including references in rule sets, policies and plugin
-rules. With no references, neither file is read or needs to be installed. See
-[routing](configuration/routing.md#examples) for `geoip:`, `geosite:`, `ext:` and
-`mmdb:` usage.
+`geoip.dat` and `geosite.dat` are loaded independently and only when referenced by rules, rule sets, policies, or plugin rules. If no rule references them, you do not need to install them. See [routing examples](configuration/routing.md#examples) for `geoip:`, `geosite:`, `ext:`, and `mmdb:` syntax.
 
-CI artifacts, Release binaries and Docker images do not bundle Geo data files;
-install or mount them separately when needed.
+CI artifacts, Release binaries, and Docker images do not bundle Geo data files; install or mount them separately if needed.
 
 ## Installation
 
 ### Pre-compiled binaries
 
-Download the `dae-<target>` executable for your platform, such as
-`dae-linux-x86_64`, from [Releases](https://github.com/LostAttractor/dae/releases).
-See [service deployment](user-guide/run-as-daemon.md) for installation and upgrades
-with systemd, [reload and suspend](user-guide/reload-and-suspend.md) for
-configuration reload and same-PID exec, and the
-[process replacement design (Chinese)](../zh/design/process-replacement.md) for
-handoff constraints. The [distribution pipeline](user-guide/build-by-yourself.md#distribution-pipeline)
-describes targets, checksums and builds of the `next` branch.
+Download `dae-<target>` (for example, `dae-linux-x86_64`) from [Releases](https://github.com/LostAttractor/dae/releases).
+
+- Systemd installation and binary upgrades: [Run as a Daemon](user-guide/run-as-daemon.md)
+- Hot reload, suspend, and same-PID exec replacement: [Reload and Suspend](user-guide/reload-and-suspend.md) (and [process replacement design (Chinese)](../zh/design/process-replacement.md))
+- Supported targets, checksums, and `next` branch builds: [Distribution pipeline](user-guide/build-by-yourself.md#distribution-pipeline)
 
 ### Alpine
 
-See [run on alpine](tutorials/run-on-alpine.md).
+See [Run on Alpine Linux](tutorials/run-on-alpine.md).
 
 ### Docker
 
-This fork publishes images to `ghcr.io/lostattractor/dae`.
-Use `:next` for the main branch, `:latest` for the latest stable release,
-or a release version without the leading `v` (for example, `:1.2.3`).
-Prereleases do not update `latest`. See the [container build and publication guide](user-guide/build-by-yourself.md#docker).
+Images are published to `ghcr.io/lostattractor/dae`:
+
+- `:next` — latest build from the `next` branch
+- `:latest` — latest stable release (prereleases do not update `latest`)
+- `:<version>` — specific release without the leading `v` (for example, `:1.2.3`)
 
 ```shell
 docker pull ghcr.io/lostattractor/dae:next
 ```
 
-The image contains the daemon without a configuration or Geo data. Provide
-`/etc/dae/config.dae` through a host mount; mount any required Geo data separately.
+The image ships only the daemon binary. Mount `/etc/dae/config.dae` (and any Geo data files) from the host. See the [Docker guide](user-guide/build-by-yourself.md#docker) for details.
 
-Alternatively, you can use `docker compose`:
+Or build and run with Docker Compose:
 
 ```shell
 git clone --depth=1 --recurse-submodules https://github.com/LostAttractor/dae
@@ -192,10 +147,7 @@ docker compose up -d --build
 
 ### NixOS
 
-The repository flake packages the current source with the default plugin
-selection and provides the `services.dae` NixOS module, which replaces the
-Nixpkgs module of the same name. Use a `git+https` URL so that Nix fetches the
-pinned submodules:
+The repository flake packages the current source with the default plugin selection and provides a `services.dae` module that replaces the Nixpkgs module of the same name. Use a `git+https` URL so Nix fetches pinned submodules:
 
 ```nix
 {
@@ -217,24 +169,24 @@ pinned submodules:
 }
 ```
 
-Set exactly one of `configFile` and `config`. `configFile` must be outside the
-Nix store and inaccessible to others. `config` text is installed as
-`/etc/dae/config.dae` but remains world-readable in the Nix store; changing it
-reloads the service. The module exports `DAE_LOCATION_ASSET` from `assets`
-(`v2ray-geoip` and `v2ray-domain-list-community` by default) or `assetsPath`,
-sets `DAE_LOCATION_CACHE` from `cachePath`, and opens TCP/UDP port 12345 through
-`openFirewall`. See [`nix/module.nix`](../../nix/module.nix) for all options.
+Key module options (see [`nix/module.nix`](../../nix/module.nix) for the full list):
+
+- **`configFile` / `config`**: Set exactly one. `configFile` must live outside the Nix store and not be readable by others. `config` writes `/etc/dae/config.dae` and reloads the service on change, but its text stays world-readable in the Nix store.
+- **`assets` / `assetsPath`**: Exports `DAE_LOCATION_ASSET` (defaults to `v2ray-geoip` and `v2ray-domain-list-community`).
+- **`cachePath`**: Sets `DAE_LOCATION_CACHE`.
+- **`openFirewall`**: Opens TCP/UDP port `12345`.
 
 To build only the package, run `nix build git+https://github.com/LostAttractor/dae`.
 
-Build options are package parameters. `surgeRuntime` selects the Surge backend
-at compile time: `nodejs` (default) runs scripts in Node.js processes, and
-`quickjs` embeds QuickJS-NG. `plugins` replaces the
-`plugins.cfg` selection, `pluginModules` adds the source trees of external
-plugin modules to a Go workspace, and `vendorHash` must match the resulting Go
-dependencies. `runtimeInputs` lists executables that plugins look up in `PATH`;
-the module adds them, and Node.js for the `nodejs` backend, to the service
-`PATH`:
+Customize build options via package overrides:
+
+| Parameter | Purpose |
+| --- | --- |
+| `surgeRuntime` | Compile-time Surge backend: `nodejs` (default; runs in Node.js) or `quickjs` (embedded QuickJS-NG). |
+| `plugins` | Replaces the `plugins.cfg` selection. |
+| `pluginModules` | Adds external plugin source trees to a Go workspace. |
+| `vendorHash` | Go dependency hash matching the selected plugins. |
+| `runtimeInputs` | Extra executables added to the service `PATH` (along with Node.js for the `nodejs` backend). |
 
 ```nix
 services.dae.package = dae.packages.${pkgs.stdenv.hostPlatform.system}.dae.override {
@@ -250,27 +202,24 @@ services.dae.package = dae.packages.${pkgs.stdenv.hostPlatform.system}.dae.overr
 
 ### Build from scratch
 
-See [Build Guide](user-guide/build-by-yourself.md).
+See the [Build Guide](user-guide/build-by-yourself.md).
 
 ## Minimal Configuration
 
-For minimal bootable config:
+Minimal bootable config (binds no interfaces):
 
 ```shell
 global{}
 routing { fallback: direct }
 ```
 
-This config binds no interfaces. The following example proxies local traffic
-through an existing SOCKS5 server; replace the node URL with your own server.
-It needs no Geo data files or DNS plugins. For subscription-backed groups, see
-[routing](configuration/routing.md).
+Working local-proxy example using an existing SOCKS5 server (no Geo data or DNS plugins required; replace the node URL with your own):
 
 ```shell
 global {
-  # Bind to LAN and/or WAN as you want. Replace the interface name to your own.
+  # Bind to LAN and/or WAN as needed. Replace interface names with your own.
   #lan_interface: docker0
-  wan_interface: auto # Use "auto" to auto detect WAN interface.
+  wan_interface: auto # Auto-detect WAN interfaces from main routing table.
 
   log_level: info
   allow_insecure: false
@@ -292,29 +241,20 @@ routing {
 }
 ```
 
-`wan_interface: auto` follows IPv4 and IPv6 default-route interfaces in the main
-routing table. Default routes found only in policy-routing tables do not enable
-automatic capture; list those interfaces explicitly when needed.
+Configuration notes:
 
-Core transparently relays captured DNS on TCP/UDP port 53 using ordinary routing.
-Advanced upstream selection and response caching use optional [DNS plugins](configuration/dns.md).
-
-Compose `rule_set` fragments with ordered `use` statements. Each `policy` declares one fallback; `default: policy_name` and interface bindings can select the same policy. See [routing](configuration/routing.md) and [separate configuration files](configuration/separate-config.md) for complete examples.
-
-See more at [example.dae](../../example.dae).
-
-If you use PVE, refer to [#37](https://github.com/daeuniverse/dae/discussions/37).
+- **`wan_interface: auto`**: Follows IPv4 and IPv6 default-route interfaces in the main routing table. Default routes that exist only in policy-routing tables are not auto-detected—list those interfaces explicitly.
+- **DNS**: Core transparently relays captured TCP/UDP port 53 traffic using normal routing. For upstream selection and caching, use optional [DNS plugins](configuration/dns.md).
+- **Modular routing**: Compose `rule_set` fragments with ordered `use` statements; each `policy` defines one fallback, and both `default: policy_name` and interface bindings can share a policy. See [Routing](configuration/routing.md), [Separate Configuration Files](configuration/separate-config.md), and [example.dae](../../example.dae).
+- **Proxmox VE (PVE)**: See [discussion #37](https://github.com/daeuniverse/dae/discussions/37).
 
 ## PPPoE Interface
 
-If you want to proxy PPPoE interface, please set wan/lan_interface to the interface generated by pppd (i.e., ppp0 / pppoe-wan) instead of the physical interface.
-If you just using PPPoE interface for wan, simply set wan_interface to "auto".
+To proxy a PPPoE interface, bind `wan_interface` or `lan_interface` to the interface created by `pppd` (for example, `ppp0` or `pppoe-wan`), not the underlying physical NIC. If PPPoE is your WAN, `wan_interface: auto` works automatically.
 
-## Reload and suspend
+## Reload and Suspend
 
-When the configuration changes, it is convenient to use command to hot reload the configuration, and the existing connection will not be interrupted in the process. When you want to suspend dae, you can use command to pause.
-
-See [Reload and suspend](user-guide/reload-and-suspend.md).
+Hot-reload configuration changes without interrupting existing connections, or pause interception temporarily with `dae suspend`. See [Reload and Suspend](user-guide/reload-and-suspend.md).
 
 ## Troubleshooting
 

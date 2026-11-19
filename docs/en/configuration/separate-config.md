@@ -1,8 +1,8 @@
 # Separate Configuration Files
 
-Use `include` to keep nodes, DNS and routing in separate files. Routing policies can compose shared `rule_set` fragments with ordered `use` statements, including nested references.
+Use `include` to split nodes, DNS, and routing across multiple files. Routing policies compose shared `rule_set` fragments with ordered `use` statements, including nested fragment references.
 
-Relative include paths are resolved from the directory containing the entry configuration file, even inside an included file. Absolute paths are used as-is, but every included file must remain below the entry configuration directory.
+**Path resolution**: Relative `include` paths always resolve from the directory containing the entry config file (even when written inside an included file). Absolute paths are used as-is, but every included file must reside under the entry config directory.
 
 ## Directory layout
 
@@ -20,7 +20,7 @@ Relative include paths are resolved from the directory containing the entry conf
 
 ## Configuration files
 
-`config.dae`:
+### `config.dae`
 
 ```shell
 # config.dae
@@ -39,9 +39,9 @@ global {
 }
 ```
 
-The DNS policy below requires the optional `dns-router` plugin. Before building, copy `plugins.cfg.example` to a local `plugins.cfg` if needed, uncomment `dns-router:github.com/daeuniverse/dae/plugins/dns-router`, and run `make`. See [DNS](dns.md#optional-plugins) for plugin configuration.
+### `config.d/dns.dae`
 
-`config.d/dns.dae`:
+This example uses the optional `dns-router` plugin. Before building, copy `plugins.cfg.example` to `plugins.cfg` if needed, uncomment `dns-router:github.com/daeuniverse/dae/plugins/dns-router`, and run `make`. See [DNS](dns.md#optional-plugins) for details.
 
 ```shell
 # config.d/dns.dae
@@ -66,7 +66,7 @@ plugins {
 }
 ```
 
-`config.d/node.dae`:
+### `config.d/node.dae`
 
 ```shell
 # config.d/node.dae
@@ -92,7 +92,7 @@ group {
 }
 ```
 
-`config.d/10-base.dae`:
+### `config.d/10-base.dae`
 
 ```shell
 # config.d/10-base.dae
@@ -107,7 +107,7 @@ routing {
 }
 ```
 
-`config.d/20-regional.dae`:
+### `config.d/20-regional.dae`
 
 ```shell
 # config.d/20-regional.dae
@@ -123,7 +123,7 @@ routing {
 }
 ```
 
-`config.d/30-policies.dae`:
+### `config.d/30-policies.dae`
 
 ```shell
 # config.d/30-policies.dae
@@ -145,7 +145,7 @@ routing {
 }
 ```
 
-`config.d/40-interfaces.dae`:
+### `config.d/40-interfaces.dae`
 
 ```shell
 # config.d/40-interfaces.dae
@@ -160,16 +160,15 @@ routing {
 
 ## Composition and precedence
 
-- Keep a `routing { ... }` wrapper in each file. Declare each named fragment and policy once across the merged configuration; compose large policies using `use`.
-- References may precede declarations. Rules and uses determine matching order, independently of filenames. `use: a, b` references a then b; cycles are rejected.
-- Fragments cannot contain fallback. Each policy declares exactly one fallback. Here, `main` and `lan` share the rules in `regional`, with `my_group` and `direct` as their respective fallbacks.
-- `default: main` selects the default policy. Interface bindings independently select complete policies. `wg0` selects `tunnel`, which runs only `base` before falling back to `my_group`. Several interfaces and the default may select the same policy.
-- Interface names are exact and cannot be bound twice. Configure traffic capture with `global.lan_interface` / `global.wan_interface`; routing bindings alone do not attach dae to devices.
-- A single default policy may instead write rules, uses and fallback directly inside `routing`, alongside fragment and named policy declarations. In that form, omit `default: policy_name`.
+- **Wrapper and uniqueness**: Keep a `routing { ... }` wrapper in every routing file. Declare each named fragment and policy once across the merged config, and compose larger policies with `use`.
+- **Execution order**: References may precede declarations. Rule and `use` order — not filenames — determines matching order. `use: a, b` expands `a` then `b`; reference cycles fail validation.
+- **Fallbacks**: Fragments never contain `fallback`; each policy declares exactly one. Above, `main` and `lan` both reuse `regional` but fall back to `my_group` and `direct`, respectively.
+- **Policy assignment**: `default: main` sets the default policy, while `interface` binds exact device names to complete policies (`wg0` uses `tunnel`, running only `base` before `my_group`). Multiple interfaces and `default` can share one policy, but an interface name cannot be bound twice.
+- **Capture vs binding**: Interface bindings do not attach dae to devices; configure `global.lan_interface` / `global.wan_interface` separately.
+- **Anonymous default policy**: For a single default policy, you can write rules, `use`, and `fallback` directly inside `routing` alongside `rule_set` and named `policy` blocks — omit `default: policy_name` in that case.
+- **Policy-local vs global sections**: Handwritten DNAT, `must`, and `bump` belong in the selected policy's `rules {}` (reuse flow fragments via `rules { use: name }`; declaring a fragment never applies it to other policies). MITM, literal-IP Surge Host mappings, and plugin routes stay global; `plugins { ... }` and `mitm { ... }` remain top-level sections. Domain Host entries are handled by DNS and do not create DNAT rules.
 
-Handwritten DNAT, must and bump belong in the selected policy's `rules {}`. Reuse flow fragments with `rules { use: name }`; declaring or compiling a fragment does not apply it to other policies. MITM, literal-IP Surge Host mappings and plugin routes retain global scope. `plugins { ... }` and HTTP/TLS settings in `mitm { ... }` remain top-level definitions. Domain Host entries handle DNS without creating DNAT rules.
-
-See [routing](routing.md) for matching and module precedence. After replacing the sample nodes, subscription URL and interface names, start dae with:
+See [routing](routing.md) for full matching and module precedence. After updating the sample nodes, subscription URL, and interface names, start dae with:
 
 ```sh
 dae run -c /etc/dae/config.dae

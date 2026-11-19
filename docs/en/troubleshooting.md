@@ -1,108 +1,90 @@
 # Troubleshooting
 
-## No network after `dae suspend`
+Common issues and how to diagnose them.
 
-Do not set dae as the DNS in DHCP setting. For example, you can set `223.5.5.5` as DNS in your DHCP setting.
+## No Network After `dae suspend`
 
-Because dae will not hijack any DNS request if it was suspended.
+Do not hand out the dae host's IP as the DNS server in DHCP (use a reachable DNS server such as `223.5.5.5` instead). When suspended, dae stops intercepting DNS requests, so queries addressed directly to it will fail.
 
-## PVE related
+## Proxmox VE (PVE)
 
-- [PVE NIC Hardware passthrough](https://github.com/daeuniverse/dae/issues/43)
+- [PVE NIC hardware passthrough](https://github.com/daeuniverse/dae/issues/43)
 
-## Binding to WAN but no network
+## Binding to WAN, No Network Access
 
-### Troubleshoot local DNS service
+### Local DNS service conflict
 
-If you forward DNS to a local `adguardhome` or `mosdns`, refer to [external-dns](configuration/external-dns.md).
+If you forward DNS to a local `adguardhome` or `mosdns` instance, follow [External DNS](configuration/external-dns.md).
 
-### Troubleshoot firewall
+### Firewall blocking marked packets
 
-If you bind to wan, make sure firewall is stopped or mark `0x8000000` is allowed by firewall. Don't worry about the security of this port because this port has its own firewall rule.
+When binding to WAN, either disable the host firewall or allow packets carrying mark `0x8000000` (dae's listener port is already protected by its own rule).
 
-Usual firewalls on Linux:
+#### UFW
 
-```bash
-ufw
-firewalld
-```
-
-#### ufw
-
-UFW users may need some extra steps to make sure `Binding to LAN` working.
-
-Such as adding as follows to `/etc/ufw/before*.rules`:
+Add the following rules to allow marked packets (also required for LAN binding in some UFW setups):
 
 ```bash
-# before.rules
+# /etc/ufw/before.rules
 -A ufw-before-input -m mark --mark 0x8000000 -j ACCEPT
 
-# before6.rules
+# /etc/ufw/before6.rules
 -A ufw6-before-input -m mark --mark 0x8000000 -j ACCEPT
 ```
 
 #### firewalld
 
-If you use firewalld, it is hard to add mark support. You have to execute following commands every time machine boot and firewall rule changes:
+`firewalld` does not natively persist mark rules cleanly; insert the nftables rule after every boot and firewall reload:
 
 ```bash
 sudo nft 'insert rule inet firewalld filter_INPUT mark 0x8000000 accept'
 ```
 
-## Binding to LAN but bad DNS in other machines
+## Binding to LAN, DNS Fails on Client Devices
 
-### Troubleshoot config of dae
+### Check interface bindings
 
-Make sure you have bind to the correct LAN interfaces.
+Verify that `lan_interface` lists all LAN interfaces you want to serve. If the same NIC serves both WAN and LAN, set both `wan_interface: eth1` and `lan_interface: eth1`. For multiple LAN interfaces, separate them with commas: `lan_interface: eth1,docker0`.
 
-For example, if your use the same interface eth1 for WAN and LAN, write it as `wan_interface: eth1` and also in `lan_interface: eth1`. If the LAN interfaces you want to proxy are eth1 and docker0, write them both as `lan_interface: eth1,docker0`.
+### Check port 53 conflicts
 
-### Troubleshoot DNS
-
-To verify on another machine in LAN:
+From a LAN client, compare IP connectivity against DNS resolution:
 
 ```bash
 curl -i 1.1.1.1
 curl -i google.com
 ```
 
-If the first line has a response and the second line doesn't, check whether port `53` is occupied by others on dae's machine.
+If `1.1.1.1` succeeds while `google.com` fails, check whether another service on the dae host is listening on port `53`:
 
 ```bash
-netstat -ulpen|grep 53
-# or
-# lsof -i:53 -n
+netstat -ulpen | grep 53
+# or:
+lsof -i:53 -n
 ```
 
-If does, stop the service process or change its listening port from 53 to others. Do not forget to modify `/etc/resolv.conf` to make DNS accessible (for example, with content `nameserver 223.5.5.5`, but do not use `nameserver 127.0.0.1`).
+Stop that service or move it off port `53`, and make sure `/etc/resolv.conf` points to a reachable DNS server (for example, `nameserver 223.5.5.5`, not `127.0.0.1`).
 
-## Fail to load eBPF objects
+## Failed to Load eBPF Objects
 
-Run the kernel preflight with the same privileges and container environment as
-the daemon:
+Run the kernel preflight with the **exact same privileges and container environment** as the daemon:
 
 ```sh
 sudo dae check-kernel
 ```
 
-The [kernel requirements](README.md#kernel-configurations) describe the supported
-version, configuration and mounts. A recent kernel can still lack BTF,
-cgroup BPF or the required tracing support. Missing Netkit support selects veth
-with TCX; at least one of Netkit or veth must be available. Permission errors can also come from
-capabilities, mount permissions or a container's syscall policy.
+Common causes:
 
-For verifier failures, set `global.log_level: trace` in the configuration and
-rerun `dae run -c <config>` to include the verifier log. Rebuild using the
-[documented toolchain](user-guide/build-by-yourself.md#build-dependencies);
-CI uses Clang/LLVM 15. Map allocation errors also depend on available memory and
-the configured [BPF map capacities](user-guide/build-by-yourself.md#bpf-map-capacities).
-Unsupported TCP sockets or kernel counters select buffered relay before forwarding
-starts. Failures in the core production BPF collection prevent startup.
+- **Missing kernel features or mounts**: Check [Kernel Configurations](README.md#kernel-configurations). Even a 6.13+ kernel can lack BTF, cgroup BPF, tracing metadata, or both Netkit and veth. Container capabilities, mounts, and seccomp policies can also block BPF syscalls.
+- **Verifier failures**: Set `global.log_level: trace` and run `dae run -c <config>` to capture the kernel verifier log. Rebuild with the [documented toolchain](user-guide/build-by-yourself.md#build-dependencies) (Clang 15+; CI tests Clang 15–23).
+- **Map allocation errors**: Check available memory and [BPF map capacities](user-guide/build-by-yourself.md#bpf-map-capacities).
 
-## Native QuickJS build or executable does not start
+Note that unsupported TCP sockets or missing kernel counters simply fall back to buffered relay; failures in the core eBPF collection abort startup.
 
-- The Surge QuickJS backend requires `CGO_ENABLED=1`. Use `make SURGE_RUNTIME=quickjs`, or select the cgo-free Node backend with `make SURGE_RUNTIME=nodejs` (direct Go commands use `-tags=surge_nodejs`).
-- Missing `stdlib.h`, unsupported machine instructions, or incompatible object files during cross-compilation usually indicate that `CC` or its sysroot targets the build host instead of `GOARCH`. eBPF's `CLANG` is a separate host tool.
-- An existing executable that reports `No such file or directory` may reference an unavailable ELF interpreter. Check `readelf -lW ./dae` and `readelf -dW ./dae`. A Nix-built dynamic executable can depend on `/nix/store`; a glibc executable cannot be assumed to run on Alpine.
+## QuickJS Build Fails or Binary Will Not Start
 
-For a portable executable, follow the [static musl build instructions](user-guide/build-by-yourself.md#musl) and run `scripts/check-static.sh dae`. No separate QuickJS shared library is required.
+- **Missing cgo**: The default Surge QuickJS backend requires `CGO_ENABLED=1` (`make SURGE_RUNTIME=quickjs`). For a cgo-free build, use `make SURGE_RUNTIME=nodejs` (or `-tags=surge_nodejs` with direct `go` commands).
+- **Cross-compile C errors**: Missing `stdlib.h`, unsupported instructions, or incompatible object files usually mean `CC` or its sysroot targets the build host rather than `GOARCH`. (`CLANG` is a separate host tool for eBPF.)
+- **`No such file or directory` when running an existing binary**: Usually a missing dynamic linker (ELF interpreter)—for example, a Nix dynamic binary referencing `/nix/store`, or a glibc binary run on Alpine. Inspect with `readelf -lW ./dae` and `readelf -dW ./dae`.
+
+For a self-contained portable binary (no separate QuickJS shared library needed), build a [static musl binary](user-guide/build-by-yourself.md#musl) and verify it with `scripts/check-static.sh dae`.

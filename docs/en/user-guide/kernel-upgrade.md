@@ -1,8 +1,10 @@
 # Kernel Upgrade Guide
 
-dae requires Linux 6.13 or newer with BPF, BTF, Netkit or veth, and the other options listed in the [quick-start requirements](../README.md). Netkit is preferred; kernels without Netkit use veth with TCX. Containers use the host kernel and cannot upgrade it from inside the container.
+dae requires **Linux 6.13 or newer** with BPF, BTF, Netkit (preferred) or veth with TCX, and the other capabilities listed in [Kernel Configurations](../README.md#kernel-configurations). Containers share the host kernel and cannot upgrade it from inside.
 
-Check the running kernel before changing it:
+## 1. Inspect the Current Kernel
+
+Check your version, runtime support, and kernel config before upgrading:
 
 ```shell
 uname -r
@@ -10,10 +12,13 @@ sudo dae check-kernel
 zcat /proc/config.gz 2>/dev/null || cat "/boot/config-$(uname -r)" /boot/config 2>/dev/null
 ```
 
-Install a distribution-supported kernel that is explicitly version 6.13 or newer. Package names, bootloader steps, and available kernel configurations vary by distribution, so follow its current documentation rather than copying commands for a different release. Check BTF and either `CONFIG_NETKIT` or `CONFIG_VETH` even when the version is new enough.
+- If `check-kernel` reports only missing permissions or mounts (such as `/sys/fs/bpf` or cgroup v2), fix the runtime environment instead of upgrading the kernel.
+- TCP splice acceleration uses the Go standard library and needs no extra BPF tracing features.
 
-The check also reports missing permissions and mounts; these need environment
-configuration rather than a kernel upgrade. TCP splice acceleration uses the Go
-standard library and does not require additional BPF tracing support.
+## 2. Install a Supported Kernel
 
-Keep the previous kernel as a recovery option, reboot, and verify both the version and configuration again. dae does not publish or maintain third-party kernel packages.
+Follow your distribution's current documentation to install an explicitly supported **Linux 6.13+** kernel (package names and bootloader steps vary by distro; dae does not publish third-party kernel packages). Verify that the target kernel enables BTF and either `CONFIG_NETKIT` or `CONFIG_VETH`—a newer version number alone is not enough.
+
+## 3. Reboot and Verify
+
+Keep the previous kernel entry as a fallback in your bootloader, reboot into the new kernel, and re-run `uname -r` and `sudo dae check-kernel` to confirm everything passes.

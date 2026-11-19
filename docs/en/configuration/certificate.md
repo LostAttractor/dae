@@ -1,31 +1,29 @@
 # Local CA and Client Certificates
 
-The daemon manages dae's local CA. API HTTPS and transparent MITM share the same certificate identity. The API does not depend on MITM: setting only `api.listen` makes both HTTP and HTTPS pages and the complete API available on the same port.
+dae manages a single local CA shared by the API HTTPS server and transparent MITM. Setting `api.listen` alone serves both HTTP and HTTPS pages plus the full API on that port—MITM does not need to be enabled.
 
 ## Automatic initialization and persistence
 
-No certificate paths are required by default. During configuration preparation, the daemon generates a self-signed root CA if no certificate is configured and the managed directory does not exist. This is independent of TCP API listening and `mitm.enabled`, so the Unix API can also export the public certificate:
+You do not need to configure certificate paths. During configuration preparation, if no explicit CA is configured and the managed directory does not exist, dae automatically generates a self-signed root CA. This runs even when the TCP API and `mitm.enabled` are off, so the Unix API can still export the public certificate.
 
 | Item | Default |
 | --- | --- |
-| Managed directory | `/var/lib/dae/pki`, permissions `0700` |
-| Public certificate | `ca.pem`, permissions `0644` |
-| Private key | `ca.key`, permissions `0600` |
-| Name and validity | `dae Local CA`, 3650 days |
+| Managed directory | `/var/lib/dae/pki` (mode `0700`) |
+| Public certificate | `ca.pem` (mode `0644`) |
+| Private key | `ca.key` (mode `0600`) |
+| Common name & validity | `dae Local CA`, 3650 days |
 
-`DAE_LOCATION_CACHE` changes the base directory; the managed directory is always its `pki` subdirectory. Startup, reloads and changes to the MITM switch reuse the same CA. Disabling TCP API listening or MITM neither deletes nor regenerates it. Generation atomically publishes the complete directory, preserving a single identity even with concurrent initialization.
+Key storage and lifecycle rules:
 
-If a certificate in an existing managed directory is missing, corrupted or expired, or the private key has incorrect permissions or does not match, startup or reload fails instead of automatically replacing the CA. A failed reload preserves the running configuration. Restore the original files or explicitly configure a new CA. Back up the entire `pki` directory, including the private key; do not delete it as temporary cache data. The log records the accepted CA's SHA-256 fingerprint.
-
-Automatic generation only supplies the server's certificate source; clients must still install and trust the public CA. The private key always stays on the dae host.
-
-The API HTTPS management leaf certificate and private key are stored separately under `/var/lib/dae/api-tls`, keyed by CA fingerprint and router IP; this directory is also controlled by `DAE_LOCATION_CACHE`. Each identity is atomically saved in a PEM file with permissions `0600`. Access, restarts and reloads reuse the same certificate and key while they remain valid. Management leaf certificates are valid for 90 days, capped by the CA's expiry; issuance and persistence occur only when the file is missing or the certificate has expired. Existing files with corruption, mismatched keys or unsafe permissions are rejected rather than silently replaced.
-
-Certificate trust tests issue a separate temporary leaf certificate and a new key, held only in memory. The challenge lasts one minute; the temporary certificate allows five additional minutes for client clock skew, capped by the CA's expiry, without extending the challenge deadline. During a test, only new TLS connections from the initiating source IP to that router IP use the challenge certificate. A successful proof consumes the challenge; unfinished challenges expire. Once no challenges remain for that address pair, new connections use the original management certificate again. Clients sharing a source IP share this temporary selection. Tests do not rewrite management certificate files, and a restart discards all temporary challenges. Short-lived MITM leaf certificates still use a separate in-memory cache.
+- **Base directory & reuse**: `DAE_LOCATION_CACHE` changes the base directory; the managed CA always lives in its `pki` subdirectory. Startups, reloads, and MITM toggles reuse the same CA. Disabling TCP API listening or MITM never deletes or regenerates it. Generation publishes the directory atomically, preserving a single identity even under concurrent initialization.
+- **No silent replacement**: If files in an existing managed directory are missing, corrupted, expired, mismatched, or have unsafe permissions, startup or reload fails instead of silently generating a new CA (a failed reload keeps the running configuration). Restore the files or explicitly configure a new CA. Back up the entire `pki` directory, including `ca.key`—do not treat it as disposable cache. Startup logs record the accepted CA's SHA-256 fingerprint.
+- **Client trust**: Automatic generation only provides the server identity; clients must still install and trust `ca.pem`. The private key never leaves the dae host.
+- **API management leaf certificates**: Stored separately under `$DAE_LOCATION_CACHE/api-tls` (default `/var/lib/dae/api-tls`), keyed by CA fingerprint and router IP, as atomic mode-`0600` PEM files. Each certificate is valid for 90 days (capped by CA expiry) and reused across restarts and reloads until missing or expired. Corrupted, mismatched, or unsafe-permission files are rejected rather than replaced.
+- **Temporary test & MITM certificates**: CA trust tests issue a separate in-memory leaf certificate and key for the 1-minute challenge (plus 5 minutes for client clock skew, capped by CA expiry, without extending the challenge deadline). Only new TLS connections from the initiating source IP to that router IP receive it; once proved or expired and no challenges remain for that address pair, new connections revert to the management certificate. Clients sharing a source IP share this temporary selection. Tests never rewrite `api-tls` files, and restarts discard pending challenges. Short-lived MITM leaf certificates use their own separate in-memory cache.
 
 ## Explicit CA configuration and commands
 
-To use an existing CA, configure it at the top level:
+To bring your own CA, configure the top-level `certificate` block:
 
 ```text
 certificate {
@@ -34,7 +32,11 @@ certificate {
 }
 ```
 
-Both paths must be set or both left empty. Relative paths are resolved against `DAE_LOCATION_CACHE`. Explicit paths only load and validate the certificate and private key; missing files are not generated, and there is no fallback to the managed CA.
+- Set both `ca_cert` and `ca_key`, or leave both empty.
+- Relative paths resolve against `DAE_LOCATION_CACHE`.
+- Explicit paths are load-only: missing files are not auto-generated, and dae does not fall back to the managed CA.
+
+Inspect or export the public certificate with the CLI:
 
 ```sh
 sudo dae ca info
@@ -43,32 +45,42 @@ sudo dae ca export --format der --output /tmp/dae-ca.cer
 sudo dae ca export --format mobileconfig --output /tmp/dae-ca.mobileconfig
 ```
 
-`info` reads only the public certificate and displays its validity, serial number and SHA-256 fingerprint. `export` exports only the public certificate, writing PEM to standard output by default and refusing to overwrite output files. Commands use the managed directory by default. The service and terminal should use the same `DAE_LOCATION_CACHE`; see [Cache directory (Chinese)](../../zh/configuration/cache-directory.md). Both `info` and `export` accept `--cert` to select another public certificate.
+- `dae ca info` reads only the public certificate and prints its validity, serial number, and SHA-256 fingerprint.
+- `dae ca export` exports only the public certificate (defaulting to PEM on stdout) and refuses to overwrite existing output files.
+- Both commands default to the managed directory (ensure your terminal uses the same `DAE_LOCATION_CACHE` as the service; see [Cache directory (Chinese)](../../zh/configuration/cache-directory.md)) and accept `--cert` to read another public certificate.
 
-You can also generate the managed CA before the first startup with `sudo dae ca generate`, or specify both paths to generate a separate CA:
+You can pre-generate the managed CA with `sudo dae ca generate`, or generate a separate CA at explicit paths (resolved relative to the current working directory):
 
 ```sh
 sudo dae ca generate --cert /srv/dae/home.pem \
   --key /srv/dae/home.key --name 'Home dae CA' --valid-days 3650
 ```
 
-Generation refuses to overwrite existing files or a managed directory. Explicit CLI paths are relative to the current working directory. To replace the CA, generate it at new paths, install and trust it on clients, then update the `certificate` section and reload. After the new identity is published, old TLS connections cannot access the new CA's metadata; ordinary reloads using the same CA preserve HTTPS connections. Once successful, remove the old certificate from clients and archive or delete the old private key.
+`generate` refuses to overwrite existing files or an existing managed directory.
+
+To rotate an existing CA:
+
+1. Generate the new CA at new paths, then install and trust it on your clients.
+2. Update the `certificate` block and reload dae. After publishing the new identity, old TLS connections cannot read the new CA's metadata (ordinary reloads keeping the same CA preserve HTTPS connections).
+3. Once verified, remove the old certificate from clients and archive or delete the old private key.
 
 ## Providing downloads for iPhone / iPad
 
-Configure `global { lan_interface: br-lan }` and `api { listen: 9080 allow_lan_anonymous: true }`, then reload; replace the interface name with the actual LAN interface. Open `http://192.168.1.1:9080/` in Safari, substituting the router's actual LAN IP. The native API requires a direct connection by IP, and a bare port requires a LAN interface pattern. A pattern with no currently matching interfaces does not fall back to all addresses. MITM need not be enabled: the page's **Certificate & browser verification** section provides downloads and HTTPS verification. The HTTP page is only an anonymous installation guide and does not accept API keys. If anonymous access is disabled, first export the public CA through the local Unix API and distribute it through a trusted channel.
+You can serve the CA profile directly on your LAN without enabling MITM. Configure `global { lan_interface: br-lan }` and `api { listen: 9080 allow_lan_anonymous: true }` (using your actual LAN interface), reload, and open `http://<router-lan-ip>:9080/` in Safari.
 
-1. Compare the page's fingerprint with the SHA-256 fingerprint in dae's startup log or `dae ca info`.
-2. In the **Download** menu, choose **Configuration profile** to download `ca.mobileconfig`.
+The native API requires a direct IP connection, and a bare port requires `global.lan_interface` (if no interface matches, it waits rather than falling back to all addresses). The HTTP page is an anonymous setup guide only and does not accept API keys. If `allow_lan_anonymous` is disabled, export `ca.pem` or `ca.mobileconfig` over the local Unix API and distribute it through a trusted channel.
+
+1. Match the page's SHA-256 fingerprint against the dae startup log or `dae ca info`.
+2. Open **Certificate & browser verification → Download** and choose **Configuration profile** (`ca.mobileconfig`).
 3. Install the profile in **Settings → General → VPN & Device Management**.
-4. Enable full trust for this CA in **Settings → General → About → Certificate Trust Settings**.
-5. Return to the page and click **Test certificate**. Confirm that **CA trust** shows **CA trusted by this browser**; you can then use `https://192.168.1.1:9080/`.
-6. For transparent MITM, enable MITM in the daemon, then set **HTTPS Modules** to **On** for the current device. The page automatically tests again and displays the **HTTPS interception** result.
+4. Enable full trust in **Settings → General → About → Certificate Trust Settings** (manual installation alone does not grant TLS trust; see [Apple's instructions](https://support.apple.com/en-us/102390)).
+5. Return to the page and click **Test certificate**. Once **CA trust** shows **CA trusted by this browser**, you can switch to `https://<router-lan-ip>:9080/`.
+6. For transparent MITM, enable MITM in dae and set **HTTPS Modules** to **On** for this device. The page automatically re-tests and shows the **HTTPS interception** result.
 
-Manual installation does not automatically grant TLS trust; step 4 is required. See [Apple's official instructions](https://support.apple.com/en-us/102390). Before removing the profile, turn off MITM for the device.
+Turn off MITM for the device before removing the profile.
 
-Through an HTTPS reverse proxy, key/Cookie access can still download the CA, but self-device features and browser CA/MITM verification are unavailable. Verification requires a direct connection to the native API by IP. The browser trusting the proxy page's certificate, the proxy verifying dae's CA, and the browser trusting dae's CA are three different facts; the proxy's upstream TLS handshake cannot replace browser verification. Development mode does not additionally hide verification controls; availability depends on actual direct connectivity and authorization.
+### Verification and proxy notes
 
-HTTPS login sessions use the `__Host-dae-session` HttpOnly Cookie; the HTTP setup page does not use it to log in. Cookies for the same hostname/IP are not isolated by port. A dedicated hostname is recommended for an independent management page, deployed according to the [same-origin HTTPS reverse proxy example](api-client.md#same-origin-https-reverse-proxy).
-
-Tests temporarily serve a newly issued challenge certificate for connections from the initiating source IP to that router IP and require a new TLS handshake. A previously accepted certificate warning does not count as CA trust. You do not need to visit HTTPS first: test directly from the HTTP installation page. The persistent management certificate, CA and MITM certificates remain unchanged. The temporary certificate is removed when its challenge is proved or expires, and the management certificate is restored once no challenges remain for that address pair. New HTTPS connections relying only on an exception for the management certificate may be rejected while a challenge is valid; use the HTTP installation page in that case. Tests verify only the current browser, not the system or other applications' trust stores, and work without a MAC or enabled MITM. Transparent MITM uses an additional short-lived challenge at a virtual IP:443 to confirm actual capture and decryption; see [Certificate and MITM tests](api.md#certificate-and-mitm-tests).
+- **Direct IP required for verification**: Through an HTTPS reverse proxy, key/cookie access can still download the CA, but self-device features and browser CA/MITM verification are unavailable. Browser trust in the proxy's certificate, proxy trust in dae's CA, and browser trust in dae's CA are three distinct facts—a proxy's upstream TLS handshake cannot prove browser trust. Availability depends on actual direct connectivity and authorization, including in development mode.
+- **How trust testing works**: Tests serve a fresh in-memory challenge certificate for `(source IP, router IP)` and require a new TLS handshake, so previously accepted certificate warnings never count as CA trust. Test directly from the HTTP setup page without opening HTTPS first; while a challenge is active, new HTTPS connections relying only on a management-certificate exception may be rejected (fall back to the HTTP setup page to install and trust the CA). Tests verify only the invoking browser—not the OS or other apps—and require neither a device MAC nor MITM. Transparent MITM runs a second short-lived challenge against a virtual IP:443 to confirm actual capture and decryption; see [Certificate and MITM tests](api.md#certificate-and-mitm-tests).
+- **Cookies and hostname isolation**: HTTPS login sessions use the `__Host-dae-session` HttpOnly cookie, which the HTTP setup page never uses. Because cookies are not isolated by port, use a dedicated management hostname when hosting through a [same-origin HTTPS reverse proxy](api-client.md#same-origin-https-reverse-proxy).

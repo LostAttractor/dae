@@ -2,7 +2,7 @@
 
 [**简体中文**](../zh/how-it-works.md) | [**English**](./how-it-works.md)
 
-dae uses [eBPF](https://en.wikipedia.org/wiki/EBPF) programs attached through TCX at Linux traffic-control ingress and egress hooks. These programs split traffic before it enters the TCP/IP network stack without creating a `clsact` qdisc. The position of traffic control in the Linux network stack is illustrated below (the diagram shows the receive path; the send path is reversed), where netfilter represents iptables/nftables.
+dae attaches [eBPF](https://en.wikipedia.org/wiki/EBPF) programs via TCX at Linux traffic-control ingress and egress hooks, splitting traffic before it enters the TCP/IP stack without creating a `clsact` qdisc. The diagram below shows where traffic control sits in the Linux network stack (receive path; the send path is reversed), with `netfilter` representing iptables/nftables.
 
 ![Network Stack Path](../netstack-path.webp)
 
@@ -10,69 +10,79 @@ dae uses [eBPF](https://en.wikipedia.org/wiki/EBPF) programs attached through TC
 
 ### Splitting Criteria
 
-dae supports traffic splitting based on domain name, source IP, destination IP, source port, destination port, TCP/UDP, IPv4/IPv6, process name, MAC address, and other factors.
+dae splits traffic by domain name, source/destination IP, source/destination port, TCP/UDP, IPv4/IPv6, process name, MAC address, and more:
 
-Among these, source IP, destination IP, source port, destination port, TCP/UDP, IPv4/IPv6, and MAC address can be obtained by parsing MACv2 frames.
+- **Packet headers (MACv2 frames)**: Source/destination IP, source/destination port, TCP/UDP, IPv4/IPv6, and MAC address are parsed directly from packet headers in eBPF.
+- **Process name**: Collected by hooking local `socket`, `connect`, and `sendmsg` syscalls on cgroup v2 and reading the command line from the task control block—far faster than userspace proxies that scan `procfs` (which can take tens of milliseconds). The process tag lives on the socket and is freed with it; kernel-created MPTCP subflows inherit the parent connection's process. When WAN interception is enabled, the same cgroup v2 attachment identifies dae's own sockets, so it is required and attached before dae opens outbound connections.
+- **Domain name**: Learned by intercepting DNS traffic and mapping queried domains to resolved IPs. This design avoids Fake IP's inability to split by IP and cache pollution, and avoids kernel-side SNI sniffing (which only covers TLS/HTTP and exceeds eBPF complexity/loop constraints). Two tradeoffs remain:
+  1. Shared IPs (e.g., domestic and foreign sites on one IP accessed together) or browser DNS caches can cause misjudgment.
+  2. Client DNS traffic must pass through dae (either via dae as gateway or by routing DNS through it); otherwise domain rules will not match.
 
-The **process name** is obtained by monitoring local process socket, connect, and sendmsg system calls in the cgroupv2 mount point. It then reads and parses the command line from the process control block. This method is significantly faster than user-space programs like Clash that scan the entire procfs to obtain process information (the latter might take even tens of milliseconds). The process is recorded on the socket itself and released with it; kernel-created MPTCP subflows belong to the process of their connection. When WAN interface interception is enabled, the same cgroupv2 attachment identifies dae's own sockets and is therefore required. dae attaches it before opening outbound connections.
+### Userspace Sniffing and Rerouting
 
-The **domain name** is obtained by intercepting DNS requests and associating the requested domain name with the corresponding IP address. However, this method has some potential issues:
+Traffic already admitted to userspace can be sniffed and reevaluated without expanding kernel capture rules:
 
-1. It might lead to misjudgment. For example, if a domestic and a foreign website sharing the same IP address are accessed simultaneously within a short period, or if the browser employs DNS caching.
-2. The user's DNS requests must traverse dae. This can be achieved by setting dae as the DNS server or using a public DNS while dae serves as the gateway.
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `dial_target_override` | `true` | Uses a verified sniffed domain as the dial target for proxied connections so the proxy server resolves it. Direct connections always dial the client's chosen IP. |
+| `sniff_verify_mode` | `loose` | Controls how sniffed domains are verified against DNS records. |
+| `reroute_mode` | `while_possible` | `while_needed`: reevaluates traffic already in userspace with its verified domain. `while_possible`: also admits traffic from an unavailable proxy group to userspace instead of degrading in-kernel, allowing rerouting to a healthy outbound. `none`: preserves valid kernel decisions. |
 
-Despite these challenges, this approach is already an optimal solution compared to other methods. For instance, the Fake IP approach cannot perform IP-based splitting and is plagued by severe cache pollution issues. Similarly, domain sniffing can only intercept traffic like TLS/HTTP. While SNI sniffing for traffic splitting is effective, eBPF's limitations on program complexity and its lack of support for loops prevent us from implementing domain sniffing in the kernel space.
+Only a verified domain can override a valid kernel routing decision. Without one, traffic handed to userspace falls back to the destination IP's DNS mappings (the same evidence the kernel uses) and is rejected if ambiguity cannot be resolved.
 
-Hence, if DNS requests cannot pass through dae, domain-based splitting will not succeed.
+### Interface Hook Ordering
 
-> dae sniffs domains in traffic already admitted to userspace. `dial_target_override` (default `true`) controls whether a verified sniffed domain replaces the dial target of proxied connections, allowing the proxy server to resolve it again. Direct connections always dial the destination IP the client chose, so the client selects the address family and every address it tries is routed. `sniff_verify_mode` (default `loose`) controls verification against DNS records.
->
-> `reroute_mode` (default `while_possible`) controls whether information obtained in userspace triggers a new routing evaluation. `while_needed` reevaluates traffic already in userspace with its verified sniffed domain; `while_possible` also admits traffic of a group with no connectivity to userspace instead of degrading it in the kernel, so it can be rerouted to an available outbound; `none` preserves valid kernel routing decisions. Only a verified domain can change a valid kernel decision. Without a trusted domain, traffic the kernel hands to userspace for a decision is routed with the destination IP's DNS mappings, the same evidence the kernel used, and rejected when their ambiguity cannot be resolved. Domain sniffing and rerouting do not expand kernel capture predicates.
+Interface BPF programs decide whether to redirect each packet to dae's private Netkit/veth proxy path or let it pass directly. When an interface is bound as both WAN and LAN, TCX runs **WAN → LAN** on ingress and **LAN → WAN** on egress. Pre-existing TCX programs retain higher priority and must return `TCX_NEXT` for dae's programs on the same hook to execute.
 
-dae performs traffic splitting in the interface BPF programs. On an interface configured for both roles, TCX runs WAN before LAN on ingress and LAN before WAN on egress. Programs already attached through TCX retain precedence and must return `TCX_NEXT` for dae's programs on the same hook to run. Depending on the result, traffic is either redirected into dae's private Netkit/veth path for proxying or allowed to bypass dae and go directly.
+## Proxy Mechanism
 
-### Proxy Mechanism
+For state ownership and reload ordering, see [Connection State and Reload Lifecycles](design/connection-lifecycle.md).
 
-For state ownership and reload ordering, see
-[Connection State and Reload Lifecycles](design/connection-lifecycle.md).
+### Kernel-to-Userspace Delivery
 
-The LAN/WAN programs redirect selected packets into a private L2 link pair. dae prefers Netkit with native hooks; when the kernel does not support Netkit, it uses veth with TCX ingress hooks on both ends. Both paths prepare packets for local delivery in dae's network namespace, where a BPF SK_LOOKUP program assigns the TCP or UDP listener from dae's socket map. Both preserve the original destination and return path. The backend does not change capture predicates or send unrelated direct traffic through userspace.
+Selected packets are redirected into a private L2 device pair: dae prefers **Netkit** native hooks and falls back to **veth** with TCX ingress hooks on both ends when Netkit is unavailable. Both paths prepare packets for local delivery in dae's network namespace, where a BPF `SK_LOOKUP` program assigns the TCP or UDP listener from dae's socket map while preserving the original destination and return path. Unrelated direct traffic never enters userspace.
 
-Captured connections that select native TCP direct forwarding use two concurrent Go `io.Copy` workers, allowing the standard library to use Linux `splice(2)`. The upload worker first flushes sniffed bytes while the download worker is already running. EOF half-closes the destination; an error or owner/policy abort closes both endpoints. MPTCP, protocol adapters and connections without usable kernel counters use the ordinary buffered relay. Ingress still uses a listener SOCKMAP and SK_LOOKUP. Accepted sockets are registered in a SOCKHASH only to accelerate ownership lookup; a miss uses the original network-namespace lookup. No SK_MSG or SK_SKB programs are attached to this SOCKHASH, so ordinary TCP relays retain `splice(2)`.
+### Native TCP Splice and Byte Accounting
 
-One Runtime monitor samples accepted payload writes using `TCP_INFO.bytes_acked` and `SIOCOUTQ`, excluding the handshake and FIN. Samples are monotonic lower bounds; each completed copy settles its exact byte count before half-close. Global, per-device, status and Prometheus totals share these counters. Sampling errors preserve the last total and suppress idle decisions. Queries do not sample or close connections.
+- **Zero-copy direct relay**: Captured connections routed to native TCP direct use two concurrent Go `io.Copy` workers, allowing Linux `splice(2)`. The upload worker flushes sniffed bytes first while the download worker is already running. EOF half-closes the peer; errors or owner/policy aborts close both ends. MPTCP, protocol adapters, and connections lacking usable kernel counters fall back to buffered copying.
+- **Socket lookup**: Accepted sockets register in a `SOCKHASH` solely to speed up ownership lookup (misses fall back to network-namespace lookup). No `SK_MSG` or `SK_SKB` programs attach to this map, so `splice(2)` stays enabled.
+- **Byte counters**: A single runtime monitor samples accepted payload writes via `TCP_INFO.bytes_acked` and `SIOCOUTQ` (excluding handshake and FIN). Running samples form monotonic lower bounds, and each finished copy settles exact byte counts before half-closing. Global, per-device, status, and Prometheus views share these totals. Sampling errors keep the last total and suppress idle closing; status queries never trigger sampling or closes.
 
-TCP keepalive and retransmission timeouts on both sockets detect unreachable peers. For peers that stay reachable but never finish, such as proxied streams behind a silent remote or a half-closed peer that never closes its side, ordinary and native TCP relays share a bidirectional payload-idle limit that follows the conntrack policy of the startup network namespace: `net.netfilter.nf_conntrack_tcp_timeout_established` while both directions are open, and `net.netfilter.nf_conntrack_tcp_timeout_close_wait` after either direction half-closes. Missing, invalid or overflowing values use 7440 and 60 seconds. Startup and successful reloads reread both values and apply them to existing relays. The monitor checks every five seconds and rechecks before closing. Payload and half-close renew the limit; ACKs, keepalives and retransmissions alone do not. DNS and MITM retain their protocol-specific lifecycles.
+### Idle Timeouts and Failure Detection
 
-Node-entry TCP sockets use keepalive after 15 seconds idle, with 5-second intervals and three unanswered probes. This detects idle connection loss in about 30 seconds, but does not cover connections with queued data. On plain TCP sockets, Linux 6.15 or newer also caps retransmission and zero-window probe intervals at 15 seconds with `TCP_RTO_MAX_MS`. Linux uses twice this cap as its receive-silence threshold when a peer shrinks its window to zero with data still in flight; the 15-second cap leaves that threshold at 30 seconds. Other established black holes can take several minutes to fail with the default `net.ipv4.tcp_retries2=15`, depending on the retransmission or probe state. There is no universal 30-second deadline.
+- **Payload-idle reclamation**: Both ordinary and native TCP relays enforce a bidirectional payload-idle timeout copied from the startup network namespace's conntrack sysctls:
+  - Open in both directions: `net.netfilter.nf_conntrack_tcp_timeout_established` (fallback `7440` s)
+  - Half-closed: `net.netfilter.nf_conntrack_tcp_timeout_close_wait` (fallback `60` s)
 
-A peer that keeps acknowledging a zero window can stay connected. dae does not set `TCP_USER_TIMEOUT`, which would also terminate such a live, backpressured connection. Older kernels and MPTCP sockets, including those that fell back to TCP, retain the kernel's retransmission policy and can take longer to fail. These socket settings do not apply to direct connections, bootstrap DNS or UDP sockets, and do not replace path health confirmation or change system sysctls.
+  Both values are reread at startup and on reload and apply to existing relays. The monitor checks every 5 seconds and rechecks before closing. Payload transfer and half-close renew the timer; pure ACKs, keepalives, and retransmissions do not. DNS and MITM keep protocol-specific lifecycles.
+- **Node-entry TCP sockets**: Keepalive starts after 15 s idle, probing every 5 s with 3 retries (~30 s to detect idle loss). On Linux 6.15+, plain TCP sockets also set `TCP_RTO_MAX_MS` to 15 s, giving a 30 s receive-silence threshold when a peer advertises a zero window with data in flight. Other established black holes follow default `net.ipv4.tcp_retries2=15` (often several minutes); there is no universal 30-second cap.
+- **Zero-window backpressure**: dae deliberately avoids `TCP_USER_TIMEOUT` so a live peer acknowledging zero-window probes is not killed. Older kernels and MPTCP sockets (including TCP fallbacks) use kernel retransmission defaults. These settings do not apply to direct, bootstrap DNS, or UDP sockets and do not modify system sysctls.
 
-With `mptcp: true`, connections to a node use MPTCP only toward addresses that negotiated it. Linux keeps no record of which destinations support MPTCP, and a connection whose peer answers with plain TCP keeps its MPTCP socket for life. dae therefore dials each node address with MPTCP until one such connection completes, separately per mark and interface, then keeps MPTCP for addresses that negotiated it and dials the others as plain TCP. A probe that falls back stays in use without redialing, even though its MPTCP socket cannot set `TCP_RTO_MAX_MS`; later connections to that address use plain TCP and can set it. Connections started while that probe is in progress use plain TCP, and a failed or canceled probe teaches nothing. Every `dae reload` forgets what was learned, also when the configuration is unchanged; resource refreshes keep it. Direct connections always try MPTCP.
+### MPTCP and TCP Fast Open
 
-With `tcp_fast_open: true`, node connections over plain TCP set `TCP_FASTOPEN_CONNECT`, including addresses that `mptcp` dials as plain TCP, and DNS and UDP traffic routed over these connections; MPTCP connections, direct connections, UDP sockets and node address lookups do not. The first connection to a server is a full handshake that requests a Fast Open cookie. Once the kernel holds the cookie, later dials return before the SYN, which leaves with the first write and carries it, saving a round trip; health-check latency drops accordingly. Node connections are always written first: TLS and transport handshakes, or a proxy request sent with the first payload or before the first read. Connection failures therefore surface on the first read or write instead of in the dial. Nodes that handshake while dialing, such as SOCKS5, HTTP and nodes over TLS, still fail within the dial budget. For nodes without such a handshake, such as Shadowsocks, or VMess or VLESS directly over TCP without TLS, connection setup follows the kernel's SYN retry policy and the socket's supported retransmission settings, not a fixed 30-second deadline; a relay left unanswered for 8 s still starts failure confirmation. Likewise, a dial to an unreachable node address that holds a cookie no longer falls back to the node's other addresses. The node server must enable Fast Open: the server bit of `net.ipv4.tcp_fastopen` and `TCP_FASTOPEN` on its listener. Servers without it issue no cookie and keep the full handshake. dae's network namespace needs the client bit (1) of `net.ipv4.tcp_fastopen`, which is the default; dae logs once if the kernel refuses the option.
+- **`mptcp: true`**: Linux does not cache which destinations support MPTCP, and a fallback connection stays on an MPTCP socket for life (which cannot set `TCP_RTO_MAX_MS`). dae therefore probes each node address per mark and interface until one dial completes: addresses that negotiate MPTCP keep using it, while others switch to plain TCP. In-flight fallback probes stay in use without redialing, concurrent dials during a probe use plain TCP, and failed or canceled probes record nothing. Every `dae reload` clears learned state (even if config is unchanged); resource refreshes keep it. Direct connections always try MPTCP.
+- **`tcp_fast_open: true`**: Sets `TCP_FASTOPEN_CONNECT` on plain TCP node connections (including addresses `mptcp` downgraded to plain TCP, plus DNS/UDP carried over them), but not on MPTCP, direct, UDP, or node-resolution sockets. The first connection obtains a TFO cookie; later dials return before SYN and carry the first write with the SYN, saving 1 RTT (and reducing measured health-check latency).
+  - **Failure timing**: Because node connections always write first, failures surface on the first read/write instead of during dial. Nodes with a dial-time handshake (SOCKS5, HTTP, TLS) still fail within the dial budget. Handshake-less nodes (Shadowsocks, plain TCP VMess/VLESS) follow kernel SYN retry and retransmit policy (an unanswered relay still triggers failure confirmation after 8 s), and unreachable addresses with a cached cookie no longer fall back to other node addresses.
+  - **Requirements**: The node server must enable TFO (`net.ipv4.tcp_fastopen` server bit and `TCP_FASTOPEN` on its listener). dae's network namespace needs the client bit (`1`, default); dae logs once if the kernel refuses it.
 
-In terms of benchmarking, dae's proxy performance slightly surpasses that of other proxy programs, but the difference is not significant.
+In benchmarks, dae's proxied throughput slightly edges out other proxy tools, though the gap is modest compared to direct traffic.
 
-### Direct Connection Mechanism
+## Direct Connection Mechanism
 
-Conventionally, traffic splitting involves passing traffic through a proxy program, navigating the splitting module, and then determining whether to use a proxy or establish a direct connection. This process requires parsing, processing, and copying traffic through the network stack, delivering it to the proxy program, and subsequently copying, processing, and encapsulating it through the network stack before sending it out. This consumes substantial resources. Particularly in scenarios like BitTorrent downloads, even if a direct connection is set, it still consumes numerous connections, ports, memory, and CPU resources. It might even impact NAT type in gaming situations due to the proxy program's inadequate handling, resulting in connection errors.
+Conventional transparent proxies send all traffic through the network stack into userspace just to decide whether to go direct, then copy and re-inject direct packets back out. Under high-concurrency workloads like BitTorrent, even "direct" traffic burns sockets, ports, memory, and CPU, and can degrade NAT type in online games.
 
-dae performs traffic splitting at an earlier kernel stage, forwarding directly connected traffic through layer 3 routing. This approach reduces overhead by minimizing transitions between kernel and user space. At this point, Linux functions as a pure switch or router.
+dae makes the split decision inside eBPF before the TCP/IP stack and lets direct packets proceed straight through normal Layer 3 routing—Linux behaves like a plain router or switch with minimal kernel-to-userspace overhead.
 
-> For effective direct connection, advanced users with specific network topologies should ensure that, after configuring the [kernel parameters](user-guide/kernel-parameters.md) and **disabling** dae, other devices can access the network normally when the device with dae is set as the gateway. For instance, accessing 223.5.5.5 should yield a "UrlPathError" response. When performing tcpdump on the dae-equipped device, request packets from client devices should be visible.
+> **Gateway verification tip**
+> In custom gateway topologies, configure [Kernel Parameters](user-guide/kernel-parameters.md) and **stop** dae first. Clients using the dae host as their gateway should still reach the Internet (e.g., requesting `223.5.5.5` returns `"UrlPathError"`), and `tcpdump` on the dae host should show the client packets.
 
-Consequently, dae does not perform SNAT for directly connected traffic. In setups with a "side-router," this leads to asymmetric routing. In this scenario, when sent out, traffic from client devices passes through dae to the gateway, but when received, traffic goes directly from the gateway to client devices, bypassing dae.
+Because dae does not SNAT direct traffic, "side-router" setups produce **asymmetric routing**: client outbound packets go `client → dae → main router`, while return packets go `main router → client`, bypassing dae.
 
-> Here, "side-router" refers to: 1) functioning as the gateway, 2) performing SNAT on TCP/UDP, and 3) having the LAN and WAN interfaces in the same network segment.
->
-> For example, if a laptop is at 192.168.0.3, the side-router is at 192.168.0.2, and the router is at 192.168.0.1, the logical three-layer topology would be: laptop -> side-router -> router. On the router side, only TCP/UDP traffic with a source IP of 192.168.0.2 would be visible, and no TCP/UDP traffic with a source IP of 192.168.0.3 would be present.
->
-> To our knowledge, we are the pioneers of this "side-router" definition (laughter).
+> Here, a **side-router** means a host that: (1) acts as the client's gateway, (2) performs SNAT on TCP/UDP, and (3) shares the same subnet on its LAN and WAN interfaces (e.g., laptop `192.168.0.3` → side-router `192.168.0.2` → main router `192.168.0.1`, where the main router only sees source IP `192.168.0.2`).
 
-Asymmetric routing brings an advantage and a potential issue:
+Tradeoffs of asymmetric routing:
 
-1. It can enhance performance. Since return traffic doesn't traverse dae, direct connection performance becomes as swift as without a side-router, reducing the path.
-2. It might disrupt stateful firewall's state maintenance and lead to packet loss (e.g., Sophos Firewall). However, this issue generally doesn't occur in home networks.
+1. **Higher performance**: Return traffic skips dae, making direct traffic as fast as having no side-router at all.
+2. **Strict stateful firewalls**: Enterprise firewalls that enforce symmetric state (such as Sophos Firewall) may drop packets. Typical home networks are unaffected.
 
-From a benchmark perspective, dae's direct connectivity performance is formidable compared to other proxy solutions.
+In benchmarks, dae's direct throughput vastly outperforms userspace transparent proxies.

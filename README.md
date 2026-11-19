@@ -10,59 +10,54 @@
     <img src="https://custom-icon-badges.herokuapp.com/github/last-commit/LostAttractor/dae?logo=history&logoColor=white" alt="lastcommit"/>
 </p>
 
-**_dae_**, means goose, is a high-performance transparent proxy solution.
+**_dae_** (meaning "goose") is a high-performance Linux transparent proxy powered by eBPF.
 
-To enhance traffic split performance as much as possible, dae employs the transparent proxy and traffic split suite within the Linux kernel using eBPF. As a result, dae can enable direct traffic to bypass the proxy application's forwarding, facilitating genuine direct traffic passage. Through this remarkable feat, there is minimal performance loss and negligible additional resource consumption for direct traffic.
+By running traffic splitting directly inside the Linux kernel, dae lets direct traffic bypass the userspace proxy completely. The result is genuine direct forwarding with minimal overhead and near-zero extra resource usage.
 
-As a successor of [v2rayA](https://github.com/v2rayA/v2rayA), dae abandoned v2ray-core to meet the needs of users more freely.
+As the successor to [v2rayA](https://github.com/v2rayA/v2rayA), dae drops `v2ray-core` in favor of a purpose-built engine.
 
 ## Features
 
-- [x] Implement `Real Direct` traffic split (need ipforward on) to achieve [high performance](https://docs.google.com/spreadsheets/d/1UaWU6nNho7edBNjNqC8dfGXLlW0-cm84MM7sH6Gp7UE/edit?usp=sharing).
-- [x] Support to split traffic by process name in local host.
-- [x] Support to split traffic by MAC address in LAN.
-- [x] Support to split traffic with invert match rules.
-- [x] Support [interface routing policies and reusable rule sets](./docs/en/configuration/routing.md), composed across [separate configuration files](./docs/en/configuration/separate-config.md).
-- [x] Support to automatically switch nodes according to policy. That is to say, support to automatically test independent TCP/UDP/IPv4/IPv6 latencies, and then use the best nodes for corresponding traffic according to user-defined policy.
-- [x] Support advanced DNS resolution and caching through optional [DNS plugins](./docs/en/configuration/dns.md).
-- [x] Support full-cone NAT for shadowsocks, trojan(-go) and socks5 (no test).
-- [x] Support various trending proxy protocols, seen in [proxy-protocols.md](./docs/en/proxy-protocols.md).
-- [x] Filter-based [destination IP overrides](./docs/zh/configuration/destination-rules.md) without modifying DNS responses.
-- [x] Opt-in [Surge Module HTTP/HTTPS scripts](./docs/en/configuration/surge-module.md) with a build-time choice of QuickJS-NG or Node.js, [CA management](./docs/en/configuration/certificate.md), and a documented [compatibility subset (Chinese)](./docs/zh/configuration/surge-module-support.md).
+- [x] **Real Direct** traffic splitting in eBPF (requires IP forwarding) for [high performance](https://docs.google.com/spreadsheets/d/1UaWU6nNho7edBNjNqC8dfGXLlW0-cm84MM7sH6Gp7UE/edit?usp=sharing).
+- [x] Split local traffic by process name and LAN traffic by MAC address, with invert-match rules.
+- [x] [Interface routing policies and reusable rule sets](./docs/en/configuration/routing.md), composable across [separate configuration files](./docs/en/configuration/separate-config.md).
+- [x] Automatic node selection based on independent TCP, UDP, IPv4, and IPv6 latency checks.
+- [x] Transparent DNS relay in core, with optional [DNS plugins](./docs/en/configuration/dns.md) for advanced routing and caching.
+- [x] Full-cone NAT support for Shadowsocks, Trojan(-Go), and SOCKS5 (untested).
+- [x] Broad outbound protocol support — see [Proxy Protocols](./docs/en/proxy-protocols.md).
+- [x] Filter-based [destination IP overrides (Chinese)](./docs/zh/configuration/destination-rules.md) without altering DNS responses.
+- [x] Opt-in [Surge Module HTTP/HTTPS scripts](./docs/en/configuration/surge-module.md) (compile-time QuickJS-NG or Node.js runtime), [CA management](./docs/en/configuration/certificate.md), and a documented [compatibility subset (Chinese)](./docs/zh/configuration/surge-module-support.md).
 
 ## Getting Started
 
-Please refer to [Quick Start Guide](./docs/en/README.md) to start using `dae` right away!
+Follow the [Quick Start Guide](./docs/en/README.md) to install and configure `dae`.
 
-The daemon requires Linux 6.13+ with the [kernel features and runtime environment](./docs/en/README.md#kernel-configurations) used by dae. Run `sudo dae check-kernel` to probe support before startup. Geo data files are required only by rules that reference them.
-
-Source builds require Go 1.27.2+, cgo, a target C compiler, and Clang/LLVM for eBPF; see the [build guide](./docs/en/user-guide/build-by-yourself.md) for static musl and cross-compilation.
-
-The [configuration example](./example.dae) includes ordered `plugins` instances and `rules` flow controls / DNAT. Core [DNS](./docs/en/configuration/dns.md) is a transparent relay with persistent domain evidence; advanced resolver/cache features are independent plugins. The default build includes Surge. Copy [plugins.cfg.example](./plugins.cfg.example) to local `plugins.cfg`, add external Go plugins, and [build them with dae](./docs/en/user-guide/build-by-yourself.md#external-plugins).
-
-`DAE_LOCATION_CACHE` selects the [writable state directory](./docs/zh/configuration/cache-directory.md) for certificates, subscription caches and Surge resources (default `/var/lib/dae`).
+- **Kernel requirement**: Linux 6.13+ with dae's required [kernel features and runtime environment](./docs/en/README.md#kernel-configurations). Run `sudo dae check-kernel` before starting the daemon. Geo data files are only required when referenced by rules.
+- **Building from source**: Requires Go 1.27.2+, cgo, a target C compiler, and Clang/LLVM for eBPF. See the [Build Guide](./docs/en/user-guide/build-by-yourself.md) for static musl and cross-compilation instructions.
+- **Configuration & plugins**: Start from [example.dae](./example.dae), which demonstrates ordered `plugins` instances and `rules` flow controls / DNAT. Core [DNS](./docs/en/configuration/dns.md) acts as a transparent relay with persistent domain evidence; advanced resolvers and caches are separate plugins. The default build includes Surge. To add external Go plugins, copy [plugins.cfg.example](./plugins.cfg.example) to `plugins.cfg` and [build them with dae](./docs/en/user-guide/build-by-yourself.md#external-plugins).
+- **State directory**: `DAE_LOCATION_CACHE` sets the [writable state directory (Chinese)](./docs/zh/configuration/cache-directory.md) for certificates, subscription caches, and Surge resources (default `/var/lib/dae`).
 
 ## Notes
 
-1. If dae shares a public host (such as a VPS) with a Shadowsocks or other UDP server, add `l4proto(udp) && sport(your_server_ports) -> must` to `rules {}` and the same filter with `-> direct` near the top of `routing {}`. UDP replies to clients could otherwise be proxied or mistaken for DNS queries. `must` skips automatic DNS interception; `direct` selects direct forwarding. Avoid explicit bump, MITM or DNAT capture for these replies to keep them in the kernel.
-1. If users in mainland China find that the first screen time is very long when they visit some domestic websites for the first time, please check whether you use foreign DNS to handle some domestic domain in DNS routing. Sometimes this is hard to spot. For example, `ocsp.digicert.cn` is included in `geosite:geolocation-!cn` unexpectedly, which will cause some tls handshakes to take a long time. Be careful to use such domain sets in DNS routing.
+1. **Sharing a public host (e.g., VPS) with a UDP server (such as Shadowsocks)**: Add `l4proto(udp) && sport(your_server_ports) -> must` in `rules {}`, and place `l4proto(udp) && sport(your_server_ports) -> direct` near the top of `routing {}`. Otherwise, outbound UDP replies to clients may be proxied or mistaken for DNS queries. `must` skips automatic DNS interception and `direct` forces direct forwarding; avoid explicit bump, MITM, or DNAT rules on those replies so they stay in the kernel.
+2. **Slow first load on domestic sites (mainland China)**: Check whether domestic domains are being resolved through foreign DNS. For example, `ocsp.digicert.cn` appears in `geosite:geolocation-!cn`, which can stall TLS handshakes. Audit broad domain sets carefully in DNS routing.
 
-## How it works
+## How It Works
 
 See [How it works](./docs/en/how-it-works.md).
 
 ## TODO
 
-- [ ] Automatically check dns upstream and source loop (whether upstream is also a client of us) and remind the user to add sip rule.
+- [ ] Automatically detect DNS upstream/source loops (when an upstream is also a client) and remind the user to add a `sip` rule.
 - [ ] MACv2 extension extraction.
 - [ ] Log to userspace.
-- [ ] Protocol-oriented node features detecting (or filter), such as full-cone (especially VMess and VLESS).
-- [ ] Add quick-start guide
+- [ ] Protocol-oriented node feature detection/filtering, such as full-cone NAT (especially VMess and VLESS).
+- [ ] Add quick-start guide.
 - [ ] ...
 
 ## Contributors
 
-Special thanks goes to all [contributors](https://github.com/daeuniverse/dae/graphs/contributors). If you would like to contribute, please see the [instructions](./docs/en/development/contribute.md). Also, it is recommended following the [commit-msg-guide](./docs/en/development/commit-msg-guide.md).
+Thanks to all [contributors](https://github.com/daeuniverse/dae/graphs/contributors). To contribute, read the [contributing guide](./docs/en/development/contribute.md) and follow the [commit message conventions](./docs/en/development/commit-msg-guide.md).
 
 ## License
 

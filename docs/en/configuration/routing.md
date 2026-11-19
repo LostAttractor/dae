@@ -1,17 +1,21 @@
 # Routing
 
-`routing` selects an outbound. To override the dialed IP using the same filter syntax, use the policy-local [`rules` / DNAT](../../zh/configuration/destination-rules.md) section (Chinese guide); `dnat` is not a routing outbound.
+The `routing` section decides which outbound handles each connection. To override the dialed IP using the same filter syntax, configure policy-local [`rules` / DNAT](../../zh/configuration/destination-rules.md) (Chinese guide) instead — `dnat` is not a routing outbound.
 
-## Outbound Targets and Proxy Paths
+## Outbound targets and proxy paths
 
-Routing targets may be built-in outbounds, groups, or uniquely named nodes. Quote a target name when it contains spaces or non-ASCII characters; parameters follow the quoted name directly:
+A routing target can be a built-in outbound (`direct`, `block`), a group, or a uniquely named node. Quote a target name when it contains spaces, non-ASCII characters, or matches a reserved keyword (`must`, `dnat`, `bump`). Rule parameters follow the name directly:
 
 ```shell
 domain(full: special.example) -> 'Hong Kong 01'(skip_while_noalive)
 fallback: 'Hong Kong 01'(mark: 0x800)
 ```
 
-Each statement in a group declares one candidate proxy path. Join stages with `->` in physical order from the client towards the destination. A stage can filter the global node pool inline or strictly reference one node or a reusable group:
+Each node entry holds a single share link. To build multi-hop proxy chains, compose stages inside a `group`.
+
+### Declaring proxy paths
+
+Each statement in a `group` declares an independent candidate path. Chain stages with `->` in physical order from client to destination:
 
 ```text
 path  := stage ("->" stage)*
@@ -20,8 +24,6 @@ stage := "filter:" filter-expression annotation?
        | group(name) annotation?
 ```
 
-A group with `policy` is a selector over all of its expanded complete paths. A group without `policy` is a reusable template for `group(name)`; it can also be a routing target when it expands to exactly one path.
-
 ```shell
 group {
     relay {
@@ -29,34 +31,40 @@ group {
     }
 
     proxy_jp {
-        # A direct, one-stage candidate.
+        # Single-hop candidate.
         filter: name(lightsail) [priority: 1]
 
-        # Inline filters form a proxy chain.
+        # Multi-hop proxy chain built with inline filters.
         filter: name(lightsail) -> filter: subtag(flowercloud) && name(keyword: 'Japan')
 
-        # A policyless group can be reused as a stage.
+        # Reuse a policyless group as a stage.
         group(relay) -> filter: subtag(exit) [add_latency: 20ms]
         policy: min_moving_avg
     }
 }
 ```
 
-Every path statement is independent, so the direct `lightsail` candidate and the chained candidates coexist. Each filter stage expands to all matching nodes. Multiple stages form a Cartesian product; a referenced group contributes all paths declared by that group.
+How stages and groups behave:
 
-`filter: name(name)` is a node-property filter and may match multiple definitions. A standalone `node(name)` stage always references the original node and rejects missing or duplicate node names. A standalone `group(name)` stage strictly references a group without `policy`. Within a filter expression, `filter: group(name)` can reference a group with or without `policy`, importing all of its complete candidate paths for further filtering with `&&`.
+| Construct | Behavior |
+| --- | --- |
+| Group with `policy` | Selects among all expanded complete paths. |
+| Group without `policy` | Reusable template for `group(name)`. Can also be routed to directly if it expands to exactly one path. |
+| `filter: ...` | Expands to all matching nodes from the node pool. Multiple stages form a Cartesian product. |
+| `node(name)` | References one original node strictly; fails if missing or duplicated. |
+| `group(name)` (standalone stage) | Strictly references a policyless group and contributes all of its paths. |
+| `filter: group(name)` | Imports complete candidate paths from a group (with or without `policy`) for further filtering with `&&`. |
+| Empty group (no paths/filters) | Selects the unique same-name node if one exists, otherwise all nodes as single-hop candidates. Duplicate same-name nodes are ambiguous. |
 
-Without path or filter statements, a group selects the unique same-name node, or all nodes as single-hop candidates if none has that name; duplicate same-name nodes are ambiguous. Explicit statements override this default.
+### Same-name groups and path reuse
 
-When a group and a node share a name, routing always selects the group, regardless of its nodes or path count. Original nodes remain in the node pool: `filter: name(name)` and `node(name)` in any group still reference those nodes. This allows group settings without changing the routing target:
+When a group and a node share the same name, `routing` always selects the group, regardless of how many paths it has. The original node stays in the node pool, so `filter: name(name)` and `node(name)` still refer to it. This lets you attach group options or combine single-hop and chained paths without changing routing rules:
 
 ```shell
 node { foo: 'socks5://proxy.example:1080' }
 group { foo { check_async: true } }
 routing { fallback: foo }
 ```
-
-A same-name group can also combine proxy chains, ordinary single-hop paths, and single-hop paths bound to an outbound interface:
 
 ```shell
 group {
@@ -66,42 +74,57 @@ group {
         filter: name(lightsail) [interface: cu, priority: 1]
         policy: min_moving_avg
     }
-}
-routing { fallback: lightsail }
-```
 
-This assumes the node pool contains `lightsail` and nodes from subscription `flowercloud`, and the host has a `cu` interface. Each matching Japanese node becomes an entry hop to the original `lightsail` node. Two additional single-hop candidates use `lightsail`, one bound to `cu` with `priority: 1`. Routing to `lightsail` uses the group's policy to select a complete path. A policyless routing group still cannot expand to multiple paths; without a same-name group, directly referencing duplicate node names remains ambiguous.
-
-Reuse the `lightsail` group above and select complete paths containing Japanese node names:
-
-```shell
-group {
+    # Reuse expanded paths from lightsail and keep only those containing "Japan".
     lightsail_jp {
         filter: group(lightsail) && name(keyword: 'Japan')
         policy: min_moving_avg
     }
 }
+routing { fallback: lightsail }
 ```
 
-- `filter: group(lightsail)` imports every candidate from that group; additional predicates match complete paths. Path order, duplicate candidates, proxy chains and path annotations are preserved. Reference annotations add to `priority` and `add_latency`; entry options follow the same merge and conflict checks.
-- `name()` matches the complete string formed by joining original node names with ` -> `, excluding interface, mark and IPv4/IPv6 display labels. For example, `name('Japan 01 -> lightsail')` matches that entire chain, while `name(lightsail)` matches only single-hop candidates. `keyword`, `regex` and `!name(...)` also operate on the complete string.
-- `link()` and `protocol()` similarly match original links or protocol names joined with ` -> `; `subtag()` matches the terminal node's subscription tag. `ipversion()` still constrains the entry hop and intersects the source path's family restrictions.
-- Each filter stage accepts one `group(name)` with an exact group name; `!group(...)` is unsupported. Use separate filter statements to combine groups. Forward references, nested references and further `->` composition are supported. Missing groups and dependency cycles are errors, even when other filters match nothing.
-- Only candidate paths are imported. The receiving group uses its own policy, selected candidate, check settings and connection-switching behavior. A group referenced only by filters does not acquire its own runtime, connectivity checks or selector API entry.
+In the example above (assuming the node pool has `lightsail` and subscription `flowercloud`, and the host has interface `cu`), `lightsail` combines chained Japanese entry hops with two single-hop candidates (one bound to `cu` with `priority: 1`). A policyless routing group still cannot expand to multiple paths, and directly routing to duplicate node names without a same-name group remains ambiguous.
 
-Expansion is statement-major and then terminal-major within each Cartesian path. For `entry-1`, `entry-2` followed by `exit-1`, `exit-2`, the order is `entry-1 -> exit-1`, `entry-2 -> exit-1`, `entry-1 -> exit-2`, then `entry-2 -> exit-2`. `fixed(n)` indexes this stable complete-path order. Separately declared identical physical paths remain separate candidates.
+Rules for `filter: group(name)`:
 
-Within one running configuration, candidates share their connection pool, connectivity worker and recovery state when their complete proxy chain, node connection settings, entry interface/effective mark/address family, global transport options, and `udp_check_dns`, `check_interval`, `check_interval_max` match. Each group retains its own `policy`, `priority`, `add_latency`, latency calculations, `check_tolerance`, traffic accounting, candidate IDs and manual selection. Shared node health does not imply identical group availability: each group applies its own candidate and selection policy.
+- **Path preservation**: Imports every candidate path from the source group, keeping path order, duplicates, chains, and annotations. Reference-site `priority` and `add_latency` add on top; entry options follow the usual merge and conflict checks.
+- **Whole-chain matching**: `name()`, `link()`, and `protocol()` match the original values joined with ` -> ` (excluding display labels like interface, mark, or IPv4/IPv6). For example, `name('Japan 01 -> lightsail')` matches that chain, while `name(lightsail)` matches only the single-hop candidate. `keyword`, `regex`, and `!name(...)` apply to this full string.
+- **Other predicates**: `subtag()` matches the exit (terminal) node's subscription tag. `ipversion()` constrains the entry hop and intersects with the source path's family restrictions.
+- **Composition limits**: Each filter stage allows one `group(name)` with an exact name (`!group(...)` is not supported); write separate filter statements to combine groups. Forward references, nesting, and further `->` chaining are supported. Missing groups and cycles fail validation even if other predicates match nothing.
+- **No runtime inheritance**: Only candidate paths are imported. The receiving group uses its own policy, checks, and selection state. A group referenced only by filters gets no runtime outbound, health checks, or selector API entry.
 
-Automatic monitoring continues while any group needs the shared path. Deselecting it in one selector or closing one group does not stop another group's checks. Manual checks coalesce per shared path and their results are visible to its groups. The last group releases the worker; retained callers and established connections drain according to their existing lifetimes. Reload preparation uses separate runtimes to isolate candidate connections, probes and statistics publication.
+### Expansion order and path limits
 
-`priority` and `add_latency` annotations add across path stages. Automatic policies test candidates in degradation/priority tiers, releasing startup waiting when an alive path is selected or the bounded selection round is exhausted. `fixed(n)` only waits for index `n`. The global startup fallback deadline is 60 seconds. Use `policy: failover` for event-driven replacement; see [automatic outbound selection](outbound-selection.md) for monitoring scope, promotion, degradation and status semantics.
+Expansion is statement-major, then terminal-major within each Cartesian chain. For `entry-1`, `entry-2` followed by `exit-1`, `exit-2`, the order is:
 
-Capabilities are learned node facts: a confirmed or unsupported mode stays so across failures, until a reload relearns it with the other node facts. Relearning keeps paths in service: unsupported modes become unknown and are discovered again, and supported modes keep serving until a probe settles them, the representative through its own health checks. A representative the protocol rejects is no failure: the next supported mode represents the path and is probed at once. A supported mode whose latest probe failed is failing; it serves no traffic and cannot represent the path until a probe succeeds. The representative is the first supported mode in `tcp6 → tcp4 → udp6 → udp4` order that is not failing. Regular health checks, recovery observation and post-switch verification use it, and regular checks also retry failing modes. Serving modes share the resulting health state and successful latency; a path whose latest representative probe succeeded with no failure awaiting confirmation is alive and can take over directly.
+1. `entry-1 -> exit-1`
+2. `entry-2 -> exit-1`
+3. `entry-1 -> exit-2`
+4. `entry-2 -> exit-2`
 
-Latency selection ignores `check_tolerance` until startup completes and once for each newly confirmed mode, so late support can correct selection for new connections. Existing connections remain on their original outbound.
+`fixed(n)` indexes this stable complete-path list. Identical physical paths declared in separate statements remain distinct candidates.
 
-Set `skip_while_noalive: true` in a group to make ordinary routes to that group fall through when it is unavailable. The default is `false`. This also applies inside rule sets and to plugin-added routes. It does not affect a policy's `fallback`, or another group that imports the group's paths with `group(name)`.
+| Resource | Limit |
+| --- | --- |
+| Hops per path | 16 |
+| Expanded paths per routed target | 4,096 |
+| Materialized paths per configuration | 16,384 |
+
+### Shared health checks, capabilities, and startup
+
+Within one running configuration, candidates share their connection pool, connectivity worker, and recovery state when all of the following match: complete proxy chain, node connection settings, entry interface / effective mark / address family, global transport options, and `udp_check_dns`, `check_interval`, `check_interval_max`.
+
+Each group keeps its own `policy`, `priority`, `add_latency`, latency calculation, `check_tolerance`, traffic counters, candidate IDs, and manual selection. Shared node health therefore does not mean identical group availability.
+
+- **Shared lifecycle**: Automatic monitoring stays active as long as any group needs the path. Manual checks coalesce per shared path and report to all referencing groups. When the last group releases the path, its worker stops while existing connections drain normally. Reload preparation uses an isolated runtime.
+- **Startup and tiers**: `priority` and `add_latency` sum across path stages. Automatic policies probe candidates in degradation/priority tiers and release startup wait as soon as an alive path is picked or the bounded round finishes (`fixed(n)` waits only for index `n`). The global startup fallback deadline is 60 seconds. Use `policy: failover` for event-driven replacement; see [automatic outbound selection](outbound-selection.md) for details.
+- **Capabilities and representative probe**: Supported network modes (`tcp6`, `tcp4`, `udp6`, `udp4`) are learned facts that survive failures until a reload relearns them without taking working modes out of service. To avoid multiplying probe connections across every stack, each path picks one representative probe — the first supported, non-failing mode in `tcp6 → tcp4 → udp6 → udp4` order — for routine health checks, recovery observation, and post-switch verification (routine checks also retry failing modes). If the protocol rejects the representative, the next supported mode takes over immediately without counting as a failure. A confirmed representative failure marks that mode failing and takes the path offline immediately; recovery probes every supported mode and promotes the first responder in representative order. Note that an isolated failure in a non-representative mode or a specific destination may go undetected. See [outbound connectivity design](../../zh/design/outbound-connectivity.md) (Chinese) for the full state model.
+- **Tolerance on startup and new modes**: Latency selection ignores `check_tolerance` until startup completes and once per newly confirmed mode so late-discovered support can correct selection for new connections. Existing connections stay on their current outbound.
+
+### Skipping unavailable groups and async checks
+
+Set `skip_while_noalive: true` on a group to make ordinary routes fall through to later rules whenever that group is unavailable (default: `false`).
 
 ```shell
 group { game_proxy { policy: failover skip_while_noalive: true } }
@@ -112,19 +135,15 @@ routing {
 }
 ```
 
-When `game_proxy` is unavailable, port 80 falls through to `block`; port 443 still selects the group and uses the normal `no_connectivity_behavior`. Choose the following rules carefully: a later `direct` route can send skipped traffic directly.
+When `game_proxy` is unavailable, port 80 falls through to `block`, while port 443 still selects `game_proxy` and follows `no_connectivity_behavior`.
 
-`check_async: true` makes initial checks for the entire group run without blocking startup. It defaults to `true` when every active reference skips an unavailable group, whether inherited or explicit. A non-skipping route, a `fallback` to the group, or a plugin that requires the outbound makes the default `false`. Explicit `check_async` overrides this default. Directly routed nodes use the same default. `group(name)` does not inherit this setting, and groups used only as templates cannot configure it.
-
-Groups and directly routed nodes are instantiated only when referenced by the default policy, an interface-bound policy, their recursively included `rule_set`s, or plugin routes. Targets referenced only by inactive definitions are validated but have no runtime outbound, connectivity checks, or status/selector API entry. Template dependencies are expanded into the active target's paths. Usage is determined from configuration, regardless of current traffic or availability, and is recalculated on reload; saved manual selector choices are retained for reactivation.
-
-Each node entry contains exactly one share link; compose links with group path expressions.
-
-Quote a real node or group name that is `must`, `dnat` or `bump` (for example, `'must'`) to reference it literally. Flow controls belong in the selected policy’s `rules {}`.
-
-To bound health-check and runtime growth, a path may contain at most 16 hops, one routed target may expand to at most 4096 paths, and one configuration may materialize at most 16384 paths.
+- **Scope**: Applies to ordinary routes, rule sets, and plugin-added routes. Never applies to `fallback` or to paths imported via `group(name)`. Watch your subsequent rules carefully — a later `direct` rule will send skipped traffic direct.
+- **`check_async`**: Setting `check_async: true` prevents initial group checks from blocking startup. It defaults to `true` when every active reference skips the group on unavailability, and `false` if any non-skipping route, `fallback`, or plugin requires it. Explicit `check_async` overrides the default. Directly routed nodes follow the same rule; template-only groups cannot set it, and `group(name)` does not inherit it.
+- **Lazy instantiation**: Only groups and direct nodes referenced by the default policy, interface-bound policies, their included `rule_set`s, or plugin routes are instantiated at runtime. Unused definitions are validated but have no runtime outbound, probes, or status/selector API entries. Saved manual selector choices are kept across reloads for reactivation.
 
 ### Entry mark, interface and address family
+
+You can pin the entry socket's `SO_MARK`, outbound device, and IP family on the first stage of a path:
 
 ```shell
 group {
@@ -143,19 +162,26 @@ group {
 }
 ```
 
-- `mark` sets the entry socket's `SO_MARK`, accepting decimal or hexadecimal uint32 values except those containing the reserved TPROXY bit `0x08000000` or equal to the internal DNS reply mark `0x20000000`. The same restrictions apply to `global.so_mark_from_dae`. Omission inherits `global.so_mark_from_dae`; explicit `mark: 0` uses zero. It is independent of routing-rule `mark` parameters.
-- `interface` binds sockets with `SO_BINDTODEVICE`. The same mark/interface apply to entry TCP, UDP, QUIC, health checks, reconnects and bootstrap DNS (including TCP DNS retry). Interface capabilities are checked before creating candidates; a failed bind on an existing candidate fails that operation and normal health checks retry it.
-- Loopback DNS servers (such as `127.0.0.1`, `127.0.0.53` and `::1`) are reached locally without binding the proxy interface, while retaining its mark. This applies to both system DNS and `global.dns_resolver`; the local resolver controls its own upstream egress. External DNS still uses the configured interface, as do all proxy connections.
-- `ipversion(4)` / `ipversion(6)` strictly restrict the connection to the entry proxy. `ipversion(4, 6)` allows both; negation and conjunction follow normal filter semantics. DNS transport may use either family independently. These filters do not restrict the proxy's destination-family capabilities or change TLS SNI / HTTP Host.
-- All three settings belong to the first physical stage, also after `group(name)` expansion. `mark` and `interface` annotations may also be attached to an entry `node(name)` or `group(name)` reference. Conflicting nested annotations and settings on later stages are errors.
+| Option | Behavior and constraints |
+| --- | --- |
+| `mark` | Sets `SO_MARK` on the entry socket (decimal or hex uint32). Cannot set the reserved TPROXY bit `0x08000000` or equal the internal DNS reply mark `0x20000000` (same limits apply to `global.so_mark_from_dae`). Omitting it inherits `global.so_mark_from_dae`; `mark: 0` sets zero explicitly. Independent of routing-rule `mark`. |
+| `interface` | Binds entry sockets with `SO_BINDTODEVICE` for TCP, UDP, QUIC, probes, reconnects, and external bootstrap DNS (including TCP DNS retry). Loopback DNS (`127.0.0.1`, `127.0.0.53`, `::1`, from system DNS or `global.dns_resolver`) skips interface binding while keeping `mark`. Checked before candidate creation; runtime bind failures are retried by health checks. |
+| `ipversion(4)` / `ipversion(6)` | Restricts the entry proxy connection's IP family (`ipversion(4, 6)` allows both; supports `!` and `&&`). Does not restrict DNS transport, destination IP family, TLS SNI, or HTTP Host. |
 
-At startup/reload, each entry is resolved through its configured bootstrap DNS transport. A family is created only when it has an address and the kernel can select a usable route and source address on the local/configured interface, including its policy-routing mark. Only when both checks succeed for both families does a hostname entry produce two candidates (IPv4 first). A-only nodes, IPv4-only hosts/interfaces, and interfaces with only link-local IPv6 do not gain an IPv6 placeholder. Literal IP entries are checked in the same way. Candidates own independent health, latency, statistics and connection pools. Multiple addresses in one family belong to the same candidate. Names and subscription filters still match original node definitions. Reload to rediscover families after DNS or local network capabilities change; health checks handle connectivity changes for existing candidates.
+All three options apply only to the **first physical stage** (including after `group(name)` expansion). `mark` and `interface` may also be attached to an entry `node(name)` or `group(name)` reference. Conflicting nested annotations or settings on later stages are rejected.
 
-Family expansion happens after logical path expansion and counts toward the path limits. `fixed(n)` and `selector(n)` index this expanded list; pin a family with `ipversion()` when needed. A directly routed node or policyless single logical path automatically uses `min_moving_avg` between its family variants. An explicit policy always wins. Status and selector APIs expose `egress` (`ipversion`, effective `mark`, optional `interface`); displayed names show IPv4/IPv6 labels only for split dual-stack paths, omitting them for single-stack paths. Candidate IDs include family and entry options and remain stable across DNS changes and reordering.
+**Dual-stack discovery and family expansion**:
+
+- At startup and reload, each entry is resolved via its configured bootstrap DNS transport. A family candidate is created only if it has an address and the kernel can pick a valid route and source address on the local/configured interface (respecting `mark`).
+- A hostname splits into two candidates (IPv4 first, then IPv6) only when both families pass. A-only nodes, IPv4-only hosts/interfaces, and link-local-only IPv6 interfaces do not get empty IPv6 placeholders. Literal IPs undergo the same local route check.
+- Each family candidate has its own health, latency, stats, and connection pool (multiple IPs of the same family belong to one candidate). Reload to rediscover families after DNS or network changes.
+- Family expansion happens after logical path expansion and counts toward the path limits. `fixed(n)` and `selector(n)` index this expanded list; use `ipversion()` to pin a family.
+- A directly routed node or policyless single logical path defaults to `min_moving_avg` across its family variants (an explicit `policy` always wins).
+- Status and selector APIs expose `egress` (`ipversion`, effective `mark`, optional `interface`). Display names show IPv4/IPv6 labels only when a dual-stack path splits. Candidate IDs include family and entry options and stay stable across DNS changes and reordering.
 
 ## Rule sets, routing policies and interface bindings
 
-`rule_set` declares reusable rule fragments, `policy` declares complete policies with a fallback, and `default` and `interface` select policies:
+Use `rule_set` to define reusable rule fragments, `policy` to define complete policies with a `fallback`, and `default` / `interface` to assign policies to traffic:
 
 ```shell
 routing {
@@ -187,14 +213,15 @@ routing {
 }
 ```
 
-- `use: local, china` inserts both fragments in order, just like two consecutive `use` statements. Rules and uses may be interleaved. Fragments may reference other fragments, but cannot reference policies or form cycles.
-- Fragments contain only rules and uses, never a fallback. Each policy must declare exactly one `fallback`. It runs after all rules fail to match, regardless of where the field is written.
-- `default: main` selects `main` for traffic without an interface binding. Each `interface` entry binds an exact device name to a named policy. Multiple interfaces and the default may share one policy, which is compiled only once.
-- An interface name may appear only once, even when repeated entries select the same policy. Quote special names, for example `"foo,bar": lan`. Names are literal, not wildcard patterns. Interface recreation automatically updates the ifindex mapping.
-- Policies are independent and do not inherit the default. Bindings select handwritten DNAT, flow controls and outbound rules; configure `global.lan_interface` / `global.wan_interface` separately to capture traffic. The `interface(name)` predicate remains available inside individual rules.
-- Policy names and fragment names have separate namespaces. Undefined references, duplicate declarations and cycles are rejected.
+Key rules:
 
-For a single default policy, write rules, uses and one fallback directly inside `routing`:
+- **`use` composition**: `use: local, china` inserts both fragments in order. Rules and `use` statements can be interleaved. Fragments can reference other fragments, but cannot reference policies or form cycles.
+- **Fragments vs policies**: Fragments hold only rules and `use` statements, never a `fallback`. Each policy must declare exactly one `fallback`, which always runs last regardless of where it is written.
+- **Policy selection**: `default: main` handles traffic without an interface binding. Each `interface` entry maps one exact device name (no wildcards; quote special names like `"foo,bar": lan`) to a named policy. Each interface may appear only once, though multiple interfaces and `default` can share one policy (compiled once). Interface recreation updates the ifindex automatically.
+- **Independence and capture**: Policies do not inherit from `default`. Interface bindings select policy-local DNAT, flow controls, and outbound rules, but do not capture traffic on their own — configure `global.lan_interface` / `global.wan_interface` separately. Inside rules, `interface(name)` remains available.
+- **Namespaces**: Policy names and fragment names live in separate namespaces. Undefined references, duplicates, and cycles are rejected.
+
+If you only need a single default policy, write rules, `use`, an optional `rules {}`, and `fallback` directly inside `routing` (an anonymous default policy):
 
 ```shell
 routing {
@@ -206,11 +233,11 @@ routing {
 }
 ```
 
-This anonymous default policy may contain its own `rules {}` and can coexist with `rule_set`, named `policy` and `interface` declarations, but cannot be combined with `default: policy_name`. Its fallback is also required.
+An anonymous default policy can coexist with `rule_set`, named `policy`, and `interface`, but cannot be combined with `default: policy_name`.
 
 ### Shared conditions on rule fragments
 
-Use `condition -> use(fragment)` to set a common entry condition for a referenced fragment:
+Use `condition -> use(fragment)` to guard an entire fragment with a common entry predicate:
 
 ```shell
 routing {
@@ -230,68 +257,75 @@ routing {
 }
 ```
 
-Each `office` rule now requires `sip(192.168.10.0/24)`, `l4proto(tcp)` and its own predicate to match. If the common condition fails, or no rule in the fragment matches, evaluation continues after the `use` statement.
+Here every rule in `office` requires `sip(192.168.10.0/24)`, `l4proto(tcp)`, and its own predicate. If the entry condition fails or nothing in the fragment matches, evaluation continues after the `use` line.
 
-- All existing routing predicates are supported, including `client()`, `interface()`, `domain()`, `!`, `&&` and multiple values within a function. For example: `client(work) && !l4proto(udp) -> use(office)`.
-- `condition -> use(a, b)` references a then b, applying the condition to both. `use: a, b` remains an unconditional reference.
-- Conditional uses work in the anonymous default policy, named policies and rule fragments. Nested conditions are ANDed with each other and the final rule. Repeated functions also intersect: an outer `dport(80,443)` and inner `dport(443,853)` match only 443.
-- Outbounds, marks and `skip_while_noalive` keep their existing behavior. The enclosing policy's fallback runs after all rules fail to match. A conditional use cannot be a fallback.
-- `use(...)` accepts only rule-set names. To pass options to an outbound named `use`, quote it: `'use'(mark: 0x800)`. Bare `-> use` still selects that outbound.
-- Export preserves conditions and references; multiple fragments may be exported as consecutive conditional uses. References share the compiled fragment body; different conditions only add their own entry predicates. Identical normalized conditions also share entry instructions. Bodies, entry conditions and policy execution lengths count toward their respective routing limits; fragment/condition combinations are bounded by `MaxMatchSetLen`.
-
-Both kernel and userspace routing evaluate the common condition on entry and skip the entire fragment on a definite miss. Matching rules do not repeat the entry condition. Nested uses evaluate each level; DNAT capture and must/bump evaluate their entry conditions in their respective phases. `domain()` retains the existing domain-to-IP mapping and negation semantics: a positive domain condition does not match without a DNS mapping, and no additional traffic is captured to obtain SNI/Host. Existing MITM, DNAT/Host capture and API bypass rules continue to follow their own predicates.
+- **Predicates**: All routing predicates work (`client()`, `interface()`, `domain()`, `!`, `&&`, multi-value lists). `condition -> use(a, b)` applies the condition to `a` then `b`; `use: a, b` stays unconditional.
+- **Nesting**: Works in anonymous default policies, named policies, `rules {}`, and fragments. Nested conditions are ANDed; repeated functions intersect (outer `dport(80,443)` plus inner `dport(443,853)` matches only `443`).
+- **Execution and semantics**: Both kernel and userspace evaluate the entry condition once and skip the whole fragment on a definite miss. DNAT capture and `must`/`bump` check their entry conditions in their respective phases. `domain()` keeps normal DNS-mapping and negation semantics (no extra capture to sniff SNI/Host).
+- **Syntax edge cases**: Outbounds, marks, `skip_while_noalive`, and `fallback` behave as usual; a conditional `use` cannot be a `fallback`. `use(...)` only accepts fragment names — if an outbound is named `use` and takes parameters, quote it as `'use'(mark: 0x800)` (bare `-> use` still selects the outbound).
+- **Compilation and export**: Export preserves conditions and references. Shared fragments reuse compiled bodies, and identical normalized conditions share entry checks. Bodies, entry conditions, and policy execution lengths count toward routing limits (`MaxMatchSetLen` bounds fragment/condition combinations).
 
 ### Splitting policies across files
 
-Use `include` to maintain fragments, policies and bindings in separate files, each with a `routing { ... }` wrapper. Declare each named fragment and policy once; compose larger policies with `use`. References may precede declarations. Rules and uses determine execution order, independently of declaration order. Export preserves references and rule order, placing fallback last in each policy. See [separate configuration files](separate-config.md) for a complete example.
+Use `include` to split fragments, policies, and bindings across files, keeping a `routing { ... }` wrapper in each file. Declare each named fragment and policy once; references may precede declarations, and rule/`use` order (not file order) sets execution order. Export preserves references and rule order, placing `fallback` last. See [separate configuration files](separate-config.md) for a full example.
 
-A configuration supports up to 1024 fragments and policies, 65536 source rules and uses, 256 interface bindings and 64 reference levels. The shared physical rule pool and each policy's execution length are independently limited by `MaxMatchSetLen` (1024 by default). Unused definitions are validated but do not consume the active kernel rule pool or register interface listeners.
+| Routing resource | Limit |
+| --- | --- |
+| Fragments and policies combined | 1,024 |
+| Source rules and `use` statements | 65,536 |
+| Interface bindings | 256 |
+| Reference nesting depth | 64 |
+| Shared physical rule pool / per-policy execution length | `MaxMatchSetLen` (default: 1,024) |
+
+Unused definitions are validated but consume neither the active kernel rule pool nor interface listeners.
 
 ### Policy flow rules and global plugin capture
 
-Handwritten DNAT, must and bump belong in a policy’s `rules {}` and apply only to that policy. `rules { use: name }` explicitly reuses flow fragments from `routing.rule_set`; each fragment contains either flow actions or outbound rules, never both. Flow fragments may only be referenced from `rules`, and outbound fragments from the policy body. Empty fragments work in either stage. Identical fragments and conditions share compiled instructions without expanding their scope. MITM, Surge Host and plugin routes retain global scope. Omitting policy rules does not disable automatic DNS interception.
+Handwritten `dnat`, `must`, and `bump` belong in a policy's `rules {}` and apply only to that policy. Flow fragments and outbound fragments share the `routing.rule_set` namespace but cannot mix action types or cross stages (empty fragments work in either). MITM, Surge Host, and plugin routes keep global scope; omitting `rules {}` does not disable automatic DNS interception.
 
-Execution order is: local API bypass → selected-policy DNAT, plugin Host and request-routing HTTP capture → selected-policy must/bump controls and pure MITM capture → module `pre-matching` rules → user policy rules → ordinary module rules → policy fallback. Each policy owns its phase references and destination program; generated plugin fragments share instructions. DNAT matches the original target, while controls and outbound rules match the effective target. Inherited use conditions are evaluated in their respective stage. The position of the rules block within a policy does not change this execution order. MITM retains each declared domain/IP and its ports; DNAT/Host retain their complete predicates, including domains. Missing DNS mappings do not widen capture, and unrelated direct traffic stays in the kernel. Exact userspace destination matching does not consume kernel instruction slots; identical domain and static IP predicates share resources across stages.
+Traffic is evaluated in this fixed order (independent of where `rules {}` appears in the policy):
 
-DNAT/Host candidates hand off before flow controls or routing commit the old destination. Destination rules select an effective IP; subsequent flow/routing uses that IP and address family while retaining client identity and Host/SNI. Pure MITM inspection retains a valid kernel route. Request-routing scopes (Surge scripts, URL Rewrite and Map Local) also hand off early: admitted clients run HTTP processing before destination rules, flow controls and final routing. An old-target block cannot prevent an admitted request from rewriting its target; a final-target block still rejects it. Excluded clients follow ordinary connection routing. Every deferred request is planned before pool lookup; pools distinguish effective addresses, nodes, outbounds, marks and TLS authority. Local responses require no upstream connection.
+1. Local API bypass
+2. Selected-policy DNAT, plugin Host, and request-routing HTTP capture
+3. Selected-policy `must` / `bump` controls and pure MITM capture
+4. Module `pre-matching` rules
+5. User policy rules
+6. Ordinary module rules
+7. Policy `fallback`
 
-Policy IDs are local to a configuration generation. Default and interface bindings to the same policy share its ID; the handoff generation selects the matching configuration. UDP lifetimes are keyed by source IP and port. An active source retains its initial policy and route when bindings, the default policy or interfaces change. After the lifetime ends, the next packet selects a route using the current bindings. Each generation's DNS relay coalesces requests by policy ID as well, preventing decisions from being shared across policies.
+Key runtime semantics:
 
-Each retained UDP source allows 64 forwarding sockets, 256 destination-cache
-entries and 256 domain-activity keys. Idle children and cache entries are reclaimed
-after about a minute without changing the source's route or selected node. DNAT
-selection is stable after cache eviction; distinct original destinations retain
-separate reply paths even when rewritten to one target. The daemon admits up to
-4096 source lifetimes and 2048 packet resources, shared with protocol-internal
-fixed-target streams. Closing resources keep their permits until cleanup finishes.
-At capacity, new resources are rejected while existing associations remain usable.
+- **Target rewriting and early handoff**: DNAT matches the original destination; `must`/`bump` and outbound rules evaluate the effective (rewritten) destination while keeping client identity, interface, process, policy, and Host/SNI. DNAT/Host hits and request-routing HTTP scopes (Surge scripts, URL Rewrite, Map Local) hand off to userspace early so an old-target `block` does not preempt a rewrite (a final-target `block` still rejects it). Pure MITM keeps a valid kernel route. Deferred requests are planned before pool lookup, with pools isolated by effective address, node, outbound, mark, and TLS authority; local responses need no upstream.
+- **No widened capture**: Missing DNS mappings never broaden capture, and unrelated `direct` traffic stays in the kernel. Exact userspace destination matching uses no kernel instruction slots; identical domain and static IP predicates are shared across stages.
+- **Generations and UDP lifetimes**: Policy IDs are scoped to a configuration generation (shared by `default` and interfaces pointing to the same policy), and DNS relay coalescing includes policy ID. UDP lifetimes are keyed by source IP and port: an active source keeps its initial policy and route across binding/default/interface changes until the lifetime ends.
+- **UDP resource limits**: Each retained UDP source allows up to 64 forwarding sockets, 256 destination-cache entries, and 256 domain-activity keys (idle children and cache entries reclaim after ~1 minute without changing the source's route or node; DNAT stays stable across eviction, and distinct original targets rewritten to one destination keep separate reply paths). Daemon-wide caps are 4,096 source lifetimes and 2,048 packet resources (shared with protocol-internal fixed-target streams); closing resources hold their permits until cleanup finishes, and excess new resources are rejected while existing flows keep working.
 
-## Manual Selection and Client Sets
+## Manual selection and client sets
 
-`policy: selector` allows manual node selection, defaulting to the first node; `selector(n)` sets another default index. `client(name)` matches a MAC set that devices can join themselves. See the [page/API configuration](api.md).
+`policy: selector` enables manual node selection (defaulting to index `0`; use `selector(n)` for another default). `client(name)` matches a MAC set that devices can join via the web UI or API. See [page and API configuration](api.md).
 
 ## Fragmented TCP/UDP
 
-dae supports fragmented TCP and UDP only on an unmarked direct, unmarked pass-through, or trusted control-plane path. Pass-through applies to an established inbound UDP flow or an outbound whose connectivity state is not available. dae never interprets non-initial fragment payload as a transport header. The initial fragment is dropped when routing selects a proxy, `block`, or `direct(mark: ...)`, so the packet cannot be reassembled through a different path. Avoid IP fragmentation when traffic must use a proxy; adjust the application or tunnel MTU instead.
+dae supports fragmented TCP and UDP only on an unmarked direct, unmarked pass-through, or trusted control-plane path. Pass-through covers established inbound UDP flows and outbounds whose connectivity state is unavailable.
+
+- Non-initial fragments are never parsed as transport headers.
+- If routing picks a proxy, `block`, or `direct(mark: ...)`, dae drops the initial fragment so the packet cannot reassemble over a different path.
+- If proxied traffic suffers from IP fragmentation, lower the application or tunnel MTU instead.
 
 ## Examples
 
-`geoip.dat` and `geosite.dat` are loaded independently when referenced by rules.
-Unreferenced files need not be installed and are not read. Plain IP/CIDR, domain
-and port rules do not depend on them. References in named rule sets, policies and
-plugin rules also require the corresponding files; `ext:` and `mmdb:` read their
-specified data files. Missing or invalid referenced files fail rule preparation.
+`geoip.dat` and `geosite.dat` are loaded on demand only when referenced by rules (including named rule sets, policies, and plugin rules). Plain IP/CIDR, domain, and port rules do not require them; `ext:` and `mmdb:` read only their specified files. A missing or invalid referenced file fails rule preparation.
 
 ```shell
 ### Built-in outbounds: block, direct
-# Flow controls must and bump are configured in the current policy’s rules {}.
+# Flow controls must and bump are configured in the current policy's rules {}.
 
 ### fallback outbound
 # If no rule matches, traffic will go through the outbound defined by fallback.
 # fallback: my_group
 
 ### Domain rule
-domain(suffix: v2raya.org) -> my_group  # equals to domain(v2raya.org) -> my_group 
+domain(suffix: v2raya.org) -> my_group  # equals to domain(v2raya.org) -> my_group
 domain(full: dns.google) -> my_group
 domain(keyword: facebook) -> my_group
 domain(regex: '\.goo.*\.com$') -> my_group
@@ -396,12 +430,11 @@ domain(geosite:category-games) -> game_proxy(skip_while_noalive: true)
 #   configuration error because built-in outbounds do not participate in connectivity checks.
 # - A fallback never inherits the group default; explicitly enabling skipping on it is an error.
 # - It can be combined with other parameters, e.g. -> my_group(mark: 0x1000, skip_while_noalive).
-
 ```
 
 ## Bridge member interface matching
 
-`interface(name)` matches either the capture interface or the ingress bridge member saved by kernel bridge netfilter (`physinif`). For example, with `global.lan_interface: br-lan` and members named `lan` and `direct`:
+`interface(name)` matches both the capture interface and the ingress bridge member recorded by kernel bridge netfilter (`physinif`). With `global.lan_interface: br-lan` and bridge ports `lan` and `direct`:
 
 ```text
 routing {
@@ -411,15 +444,16 @@ routing {
 }
 ```
 
-`interface(br-lan)` matches traffic from either member. Multiple values match any listed interface; `!interface(lan,direct)` requires neither identity to match any listed name. An unresolved interface never matches index `0`.
-
-Member metadata requires kernel `CONFIG_BRIDGE_NETFILTER`, the `br_netfilter` module, and the corresponding protocol's bridge netfilter path, for example `net.bridge.bridge-nf-call-iptables=1` for IPv4 and `net.bridge.bridge-nf-call-ip6tables=1` for IPv6. dae only reads existing metadata and does not enable these settings. Without `physinif`, only the capture interface matches; ordinary `ingress_ifindex` has usually already become the bridge itself. VLAN and other encapsulations also depend on their bridge netfilter settings.
-
-The member identity is retained through UDP caching and userspace rerouting. Policy interface bindings still select a policy by capture interface; `interface()` matches within the selected policy.
+- `interface(br-lan)` matches traffic from either member; multiple values match any listed interface; `!interface(lan,direct)` requires neither capture nor member interface to match. An unresolved interface never matches index `0`.
+- **Kernel requirements**: Needs `CONFIG_BRIDGE_NETFILTER`, the `br_netfilter` module, and protocol sysctls such as `net.bridge.bridge-nf-call-iptables=1` (IPv4) and `net.bridge.bridge-nf-call-ip6tables=1` (IPv6) (plus corresponding settings for VLANs). dae only reads existing metadata and does not toggle these sysctls. Without `physinif`, only the capture interface matches.
+- **Retention**: Member identity persists across UDP caching and userspace rerouting. Policy `interface {}` bindings still match only the capture interface; use `interface(name)` inside the selected policy for bridge members.
 
 ## Flow controls in policy-local `rules {}`
 
-`must` skips automatic DNS interception and continues to ordinary outbound selection. `bump` requires userspace routing; `routing {}` still chooses the outbound and mark. These controls are independent of MITM and may both match a connection, regardless of their order. A `must` match does not cancel explicit `bump`, MITM or DNAT capture. The entire flow-control phase runs before handing off to userspace: an ambiguous domain match cannot hide a later definite `must` or capture action.
+Use a policy's `rules {}` block to apply `must` and `bump` before that policy's outbound rules run:
+
+- **`must`**: Skips automatic DNS interception, then continues to normal outbound selection.
+- **`bump`**: Forces userspace rerouting, while `routing {}` still picks the outbound and mark.
 
 ```text
 routing {
@@ -433,12 +467,7 @@ routing {
 }
 ```
 
-Positive domain filters require an existing DNS mapping to select kernel-direct connections. Unmatched direct traffic stays in eBPF; no broad capture is added to obtain a hostname. Shared-IP ambiguity and negation retain the existing domain matching semantics.
-
-Flow controls belong in the selected policy’s `rules {}`, with an explicit filter for their scope. The policy body, including `fallback`, selects outbounds and their parameters. Flow controls run before that policy’s ordinary routing rules. Named policies do not inherit the default policy’s flow rules; an anonymous default policy can also contain its own rules block.
-
-### Connectivity observations
-
-Failover detects failures in the connection between dae and the proxy node. The design assumes nodes usually do not suffer an isolated failure in just one network stack. Continuously maintaining independent health for every mode on every node would require many additional connections, so dae deliberately uses one representative probe. Failure of that probe makes the whole path unavailable; an isolated failure in another mode may go undetected.
-
-Capability discovery tests unknown modes individually. A confirmed representative failure marks that mode failing and the path unavailable, and notifies selectors; replacement does not wait for recovery. Recovery attempts probe every supported mode: the first to answer in representative order represents the path again, while modes that still fail keep failing. Periodic checks, recovery observation and post-switch verification share one representative probe. A new failure, sleep or Session generation ends the path's alive state until a new check succeeds. Being alive does not establish an unknown capability or guarantee reachability of every destination.
+- Both controls are independent of MITM and can both match the same connection regardless of rule order. `must` never cancels explicit `bump`, MITM, or DNAT capture.
+- The entire control phase finishes before userspace handoff, so an ambiguous domain match cannot hide a later definite `must` or capture action.
+- Positive `domain()` filters require an existing DNS mapping to match kernel-direct connections; unmatched `direct` traffic stays in eBPF without widening capture.
+- Named policies do not inherit `rules {}` from the default policy; anonymous default policies can define their own `rules {}`. See [`rules` / DNAT](../../zh/configuration/destination-rules.md) (Chinese guide) for combining flow controls with DNAT.

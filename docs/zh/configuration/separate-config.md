@@ -1,8 +1,8 @@
 # 拆分配置文件
 
-通过 `include` 可以分别维护节点、DNS 和路由配置。路由策略通过有序的 `use` 组合共享的 `rule_set` 片段，规则集也可以继续引用其他规则集。
+使用 `include` 可以把节点、DNS 和路由配置拆分到多个文件中维护。路由策略通过有序的 `use` 组合共享的 `rule_set` 片段，片段之间也支持嵌套引用。
 
-相对 include 路径始终基于入口配置文件所在目录解析，包括被包含文件中的 include。绝对路径按原样使用，但所有被包含文件仍须位于入口配置目录之下。
+**路径解析规则**：相对 `include` 路径始终相对于入口配置文件所在目录解析（即使写在被包含文件中也是如此）。绝对路径按原样使用，但所有被包含文件都必须位于入口配置目录之下。
 
 ## 目录结构
 
@@ -20,7 +20,7 @@
 
 ## 配置文件
 
-`config.dae`:
+### `config.dae`
 
 ```shell
 # config.dae
@@ -39,9 +39,9 @@ global {
 }
 ```
 
-下例的 DNS 策略由可选的 `dns-router` 插件提供。构建前，若没有本地 `plugins.cfg`，先复制 `plugins.cfg.example`；取消 `dns-router:github.com/daeuniverse/dae/plugins/dns-router` 条目的注释，再运行 `make`。插件配置见 [DNS](dns.md#可选-dns-插件)。
+### `config.d/dns.dae`
 
-`config.d/dns.dae`:
+下例使用可选的 `dns-router` 插件。构建前如无本地 `plugins.cfg`，先复制 `plugins.cfg.example`，取消 `dns-router:github.com/daeuniverse/dae/plugins/dns-router` 注释后再运行 `make`。插件配置见 [DNS](dns.md#可选-dns-插件)。
 
 ```shell
 # config.d/dns.dae
@@ -66,7 +66,7 @@ plugins {
 }
 ```
 
-`config.d/node.dae`:
+### `config.d/node.dae`
 
 ```shell
 # config.d/node.dae
@@ -92,7 +92,7 @@ group {
 }
 ```
 
-`config.d/10-base.dae`:
+### `config.d/10-base.dae`
 
 ```shell
 # config.d/10-base.dae
@@ -107,7 +107,7 @@ routing {
 }
 ```
 
-`config.d/20-regional.dae`:
+### `config.d/20-regional.dae`
 
 ```shell
 # config.d/20-regional.dae
@@ -123,7 +123,7 @@ routing {
 }
 ```
 
-`config.d/30-policies.dae`:
+### `config.d/30-policies.dae`
 
 ```shell
 # config.d/30-policies.dae
@@ -145,7 +145,7 @@ routing {
 }
 ```
 
-`config.d/40-interfaces.dae`:
+### `config.d/40-interfaces.dae`
 
 ```shell
 # config.d/40-interfaces.dae
@@ -160,14 +160,13 @@ routing {
 
 ## 组合与优先级
 
-- 每个文件保留 `routing { ... }` 外层。每个命名片段和策略在合并后的配置中只能声明一次；大型策略通过 `use` 组合不同片段。
-- 引用可以先于声明。规则和 `use` 的顺序决定匹配顺序，文件名不能替代这个顺序。`use: a, b` 等价于连续引用 a 和 b，循环引用会报错。
-- 片段不能含 fallback，每个策略必须声明一个 fallback。示例中 `main` 和 `lan` 复用 `regional` 的规则，分别使用 `my_group` 和 `direct` 作为 fallback。
-- `default: main` 选择默认策略；接口表独立选择完整策略。`wg0` 使用 `tunnel`，只执行 `base` 后回退到 `my_group`。同一策略可供多个接口和默认路由共同选择。
-- 接口名必须精确且不能重复绑定。通过 `global.lan_interface` / `global.wan_interface` 配置流量接管，接口路由绑定不会自动接管设备。
-- 单一默认策略也可直接在 `routing` 中写规则、use 和 fallback，并与片段及命名策略声明共存；此时省略 `default: 策略名`。
-
-手写 DNAT、must、bump 位于所属 policy 的 `rules {}`，通过 `rules { use: name }` 显式复用流量片段。声明或共享编译片段不会让其他策略执行它。MITM、Surge Host 和插件路由仍按全局作用域生效；`plugins { ... }` 与 HTTP/TLS 设置 `mitm { ... }` 保持顶层定义。
+- **外层与唯一性**：每个路由文件都保留 `routing { ... }` 外层。每个命名片段和策略在合并后的配置中只能声明一次，大型策略通过 `use` 组合。
+- **执行顺序**：引用可以先于声明。匹配顺序由规则和 `use` 的排列决定，而非文件名。`use: a, b` 先展开 `a` 再展开 `b`；循环引用会报错。
+- **Fallback 规则**：片段不能包含 `fallback`，每个策略必须声明一个。上例中 `main` 和 `lan` 共用 `regional`，但分别回退到 `my_group` 和 `direct`。
+- **策略分配**：`default: main` 指定默认策略，`interface` 将精确设备名绑定到完整策略（如 `wg0` 使用 `tunnel`，只运行 `base` 后回退到 `my_group`）。多个接口和 `default` 可共享同一策略，但同一接口名不能重复绑定。
+- **接管与绑定分离**：接口路由绑定不会自动接管网卡流量，仍需在 `global.lan_interface` / `global.wan_interface` 中配置接管。
+- **匿名默认策略**：若只需一个默认策略，也可直接把规则、`use` 和 `fallback` 写在 `routing` 内，与 `rule_set` 及命名 `policy` 共存；此时省略 `default: 策略名`。
+- **策略局部 vs 全局配置**：手写 DNAT、`must`、`bump` 写在所属 policy 的 `rules {}` 中（用 `rules { use: name }` 复用流量片段，声明片段不会影响未引用它的策略）。MITM、字面 IP 的 Surge Host 映射和插件路由保持全局作用域；`plugins { ... }` 和 `mitm { ... }` 保持顶层定义。域名 Host 条目由 DNS 处理，不生成 DNAT 规则。
 
 规则与模块优先级见[路由配置](routing.md)。替换示例节点、订阅地址和接口名后启动：
 

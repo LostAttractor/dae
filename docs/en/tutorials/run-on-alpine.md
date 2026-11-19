@@ -1,16 +1,20 @@
 # Run on Alpine Linux
 
-**Note:**
+[**简体中文**](../../zh/tutorials/run-on-alpine.md) | [**English**](run-on-alpine.md)
 
-1. dae requires Linux 6.13+ and the [kernel features and mounts](../README.md#kernel-configurations) used by the daemon, including BTF, cgroup BPF and either Netkit or veth. Missing Netkit support automatically selects veth with TCX.
-2. Kernel package names such as `linux-virt`, `linux-lts` and `linux-edge` do not establish compatibility. Check the running kernel with `dae check-kernel` after installation; select or build a kernel with the required features if necessary.
-3. This guide uses OpenRC. When running Alpine in a container, the host supplies the kernel and must permit the required operations.
+This guide sets up dae on Alpine Linux with OpenRC.
 
-## Enable Community Repo
+> **Prerequisites**
+>
+> - Linux 6.13+ with dae's [required kernel features and mounts](../README.md#kernel-configurations) (including BTF, cgroup BPF, and Netkit or veth; missing Netkit falls back to veth + TCX).
+> - Kernel package names (`linux-virt`, `linux-lts`, `linux-edge`) do not guarantee support. Run `dae check-kernel` after installation and switch or build a kernel if required features are missing.
+> - Inside containers, the host provides the kernel and must allow the required privileges and mounts.
 
-Run `setup-apkrepos` command, then you'll get a menu list like this:
+## 1. Enable the Community Repository
 
-```
+Run `setup-apkrepos` and enter `c` when prompted:
+
+```text
  (f)    Find and use fastest mirror
  (s)    Show mirrorlist
  (r)    Use random mirror
@@ -19,9 +23,7 @@ Run `setup-apkrepos` command, then you'll get a menu list like this:
  (skip) Skip setting up apk repositories
 ```
 
-Then input `c` to enable community repo.
-
-## Enable cgroup v2
+## 2. Enable cgroup v2
 
 Set unified cgroup mode in `/etc/rc.conf`:
 
@@ -29,43 +31,37 @@ Set unified cgroup mode in `/etc/rc.conf`:
 rc_cgroup_mode="unified"
 ```
 
-Enable and start the `cgroups` service. If the system already booted with a
-different cgroup layout, reboot to apply the mode change.
+Enable and start the `cgroups` service (reboot if the system booted with a legacy cgroup layout):
 
 ```sh
 rc-update add cgroups boot
 rc-service cgroups start
 ```
 
-## Mount bpffs
+## 3. Mount bpffs
 
-If bpffs is not already mounted at `/sys/fs/bpf`, add this entry to `/etc/fstab`:
+If `/sys/fs/bpf` is not already mounted, add this line to `/etc/fstab`:
 
 ```text
 bpffs /sys/fs/bpf bpf defaults 0 0
 ```
 
-Then mount it as root:
+Mount it as root (it must be writable by dae; `check-kernel` also checks BTF and tracepoint metadata):
 
 ```sh
 mkdir -p /sys/fs/bpf
 mount /sys/fs/bpf
 ```
 
-It must be writable by dae. The preflight also checks BTF and access to tracepoint
-metadata; use the errors to identify missing mounts or kernel features.
+## 4. Install dae and Create the OpenRC Service
 
-## Install dae
-
-Download the `dae-<target>` executable for your architecture from
-[Releases](https://github.com/LostAttractor/dae/releases) and install it as root,
-for example:
+Download `dae-<target>` for your architecture from [Releases](https://github.com/LostAttractor/dae/releases) and install it as root:
 
 ```sh
 install -m 755 dae-linux-x86_64 /usr/local/bin/dae
 ```
 
-Create the OpenRC service script `/etc/init.d/dae`:
+Create `/etc/init.d/dae`:
 
 ```sh
 #!/sbin/openrc-run
@@ -88,14 +84,14 @@ start_pre() {
 }
 ```
 
-Make the script executable, add a config file to `/etc/dae/config.dae`, then set its permission to 600 or 640:
+Place your configuration at `/etc/dae/config.dae` and set permissions (`600` or `640` for the config):
 
 ```sh
 chmod 755 /etc/init.d/dae
 chmod 640 /etc/dae/config.dae
 ```
 
-Validate kernel support and the configuration as root, then start dae:
+Verify kernel support and config, then start the service as root:
 
 ```sh
 dae check-kernel
@@ -103,9 +99,7 @@ dae validate -c /etc/dae/config.dae
 rc-service dae start
 ```
 
-## Start dae at boot
-
-Use `rc-update` to enable dae service:
+## 5. Start dae at Boot
 
 ```sh
 rc-update add dae
