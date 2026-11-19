@@ -9,18 +9,24 @@ import { Disclosure } from "./disclosure.tsx";
 import { inset } from "./setting.tsx";
 import { cardTitle, framedList, groupLabel } from "./ui.ts";
 import { InlineNotice, StatusBanner } from "./notice.tsx";
-import { bytes } from "./traffic-data.ts";
+import { bytes, share } from "./traffic-data.ts";
 import { TrafficPanel } from "./traffic.tsx";
 import { nodeHealthLabels } from "./health.ts";
 import { UpdatedAt } from "./updated.tsx";
 
 const muted = "text-kumo-subtle";
 
-function ConnectionMetrics({ stats, total = false }: { stats: PathStats; total?: boolean }) {
-  const metrics = [
-    [total ? "Total connections" : "Active connections", (total ? stats.total_connections ?? 0 : stats.active_connections ?? 0).toLocaleString()],
-    ["Uploaded", bytes(stats.upload_bytes)],
-    ["Downloaded", bytes(stats.download_bytes)],
+function MetricValue({ value, pct }: { value: string; pct?: string }) {
+  return pct ? <>{value} <span className="font-normal text-kumo-subtle">({pct})</span></> : value;
+}
+
+function ConnectionMetrics({ stats, total = false, totalStats }: { stats: PathStats; total?: boolean; totalStats?: PathStats }) {
+  const connections = total ? stats.total_connections ?? 0 : stats.active_connections ?? 0;
+  const totalConnections = total ? totalStats?.total_connections : totalStats?.active_connections;
+  const metrics: [string, ReactNode][] = [
+    [total ? "Total connections" : "Active connections", <MetricValue value={connections.toLocaleString()} pct={share(connections, totalConnections)} />],
+    ["Uploaded", <MetricValue value={bytes(stats.upload_bytes)} pct={share(stats.upload_bytes, totalStats?.upload_bytes)} />],
+    ["Downloaded", <MetricValue value={bytes(stats.download_bytes)} pct={share(stats.download_bytes, totalStats?.download_bytes)} />],
   ];
   return <dl className="connection-metrics grid grid-cols-[repeat(auto-fit,minmax(min(100%,6.5rem),1fr))] gap-x-4 gap-y-3">
     {metrics.map(([label, value]) => <div key={label}><dt className="text-sm text-kumo-subtle">{label}</dt><dd className="mt-0.5 font-medium tabular-nums">{value}</dd></div>)}
@@ -71,12 +77,12 @@ function TableAlerts({ tables }: { tables: GlobalStatus["tables"] }) {
   </div>);
 }
 
-function GroupEntry({ group }: { group: GroupStatus }) {
+function GroupEntry({ group, totalStats }: { group: GroupStatus; totalStats: PathStats }) {
   const [open, setOpen] = useState(false);
   return <Disclosure className="status-entry px-4" name={group.name} isOpen={open} onOpenChange={setOpen}
     title={<strong className="font-medium">{group.name}</strong>} meta={`${group.nodes.length} node${group.nodes.length === 1 ? "" : "s"}`}>
     <p className="status-entry-description text-sm text-kumo-subtle">{group.policy || group.target_kind} · {group.health}</p>
-    <ConnectionMetrics stats={group.stats} />
+    <ConnectionMetrics stats={group.stats} totalStats={totalStats} />
     {open && (group.nodes.length ? <div className="status-node-section border-t border-kumo-hairline pt-3">
       <h4 className="mb-2 text-sm font-medium">Nodes</h4>
       <div className="status-nodes max-h-80 overflow-y-auto overscroll-contain pr-2 [scrollbar-gutter:stable] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-kumo-brand" tabIndex={0} role="region" aria-label={`${group.name} nodes`}>
@@ -84,6 +90,9 @@ function GroupEntry({ group }: { group: GroupStatus }) {
           <span className="status-node-name col-span-full font-medium">{node.name}</span>
           <span className="status-node-state text-kumo-subtle">{nodeHealthLabels[node.health]}</span>
           <span className="status-node-count tabular-nums">{node.stats.active_connections} active</span>
+          {((node.stats.upload_bytes ?? 0) > 0 || (node.stats.download_bytes ?? 0) > 0) && <span className="status-node-traffic col-span-full text-xs text-kumo-subtle tabular-nums">
+            ↑ <MetricValue value={bytes(node.stats.upload_bytes)} pct={share(node.stats.upload_bytes, totalStats.upload_bytes)} /> · ↓ <MetricValue value={bytes(node.stats.download_bytes)} pct={share(node.stats.download_bytes, totalStats.download_bytes)} />
+          </span>}
         </li>)}</ul>
       </div>
     </div> : <p className={muted}>No nodes in this group.</p>)}
@@ -100,14 +109,17 @@ function StatusDetails({ snapshot, global, prefix }: { prefix: string } & ({ sna
           ? `${Math.floor(uptime / 1440)}d ${Math.floor(uptime / 60) % 24}h ${uptime % 60}m`
           : snapshot.started_at.startsWith("0001-") ? "No traffic observed" : new Date(snapshot.started_at).toLocaleString()}</dd></div>
         {global && <div className="flex flex-wrap justify-between gap-x-4 gap-y-1"><dt className="text-kumo-subtle">Direct fallback connections</dt><dd className="tabular-nums">{snapshot.direct_fallback_connections}</dd></div>}
+        {global && snapshot.kernel_direct && <div className="flex flex-wrap justify-between gap-x-4 gap-y-1"><dt className="text-kumo-subtle">Direct (kernel)</dt><dd className="tabular-nums">
+          ↑ <MetricValue value={bytes(snapshot.kernel_direct.upload_bytes)} pct={share(snapshot.kernel_direct.upload_bytes, snapshot.stats.upload_bytes)} /> · ↓ <MetricValue value={bytes(snapshot.kernel_direct.download_bytes)} pct={share(snapshot.kernel_direct.download_bytes, snapshot.stats.download_bytes)} />
+        </dd></div>}
       </dl>
     </StatusSection>
     <StatusSection className="outbounds-section" title="Outbounds" count={global ? snapshot.groups.length : snapshot.outbounds.length}>
       {global ? <div id={`${prefix}-groups`} className={`status-groups ${framedList} empty:hidden`}>
-        {snapshot.groups.map(group => <GroupEntry key={group.name} group={group} />)}
+        {snapshot.groups.map(group => <GroupEntry key={group.name} group={group} totalStats={snapshot.stats} />)}
       </div> : <div id="device-outbounds" className={`status-groups ${framedList} empty:hidden`}>
         {snapshot.outbounds.map(outbound => <div className="outbound-entry px-4 py-3" key={outbound.name}>
-          <h4 className="mb-2 font-medium">{outbound.name}</h4><ConnectionMetrics stats={outbound.stats} />
+          <h4 className="mb-2 font-medium">{outbound.name}</h4><ConnectionMetrics stats={outbound.stats} totalStats={snapshot.stats} />
         </div>)}
       </div>}
       {global ? !snapshot.groups.length && <p className={muted}>No outbounds available.</p>

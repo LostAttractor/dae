@@ -5,6 +5,14 @@ export function bytes(value = 0) {
   return `${value.toLocaleString(undefined, { maximumFractionDigits: unit ? 1 : 0 })} ${units[unit]}`;
 }
 
+export function share(value = 0, total = 0) {
+  if (value <= 0 || total <= 0) return "";
+  const pct = (value * 100) / total;
+  if (pct < 0.05) return "<0.1%";
+  if (pct < 10) return `${pct.toFixed(1)}%`;
+  return `${Math.round(pct)}%`;
+}
+
 export const rate = (value = 0) => `${bytes(value)}/s`;
 
 export const series = [

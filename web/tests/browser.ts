@@ -468,8 +468,11 @@ try {
     await writeFile(join(process.env.SCREENSHOT_DIR, `${name}.png`), Buffer.from(image.data, "base64"));
   };
   const key = (name: string, code: number) => call("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code });
+  const filter = process.env.TEST_FILTER ?? "";
+  let matched = false;
   const test = async (name: string, action: () => Promise<void>) => {
-    if (process.env.TEST_FILTER && !name.includes(process.env.TEST_FILTER)) return;
+    if (!name.includes(filter)) return;
+    matched = true;
     resetFixture();
     await call("Network.clearBrowserCookies");
     await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
@@ -2948,6 +2951,7 @@ try {
     assert.equal(await js('document.querySelectorAll("#global-groups .status-nodes li").length'), 0);
     await js('window.openGroup = document.querySelector("#global-groups .status-entry"); openGroup.querySelector(".disclosure-trigger").click(); openGroup.querySelector(".disclosure-trigger").focus()');
     await until('openGroup.querySelectorAll(".status-nodes li").length === 80');
+    assert.match(await js<string>('openGroup.querySelector(".connection-metrics").textContent'), /\(100%\)/, "group metrics display inline traffic share percentages");
     assert.equal(await js('(() => { const list = document.querySelector("#global-groups .status-nodes"); return list.scrollHeight > list.clientHeight && list.clientHeight <= 320; })()'), true);
     assert.equal(await js('(() => { const device = document.querySelector("#device-status").getBoundingClientRect(); const global = document.querySelector("#global-status").getBoundingClientRect(); return device.bottom < global.top && device.left === global.left; })()'), true);
     await js('document.querySelector("#global-groups .status-nodes").scrollTop = 120');
@@ -3152,6 +3156,7 @@ try {
     assert.equal(browserLogs.some((entry) => /Content Security Policy|Refused to|violates/i.test(entry)), false);
   });
 
+  assert.ok(matched, `No browser tests matched TEST_FILTER=${JSON.stringify(filter)}`);
   if (process.env.SCREENSHOT_DIR) {
     const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
     await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-review.png"), Buffer.from(image.data, "base64"));
