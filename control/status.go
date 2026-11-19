@@ -18,39 +18,28 @@ import (
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 )
 
-type groupPathStats struct {
-	total    api.PathStats
-	networks [common.NetworkTypeCount]api.PathStats
-}
-
 type groupNodeKey struct {
 	group  string
 	nodeID string
 }
 
 type pathStatsIndex struct {
-	total    api.PathStats
-	networks [common.NetworkTypeCount]api.PathStats
-	groups   map[string]groupPathStats
-	nodes    map[groupNodeKey]api.PathStats
+	groups map[string][common.NetworkTypeCount]api.PathStats
+	nodes  map[groupNodeKey]api.PathStats
+}
+
+func sumNetworkStats(networks [common.NetworkTypeCount]api.PathStats) (total api.PathStats) {
+	for _, values := range networks {
+		stats.AddPathStats(&total, values)
+	}
+	return total
 }
 
 // Values come from one store snapshot, with aligned traffic history samples.
 func indexTrafficStats(snapshot stats.TrafficSnapshot) pathStatsIndex {
 	index := pathStatsIndex{
-		networks: snapshot.Networks,
-		groups:   make(map[string]groupPathStats),
-		nodes:    make(map[groupNodeKey]api.PathStats),
-	}
-	for _, values := range snapshot.Networks {
-		stats.AddPathStats(&index.total, values)
-	}
-	for name, networks := range snapshot.GroupTotals() {
-		group := groupPathStats{networks: networks}
-		for _, values := range networks {
-			stats.AddPathStats(&group.total, values)
-		}
-		index.groups[name] = group
+		groups: snapshot.GroupTotals(),
+		nodes:  make(map[groupNodeKey]api.PathStats),
 	}
 	for path, values := range snapshot.Paths {
 		if !path.InGroup() {
@@ -198,7 +187,7 @@ func newNodeStatus(paths pathStatsIndex, group *outbound.DialerGroup, node *dial
 }
 
 func newGroupStatus(paths pathStatsIndex, group *outbound.DialerGroup, critical, async bool) api.GroupStatus {
-	pathStats := paths.groups[group.Name]
+	networks := paths.groups[group.Name]
 	status := api.GroupStatus{
 		Name:               group.Name,
 		TargetKind:         group.TargetKind.String(),
@@ -206,8 +195,8 @@ func newGroupStatus(paths pathStatsIndex, group *outbound.DialerGroup, critical,
 		Critical:           critical,
 		ChecksConnectivity: group.ChecksConnectivity(),
 		CheckAsync:         async,
-		Stats:              pathStats.total,
-		Networks:           api.NetworkValues[api.PathStats](pathStats.networks),
+		Stats:              sumNetworkStats(networks),
+		Networks:           api.NetworkValues[api.PathStats](networks),
 		Nodes:              make([]api.NodeStatus, 0, len(group.Dialers)),
 	}
 	if status.ChecksConnectivity {
@@ -238,20 +227,17 @@ func newGroupStatus(paths pathStatsIndex, group *outbound.DialerGroup, critical,
 // StatusSnapshot aggregates this plane's current runtime state. The caller must
 // keep the plane alive until snapshot construction returns.
 func (c *ControlPlane) StatusSnapshot(version string) *api.StatusSnapshot {
-	// Read the fallback counter before path totals so concurrent opens cannot
-	// make it exceed the direct connections included in this snapshot.
-	directFallback := stats.DefaultStore.DirectFallbackConnections()
-	paths := indexTrafficStats(stats.DefaultStore.TrafficSnapshot())
+	traffic := stats.DefaultStore.TrafficSnapshot()
 	snapshot := &api.StatusSnapshot{
 		Schema:                    api.StatusSchemaVersion,
 		Version:                   version,
-		StartedAt:                 stats.DefaultStore.StartedAt(),
+		StartedAt:                 traffic.StartedAt,
 		LastReloadAt:              stats.DefaultStore.LastReload(),
-		Stats:                     paths.total,
-		DirectFallbackConnections: directFallback,
-		Networks:                  api.NetworkValues[api.PathStats](paths.networks),
+		Stats:                     sumNetworkStats(traffic.Networks),
+		DirectFallbackConnections: traffic.DirectFallbackConnections,
+		Networks:                  api.NetworkValues[api.PathStats](traffic.Networks),
 		Tables:                    c.tableStatuses(),
-		Groups:                    c.groupStatuses(paths),
+		Groups:                    c.groupStatuses(indexTrafficStats(traffic)),
 	}
 	snapshot.Uptime = time.Since(snapshot.StartedAt)
 	snapshot.PluginStatus = c.MITMStatus()
@@ -260,16 +246,16 @@ func (c *ControlPlane) StatusSnapshot(version string) *api.StatusSnapshot {
 
 func (c *ControlPlane) DeviceStatus(ip netip.Addr, mac [6]byte) api.DeviceStatus {
 	snapshot := stats.DefaultStore.DeviceTrafficSnapshot(mac)
-	paths := indexTrafficStats(snapshot)
-	outbounds := make([]api.DeviceOutboundStatus, 0, len(paths.groups))
-	for name, group := range paths.groups {
-		outbounds = append(outbounds, api.DeviceOutboundStatus{Name: name, Stats: group.total})
+	groups := snapshot.GroupTotals()
+	outbounds := make([]api.DeviceOutboundStatus, 0, len(groups))
+	for name, networks := range groups {
+		outbounds = append(outbounds, api.DeviceOutboundStatus{Name: name, Stats: sumNetworkStats(networks)})
 	}
 	slices.SortFunc(outbounds, func(a, b api.DeviceOutboundStatus) int { return strings.Compare(a.Name, b.Name) })
 	return api.DeviceStatus{
 		Device: c.DeviceState(ip, mac), Scope: "userspace_upstream",
-		StartedAt: snapshot.StartedAt, Stats: paths.total,
-		Networks:                  api.NetworkValues[api.PathStats](paths.networks),
+		StartedAt: snapshot.StartedAt, Stats: sumNetworkStats(snapshot.Networks),
+		Networks:                  api.NetworkValues[api.PathStats](snapshot.Networks),
 		DirectFallbackConnections: snapshot.DirectFallbackConnections, Outbounds: outbounds,
 	}
 }

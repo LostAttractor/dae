@@ -342,7 +342,8 @@ type TrafficSnapshot struct {
 
 func (s *Store) snapshot(includeHistory bool) TrafficSnapshot {
 	s.samplingMu.RLock()
-	snapshot := TrafficSnapshot{Paths: make(map[Path]api.PathStats), StartedAt: s.startedAt, DirectFallbackConnections: s.DirectFallbackConnections()}
+	// Read fallbacks before connection totals, in reverse admission order.
+	snapshot := TrafficSnapshot{StartedAt: s.startedAt, DirectFallbackConnections: s.DirectFallbackConnections()}
 	for network := range s.networks {
 		snapshot.Networks[network] = s.networks[network].snapshot()
 		if includeHistory {
@@ -357,6 +358,7 @@ func (s *Store) snapshot(includeHistory bool) TrafficSnapshot {
 		}
 	}
 	s.pathsMu.RLock()
+	snapshot.Paths = make(map[Path]api.PathStats, len(s.paths))
 	snapshot.RetiredGroups = maps.Clone(s.retiredGroups)
 	// Reconcile replaces the set instead of mutating it.
 	snapshot.Groups = s.currentGroups

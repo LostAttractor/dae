@@ -151,10 +151,10 @@ func TestSnapshotKeepsConcurrentFallbackCountsConsistent(t *testing.T) {
 	}()
 
 	for {
-		fallback := store.DirectFallbackConnections()
-		got := pathStats(t, store, path)
-		if fallback > got.TotalConnections || got.ActiveConnections > got.TotalConnections {
-			t.Fatalf("inconsistent connection counts: %+v", got)
+		snapshot := store.TrafficSnapshot()
+		got := snapshot.Paths[path]
+		if snapshot.DirectFallbackConnections > got.TotalConnections || snapshot.DirectFallbackConnections > snapshot.Networks[path.Network].TotalConnections || got.ActiveConnections > got.TotalConnections {
+			t.Fatalf("inconsistent connection counts: fallback=%d, path=%+v, network=%+v", snapshot.DirectFallbackConnections, got, snapshot.Networks[path.Network])
 		}
 		select {
 		case <-done:

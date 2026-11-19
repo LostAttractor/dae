@@ -19,7 +19,7 @@ func TestIndexTrafficStatsIncludesRetiredGroupTotals(t *testing.T) {
 		Networks:      [common.NetworkTypeCount]api.PathStats{{TotalConnections: 4, UploadBytes: 200}},
 	}
 	index := indexTrafficStats(snapshot)
-	if index.total.UploadBytes != 200 || index.groups["proxy"].total.UploadBytes != 150 || index.nodes[groupNodeKey{group: "proxy", nodeID: "current"}].UploadBytes != 50 {
+	if sumNetworkStats(snapshot.Networks).UploadBytes != 200 || sumNetworkStats(index.groups["proxy"]).UploadBytes != 150 || index.nodes[groupNodeKey{group: "proxy", nodeID: "current"}].UploadBytes != 50 {
 		t.Fatalf("aggregate counters leaked into node detail: %+v", index)
 	}
 }

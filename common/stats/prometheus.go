@@ -165,9 +165,8 @@ func unixSeconds(value time.Time) float64 {
 }
 
 func (s *Store) collectConnections(ch chan<- prometheus.Metric) {
-	fallback := s.DirectFallbackConnections()
 	snapshot := s.snapshot(false)
-	ch <- prometheus.MustNewConstMetric(fallbackConnectionsDesc, prometheus.CounterValue, float64(fallback))
+	ch <- prometheus.MustNewConstMetric(fallbackConnectionsDesc, prometheus.CounterValue, float64(snapshot.DirectFallbackConnections))
 	for network, values := range snapshot.Networks {
 		name := common.NetworkIndex(network).String()
 		ch <- prometheus.MustNewConstMetric(processConnectionsDesc, prometheus.CounterValue, float64(values.TotalConnections), name)

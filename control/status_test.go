@@ -67,7 +67,7 @@ func TestPathStatsAggregateByGroupAndNode(t *testing.T) {
 	}
 	index := indexTrafficStats(stats.TrafficSnapshot{Paths: snapshot})
 
-	if got := index.groups["group"].total; !reflect.DeepEqual(got, api.PathStats{
+	if got := sumNetworkStats(index.groups["group"]); !reflect.DeepEqual(got, api.PathStats{
 		ActiveConnections: 7, TotalConnections: 10,
 		TrafficCounters: api.TrafficCounters{UploadBytes: 4000, DownloadBytes: 6000},
 		History: api.TrafficHistory{
