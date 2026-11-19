@@ -17,9 +17,9 @@ the root `go.mod` and `go.sum`. They are developed and released together.
 `pkg/outbound` contains protocol and dialer implementations; `plugins/` contains
 Surge and the optional DNS cache/router. Normal Go development needs no `go.work`.
 
-Third-party forks remain pinned as Git submodules: `third_party/quic-go`,
-`third_party/quickjs-go`, and the eBPF headers in `kern/headers`. The root
-`go.mod` resolves the two Go forks to these local copies.
+Third-party forks remain pinned as Git submodules: `third_party/go-yamux`,
+`third_party/quic-go`, `third_party/quickjs-go`, and the eBPF headers in
+`kern/headers`. The root `go.mod` resolves the three Go forks to these local copies.
 
 The Surge plugin's default QuickJS-NG backend is compiled from C sources in `third_party/quickjs-go`, a fork of [buke/quickjs-go](https://github.com/buke/quickjs-go) containing the binding integration fixes. This backend requires `CGO_ENABLED=1`, including when Surge is compiled in but disabled in configuration. The Node.js backend builds without cgo. `netgo` and `osusergo` keep Go's DNS and user lookup implementations.
 

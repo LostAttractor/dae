@@ -29,7 +29,7 @@ dae 以 eBPF 数据路径为基础，仅将代理流量、DNS 和明确规则命
 
 自有 Go 代码使用根目录的 `go.mod` / `go.sum`，核心、CLI、协议库、解析器和业务插件在同一提交中维护，随 dae 统一发版。根目录的文档工具与 `web/` 共用 pnpm workspace 和根 `pnpm-lock.yaml`，pnpm 版本由根 `package.json` 的 `packageManager` 固定。Web 保留独立构建入口，通过 API 契约与 Go 代码协作，不依赖 Go 工具链。第三方 submodule 不纳入 pnpm workspace。
 
-`third_party/quic-go`、`third_party/quickjs-go` 和 `kern/headers` 是固定提交的第三方依赖。fork 的上游同步与库内修改在独立仓库维护，主仓库更新引用并验证集成行为。日常自有代码开发不需要 `go.work`；外部插件或 fork 联调可使用本地 workspace。
+`third_party/` 下的 Go fork（`go-yamux`、`quic-go` 和 `quickjs-go`）统一在各自 fork（`origin`）的 `dae` 分支维护。维护者在本地配置 `upstream` 用于同步上游。先在 fork 测试并推送提交，再在 dae 更新子模块指针并验证集成。普通构建使用记录的提交，不跟随分支最新版本。`kern/headers` 独立固定版本。日常自有代码开发不需要 `go.work`；外部插件或 fork 联调可使用本地 workspace。
 
 仓库边界不代替包的职责边界。`component/outbound` 管理出站选择和运行状态，依赖 `pkg/outbound` 的拨号能力；协议库不反向引用控制面。宿主通过 `component/plugin` 契约调用插件，具体实现只在入口组装。CLI 只依赖 API、轻量展示包和插件客户端，Web 通过 HTTP API 访问服务。依赖检查约束这些方向。
 

@@ -4,9 +4,11 @@
 [submodule "third_party/quickjs-go"]
 	path = third_party/quickjs-go
 	url = https://github.com/LostAttractor/quickjs-go.git
+	branch = dae
 [submodule "third_party/quic-go"]
 	path = third_party/quic-go
 	url = https://github.com/LostAttractor/quic-go.git
+	branch = dae
 [submodule "third_party/go-yamux"]
 	path = third_party/go-yamux
 	url = https://github.com/LostAttractor/go-yamux.git
