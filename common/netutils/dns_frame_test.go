@@ -43,8 +43,11 @@ func TestDNSFrameRejectsOversizeAndTruncatedIO(t *testing.T) {
 	if err := WriteDNSFrame(&fragmentWriter{}, []byte{1}); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("zero-progress writer returned %v", err)
 	}
-	for _, wire := range [][]byte{nil, {0}, {0, 2, 1}} {
-		if _, err := ReadDNSFrame(bytes.NewReader(wire)); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, err := ReadDNSFrame(&buffer); !errors.Is(err, io.EOF) {
+		t.Fatalf("EOF between frames: %v", err)
+	}
+	for _, wire := range [][]byte{{0}, {0, 2}, {0, 2, 1}} {
+		if _, err := ReadDNSFrame(bytes.NewReader(wire)); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("truncated frame %x returned %v", wire, err)
 		}
 	}

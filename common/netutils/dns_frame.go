@@ -4,6 +4,7 @@ package netutils
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -26,6 +27,9 @@ func readDNSFrame(reader io.Reader, allocate func(int) []byte) ([]byte, error) {
 	}
 	wire := allocate(int(binary.BigEndian.Uint16(prefix[:])))
 	if _, err := io.ReadFull(reader, wire); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF // The length prefix already started this frame.
+		}
 		return wire, fmt.Errorf("read DNS frame: %w", err)
 	}
 	return wire, nil

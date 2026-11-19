@@ -11,10 +11,12 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	dns "github.com/miekg/dns"
 )
 
@@ -95,7 +97,8 @@ type dnsStream struct {
 	mu          sync.Mutex
 	pending     map[uint16][]*dnsStreamWaiter
 	done        chan struct{}
-	err         error
+	err         error // read after done closes
+	readEOF     bool  // EOF from the upstream reader, not a downstream writer
 	unsolicited func([]byte) error
 	onClose     func()
 }
@@ -127,6 +130,7 @@ func (s *dnsStream) read(idle time.Duration) {
 		wire, err := netutils.ReadDNSFrame(s.conn)
 		if err != nil {
 			s.err = err
+			s.readEOF = errors.Is(err, io.EOF)
 			return
 		}
 		id := frameID(wire)
@@ -196,14 +200,20 @@ func (s *dnsStream) exchange(ctx context.Context, request *plugin.DNSExchange, t
 	waiter := &dnsStreamWaiter{request: message, response: make(chan *plugin.DNSResponse, 1), transfer: transfer}
 	// Admission and write share ordering, including repeated IDs/questions.
 	s.writeMu.Lock()
-	// Cancelling one request retires the shared connection: keeping a partial
-	// frame alive would corrupt all subsequent exchanges on this stream.
-	stop := context.AfterFunc(ctx, func() { _ = s.conn.Close() })
-	defer stop()
 	if err := ctx.Err(); err != nil {
 		s.writeMu.Unlock()
 		return nil, err
 	}
+	select {
+	case <-s.done:
+		s.writeMu.Unlock()
+		return nil, s.err
+	default:
+	}
+	// Cancelling one request retires the shared connection: keeping a partial
+	// frame alive would corrupt all subsequent exchanges on this stream.
+	stop := context.AfterFunc(ctx, func() { _ = s.conn.Close() })
+	defer stop()
 	s.mu.Lock()
 	s.pending[id] = append(s.pending[id], waiter)
 	s.mu.Unlock()
@@ -238,6 +248,28 @@ func (s *dnsStream) exchange(ctx context.Context, request *plugin.DNSExchange, t
 			return nil, s.err
 		}
 	}
+}
+
+// closedAtEOF distinguishes a write racing an observed FIN from a failed stream.
+func (s *dnsStream) closedAtEOF(err error) bool {
+	if err == nil {
+		return false
+	}
+	select {
+	case <-s.done:
+	default:
+		return false
+	}
+	if !s.readEOF {
+		return false
+	}
+	for _, f := range netproxy.Failures(err) {
+		if f.Scope == netproxy.ScopeSharedResource ||
+			(!errors.Is(f.Cause, io.EOF) && !errors.Is(f.Cause, syscall.EPIPE) && !plainClosedError(f.Cause)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *dnsStream) close() { _ = s.conn.Close(); <-s.done }

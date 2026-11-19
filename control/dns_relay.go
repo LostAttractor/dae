@@ -384,6 +384,8 @@ func relayDNSUDP(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSR
 
 const dnsTCPIdle = 2 * consts.DefaultDNSTimeout
 
+var errDNSRetainedEOF = fmt.Errorf("retained DNS stream closed: %w", io.EOF)
+
 func dnsZoneTransfer(request *plugin.DNSExchange) bool {
 	header, _ := request.Header()
 	q, single := request.Question()
@@ -517,7 +519,12 @@ func (c *ControlPlane) serveDNSTCP(conn net.Conn, src, dst netip.AddrPort, ident
 			streams[key] = stream
 		}
 		streamsMu.Unlock()
-		return stream.exchange(operation, request, nil)
+		response, err := stream.exchange(operation, request, nil)
+		if stream.closedAtEOF(err) {
+			endRead()
+			return nil, errDNSRetainedEOF
+		}
+		return response, err
 	}
 	concurrency := make(chan struct{}, 32)
 	refreshRead()
@@ -565,7 +572,8 @@ func (c *ControlPlane) serveDNSTCP(conn net.Conn, src, dst netip.AddrPort, ident
 			err := c.processDNS(operation, request, identity, bypass, func(ctx context.Context, query *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 				return terminal(ctx, query, delivery)
 			}, deliver)
-			if err != nil && delivery == nil {
+			// A missing reply after retained upstream EOF must not cancel other writers.
+			if err != nil && delivery == nil && !errors.Is(err, errDNSRetainedEOF) {
 				cancel()
 			}
 			stop()

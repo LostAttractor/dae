@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/daeuniverse/dae/common/netutils"
@@ -122,11 +123,16 @@ func dnsTCPTestClient(t *testing.T, host *mitm.Host, server func(net.Conn)) net.
 
 func serveTestDNSTCP(t *testing.T, client, accepted net.Conn, host *mitm.Host, server func(net.Conn)) {
 	t.Helper()
-	group := downloadTestGroup(t, "direct", func(context.Context, string, string) (net.Conn, error) {
+	serveTestDNSTCPWithDial(t, client, accepted, host, func(context.Context, string, string) (net.Conn, error) {
 		conn, peer := net.Pipe()
 		go func() { defer peer.Close(); server(peer) }()
 		return conn, nil
 	})
+}
+
+func serveTestDNSTCPWithDial(t *testing.T, client, accepted net.Conn, host *mitm.Host, dial func(context.Context, string, string) (net.Conn, error)) {
+	t.Helper()
+	group := downloadTestGroup(t, "direct", dial)
 	c := &ControlPlane{dnsRelay: newDNSRelay(), outbounds: []*outbound.DialerGroup{group}, mitmHost: host}
 	done := make(chan struct{})
 	go func() {
@@ -162,6 +168,129 @@ func TestDNSTCPUpstreamEOFDrainsLastResponse(t *testing.T) {
 	_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if _, err := netutils.ReadDNSFrame(client); !errors.Is(err, io.EOF) {
 		t.Fatalf("upstream EOF not propagated: %v", err)
+	}
+}
+
+func TestDNSTCPPipelinedResponseOnUpstreamClose(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				answered := dnsTestRequest(t, "answered.example.", 1)
+				unanswered := dnsTestRequest(t, "unanswered.example.", 2)
+				response := dnsTestWire(t, plugin.DNSMessage(new(dns.Msg).SetReply(answered.MessageCopy())))
+				client := dnsTCPTestClient(t, nil, func(peer net.Conn) {
+					for range 2 {
+						if _, err := netutils.ReadDNSFrame(peer); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+					if err := netutils.WriteDNSFrame(peer, response); err != nil {
+						t.Error(err)
+						return
+					}
+					if partial {
+						if _, err := peer.Write([]byte{0, 1}); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+				for _, query := range []*plugin.DNSExchange{answered, unanswered} {
+					if err := netutils.WriteDNSFrame(client, dnsTestWire(t, query)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Let the unanswered worker see the upstream close while the writer waits.
+				synctest.Wait()
+				if !partial {
+					wire, err := netutils.ReadDNSFrame(client)
+					if err != nil || !dnsResponseMatches(answered.MessageCopy(), unpackDNSMessage(wire)) {
+						t.Fatalf("lost admitted response: %v", err)
+					}
+				}
+				if _, err := netutils.ReadDNSFrame(client); !errors.Is(err, io.EOF) {
+					t.Fatalf("upstream close not propagated: %v", err)
+				}
+			})
+		})
+	}
+}
+
+type dnsTestWriterConn struct {
+	net.Conn
+	write func([]byte) (int, error)
+}
+
+func (c dnsTestWriterConn) Write(p []byte) (int, error) { return c.write(p) }
+
+func TestDNSTCPPipelinedWriteRacingUpstreamEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		writeErr  error
+		wantReply bool
+	}{
+		{"closed stream", nil, true},
+		{"independent write failure", errors.Join(io.ErrClosedPipe, io.ErrShortWrite), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, accepted := net.Pipe()
+				upstream, peer := net.Pipe()
+				answered := dnsTestRequest(t, "answered.example.", 1)
+				unanswered := dnsTestRequest(t, "unanswered.example.", 2)
+				response := dnsTestWire(t, plugin.DNSMessage(new(dns.Msg).SetReply(answered.MessageCopy())))
+				finishUpstream, writing, releaseWrite := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				wait := func(ch <-chan struct{}) {
+					select {
+					case <-ch:
+					case <-t.Context().Done():
+					}
+				}
+				go func() {
+					defer peer.Close()
+					if _, err := netutils.ReadDNSFrame(peer); err != nil {
+						t.Error(err)
+						return
+					}
+					wait(finishUpstream)
+					if err := netutils.WriteDNSFrame(peer, response); err != nil {
+						t.Error(err)
+					}
+				}()
+				conn := dnsTestWriterConn{Conn: upstream, write: func(p []byte) (int, error) {
+					if frameID(p[2:]) == 2 {
+						close(writing)
+						wait(releaseWrite)
+						if tc.writeErr != nil {
+							return 0, tc.writeErr
+						}
+					}
+					return upstream.Write(p)
+				}}
+				serveTestDNSTCPWithDial(t, client, accepted, nil, func(context.Context, string, string) (net.Conn, error) { return conn, nil })
+				if err := netutils.WriteDNSFrame(client, dnsTestWire(t, answered)); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait() // Put the first request on the wire before admitting the second.
+				if err := netutils.WriteDNSFrame(client, dnsTestWire(t, unanswered)); err != nil {
+					t.Fatal(err)
+				}
+				<-writing
+				close(finishUpstream)
+				synctest.Wait() // Observe EOF before the in-flight write can proceed.
+				close(releaseWrite)
+				synctest.Wait() // Keep client delivery blocked while the second request settles.
+				if tc.wantReply {
+					wire, err := netutils.ReadDNSFrame(client)
+					if err != nil || !dnsResponseMatches(answered.MessageCopy(), unpackDNSMessage(wire)) {
+						t.Fatalf("lost admitted response: %v", err)
+					}
+				}
+				if _, err := netutils.ReadDNSFrame(client); !errors.Is(err, io.EOF) {
+					t.Fatalf("upstream close not propagated: %v", err)
+				}
+			})
+		})
 	}
 }
 
