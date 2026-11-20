@@ -50,7 +50,7 @@ func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *
 		} else {
 			reader = strings.NewReader(*raw.Body)
 		}
-		r.Body, err = membuffer.Read(reader, limit, budget)
+		r.Body, err = membuffer.ReadComplete(reader, limit, budget)
 		if err != nil {
 			return nil, err
 		}

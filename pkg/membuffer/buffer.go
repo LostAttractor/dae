@@ -94,26 +94,67 @@ func (b *Buffer) Close() {
 // byte, allowing the caller to replay a prefix followed by the unread source.
 // Always close the returned view, including on errors. Read never closes r.
 func Read(r io.Reader, limit int64, budget *Budget) (*View, error) {
+	return read(r, limit, budget, true)
+}
+
+// ReadComplete returns the complete input or an error with no view. It can
+// consume a byte before a failed growth because callers discard partial input.
+func ReadComplete(r io.Reader, limit int64, budget *Budget) (*View, error) {
+	return read(r, limit, budget, false)
+}
+
+func read(r io.Reader, limit int64, budget *Budget, replay bool) (*View, error) {
 	if limit <= 0 || limit >= int64(math.MaxInt) {
 		return nil, ErrInvalidLimit
 	}
 	if budget == nil {
 		return nil, ErrBudgetRequired
 	}
-	b := Buffer{Budget: budget, Limit: limit + 1}
+	capacityLimit := limit
+	if replay {
+		capacityLimit++
+	}
+	b := Buffer{Budget: budget, Limit: capacityLimit}
+	fail := func(err error) (*View, error) {
+		if replay {
+			return b.View(), err
+		}
+		b.Close()
+		return nil, err
+	}
+	var probe []byte
 	for {
 		if len(b.data) == cap(b.data) {
+			if !replay && len(b.data) != 0 {
+				// A full allocation may already contain the whole input.
+				if probe == nil {
+					probe = make([]byte, 1)
+				}
+				n, err := r.Read(probe)
+				if err != nil && err != io.EOF {
+					return fail(err)
+				}
+				if n > 0 {
+					if _, err := b.Write(probe[:n]); err != nil {
+						return fail(err)
+					}
+				}
+				if err == io.EOF {
+					return b.View(), nil
+				}
+				continue
+			}
 			if err := b.Grow(1); err != nil {
-				return b.View(), err
+				return fail(err)
 			}
 		}
 		n, err := r.Read(b.data[len(b.data):cap(b.data)])
 		b.data = b.data[:len(b.data)+n]
 		if err != nil && err != io.EOF {
-			return b.View(), err
+			return fail(err)
 		}
 		if int64(len(b.data)) > limit {
-			return b.View(), ErrTooLarge
+			return fail(ErrTooLarge)
 		}
 		if err != nil {
 			if len(b.data) == 0 {

@@ -198,6 +198,29 @@ func TestRuntimeMessageBodyEncoding(t *testing.T) {
 	}
 }
 
+func TestRuntimeResultBodyFitsBudget(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	const size = 512
+	body := bytes.Repeat([]byte("x"), size)
+	for _, binaryMode := range []bool{false, true} {
+		budget := membuffer.NewBudget(size)
+		result, err := r.Runtime.Run(t.Context(), `$done({body: $response.body});`, Invocation{
+			BinaryBodyMode: binaryMode, Response: &Message{Body: body}, BodyLimit: size, BodyMemory: budget,
+		})
+		if err != nil {
+			t.Fatalf("body at limit (binary=%t): %v", binaryMode, err)
+		}
+		if result.Body == nil || !bytes.Equal(result.Body.Bytes(), body) {
+			result.Close()
+			t.Fatalf("wrong body at limit (binary=%t)", binaryMode)
+		}
+		result.Close()
+		if used := budget.Status().Used; used != 0 {
+			t.Fatalf("body budget still charged for %d bytes", used)
+		}
+	}
+}
+
 func TestRuntimeResultPresenceAndSyntheticResponse(t *testing.T) {
 	r := testRuntime(t, RuntimeOptions{})
 	for _, script := range []string{`$done()`, `$done({})`} {

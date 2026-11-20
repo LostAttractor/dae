@@ -46,12 +46,14 @@ func BenchmarkCodecHTTP(b *testing.B) {
 		{"repeated", ablationPayload(64<<10, false)},
 		{"random", ablationPayload(64<<10, true)},
 		{"text", ablationText(256 << 10)},
+		{"large-text", ablationText(2 << 20)},
 	} {
 		name, plain := payload.name, payload.plain
 		wire := httpFixture(b, plain, "gzip")
 		for _, snapshot := range []bool{false, true} {
 			b.Run(name+map[bool]string{false: "/reader", true: "/view"}[snapshot], func(b *testing.B) {
-				c, budget := grpcCodec(b, b.Context(), 16<<20, Limits{1 << 20, 1 << 20})
+				limit := max(1<<20, 2*int64(len(plain)))
+				c, budget := grpcCodec(b, b.Context(), 16<<20, Limits{limit, limit})
 				input, err := membuffer.Copy(wire, budget)
 				if err != nil {
 					b.Fatal(err)

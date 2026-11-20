@@ -150,6 +150,36 @@ func TestHTTPViewOwnership(t *testing.T) {
 	}
 }
 
+func TestHTTPViewExactDecodedCapacity(t *testing.T) {
+	plain := bytes.Repeat([]byte{'x'}, 512)
+	raw := httpFixture(t, plain, "gzip")
+	c, budget := httpTestCodec(t, t.Context(), int64(httpFlateWorkspace+len(raw)+len(plain)), Limits{Wire: 1024, Decoded: 1024})
+	for _, truncated := range []bool{false, true} {
+		wire := raw
+		if truncated {
+			wire = wire[:len(wire)-1]
+		}
+		view, err := membuffer.Copy(wire, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := c.HTTPView(view, "gzip")
+		if truncated {
+			if decoded != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+				decoded.Close()
+				t.Fatalf("truncated gzip returned a view or wrong error: %v", err)
+			}
+		} else if err != nil || !bytes.Equal(decoded.Bytes(), plain) {
+			decoded.Close()
+			t.Fatalf("exact decoded capacity: %v, budget=%+v", err, budget.Status())
+		}
+		decoded.Close()
+		if status := budget.Status(); status.Used != 0 || status.Denied != 0 {
+			t.Fatalf("budget = %+v", status)
+		}
+	}
+}
+
 func TestHTTPEmptyAndUnsupported(t *testing.T) {
 	for _, test := range []struct {
 		encoding string

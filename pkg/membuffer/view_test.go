@@ -152,6 +152,32 @@ func TestReadReturnsConsumedPrefixWithOriginalError(t *testing.T) {
 	}
 }
 
+func TestReadCompleteAtCapacity(t *testing.T) {
+	const size = 512
+	data := bytes.Repeat([]byte{'a'}, size+1)
+	budget := membuffer.NewBudget(size)
+	view, err := membuffer.ReadComplete(bytes.NewReader(data[:size]), size+1, budget)
+	if err != nil || !bytes.Equal(view.Bytes(), data[:size]) || budget.Status().Used != size {
+		t.Fatalf("exact capacity required growth: %v, %+v", err, budget.Status())
+	}
+	view.Close()
+	for _, test := range []struct {
+		reader io.Reader
+		limit  int64
+		err    error
+	}{
+		{bytes.NewReader(data), size, membuffer.ErrTooLarge},
+		{bytes.NewReader(data), size + 1, membuffer.ErrBudgetExhausted},
+		{io.MultiReader(bytes.NewReader(data[:size]), failedRead{}), size + 1, io.ErrUnexpectedEOF},
+	} {
+		view, err := membuffer.ReadComplete(test.reader, test.limit, budget)
+		if view != nil || !errors.Is(err, test.err) || budget.Status().Used != 0 {
+			view.Close()
+			t.Fatalf("partial read = %v, %v, budget=%+v, want %v", view, err, budget.Status(), test.err)
+		}
+	}
+}
+
 func TestReaderCloseConcurrentWithRead(t *testing.T) {
 	budget := membuffer.NewBudget(1 << 20)
 	view, err := membuffer.Read(strings.NewReader(strings.Repeat("x", 4096)), 8192, budget)

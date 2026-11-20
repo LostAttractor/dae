@@ -105,12 +105,7 @@ func (c *Codec) decodeBytes(raw []byte, encoding string, limit int64) (*membuffe
 	}
 	r := c.httpReader(httpMemorySource{bytes.NewReader(raw)}, layers, int64(len(raw)), limit)
 	defer r.Close()
-	view, err := membuffer.Read(r, limit, c.budget)
-	if err != nil {
-		view.Close()
-		return nil, err
-	}
-	return view, nil
+	return membuffer.ReadComplete(r, limit, c.budget)
 }
 
 // httpMemorySource is bounded by its length and readable byte-wise at no cost.
