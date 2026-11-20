@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,74 +96,6 @@ func archiveDirectory(source, destination string) error {
 	return errors.Join(err, tarWriter.Close(), gzipWriter.Close(), output.Close())
 }
 
-// Translate scope enum into semantic words
-func scopeToString(scope netlink.Scope) string {
-	switch scope {
-	case unix.RT_SCOPE_UNIVERSE:
-		return "universe"
-	case unix.RT_SCOPE_SITE:
-		return "site"
-	case unix.RT_SCOPE_LINK:
-		return "link"
-	case unix.RT_SCOPE_HOST:
-		return "host"
-	case unix.RT_SCOPE_NOWHERE:
-		return "nowhere"
-	default:
-		return "unknown"
-	}
-}
-
-// Translate protocol enum into semantic words
-func protocolToString(proto netlink.RouteProtocol) string {
-	switch proto {
-	case unix.RTPROT_BABEL:
-		return "babel"
-	case unix.RTPROT_BGP:
-		return "bgp"
-	case unix.RTPROT_BIRD:
-		return "bird"
-	case unix.RTPROT_BOOT:
-		return "boot"
-	case unix.RTPROT_DHCP:
-		return "dhcp"
-	case unix.RTPROT_DNROUTED:
-		return "dnrouted"
-	case unix.RTPROT_EIGRP:
-		return "eigrp"
-	case unix.RTPROT_GATED:
-		return "gated"
-	case unix.RTPROT_ISIS:
-		return "isis"
-	case unix.RTPROT_KERNEL:
-		return "kernel"
-	case unix.RTPROT_MROUTED:
-		return "mrouted"
-	case unix.RTPROT_MRT:
-		return "mrt"
-	case unix.RTPROT_NTK:
-		return "ntk"
-	case unix.RTPROT_OSPF:
-		return "ospf"
-	case unix.RTPROT_RA:
-		return "ra"
-	case unix.RTPROT_REDIRECT:
-		return "redirect"
-	case unix.RTPROT_RIP:
-		return "rip"
-	case unix.RTPROT_STATIC:
-		return "static"
-	case unix.RTPROT_UNSPEC:
-		return "unspec"
-	case unix.RTPROT_XORP:
-		return "xorp"
-	case unix.RTPROT_ZEBRA:
-		return "zebra"
-	default:
-		return "unknown"
-	}
-}
-
 // Translate route.type enum into semantic words
 func typeToString(typ int) string {
 	switch typ {
@@ -201,49 +134,46 @@ func dumpRouting(outputDir string) error {
 		return fmt.Errorf("get routing table: %w", err)
 	}
 
-	var buffer bytes.Buffer
+	output := []byte("Routing:\n")
 	var linkErrors []error
-	buffer.WriteString("Routing:\n")
 	for _, route := range routes {
 		link, err := netlink.LinkByIndex(route.LinkIndex)
 		if err != nil {
 			linkErrors = append(linkErrors, fmt.Errorf("get routing interface %d: %w", route.LinkIndex, err))
 			continue
 		}
-		ifaceName := link.Attrs().Name
-
-		routeStr := ""
-		if route.Dst == nil {
-			routeStr += "default"
-		} else {
-			routeStr += route.Dst.String()
-		}
-
-		if route.Gw != nil {
-			routeStr += fmt.Sprintf(" via %s", route.Gw.String())
-		}
-
-		routeStr += fmt.Sprintf(" dev %s", ifaceName)
-
-		if route.Scope != 0 {
-			routeStr += fmt.Sprintf(" scope %s", scopeToString(route.Scope))
-		}
-
-		if route.Protocol != 0 {
-			routeStr += fmt.Sprintf(" proto %s", protocolToString(route.Protocol))
-		}
-
-		if route.Type != 0 {
-			routeStr += fmt.Sprintf(" type %s", typeToString(route.Type))
-		}
-
-		if route.Flags != 0 {
-			routeStr += fmt.Sprintf(" flags %d", route.Flags)
-		}
-
-		buffer.WriteString(routeStr + "\n")
+		output = appendRoute(output, route, link.Attrs().Name)
 	}
-	return errors.Join(errors.Join(linkErrors...), os.WriteFile(filepath.Join(outputDir, "routing.txt"), buffer.Bytes(), 0644))
+	return errors.Join(errors.Join(linkErrors...), os.WriteFile(filepath.Join(outputDir, "routing.txt"), output, 0644))
+}
+
+func appendRoute(dst []byte, route netlink.Route, ifaceName string) []byte {
+	if route.Dst == nil {
+		dst = append(dst, "default"...)
+	} else {
+		dst = append(dst, route.Dst.String()...)
+	}
+	if route.Gw != nil {
+		dst = fmt.Appendf(dst, " via %s", route.Gw)
+	}
+	dst = fmt.Appendf(dst, " dev %s", ifaceName)
+	if route.Scope != 0 {
+		dst = fmt.Appendf(dst, " scope %s", route.Scope)
+	}
+	if route.Protocol != 0 {
+		protocol := route.Protocol.String()
+		if protocol == strconv.Itoa(int(route.Protocol)) {
+			protocol = "unknown"
+		}
+		dst = fmt.Appendf(dst, " proto %s", protocol)
+	}
+	if route.Type != 0 {
+		dst = fmt.Appendf(dst, " type %s", typeToString(route.Type))
+	}
+	if route.Flags != 0 {
+		dst = fmt.Appendf(dst, " flags %d", route.Flags)
+	}
+	return append(dst, '\n')
 }
 
 func dumpNetInterfaces(outputDir string) error {

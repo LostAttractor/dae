@@ -5,11 +5,35 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
+
+func TestAppendRoute(t *testing.T) {
+	_, subnet, err := net.ParseCIDR("2001:db8::/64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := appendRoute([]byte("Routing:\n"), netlink.Route{}, "eth0")
+	output = appendRoute(output, netlink.Route{
+		Dst: subnet, Gw: net.ParseIP("fe80::1"), Scope: unix.RT_SCOPE_LINK,
+		Protocol: unix.RTPROT_STATIC, Type: unix.RTN_UNICAST, Flags: unix.RTNH_F_ONLINK,
+	}, "eth1")
+	output = appendRoute(output, netlink.Route{Scope: 1, Protocol: 255, Type: 255}, "eth2")
+	want := "Routing:\n" +
+		"default dev eth0\n" +
+		"2001:db8::/64 via fe80::1 dev eth1 scope link proto static type unicast flags 4\n" +
+		"default dev eth2 scope unknown proto unknown type unknown\n"
+	if string(output) != want {
+		t.Fatalf("routing dump = %q, want %q", output, want)
+	}
+}
 
 func TestArchiveDirectory(t *testing.T) {
 	source := t.TempDir()
