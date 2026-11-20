@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -179,7 +178,7 @@ func runtimeMessage(m *Message, fullHeaders bool) any {
 	}
 	v := map[string]any{"url": m.URL, "method": m.Method, "id": m.ID, "headers": runtimeHeaders(m.Headers, fullHeaders), "status": m.Status}
 	if len(m.Body) != 0 {
-		v["bodyBase64"] = base64.StdEncoding.EncodeToString(m.Body)
+		v["bodyBase64"] = m.Body // JSON encodes byte slices as base64.
 	}
 	if m.Trailers != nil {
 		v["h2_trailers"] = runtimeHeaders(m.Trailers, fullHeaders)

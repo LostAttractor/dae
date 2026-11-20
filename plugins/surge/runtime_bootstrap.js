@@ -73,7 +73,8 @@
     value.headers = input.fullHeaders ? value.headers : headerObject(value.headers);
     if (value.h2_trailers != null && !input.fullHeaders) value.h2_trailers = headerObject(value.h2_trailers);
     if (Object.prototype.hasOwnProperty.call(value, "bodyBase64")) {
-      value.body = input.binary ? fromBase64(value.bodyBase64) : host("decode", value.bodyBase64, "", "");
+      // Go's JSON encoder already produces padded, standard base64.
+      value.body = input.binary ? decodeBase64(value.bodyBase64) : host("decode", value.bodyBase64, "", "");
       delete value.bodyBase64;
     }
     return value;
