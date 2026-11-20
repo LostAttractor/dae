@@ -2056,7 +2056,7 @@ try {
         parent: "main",
         action: "use",
         reason: "client_reference",
-        expression: '!client("steam") -> use("steam")',
+        expression: '!client("steam") && dport("443") -> use("steam")',
         conditions: [{ expression: '!client("steam")', actual: "true", expected: "false", match: "miss", status: "supplementary", reason: "membership_change" }],
       },
       {
@@ -2091,7 +2091,7 @@ try {
     // Expanded by default: all 4 rules (outer use + 2 direct children + nested child) are visible immediately.
     assert.equal(await js('document.querySelectorAll(".impact-content .trace-step").length'), 4);
     assert.equal(await js('document.querySelector(".impact-content .trace-use-node").dataset.transition'), "deactivating");
-    assert.match(await js('document.querySelector(".impact-content .trace-use-header").textContent'), /Active → Skipped.*Rule set steam/);
+    assert.match(await js('document.querySelector(".impact-content .trace-use-header").textContent'), /Membership condition: Match → Miss.*Rule set steam.*other conditions not evaluated/);
     assert.match(await js('document.querySelector(".impact-content .trace-use-children").textContent'), /domain\(geosite: "steam"\) -> direct/);
     assert.match(await js('document.querySelector(".impact-content .trace-use-children").textContent'), /dport\("27015"\) -> direct/);
     for (const scheme of ["light", "dark"]) {

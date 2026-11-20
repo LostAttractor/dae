@@ -164,10 +164,10 @@ function membershipTransition(step: ExplainStep): MembershipTransition | null {
   const becomingFalse = changes.some(condition => condition.actual === "true" && condition.expected === "false");
   const becomingTrue = changes.some(condition => condition.actual === "false" && condition.expected === "true");
   if (becomingFalse && !becomingTrue) {
-    return { state: "deactivating", label: "Active → Skipped", detail: "active now, skipped after", variant: "warning", warningText: true };
+    return { state: "deactivating", label: "Membership condition: Match → Miss", detail: "other conditions not evaluated", variant: "warning", warningText: true };
   }
   if (becomingTrue && !becomingFalse) {
-    return { state: "activating", label: "Skipped → Active", detail: "skipped now, active after", variant: "success", warningText: false };
+    return { state: "activating", label: "Membership condition: Miss → Match", detail: "other conditions not evaluated", variant: "success", warningText: false };
   }
   return null;
 }
