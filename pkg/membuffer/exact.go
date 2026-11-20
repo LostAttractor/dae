@@ -8,7 +8,13 @@ import (
 )
 
 func ReadExact(r io.Reader, size int64, budget *Budget) (*View, error) {
-	if size < 0 || size > int64(math.MaxInt) {
+	return ReadExactWithPrefix(r, size, nil, budget)
+}
+
+// ReadExactWithPrefix reads the rest of a known-size record after its prefix
+// has been consumed. A partial view includes the prefix and bytes read from r.
+func ReadExactWithPrefix(r io.Reader, size int64, prefix []byte, budget *Budget) (*View, error) {
+	if size < int64(len(prefix)) || size > int64(math.MaxInt) {
 		return nil, ErrInvalidLimit
 	}
 	if budget == nil {
@@ -19,7 +25,7 @@ func ReadExact(r io.Reader, size int64, budget *Budget) (*View, error) {
 		return nil, err
 	}
 	data := make([]byte, int(size))
-	used := 0
+	used := copy(data, prefix)
 	for used < len(data) {
 		n, err := r.Read(data[used:])
 		used += n

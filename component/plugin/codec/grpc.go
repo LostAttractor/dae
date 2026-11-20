@@ -95,8 +95,7 @@ func (d *Decoder) Next() (*Message, error) {
 	if d.header[0] == 1 && d.encoding != "gzip" {
 		return d.fail(fmt.Errorf("%w: gRPC encoding %q", ErrUnsupported, d.encoding))
 	}
-	framed := io.MultiReader(bytes.NewReader(d.header[:]), d.input)
-	d.partial, err = membuffer.ReadExact(framed, size, d.codec.budget)
+	d.partial, err = membuffer.ReadExactWithPrefix(d.input, size, d.header[:], d.codec.budget)
 	if err != nil {
 		d.truncated = err == io.ErrUnexpectedEOF && d.input.err == io.EOF
 		return d.fail(err)

@@ -69,3 +69,35 @@ func TestReadExactAdmissionAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReadExactWithPrefix(t *testing.T) {
+	const prefix = "head"
+	for _, tt := range []struct {
+		name, data, want string
+		size, budget     int64
+		wantErr          error
+	}{
+		{"exact", "payload", "headpayload", 11, 11, nil},
+		{"truncated", "par", "headpar", 11, 11, io.ErrUnexpectedEOF},
+		{"empty payload", "untouched", "head", 4, 4, nil},
+		{"denied", "untouched", "", 11, 10, ErrBudgetExhausted},
+		{"oversized prefix", "untouched", "", 3, 10, ErrInvalidLimit},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			budget := NewBudget(tt.budget)
+			source := strings.NewReader(tt.data)
+			view, err := ReadExactWithPrefix(source, tt.size, []byte(prefix), budget)
+			if !errors.Is(err, tt.wantErr) || (view == nil) != (tt.want == "") {
+				view.Close()
+				t.Fatal(err)
+			}
+			if view != nil && string(view.Bytes()) != tt.want {
+				t.Error(string(view.Bytes()))
+			}
+			view.Close()
+			if source.Len() != len(tt.data)-max(0, len(tt.want)-len(prefix)) || budget.Status().Used != 0 {
+				t.Fatal(source.Len(), budget.Status())
+			}
+		})
+	}
+}
