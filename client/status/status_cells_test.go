@@ -14,15 +14,43 @@ import (
 	"github.com/jedib0t/go-pretty/v6/text"
 )
 
+func TestVerboseStatusKeepsEachNodeWithItsMetadata(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 0)
+	const firstName = "first\n\x1b[31msegment\x1b[0m"
+	snapshot := &api.StatusSnapshot{Groups: []api.GroupStatus{{
+		Name: "proxy", ChecksConnectivity: true,
+		Nodes: []api.NodeStatus{
+			{ID: "first", Name: firstName, Subtag: "first-sub"},
+			{ID: "second", Address: "second\taddress", Subtag: "second-sub"},
+		},
+	}}}
+	var out strings.Builder
+	Print(&out, snapshot, true)
+	_, paths, _ := strings.Cut(out.String(), "  PATH")
+	_, paths, _ = strings.Cut(paths, "\n")
+	next := strings.SplitN(paths, "\n", 5)
+	want := []string{"first segment", "sub first-sub", "second address", "sub second-sub"}
+	for i, label := range want {
+		if i >= len(next) || !strings.Contains(next[i], label) {
+			t.Fatalf("row %d should contain %q:\n%s", i, label, out.String())
+		}
+	}
+	if strings.ContainsRune(out.String(), '\x1b') || snapshot.Groups[0].Nodes[0].Name != firstName {
+		t.Fatalf("terminal controls leaked or the status snapshot was modified:\n%s", out.String())
+	}
+}
+
 func TestStatusCompositeMetricsAlign(t *testing.T) {
 	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 0)
 	now := time.Now()
 	first, second := testNodeStatus(now), testNodeStatus(now)
 	first.Name, second.Name = "日本节点", "short"
 	first.Stats.ActiveConnections, first.Stats.TotalConnections = 47, 89296
 	second.Stats.ActiveConnections, second.Stats.TotalConnections = 8, 402
-	first.Availability.LastFailureStartedAt, first.Availability.LastFailureDuration = now.Add(-31*time.Second), 0
-	second.Availability.LastFailureStartedAt, second.Availability.LastFailureDuration = now.Add(-85*time.Second), 85*time.Second
+	first.Availability.LastFailureStartedAt, first.Availability.LastFailureDuration = now.Add(-time.Hour), 0
+	second.Availability.LastFailureStartedAt, second.Availability.LastFailureDuration = now.Add(-2*time.Hour), 85*time.Second
 	first.Latency.Last, first.Latency.Avg10, first.Latency.MovingAvg = 9*time.Millisecond, 1020*time.Millisecond, 40*time.Millisecond
 	first.Availability.UpRatio = 1
 	first.Availability.ChecksFailed, first.Availability.ChecksTotal = 1, 20000
@@ -31,7 +59,7 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 	second.Stats.History = api.TrafficHistory{UploadBytesPerSecond: []uint64{10, 110}, DownloadBytesPerSecond: []uint64{0, 12500000}}
 	first.Stats.UploadBytes, first.Stats.DownloadBytes = 8800000, 270000000
 	second.Stats.UploadBytes, second.Stats.DownloadBytes = 0, 1
-	group := api.GroupStatus{Nodes: []api.NodeStatus{first, second}}
+	group := api.GroupStatus{Name: "proxy", ChecksConnectivity: true, Nodes: []api.NodeStatus{first, second}}
 	column := func(line, label string) int {
 		line = text.StripEscape(line)
 		position := strings.Index(line, label)
@@ -43,9 +71,16 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 	for _, verbose := range []bool{false, true} {
 		for _, color := range []bool{false, true} {
 			colorsEnabled = color
-			header, rows := nodeTable(group, verbose, now)
-			rendered := renderStatusTable(header, rows, nil, 0)
-			lines := strings.Split(rendered, "\n")
+			var out strings.Builder
+			printGroupStatus(&out, group, api.PathStats{}, verbose)
+			rendered := out.String()
+			var lines []string
+			for line := range strings.SplitSeq(rendered, "\n") {
+				plain := strings.TrimSpace(text.StripEscape(line))
+				if strings.HasPrefix(plain, "PATH ") || strings.HasPrefix(plain, first.Name) || strings.HasPrefix(plain, second.Name) {
+					lines = append(lines, line)
+				}
+			}
 			if len(lines) != 3 {
 				t.Fatalf("unexpected table lines: %s", rendered)
 			}
@@ -68,7 +103,7 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 			}
 			if !verbose {
 				hCol := column(lines[0], "FAIL/DUR")
-				if column(lines[1], "31s/0s") != hCol || column(lines[2], "1m25s/1m25s") != hCol {
+				if column(lines[1], "1h0m/0s") != hCol || column(lines[2], "2h0m/1m25s") != hCol {
 					t.Fatalf("color=%t FAIL/DUR misaligned:\n%s", color, rendered)
 				}
 			}
@@ -76,15 +111,22 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 	}
 }
 
-func TestNetworkConnectionsAndUsageAlignParts(t *testing.T) {
+func TestUncheckedNetworkConnections(t *testing.T) {
 	withoutStatusColors(t)
 	group := api.GroupStatus{}
 	group.Networks[0] = api.PathStats{ActiveConnections: 47, TotalConnections: 89296}
 	group.Networks[1] = api.PathStats{ActiveConnections: 8, TotalConnections: 402}
-	rows := clitable.AlignRows(uncheckedNetworkRows(group))
-	if rows[0][1] != "47/89296" || rows[1][1] != "8/402" {
-		t.Fatalf("network counts: %+v", rows)
+	for _, verbose := range []bool{false, true} {
+		var out strings.Builder
+		printGroupNetworkSubLines(&out, group, verbose, 0)
+		if got := out.String(); !strings.Contains(got, "tcp4 47/89296") || !strings.Contains(got, "tcp6 8/402") {
+			t.Fatalf("verbose=%t: missing network counts:\n%s", verbose, got)
+		}
 	}
+}
+
+func TestTableUsageAlignParts(t *testing.T) {
+	withoutStatusColors(t)
 	usage := []table.Row{
 		tableUsageRow(api.TableUsage{Name: "one", Used: 20000}),
 		tableUsageRow(api.TableUsage{Name: "two", Used: 4}),

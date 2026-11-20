@@ -14,6 +14,7 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
@@ -232,11 +233,11 @@ func printTables(out io.Writer, usages []api.TableUsage, verbose bool) {
 }
 
 func nodeLabel(status api.NodeStatus, index int) string {
-	if status.Name != "" {
-		return status.Name
+	if name := terminaltext.Line(status.Name); name != "" {
+		return name
 	}
-	if status.Address != "" {
-		return status.Address
+	if address := terminaltext.Line(status.Address); address != "" {
+		return address
 	}
 	return fmt.Sprintf("#%d", index)
 }
@@ -300,33 +301,24 @@ func compactAnnotatedNodeLabel(status api.NodeStatus, index int) string {
 	return label + " [" + strings.Join(parts, ",") + "]"
 }
 
-func networkRouteLabel(group api.GroupStatus, network api.NetworkIndex) (route string, selected bool) {
-	support := group.NetworkSupport(network)
+func networkRouteLabel(group api.GroupStatus, network api.NetworkIndex) string {
 	selectedID := group.SelectedNodeIDs[network]
 	if selectedID != "" {
 		for index, node := range group.Nodes {
 			if node.ID == selectedID {
-				return colorSelected(nodeLabel(node, index), true), true
+				return colorSelected(nodeLabel(node, index), true)
 			}
 		}
-		return colorSelected(selectedID, true), true
+		return colorSelected(terminaltext.Line(selectedID), true)
 	}
+	support := group.NetworkSupport(network)
 	if support == api.NetworkSupportConfirmed {
 		if group.NetworkRoutable(network) {
-			return colorize("available", text.FgGreen), false
+			return colorize("available", text.FgGreen)
 		}
-		return colorize("down", text.FgRed), false
+		return colorize("down", text.FgRed)
 	}
-	return colorNetworkSupport(support), false
-}
-
-func networkStatusRow(group api.GroupStatus, network api.NetworkIndex) table.Row {
-	route, _ := networkRouteLabel(group, network)
-	return table.Row{
-		network.String(),
-		route,
-		formatConnCounts(group.Networks[network]),
-	}
+	return colorNetworkSupport(support)
 }
 
 // sleeping reports a released transport whose last observation did not fail.
@@ -475,50 +467,6 @@ func verboseNodePrimaryRow(status api.NodeStatus, index int, selected api.Networ
 		formatConnCounts(status.Stats),
 		formatRecovery(status.Recovery, now),
 	}
-}
-
-func uncheckedNetworkRows(group api.GroupStatus) []table.Row {
-	rows := make([]table.Row, api.NetworkTypeCount)
-	for index := range api.NetworkIndex(api.NetworkTypeCount) {
-		rows[index] = table.Row{index.String(), formatConnCounts(group.Networks[index])}
-	}
-	return rows
-}
-
-func checkedNetworkRows(group api.GroupStatus, verbose bool) []table.Row {
-	rows := make([]table.Row, 0, api.NetworkTypeCount)
-	for index := range api.NetworkIndex(api.NetworkTypeCount) {
-		support := group.NetworkSupport(index)
-		if !verbose && support != api.NetworkSupportConfirmed {
-			continue
-		}
-		rows = append(rows, networkStatusRow(group, index))
-	}
-	return rows
-}
-
-func nodeTable(group api.GroupStatus, verbose bool, now time.Time) (table.Row, []table.Row) {
-	if verbose {
-		rows := make([]table.Row, 0, len(group.Nodes))
-		for index, status := range group.Nodes {
-			rows = append(rows, verboseNodePrimaryRow(status, index, group.SelectedNodeIDs, now))
-		}
-		return table.Row{
-			"  PATH", "STATE", "NET", "LAT(ms)", "UP/24H", "CONNS", "RECOVERY",
-		}, rows
-	}
-
-	showFailure := hasRecentNodeFailure(group.Nodes, now)
-	rows := make([]table.Row, 0, len(group.Nodes))
-	for index, status := range group.Nodes {
-		rows = append(rows, compactNodeStatusRow(status, index, group.SelectedNodeIDs, showFailure, now))
-	}
-	header := table.Row{"  PATH", "PROTO", "STATE", "NET", "LAT(ms)", "UP/24H"}
-	if showFailure {
-		header = append(header, "FAIL/DUR")
-	}
-	header = append(header, "CONNS")
-	return header, rows
 }
 
 func compactPathColSpecs(showFailure bool) []statusColSpec {
@@ -692,9 +640,8 @@ func printGroupNetworkSubLines(out io.Writer, group api.GroupStatus, verbose boo
 		var keys []key
 		masks := make(map[key]uint8)
 		for index := range api.NetworkIndex(api.NetworkTypeCount) {
-			route, _ := networkRouteLabel(group, index)
 			s := group.Networks[index]
-			k := key{route: route, act: s.ActiveConnections, tot: s.TotalConnections}
+			k := key{route: networkRouteLabel(group, index), act: s.ActiveConnections, tot: s.TotalConnections}
 			if masks[k] == 0 {
 				keys = append(keys, k)
 			}
@@ -731,11 +678,10 @@ func printGroupNetworkSubLines(out io.Writer, group api.GroupStatus, verbose boo
 				continue
 			}
 			id := group.SelectedNodeIDs[index]
-			route, _ := networkRouteLabel(group, index)
 			if id == "" {
 				hasUnselected = true
 			}
-			rk := routeKey{id: id, route: route}
+			rk := routeKey{id: id, route: networkRouteLabel(group, index)}
 			if routeMasks[rk] == 0 {
 				order = append(order, rk)
 			}
@@ -865,36 +811,6 @@ func printGroupStatus(out io.Writer, group api.GroupStatus, total api.PathStats,
 		rows = append(rows, compactNodeStatusRow(item.node, item.index, group.SelectedNodeIDs, showFailure, now))
 	}
 	fmt.Fprintln(out, renderAdaptiveTable(compactPathColSpecs(showFailure), rows, width))
-}
-
-func statusSummary(snapshot *api.StatusSnapshot) string {
-	var degradedGroups, warningGroups []string
-	for _, group := range snapshot.Groups {
-		switch groupHealth(group) {
-		case healthDegraded:
-			degradedGroups = append(degradedGroups, group.Name)
-		case healthWarning:
-			warningGroups = append(warningGroups, group.Name)
-		}
-	}
-
-	var details []string
-	if len(degradedGroups) > 0 {
-		details = append(details, "degraded groups: "+strings.Join(degradedGroups, ", "))
-	}
-	if len(warningGroups) > 0 {
-		details = append(details, "warning groups: "+strings.Join(warningGroups, ", "))
-	}
-
-	health, tableReasons := statusTableHealth(snapshot)
-	summary := colorHealth(health)
-	if len(details) > 0 {
-		summary += " (" + strings.Join(details, "; ") + ")"
-	}
-	if len(tableReasons) > 0 {
-		summary += "\n" + strings.Join(tableReasons, "\n")
-	}
-	return summary
 }
 
 func capitalizeLabel(name string) string {

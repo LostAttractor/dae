@@ -380,52 +380,52 @@ func TestNodeStateUsesHealthWhenChecksEnabled(t *testing.T) {
 	}
 }
 
-func TestNetworkStatusRowDerivesSupportAndSelection(t *testing.T) {
+func TestNetworkStatusShowsSelectedNodeAndConnectionCounts(t *testing.T) {
 	withoutStatusColors(t)
 	node := testNodeStatus(time.Now())
 	group := api.GroupStatus{
-		Nodes: []api.NodeStatus{node},
+		ChecksConnectivity: true,
+		Nodes:              []api.NodeStatus{node},
 	}
 	group.SelectedNodeIDs[api.NetworkTCP4] = node.ID
 	group.Networks[api.NetworkTCP4] = api.PathStats{ActiveConnections: 2, TotalConnections: 5}
-	row := networkStatusRow(group, api.NetworkTCP4)
-	want := []string{"tcp4", "node-a", "2/5"}
-	for index, expected := range want {
-		if got := fmt.Sprint(row[index]); got != expected {
-			t.Errorf("networkStatusRow()[%d] = %q, want %q", index, got, expected)
-		}
+	var out strings.Builder
+	printGroupNetworkSubLines(&out, group, true, 0)
+	if !strings.Contains(out.String(), "tcp4: node-a (2/5)") {
+		t.Fatalf("selected node or connection counts missing: %s", out.String())
 	}
 }
 
-func TestNetworkStatusRowExplainsMissingSelection(t *testing.T) {
+func TestNetworkStatusExplainsMissingSelection(t *testing.T) {
 	withoutStatusColors(t)
 	node := testNodeStatus(time.Now())
 	group := api.GroupStatus{
-		Policy: "random",
-		Nodes:  []api.NodeStatus{node},
+		Policy:             "random",
+		ChecksConnectivity: true,
+		Nodes:              []api.NodeStatus{node},
 	}
-	if got := fmt.Sprint(networkStatusRow(group, api.NetworkTCP4)[1]); got != "available" {
-		t.Fatalf("usable route = %q, want available", got)
+	check := func(verbose bool, want string) {
+		t.Helper()
+		var out strings.Builder
+		printGroupNetworkSubLines(&out, group, verbose, 0)
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("policy=%s verbose=%t: expected %q in %q", group.Policy, verbose, want, out.String())
+		}
+		if !verbose && (strings.Contains(out.String(), "udp") || strings.Contains(out.String(), "unsupported")) {
+			t.Fatalf("compact network routes included unconfirmed networks: %s", out.String())
+		}
 	}
+	check(false, "route  available")
 	group.Policy = "fixed"
 	nonCandidate := testNodeStatus(time.Now())
 	nonCandidate.ID = "non-candidate"
 	group.Nodes = append(group.Nodes, nonCandidate)
 	group.Nodes[0].Healthy = false
-	if got := fmt.Sprint(networkStatusRow(group, api.NetworkTCP4)[1]); got != "down" {
-		t.Fatalf("fixed route with usable non-candidate = %q, want down", got)
-	}
+	check(false, "route  down")
 	group.Policy = "random"
 	group.Nodes[1].Healthy = false
-	if got := fmt.Sprint(networkStatusRow(group, api.NetworkTCP4)[1]); got != "down" {
-		t.Fatalf("unusable dynamic route = %q, want down", got)
-	}
-	if got := len(checkedNetworkRows(group, false)); got != 2 {
-		t.Fatalf("compact network rows = %d, want two confirmed networks", got)
-	}
-	if got := len(checkedNetworkRows(group, true)); got != api.NetworkTypeCount {
-		t.Fatalf("verbose network rows = %d, want %d", got, api.NetworkTypeCount)
-	}
+	check(false, "route  down")
+	check(true, "tcp: down (0/0) · udp4: unsupported (0/0) · udp6: unknown (0/0)")
 }
 
 func TestHealthUsesServerState(t *testing.T) {
@@ -519,13 +519,18 @@ func TestDomainRegistryErrorWithoutBreakdownUsesIEC(t *testing.T) {
 
 func TestStatusSummaryListsAffectedGroups(t *testing.T) {
 	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 0)
 	snapshot := &api.StatusSnapshot{Groups: []api.GroupStatus{
 		{Name: "optional", Health: api.GroupHealthWarning, ChecksConnectivity: true, Connectivity: api.GroupStateUnavailable},
 		{Name: "proxy", Health: api.GroupHealthDegraded, ChecksConnectivity: true, Critical: true, Connectivity: api.GroupStateUnavailable},
 	}}
-	want := "degraded (degraded groups: proxy; warning groups: optional)"
-	if got := statusSummary(snapshot); got != want {
-		t.Fatalf("statusSummary() = %q, want %q", got, want)
+	var out strings.Builder
+	Print(&out, snapshot, false)
+	head, _, _ := strings.Cut(out.String(), "\n\n")
+	for _, want := range []string{"DEGRADED", "Alerts  degraded groups: proxy", "warning groups: optional"} {
+		if !strings.Contains(head, want) {
+			t.Fatalf("missing %q in status summary:\n%s", want, head)
+		}
 	}
 }
 
@@ -545,21 +550,17 @@ func TestRecentFailureUsesRawAvailability(t *testing.T) {
 
 func TestCompactFailureFollowsAvailability(t *testing.T) {
 	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 0)
 	now := time.Now()
 	node := testNodeStatus(now)
-	group := api.GroupStatus{
-		Nodes:           []api.NodeStatus{node},
-		SelectedNodeIDs: api.NetworkValues[string]{node.ID, node.ID, "", ""},
-	}
-	header, rows := nodeTable(group, false, now)
-	if got := fmt.Sprint(header[6]); got != "FAIL/DUR" {
-		t.Fatalf("column after UP/24H = %q, want FAIL/DUR", got)
-	}
-	if len(rows) != 1 || len(rows[0]) != len(header) {
-		t.Fatalf("compact table dimensions = header %d, rows %+v", len(header), rows)
-	}
-	if got := fmt.Sprint(rows[0][6]); got == "-" {
-		t.Fatalf("failure cell = %q, want recent failure", got)
+	node.Annotation = nil
+	var out strings.Builder
+	printGroupStatus(&out, api.GroupStatus{Nodes: []api.NodeStatus{node}}, api.PathStats{}, false)
+	_, paths, _ := strings.Cut(out.String(), "  PATH")
+	header, path, _ := strings.Cut("PATH"+paths, "\n")
+	cols, row := strings.Fields(header), strings.Fields(path)
+	if len(cols) != 8 || len(row) != len(cols) || cols[6] != "FAIL/DUR" || row[6] == "-" {
+		t.Fatalf("missing compact failure column:\n%s", out.String())
 	}
 }
 

@@ -153,19 +153,6 @@ func dim(value string) string {
 	return colorize(value, text.FgHiBlack)
 }
 
-func colorHealth(health healthStatus) string {
-	switch health {
-	case healthHealthy:
-		return colorize(string(health), text.FgGreen)
-	case healthWarning:
-		return colorize(string(health), text.FgYellow)
-	case healthDegraded:
-		return colorize(string(health), text.FgRed)
-	default:
-		return emptyDash(string(health))
-	}
-}
-
 func colorNodeState(state, detail string) string {
 	if state == "" {
 		return "-"

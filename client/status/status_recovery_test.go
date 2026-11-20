@@ -17,18 +17,13 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 		Phase: api.RecoveryBackoff, Attempt: 2,
 		RetryAt: now.Add(1700 * time.Millisecond),
 	}
-	group := api.GroupStatus{Nodes: []api.NodeStatus{node}}
-	for _, verbose := range []bool{false, true} {
-		_, rows := nodeTable(group, verbose, now)
-		column := 2
-		want := "unavailable (retry #3, 1.7s)"
-		if verbose {
-			column = 6
-			want = "retry #3 in 1.7s"
-		}
-		if got := rows[0][column]; got != want {
-			t.Fatalf("recovery (verbose=%v) = %q", verbose, got)
-		}
+	compact := compactNodeStatusRow(node, 0, api.NetworkValues[string]{}, false, now)
+	if got := compact[2]; got != "unavailable (retry #3, 1.7s)" {
+		t.Fatalf("compact recovery = %q", got)
+	}
+	verbose := verboseNodePrimaryRow(node, 0, api.NetworkValues[string]{}, now)
+	if got := verbose[6]; got != "retry #3 in 1.7s" {
+		t.Fatalf("verbose recovery = %q", got)
 	}
 	// The compact state keeps health visible while background work is pending.
 	colorsEnabled = true
@@ -57,8 +52,7 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 			status.Health = api.NodeHealthHealthy
 		}
 		status.Recovery.Action, status.Recovery.Phase = test.action, test.phase
-		_, rows := nodeTable(api.GroupStatus{Nodes: []api.NodeStatus{status}}, false, now)
-		got := rows[0][2].(string)
+		got := compactNodeState(status, now)
 		if got != test.color+test.want+"\x1b[0m" {
 			t.Errorf("compact state = %q, want %q in %q", got, test.want, test.color)
 		}
