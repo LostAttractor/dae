@@ -230,10 +230,11 @@ Component references and examples are at <https://kumo-ui.com>.
 outbound nodes and HTTP plugins. Results start with a plain-language conclusion,
 the outbound and destination, followed by any missing information and actions to
 complete it. Kernel direct and userspace direct are distinct outcomes; incomplete
-results never present a provisional outbound as a confirmed route. A hostname
-does not resolve itself during a check. Retained candidate IPs can be selected
-and checked individually, using the verified source address family. This does not
-create a kernel domain mapping. Rule traces, cached records, technical fields and
+results never present a provisional outbound as a confirmed route. Auto-fill uses
+retained records or queries DNS when a hostname has no destination IP. Retained
+candidate IPs can be checked individually, using the verified source address
+family. Fresh DNS results simulate only the chosen IP's mapping and do not create
+a kernel domain mapping. Rule traces, domain evidence, technical fields and
 raw responses are collapsed by default; the trace can be filtered by rule status.
 Expanded sections grow with the page: rule traces, node lists, cached records and
 raw responses never scroll inside their section. The note that a check applies to

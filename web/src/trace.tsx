@@ -851,13 +851,13 @@ function MissingContext({ decision, context, onEdit, onUseIP }: TraceActions & {
   </div>;
 }
 
-function CandidateIPSwitcher({ currentIP, candidates, sourceLabel, onUseIP }: { currentIP: string; candidates: string[]; sourceLabel: string; onUseIP: (ip: string) => void }) {
+function CandidateIPSwitcher({ currentIP, candidates, onUseIP }: { currentIP: string; candidates: string[]; onUseIP: (ip: string) => void }) {
   const [selected, setSelected] = useState("");
   const others = candidates.filter(ip => ip !== currentIP);
   if (!others.length) return null;
   return <div className="trace-ip-switcher mt-4 flex flex-wrap items-end gap-2 border-t border-kumo-hairline pt-4">
     <div className="min-w-0 flex-[1_1_14rem] max-w-sm">
-      <Select className="w-full" label={<span className="flex flex-wrap gap-x-2">Try another {sourceLabel} IP <span className="font-normal text-kumo-subtle">({others.length} more)</span></span>}
+      <Select className="w-full" label={<span className="flex flex-wrap gap-x-2">Try another cached IP <span className="font-normal text-kumo-subtle">({others.length} more)</span></span>}
         placeholder="Choose another IP…" value={selected || null} onValueChange={value => setSelected(typeof value === "string" ? value : "")}
         items={Object.fromEntries(others.map(ip => [ip, ip]))} />
     </div>
@@ -886,13 +886,13 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
       ? (ipShown ? "resolved via DNS · simulated mapping" : `resolved to ${ipField.value} via DNS · simulated mapping`)
       : "";
   const candidateIPs = useMemo(() => {
-    if (!decision.complete || !domainField || !ipField?.value) return [];
+    if (!decision.complete || !domainField || ipField?.source !== "cache" || !ipField.value) return [];
     const targetDomain = domainField.replace(/\.$/, "").toLowerCase();
     return [...new Set(domains
-      .filter(entry => entry.domain.replace(/\.$/, "").toLowerCase() === targetDomain)
+      .filter(entry => entry.source === "registry" && entry.domain.replace(/\.$/, "").toLowerCase() === targetDomain)
       .map(entry => entry.ip)
       .filter(ip => !sourceIP || ip.includes(":") === sourceIP.includes(":")))];
-  }, [decision.complete, domainField, ipField?.value, domains, sourceIP]);
+  }, [decision.complete, domainField, ipField?.source, ipField?.value, domains, sourceIP]);
   const facts: [string, ReactNode][] = kind === "domain" ? [
     ["Cached records", domains.length], ["Present in kernel", domains.filter(entry => entry.resident).length], ["DNS lookup", "Not sent"],
   ] : kind === "outbound" ? [
@@ -942,8 +942,8 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
           </li>)}
         </ul>}
       </div>}
-      {ipField?.value && (ipField.source === "cache" || ipField.source === "dns") && (
-        <CandidateIPSwitcher currentIP={ipField.value} candidates={candidateIPs} sourceLabel={ipField.source === "dns" ? "resolved" : "cached"} onUseIP={onUseIP} />
+      {ipField?.value && candidateIPs.length > 0 && (
+        <CandidateIPSwitcher currentIP={ipField.value} candidates={candidateIPs} onUseIP={onUseIP} />
       )}
     </div>
     {!decision.complete && <MissingContext decision={decision} context={context} onEdit={onEdit} onUseIP={onUseIP} />}
@@ -956,8 +956,13 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
         <span className="text-kumo-subtle">{words(node.reason)}{node.selection ? ` · priority ${node.selection.priority} · adjusted score ${node.selection.score / 1e6} ms` : ""}</span>
       </li>)}</ul>
     </Disclosure>)}
-    {result.domains?.length > 0 && <Disclosure className={section} title="Cached domain records" meta={`${result.domains.length} records`}>
-      <ul className={rows}>{result.domains.map((entry, index) => <li key={index}>{entry.domain} → <span className="font-mono">{entry.ip}</span> <span className="text-kumo-subtle">· {entry.resident ? "present in kernel" : "absent from kernel"} · {words(entry.source)}{entry.retain_until ? ` · retained until ${entry.retain_until}` : ""}</span></li>)}</ul>
+    {domains.length > 0 && <Disclosure className={`${section} trace-domain-evidence`} title={kind === "domain" ? "Cached domain records" : "Domain evidence"} meta={`${domains.length} records`}>
+      <ul className={rows}>{domains.map((entry, index) => {
+        const source = entry.source === "dns"
+          ? (entry.ip === ipField?.value ? "simulated DNS mapping" : "DNS candidate, not evaluated")
+          : entry.source === "assumption" ? "assumed mapping" : `${entry.resident ? "present in kernel" : "absent from kernel"} · ${words(entry.source)}`;
+        return <li key={index}>{entry.domain} → <span className="font-mono">{entry.ip}</span> <span className="text-kumo-subtle">· {source}{entry.retain_until ? ` · retained until ${entry.retain_until}` : ""}</span></li>;
+      })}</ul>
     </Disclosure>}
     <Disclosure className={section} title="Technical details">
       <dl className={`trace-technical ${factList}`}>

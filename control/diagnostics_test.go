@@ -759,6 +759,37 @@ func TestDiagnosticsFlowEndOmittedOnPassthroughAndShownOnHandoff(t *testing.T) {
 	}
 }
 
+func TestDiagnosticsLiteralURLDoesNotResolve(t *testing.T) {
+	c := diagnosticPlane(t, "domain(full:198.51.100.42) -> block", "")
+	c.diagnosticLookupIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Fatal("literal destination triggered a DNS lookup")
+		return nil, nil
+	}
+	for _, tc := range []struct {
+		url, source, explicitIP, origin, target, verdict string
+	}{
+		{"https://198.51.100.42/", "192.0.2.10", "", "lan", "198.51.100.42:443", "kernel_direct"},
+		{"http://[2001:db8::42]:8080/", "2001:db8::10", "", "lan", "[2001:db8::42]:8080", "kernel_direct"},
+		{"https://198.51.100.42/", "192.0.2.10", "198.51.100.43", "lan", "198.51.100.43:443", "kernel_direct"},
+		{"https://198.51.100.42/", "", "", "daemon", "198.51.100.42:443", "userspace"},
+	} {
+		request := diagnosticRequest()
+		request.Context.SourceIP = tc.source
+		request.Context.Origin = tc.origin
+		request.Flow.Destination = api.DiagnosticTarget{IP: tc.explicitIP}
+		request.Flow.HTTP = &api.DiagnosticHTTP{URL: tc.url, Method: "GET"}
+		request.Resolve = true
+		resp, err := c.Explain(t.Context(), request, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision := resp.Current.Decision
+		if !decision.Complete || decision.OriginalTarget != tc.target || decision.Verdict != tc.verdict || decision.Outbound != "direct" || len(resp.Current.Domains) != 0 {
+			t.Fatalf("%s (%s): decision=%+v domains=%+v, want %s direct to %s without synthetic evidence", tc.url, tc.origin, decision, resp.Current.Domains, tc.verdict, tc.target)
+		}
+	}
+}
+
 func TestDiagnosticsResolveAutoFillCacheAndDNS(t *testing.T) {
 	c := diagnosticPlane(t, "domain(full: target.example) -> block\ndip(198.51.100.77) -> direct", "")
 	lookupCalls := 0
@@ -807,6 +838,11 @@ func TestDiagnosticsResolveAutoFillCacheAndDNS(t *testing.T) {
 	}
 	if len(resp.Current.Domains) != 2 || resp.Current.Domains[0].Source != "dns" {
 		t.Fatalf("expected both IPv4 DNS candidates in domains, got %+v", resp.Current.Domains)
+	}
+	for _, evidence := range resp.Current.Domains {
+		if evidence.Resident {
+			t.Fatalf("DNS simulation reported live kernel evidence: %+v", evidence)
+		}
 	}
 	if usage := c.core.domainRegistry.Usage(); usage.UserUsed != 0 || usage.KernelUsed != 0 {
 		t.Fatalf("DNS resolve mutated live domain registry: %+v", usage)

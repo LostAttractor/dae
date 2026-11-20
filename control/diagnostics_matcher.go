@@ -206,7 +206,7 @@ func (m *RoutingMatcher) explainClause(predicates *routingPredicates, spanIndex 
 					value = "no resident domain-IP mapping"
 				}
 			} else if mapped != "" {
-				value = mapped + " (kernel DNS-IP mapping): " + diagnosticMatch(result)
+				value = mapped + " (DNS-IP mapping): " + diagnosticMatch(result)
 			} else {
 				value += ": " + diagnosticMatch(result)
 			}

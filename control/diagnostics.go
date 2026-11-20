@@ -263,7 +263,7 @@ func (s *diagnosticState) assumed(assumptions api.DiagnosticAssumptions, mac [6]
 					domain.routing[j] &= word
 				}
 			}
-			next.evidence = append(next.evidence, api.DomainEvidence{Domain: name, IP: ip.String(), Resident: true, Source: "assumption"})
+			next.evidence = append(next.evidence, api.DomainEvidence{Domain: name, IP: ip.String(), Source: "assumption"})
 			pairs := maps.Clone(next.paired[name])
 			if pairs == nil {
 				pairs = make(map[netip.Addr]DomainVerification)
@@ -414,7 +414,7 @@ func (s *diagnosticState) applyResolvedBinding(host string, chosen netip.Addr, c
 	}
 	for _, ip := range candidates {
 		if !hasEvidence(ip.String()) {
-			s.evidence = append(s.evidence, api.DomainEvidence{Domain: fqdn, IP: ip.String(), Resident: ip == chosen, Source: "dns"})
+			s.evidence = append(s.evidence, api.DomainEvidence{Domain: fqdn, IP: ip.String(), Source: "dns"})
 		}
 	}
 	slices.SortFunc(s.evidence, func(a, b api.DomainEvidence) int {

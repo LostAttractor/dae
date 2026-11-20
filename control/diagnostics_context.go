@@ -90,8 +90,11 @@ func prepareDiagnosticRequest(request *api.ExplainRequest) error {
 		if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			return fmt.Errorf("http.url must be an absolute HTTP(S) URL without credentials")
 		}
-		if flow.Destination.Domain == "" {
-			flow.Destination.Domain = u.Hostname()
+		host := u.Hostname()
+		if _, err := netip.ParseAddr(host); err == nil {
+			flow.Destination.IP = cmp.Or(flow.Destination.IP, host)
+		} else {
+			flow.Destination.Domain = cmp.Or(flow.Destination.Domain, host)
 		}
 		if flow.Destination.Port == 0 {
 			flow.Destination.Port = 80
@@ -168,7 +171,11 @@ func diagnosticHostname(request api.ExplainRequest) string {
 	}
 	if request.Flow.HTTP != nil {
 		if u, err := url.Parse(request.Flow.HTTP.URL); err == nil {
-			return strings.ToLower(u.Hostname())
+			host := u.Hostname()
+			if _, err := netip.ParseAddr(host); err == nil {
+				return ""
+			}
+			return strings.ToLower(host)
 		}
 	}
 	if request.Context.Origin == "daemon" {

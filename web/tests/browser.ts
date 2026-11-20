@@ -2345,7 +2345,7 @@ try {
           { id: "inactive/2", stage: "configuration", parent: "rule_set/legacy_rules", expression: 'dport("8080") -> proxy', status: "inactive", match: "unknown", reason: "not_bound_to_active_policy" },
         ],
         domains: [
-          { domain: "example.com.", ip: "198.51.100.42", resident: true, source: "dns" },
+          { domain: "example.com.", ip: "198.51.100.42", resident: false, source: "dns" },
           { domain: "example.com.", ip: "198.51.100.43", resident: false, source: "dns" },
         ],
         outbounds: [], notes: [],
@@ -2438,6 +2438,21 @@ try {
     await js('document.querySelector("#diagnostic-form").requestSubmit()');
     await until('document.querySelector(".trace-pipeline") !== null');
     assert.equal(lastRequest().body.resolve, undefined);
+    assert.equal(await js('document.querySelector(".trace-ip-switcher")'), null, "a fresh DNS candidate cannot be rechecked as if it carried live mapping evidence");
+    await setDisclosure(".trace-domain-evidence");
+    const evidence = await js<string>('document.querySelector(".trace-domain-evidence").textContent');
+    assert.match(evidence, /198\.51\.100\.42.*simulated DNS mapping.*198\.51\.100\.43.*DNS candidate, not evaluated/);
+    assert.doesNotMatch(evidence, /present in kernel/);
+
+    // Real retained mappings can still be rechecked by selecting a cached address.
+    fixture.explanation.context[1].source = "cache";
+    fixture.explanation.current.domains = fixture.explanation.current.domains.map(entry => ({ ...entry, source: "registry" }));
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-ip-switcher") !== null');
+    await choose(".trace-ip-switcher [data-kumo-part=trigger]", "198.51.100.43");
+    await js('document.querySelector(".trace-ip-switcher button:last-child").click()');
+    await until('document.querySelector(".trace-outcome h3") !== null');
+    assert.equal(lastRequest().body.flow?.destination.ip, "198.51.100.43");
   });
 
   await test("advanced context exposes common flow, DNS, outbound and manual identity fields", async () => {
@@ -2509,7 +2524,7 @@ try {
   await test("diagnostics use analysis-specific summaries for domain, outbound and plugin checks", async () => {
     await visit("explain");
     const cases: [string, string, Partial<FixtureResult>, string][] = [
-      ["domain", "example.com", { domains: [{ domain: "example.com", ip: "198.51.100.10", resident: true, source: "dns" }, { domain: "example.com", ip: "198.51.100.11", resident: false, source: "dns" }] }, "2 cached domain records"],
+      ["domain", "example.com", { domains: [{ domain: "example.com", ip: "198.51.100.10", resident: true, source: "registry" }, { domain: "example.com", ip: "198.51.100.11", resident: false, source: "registry" }] }, "2 cached domain records"],
       ["outbound", "proxy", { outbounds: [{ name: "proxy", policy: "fixed", network: "tcp4", available: true, random: false, nodes: [{ name: "Tokyo", selected: true, usable: true, reason: "selected" }] }] }, "Selected node: Tokyo"],
       ["plugins", "https://example.com", { steps: [{ id: "http/disabled", stage: "mitm", expression: "HTTP interception", status: "inactive", match: "miss", reason: "http_disabled" }] }, "HTTP interception is disabled."],
       ["dns", "example.com", {}, "DNS policy evaluated"],
