@@ -60,7 +60,9 @@ func (e kernelRouteEvent) fields(iface, profile string, outbounds []string) log.
 		src, dst = src.Unmap(), dst.Unmap()
 	}
 	result := &routingResult{bpfRoutingResult: bpfRoutingResult{Mac: e.MAC, Dscp: e.DSCP}}
-	fields := routeLogFields(result, iface, network.String(),
+	// Reserve the common route fields and kernel decision metadata together.
+	fields := make(log.Fields, 16)
+	addRouteLogFields(fields, result, iface, network.String(),
 		RefineSourceToShow(netip.AddrPortFrom(src, binary.BigEndian.Uint16(e.Sport[:])), dst),
 		netip.AddrPortFrom(dst, binary.BigEndian.Uint16(e.Dport[:])).String())
 	fields["datapath"] = "kernel"

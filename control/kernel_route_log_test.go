@@ -10,6 +10,18 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 )
 
+func BenchmarkKernelRouteFields(b *testing.B) {
+	event := kernelRouteEvent{
+		Src: netip.MustParseAddr("192.0.2.1").As16(), Dst: netip.MustParseAddr("198.51.100.2").As16(),
+		Sport: [2]byte{0xc0, 0x00}, Dport: [2]byte{0x01, 0xbb}, L4Proto: uint8(consts.L4ProtoType_TCP),
+		Ifindex: 3, Generation: 42, MAC: [6]byte{2, 0, 0, 0, 0, 1},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		event.fields("lan0", "default", nil)
+	}
+}
+
 func TestKernelRouteLogFields(t *testing.T) {
 	var raw [kernelRouteEventSize]byte
 	src := netip.MustParseAddr("192.0.2.1").As16()

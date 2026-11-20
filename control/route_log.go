@@ -5,7 +5,6 @@ package control
 
 import (
 	"bytes"
-	"encoding/hex"
 	"net"
 	"net/netip"
 	"strconv"
@@ -29,7 +28,11 @@ func RefineSourceToShow(src netip.AddrPort, dst netip.Addr) string {
 }
 
 func RefineAddrPortToShow(addrPort netip.AddrPort) string {
-	return net.JoinHostPort(net.IP(addrPort.Addr().AsSlice()).String(), strconv.Itoa(int(addrPort.Port())))
+	ip := addrPort.Addr()
+	if !ip.IsValid() {
+		return net.JoinHostPort("<nil>", strconv.Itoa(int(addrPort.Port())))
+	}
+	return netip.AddrPortFrom(ip.Unmap().WithZone(""), addrPort.Port()).String()
 }
 
 func ProcessName2String(pname []uint8) string {
@@ -37,20 +40,10 @@ func ProcessName2String(pname []uint8) string {
 }
 
 func Mac2String(mac []uint8) string {
-	ori := []byte(hex.EncodeToString(mac))
-	// Insert ":".
-	b := make([]byte, len(ori)/2*3-1)
-	for i, j := 0, 0; i < len(ori); i, j = i+2, j+3 {
-		copy(b[j:j+2], ori[i:i+2])
-		if j+2 < len(b) {
-			b[j+2] = ':'
-		}
-	}
-	return string(b)
+	return net.HardwareAddr(mac).String()
 }
 
-func routingLogFields(routingResult *routingResult, interfaceName string) log.Fields {
-	fields := make(log.Fields)
+func addRouteLogFields(fields log.Fields, routingResult *routingResult, interfaceName, network, source, destination string) {
 	if routingResult.Pid != 0 {
 		fields["pid"] = routingResult.Pid
 	}
@@ -66,16 +59,10 @@ func routingLogFields(routingResult *routingResult, interfaceName string) log.Fi
 	if routingResult.Mac != [6]uint8{} {
 		fields["mac"] = Mac2String(routingResult.Mac[:])
 	}
-	return fields
-}
-
-func routeLogFields(routingResult *routingResult, interfaceName, network, source, destination string) log.Fields {
-	fields := routingLogFields(routingResult, interfaceName)
 	fields["action"] = "forward"
 	fields["network"] = network
 	fields["source"] = source
 	fields["destination"] = destination
-	return fields
 }
 
 func (c *ControlPlane) interfaceName(ifindex uint32) string {
@@ -90,7 +77,8 @@ func (c *ControlPlane) logBlocked(src, dst netip.AddrPort, domain, network strin
 		return
 	}
 	destination := RefineAddrPortToShow(dst)
-	fields := routeLogFields(routingResult, c.interfaceName(routingResult.Ifindex), network, RefineSourceToShow(src, dst.Addr()), destination)
+	fields := log.Fields{}
+	addRouteLogFields(fields, routingResult, c.interfaceName(routingResult.Ifindex), network, RefineSourceToShow(src, dst.Addr()), destination)
 	fields["action"] = "block"
 	fields["outbound"] = consts.OutboundBlock.String()
 	if domain != "" {
@@ -115,8 +103,9 @@ func addOriginalOutbound(fields log.Fields, original *outbound.DialerGroup) {
 func (c *ControlPlane) logDial(src, dst netip.AddrPort, domain string, dialOption *DialOption, network string, routingResult *routingResult) {
 	if log.IsLevelEnabled(routeLogLevel) {
 		destinationIP := RefineAddrPortToShow(dst)
-		fields := routeLogFields(
-			routingResult,
+		fields := log.Fields{}
+		addRouteLogFields(
+			fields, routingResult,
 			c.interfaceName(routingResult.Ifindex),
 			network,
 			RefineSourceToShow(src, dst.Addr()),

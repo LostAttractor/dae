@@ -24,6 +24,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	dnsmessage "github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
 )
 
 // Only a proxy receives the sniffed name. A direct connection, including the
@@ -74,9 +75,27 @@ func TestDirectDialerForMarkCachesOverrides(t *testing.T) {
 	}
 }
 
+func TestRefineAddrPortToShow(t *testing.T) {
+	for addr, want := range map[string]string{
+		"192.0.2.1:53":          "192.0.2.1:53",
+		"[::ffff:192.0.2.1]:53": "192.0.2.1:53",
+		"[fe80::1%eth0]:53":     "[fe80::1]:53",
+		"[2001:db8::1]:65535":   "[2001:db8::1]:65535",
+	} {
+		if got := RefineAddrPortToShow(netip.MustParseAddrPort(addr)); got != want {
+			t.Errorf("%s: got %q, want %q", addr, got, want)
+		}
+	}
+	if got := RefineAddrPortToShow(netip.AddrPort{}); got != "<nil>:0" {
+		t.Errorf("invalid endpoint: got %q", got)
+	}
+}
+
 func TestRoutingLogFieldsOmitUnavailableMetadata(t *testing.T) {
-	if fields := routingLogFields(new(routingResult), ""); len(fields) != 0 {
-		t.Fatalf("zero routing metadata = %#v, want empty", fields)
+	base := log.Fields{}
+	addRouteLogFields(base, new(routingResult), "", "tcp4", "source", "destination")
+	if len(base) != 4 {
+		t.Fatalf("unexpected metadata for zero routing result: %#v", base)
 	}
 
 	result := &routingResult{
@@ -85,7 +104,8 @@ func TestRoutingLogFieldsOmitUnavailableMetadata(t *testing.T) {
 		Mac:  [6]uint8{0x02, 0x42, 0xac, 0x11, 0x00, 0x02},
 	}
 	copy(result.Pname[:], "curl")
-	fields := routeLogFields(result, "lan0", "tcp4", "192.0.2.1:1234", "example.com:443")
+	fields := log.Fields{}
+	addRouteLogFields(fields, result, "lan0", "tcp4", "192.0.2.1:1234", "example.com:443")
 	if len(fields) != 9 || fields["pid"] != uint32(42) || fields["pname"] != "curl" ||
 		fields["interface"] != "lan0" || fields["dscp"] != uint8(4) || fields["mac"] != "02:42:ac:11:00:02" {
 		t.Fatalf("routing metadata = %#v", fields)
