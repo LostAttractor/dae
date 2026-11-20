@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"sync"
-	"sync/atomic"
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
@@ -20,10 +19,10 @@ type Conn struct {
 
 	first protocol.FirstWrite
 
-	closeOnce sync.Once
-	wroteFIN  atomic.Bool
-	lease     *netproxy.Lease
-	fail      func(error)
+	closeOnce  sync.Once
+	closeState common.StreamCloseState
+	lease      *netproxy.Lease
+	fail       func(error)
 }
 
 func (c *Conn) DependencyLease() *netproxy.Lease { return c.lease }
@@ -85,10 +84,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
-		if c.lease != nil {
-			c.lease.Invalidate(netproxy.WrapFailure(net.ErrClosed, netproxy.Failure{Resource: c.lease.Resource(), Stream: c.lease.Stream(), Scope: netproxy.ScopeStream, Layer: netproxy.LayerQUIC, Phase: netproxy.OpClose, Origin: netproxy.OriginLocalCleanup, Reason: netproxy.ReasonClosed}))
-		}
-		common.CloseStream(c.Stream, c.wroteFIN.Load())
+		c.closeState.Close(c.Stream, c.lease)
 	})
 	return nil
 }
@@ -100,15 +96,7 @@ func (c *Conn) CloseWrite() error {
 		return c.wrap(err, netproxy.OpWrite)
 	}
 
-	// As documented by the quic-go library, this doesn't actually close the entire stream.
-	// It prevents further writes, which in turn will result in an EOF signal being sent the other side of stream when
-	// reading.
-	// We can still read from this stream.
-	err := c.Stream.Close()
-	if err == nil {
-		c.wroteFIN.Store(true)
-	}
-	return c.wrap(err, netproxy.OpCloseWrite)
+	return c.wrap(c.closeState.CloseWrite(c.Stream), netproxy.OpCloseWrite)
 }
 
 var _ net.Conn = &Conn{}

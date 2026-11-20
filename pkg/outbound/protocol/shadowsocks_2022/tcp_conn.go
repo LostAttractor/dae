@@ -2,12 +2,12 @@ package shadowsocks_2022
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	mathrand "math/rand/v2"
@@ -155,16 +155,8 @@ func (c *TCPConn) CloseWrite() error {
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	writer, ok := c.Conn.(netproxy.CloseWriter)
-	if !ok {
-		c.writeErr = errors.ErrUnsupported
-		return c.writeErr
-	}
-	err := writer.CloseWrite()
-	c.writeErr = err
-	if err == nil {
-		c.writeErr = net.ErrClosed
-	}
+	err := netproxy.CloseWrite(c.Conn)
+	c.writeErr = cmp.Or(err, net.ErrClosed)
 	return err
 }
 

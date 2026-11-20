@@ -1,8 +1,8 @@
 package shadowsocks
 
 import (
+	"cmp"
 	"crypto/cipher"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -105,16 +105,8 @@ func (c *TCPConn) CloseWrite() error {
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	writer, ok := c.Conn.(netproxy.CloseWriter)
-	if !ok {
-		c.writeErr = errors.ErrUnsupported
-		return c.writeErr
-	}
-	err := writer.CloseWrite()
-	c.writeErr = err
-	if err == nil {
-		c.writeErr = net.ErrClosed
-	}
+	err := netproxy.CloseWrite(c.Conn)
+	c.writeErr = cmp.Or(err, net.ErrClosed)
 	return err
 }
 

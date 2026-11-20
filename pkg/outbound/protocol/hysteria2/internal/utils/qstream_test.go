@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/quic-go"
 )
 
@@ -64,7 +65,9 @@ func TestQStreamCloseAfterCloseWriteKeepsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &QStream{Stream: stream}
+	parent := netproxy.NewLease(netproxy.ResourceRef{})
+	lease := parent.NewStream()
+	s := &QStream{Stream: stream, Lease: lease}
 	if _, err := s.Write(make([]byte, size)); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +75,12 @@ func TestQStreamCloseAfterCloseWriteKeepsData(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.Close()
+	failure := netproxy.ClassifyFailure(lease.Cause())
+	if failure.Scope != netproxy.ScopeStream || failure.Layer != netproxy.LayerQUIC ||
+		failure.Phase != netproxy.OpClose || failure.Origin != netproxy.OriginLocalCleanup ||
+		failure.Reason != netproxy.ReasonClosed || lease.AbortCause() != nil || !parent.Valid() {
+		t.Fatalf("unexpected stream cleanup: %+v, parent cause: %v", failure, parent.Cause())
+	}
 	if err := <-received; err != nil {
 		t.Fatal(err)
 	}

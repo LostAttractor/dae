@@ -2,7 +2,6 @@ package utils
 
 import (
 	"net"
-	"sync/atomic"
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/tuic/common"
@@ -25,7 +24,7 @@ type QStream struct {
 	Lease *netproxy.Lease
 	Fail  func(error)
 
-	wroteFIN atomic.Bool
+	closeState common.StreamCloseState
 }
 
 func (s *QStream) DependencyLease() *netproxy.Lease { return s.Lease }
@@ -62,11 +61,7 @@ func (s *QStream) CloseWrite() error {
 	if cause := s.Lease.AbortCause(); cause != nil {
 		return cause
 	}
-	err := s.Stream.Close()
-	if err == nil {
-		s.wroteFIN.Store(true)
-	}
-	return s.WrapError(err, netproxy.OpCloseWrite)
+	return s.WrapError(s.closeState.CloseWrite(s.Stream), netproxy.OpCloseWrite)
 }
 
 func (s *QStream) Abort(cause error) {
@@ -76,10 +71,7 @@ func (s *QStream) Abort(cause error) {
 }
 
 func (s *QStream) Close() error {
-	if s.Lease != nil {
-		s.Lease.Invalidate(netproxy.WrapFailure(net.ErrClosed, netproxy.Failure{Resource: s.Lease.Resource(), Stream: s.Lease.Stream(), Scope: netproxy.ScopeStream, Layer: netproxy.LayerQUIC, Phase: netproxy.OpClose, Origin: netproxy.OriginLocalCleanup, Reason: netproxy.ReasonClosed}))
-	}
-	common.CloseStream(s.Stream, s.wroteFIN.Load())
+	s.closeState.Close(s.Stream, s.Lease)
 	return nil
 }
 

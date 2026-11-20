@@ -15,17 +15,38 @@ type safeStreamConn struct {
 	lAddr net.Addr
 	rAddr net.Addr
 
-	closeOnce sync.Once
-	wroteFIN  atomic.Bool
-	lease     *netproxy.Lease
-	fail      func(error)
+	closeOnce  sync.Once
+	closeState StreamCloseState
+	lease      *netproxy.Lease
+	fail       func(error)
 }
 
-// CloseStream ends both directions of a stream that is no longer used. It
-// resets the send side only if CloseWrite never sent the FIN: that wakes a
-// Write blocked on flow control, and the upload is incomplete anyway. After
-// the FIN, quic-go keeps retransmitting the data before it while the
-// connection lives, so the peer still reads all of it.
+// StreamCloseState tracks whether a graceful write-side close has queued the FIN.
+type StreamCloseState struct {
+	wroteFIN atomic.Bool
+}
+
+func (s *StreamCloseState) CloseWrite(stream *quic.Stream) error {
+	err := stream.Close()
+	if err == nil {
+		s.wroteFIN.Store(true)
+	}
+	return err
+}
+
+func (s *StreamCloseState) Close(stream *quic.Stream, lease *netproxy.Lease) {
+	if lease != nil {
+		lease.Invalidate(netproxy.WrapFailure(net.ErrClosed, netproxy.Failure{
+			Resource: lease.Resource(), Stream: lease.Stream(), Scope: netproxy.ScopeStream,
+			Layer: netproxy.LayerQUIC, Phase: netproxy.OpClose, Origin: netproxy.OriginLocalCleanup,
+			Reason: netproxy.ReasonClosed,
+		}))
+	}
+	CloseStream(stream, s.wroteFIN.Load())
+}
+
+// CloseStream resets an unfinished upload to unblock writers. After FIN, leave
+// the send side open for retransmission until the peer receives all the data.
 func CloseStream(stream *quic.Stream, wroteFIN bool) {
 	stream.CancelRead(0)
 	if !wroteFIN {
@@ -57,10 +78,7 @@ func (q *safeStreamConn) Write(p []byte) (n int, err error) {
 
 func (q *safeStreamConn) Close() error {
 	q.closeOnce.Do(func() {
-		if q.lease != nil {
-			q.lease.Invalidate(netproxy.WrapFailure(net.ErrClosed, netproxy.Failure{Resource: q.lease.Resource(), Stream: q.lease.Stream(), Scope: netproxy.ScopeStream, Layer: netproxy.LayerQUIC, Phase: netproxy.OpClose, Origin: netproxy.OriginLocalCleanup, Reason: netproxy.ReasonClosed}))
-		}
-		CloseStream(q.Stream, q.wroteFIN.Load())
+		q.closeState.Close(q.Stream, q.lease)
 	})
 	return nil
 }
@@ -69,15 +87,7 @@ func (s *safeStreamConn) CloseWrite() error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// As documented by the quic-go library, this doesn't actually close the entire stream.
-	// It prevents further writes, which in turn will result in an EOF signal being sent the other side of stream when
-	// reading.
-	// We can still read from this stream.
-	err := s.Stream.Close()
-	if err == nil {
-		s.wroteFIN.Store(true)
-	}
-	return s.wrap(err, netproxy.OpCloseWrite)
+	return s.wrap(s.closeState.CloseWrite(s.Stream), netproxy.OpCloseWrite)
 }
 
 func (q *safeStreamConn) LocalAddr() net.Addr {

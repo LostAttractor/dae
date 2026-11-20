@@ -100,7 +100,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, _ string) (net.Conn, 
 
 func hasUpgradeToken(values []string) bool {
 	for _, value := range values {
-		for _, token := range strings.Split(value, ",") {
+		for token := range strings.SplitSeq(value, ",") {
 			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
 				return true
 			}
@@ -126,9 +126,4 @@ func (c *clientConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }
 func (c *clientConn) DependencyLease() *netproxy.Lease { return c.lease }
-func (c *clientConn) CloseWrite() error {
-	if cw, ok := c.Conn.(netproxy.CloseWriter); ok {
-		return cw.CloseWrite()
-	}
-	return errors.ErrUnsupported
-}
+func (c *clientConn) CloseWrite() error                { return netproxy.CloseWrite(c.Conn) }
