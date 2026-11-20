@@ -114,6 +114,18 @@ func (d *Dialer) ConnectivitySnapshot() ConnectivitySnapshot {
 	return snapshot
 }
 
+func (c *pathChecks) checking() bool {
+	return c.operation != checkIdle || c.pending != 0 || (!c.paused && c.checkedAt.IsZero())
+}
+
+// HasCheckActivity reports whether this handle tracks the path or its shared
+// worker has a check to report, without sampling the full runtime and stats.
+func (d *Dialer) HasCheckActivity() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.checkEnabled && !d.closed || d.checks.checking()
+}
+
 func (d *Dialer) RuntimeStatus() RuntimeSnapshot {
 	d.mu.RLock()
 	snapshot := d.runtimeStatusLocked()
@@ -152,7 +164,7 @@ func (d *pathRuntime) runtimeStatusLocked() RuntimeSnapshot {
 		Dormant:            dormant,
 		InitialCheckDone:   d.initialCheckCompletedLocked(),
 		CheckEnabled:       !d.checks.paused,
-		Checking:           d.checks.operation != checkIdle || d.checks.pending != 0 || (!d.checks.paused && d.checks.checkedAt.IsZero()),
+		Checking:           d.checks.checking(),
 		CheckedAt:          d.checks.checkedAt,
 		ConfirmingFailure:  healthy && d.health.phase == healthConfirming,
 		Session:            session,

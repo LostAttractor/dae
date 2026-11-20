@@ -142,7 +142,7 @@ func nodeAnnotationStatus(group *outbound.DialerGroup, node *dialer.Dialer) *api
 	return status
 }
 
-func newNodeStatus(paths pathStatsIndex, group *outbound.DialerGroup, node *dialer.Dialer) api.NodeStatus {
+func newNodeStatus(path api.PathStats, group *outbound.DialerGroup, node *dialer.Dialer) api.NodeStatus {
 	runtime := node.RuntimeStatus()
 	status := api.NodeStatus{
 		Health:             nodeHealthStatus(node.ChecksConnectivity(), runtime),
@@ -165,7 +165,7 @@ func newNodeStatus(paths pathStatsIndex, group *outbound.DialerGroup, node *dial
 		Availability:       runtime.Availability,
 		Support:            api.NetworkValues[api.NetworkSupportState](runtime.SupportState),
 		Failing:            api.NetworkValues[bool](runtime.Failing),
-		Stats:              paths.nodes[groupNodeKey{group: group.Name, nodeID: node.StatsID()}],
+		Stats:              path,
 	}
 	if failure := runtime.Failure; failure != nil {
 		status.Failure = new(*failure)
@@ -188,6 +188,11 @@ func newNodeStatus(paths pathStatsIndex, group *outbound.DialerGroup, node *dial
 
 func newGroupStatus(paths pathStatsIndex, group *outbound.DialerGroup, critical, async bool) api.GroupStatus {
 	networks := paths.groups[group.Name]
+	nodeCapacity := len(group.Dialers)
+	if group.IsSelector() && !group.TrackAll() {
+		// Usually only the selected node is visible between probes.
+		nodeCapacity = min(1, nodeCapacity)
+	}
 	status := api.GroupStatus{
 		Name:               group.Name,
 		TargetKind:         group.TargetKind.String(),
@@ -197,7 +202,7 @@ func newGroupStatus(paths pathStatsIndex, group *outbound.DialerGroup, critical,
 		CheckAsync:         async,
 		Stats:              sumNetworkStats(networks),
 		Networks:           api.NetworkValues[api.PathStats](networks),
-		Nodes:              make([]api.NodeStatus, 0, len(group.Dialers)),
+		Nodes:              make([]api.NodeStatus, 0, nodeCapacity),
 	}
 	if status.ChecksConnectivity {
 		status.Connectivity, status.Availability = group.Connectivity()
@@ -211,14 +216,13 @@ func newGroupStatus(paths pathStatsIndex, group *outbound.DialerGroup, critical,
 		}
 	}
 	for _, node := range group.Dialers {
-		if group.IsSelector() && node.StatsID() != selectedID && !slices.Contains(status.SelectedNodeIDs[:], node.StatsID()) {
-			runtime := node.RuntimeStatus()
-			active := paths.nodes[groupNodeKey{group: group.Name, nodeID: node.StatsID()}].ActiveConnections
-			if !runtime.CheckEnabled && !runtime.Checking && active == 0 {
-				continue
-			}
+		id := node.StatsID()
+		path := paths.nodes[groupNodeKey{group: group.Name, nodeID: id}]
+		if group.IsSelector() && id != selectedID && !slices.Contains(status.SelectedNodeIDs[:], id) &&
+			path.ActiveConnections == 0 && !node.HasCheckActivity() {
+			continue
 		}
-		status.Nodes = append(status.Nodes, newNodeStatus(paths, group, node))
+		status.Nodes = append(status.Nodes, newNodeStatus(path, group, node))
 	}
 	status.Health = groupHealthStatus(status)
 	return status

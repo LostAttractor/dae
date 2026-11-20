@@ -157,6 +157,36 @@ func newStatusTestSelector(t *testing.T, option *dialer.GlobalOption) *outbound.
 	return group
 }
 
+func BenchmarkSelectorGroupStatus(b *testing.B) {
+	for _, trackAll := range []bool{false, true} {
+		b.Run(fmt.Sprintf("track_all=%t", trackAll), func(b *testing.B) {
+			option := new(dialer.GlobalOption)
+			var nodes []*dialer.Dialer
+			var annotations []*dialer.Annotation
+			for i := range 96 {
+				name := fmt.Sprintf("node-%d", i)
+				nodes = append(nodes, dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: statusTestDialer{}}), option,
+					&dialer.Property{Name: name, Link: "test://" + name}, true, ""))
+				annotations = append(annotations, &dialer.Annotation{})
+			}
+			group := outbound.NewDialerGroup(option, "proxy", outbound.GroupKindSelector, nodes, annotations,
+				dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Selector, TrackAll: trackAll})
+			b.Cleanup(func() { _ = group.Close() })
+			want := 1
+			if trackAll {
+				want = len(nodes)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				status := newGroupStatus(pathStatsIndex{}, group, false, false)
+				if len(status.Nodes) != want {
+					b.Fatalf("got %d visible nodes, want %d", len(status.Nodes), want)
+				}
+			}
+		})
+	}
+}
+
 func TestStatusSnapshotAggregatesGroupHealth(t *testing.T) {
 	option := &dialer.GlobalOption{}
 	directDialer := dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: statusTestDialer{}}), option, &dialer.Property{
