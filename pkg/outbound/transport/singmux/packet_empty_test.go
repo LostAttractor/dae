@@ -12,17 +12,12 @@ import (
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/socks5"
-	"github.com/daeuniverse/dae/pkg/outbound/transport/singmux/smuxtest"
 )
 
 func TestUDPWritePreservesEmptyDatagrams(t *testing.T) {
 	for _, implementation := range []string{"generic", "smux"} {
 		t.Run(implementation, func(t *testing.T) {
-			local, remote := net.Pipe()
-			session := newTestSmuxSession(local)
-			defer session.Close()
-			server := smuxtest.Server(remote)
-			defer server.Close()
+			session, server := smuxSessionPair(t)
 			queued := testSmuxPacketConn(t, session)
 			var conn net.PacketConn = queued
 			if implementation == "generic" {

@@ -2,7 +2,6 @@ package singmux
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -24,17 +23,23 @@ func newTestSmuxSession(conn net.Conn) *smuxSession {
 	return newSmuxSession(&monitoredConn{Conn: conn, failed: make(chan error, 1)})
 }
 
-// smuxStreamPair opens a client stream over net.Pipe to a test server.
-func smuxStreamPair(tb testing.TB) (net.Conn, *smuxtest.Stream) {
+func smuxSessionPair(tb testing.TB) (*smuxSession, *smuxtest.Session) {
 	tb.Helper()
 	local, remote := net.Pipe()
 	session := newTestSmuxSession(local)
 	server := smuxtest.Server(remote)
 	tb.Cleanup(func() {
-		_ = session.Close()
 		_ = server.Close()
+		_ = session.Close()
 	})
-	stream, err := session.OpenStream(context.Background())
+	return session, server
+}
+
+// smuxStreamPair opens a client stream over net.Pipe to a test server.
+func smuxStreamPair(tb testing.TB) (net.Conn, *smuxtest.Stream) {
+	tb.Helper()
+	session, server := smuxSessionPair(tb)
+	stream, err := session.OpenStream(tb.Context())
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -537,11 +542,7 @@ func (c *gatedBuffers) WriteBuffers(v [][]byte) (int, error) {
 // Read drains buffered data before the peer's FIN reports io.EOF; data for
 // unknown or closed streams is dropped without holding receive buffer.
 func TestSmuxReceive(t *testing.T) {
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	defer s.Close()
-	server := smuxtest.Server(remote)
-	defer server.Close()
+	s, server := smuxSessionPair(t)
 	st, err := s.OpenStream(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -623,11 +624,7 @@ func TestSmuxWriteFailsAfterPeerFIN(t *testing.T) {
 // Unread data holds the session-wide receive buffer: the session stops
 // reading the carrier until the stream is read or closed.
 func TestSmuxReceiveBufferIsSharedBySession(t *testing.T) {
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	defer s.Close()
-	server := smuxtest.Server(remote)
-	defer server.Close()
+	s, server := smuxSessionPair(t)
 	stalled, err := s.OpenStream(t.Context())
 	if err != nil {
 		t.Fatal(err)

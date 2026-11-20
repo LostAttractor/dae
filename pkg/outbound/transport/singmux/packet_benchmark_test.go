@@ -10,7 +10,6 @@ import (
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/socks5"
-	"github.com/daeuniverse/dae/pkg/outbound/transport/singmux/smuxtest"
 )
 
 type packetBenchmarkConn struct {
@@ -62,13 +61,7 @@ func BenchmarkUDPReadFrom(b *testing.B) {
 // Include a real smux session and both endpoints' allocations, using net.Pipe
 // to avoid external network latency. One request/response is one operation.
 func BenchmarkUDPSmuxRoundTrip(b *testing.B) {
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	server := smuxtest.Server(remote)
-	b.Cleanup(func() {
-		_ = s.Close()
-		_ = server.Close()
-	})
+	s, server := smuxSessionPair(b)
 	conn := testSmuxPacketConn(b, s)
 	peer, err := server.Accept()
 	if err != nil {

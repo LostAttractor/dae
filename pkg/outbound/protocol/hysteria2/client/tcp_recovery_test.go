@@ -2,75 +2,45 @@ package client
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"io"
-	"math/big"
 	"testing"
 	"time"
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/hysteria2/internal/utils"
-	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/quicvarint"
 )
 
 func TestRecoveryFastOpenTargetFailurePreservesQUICSession(t *testing.T) {
 	for _, reject := range []bool{true, false} {
 		t.Run(map[bool]string{true: "target rejection", false: "truncated response"}[reject], func(t *testing.T) {
-			pub, priv, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-			der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, priv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}, NextProtos: []string{"hysteria-test"}}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			conn, server := quicTestPair(t, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			serverErr := make(chan error, 1)
-			go func() {
-				conn, err := listener.Accept(ctx)
-				if err != nil {
-					serverErr <- err
-					return
-				}
-				stream, err := conn.AcceptStream(ctx)
-				if err != nil {
-					serverErr <- err
-					return
-				}
-				if _, err := io.ReadFull(stream, make([]byte, 1)); err != nil {
-					serverErr <- err
-					return
-				}
-				if reject {
-					if err := writeTargetRejection(stream, "target connection refused"); err != nil {
-						serverErr <- err
-						return
-					}
-				}
-				serverErr <- stream.Close()
-			}()
-			conn, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"hysteria-test"}}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.CloseWithError(0, "")
 			stream, err := conn.OpenStream()
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := stream.Write([]byte{0}); err != nil {
+				t.Fatal(err)
+			}
+			peer, err := server.AcceptStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			if reject {
+				if err := writeTargetRejection(peer, "target connection refused"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := peer.Close(); err != nil {
 				t.Fatal(err)
 			}
 			parent := netproxy.NewLease(netproxy.NewResourceRef())
@@ -83,8 +53,7 @@ func TestRecoveryFastOpenTargetFailurePreservesQUICSession(t *testing.T) {
 				t.Fatalf("request rejection killed shared session: failure=%+v fatal=%v", failure, fatal)
 			}
 			if reject {
-				var target *TargetDialError
-				if !errors.As(err, &target) || failure.Origin != netproxy.OriginTarget {
+				if _, ok := errors.AsType[*TargetDialError](err); !ok || failure.Origin != netproxy.OriginTarget {
 					t.Fatalf("lost target rejection: %v", err)
 				}
 			} else if !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -104,44 +73,14 @@ func TestRecoveryFastOpenTargetFailurePreservesQUICSession(t *testing.T) {
 			if client.DependencyLease().AbortCause() != cause {
 				t.Fatal("cleanup replaced the response failure")
 			}
-			if err := <-serverErr; err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }
 
 func TestRecoveryOpenStreamFatalInvalidatesAndCleansSession(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}, NextProtos: []string{"recovery-test"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	conn, server := quicTestPair(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	accepted := make(chan *quic.Conn, 1)
-	go func() {
-		server, err := listener.Accept(ctx)
-		if err == nil {
-			accepted <- server
-		}
-	}()
-	conn, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"recovery-test"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.CloseWithError(0, "")
-	server := <-accepted
-	defer server.CloseWithError(0, "")
 	resource := &clientResource{conn: conn}
 	closed := make(chan struct{})
 	c := &Client{}

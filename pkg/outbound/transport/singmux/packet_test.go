@@ -289,11 +289,7 @@ func TestSmuxSessionDatagramQueue(t *testing.T) {
 
 // A datagram larger than a frame is split, and the peer reads it whole.
 func TestSmuxLargeDatagramSpansFrames(t *testing.T) {
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	defer s.Close()
-	server := smuxtest.Server(remote)
-	defer server.Close()
+	s, server := smuxSessionPair(t)
 	conn := testSmuxPacketConn(t, s)
 	payload := make([]byte, 65535)
 	for i := range payload {
@@ -431,11 +427,7 @@ func TestDatagramReaderRejectsInvalidAddresses(t *testing.T) {
 // pushConn opens a pushing datagram stream to a test server.
 func pushConn(t *testing.T) (*smuxSession, *smuxtest.Session, <-chan pushedDatagram, <-chan error, *smuxPacketConn) {
 	t.Helper()
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	t.Cleanup(func() { _ = s.Close() })
-	server := smuxtest.Server(remote)
-	t.Cleanup(func() { _ = server.Close() })
+	s, server := smuxSessionPair(t)
 	conn := testSmuxPacketConn(t, s)
 	packets := make(chan pushedDatagram, 16)
 	closed := make(chan error, 2)
@@ -550,11 +542,7 @@ func TestSmuxDatagramPushEnds(t *testing.T) {
 // onClose may close the connection, also on the receive loop, which goes on
 // serving the other streams of the session.
 func TestSmuxDatagramPushOnCloseMayClose(t *testing.T) {
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	t.Cleanup(func() { _ = s.Close() })
-	server := smuxtest.Server(remote)
-	t.Cleanup(func() { _ = server.Close() })
+	s, server := smuxSessionPair(t)
 	conn := testSmuxPacketConn(t, s)
 	closed := make(chan error, 1)
 	conn.SetPacketHandler(func([]byte, netip.AddrPort) {}, func(error) { closed <- conn.Close() })
@@ -625,11 +613,7 @@ func TestSmuxRejectsOversizedDatagramBeforeRequest(t *testing.T) {
 }
 
 func TestSmuxRequestAdmissionRetriesWithoutLosingHeader(t *testing.T) {
-	local, remote := net.Pipe()
-	s := newTestSmuxSession(local)
-	defer s.Close()
-	server := smuxtest.Server(remote)
-	defer server.Close()
+	s, server := smuxSessionPair(t)
 	conn := testSmuxPacketConn(t, s)
 	target := netproxy.NewAddr("udp", "192.0.2.1:53")
 	limit := netproxy.DatagramMemory.UseLimit(1)
