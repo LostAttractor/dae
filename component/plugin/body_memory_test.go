@@ -5,6 +5,7 @@ package plugin
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -107,21 +108,26 @@ func TestBodyViewRequestAndResponseLifetime(t *testing.T) {
 }
 
 func BenchmarkRepeatedBodySnapshot(b *testing.B) {
-	payload := bytes.Repeat([]byte{'x'}, 256<<10)
-	budget := membuffer.NewBudget(16 << 20)
-	b.ReportAllocs()
-	for b.Loop() {
-		var body io.ReadCloser = io.NopCloser(bytes.NewReader(payload))
-		for range 4 {
-			view, err := snapshotBody(&body, 1<<20, budget)
-			if err != nil {
-				b.Fatal(err)
+	for _, size := range []int{256 << 10, 300 << 10} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			payload := bytes.Repeat([]byte{'x'}, size)
+			budget := membuffer.NewBudget(16 << 20)
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				var body io.ReadCloser = io.NopCloser(bytes.NewReader(payload))
+				for range 4 {
+					view, err := snapshotBody(&body, 1<<20, budget)
+					if err != nil {
+						b.Fatal(err)
+					}
+					view.Close()
+				}
+				_ = body.Close()
 			}
-			view.Close()
-		}
-		_ = body.Close()
-	}
-	if budget.Status().Used != 0 {
-		b.Fatal(budget.Status())
+			if budget.Status().Used != 0 {
+				b.Fatal(budget.Status())
+			}
+		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
@@ -176,6 +177,36 @@ func TestReadCompleteAtCapacity(t *testing.T) {
 			t.Fatalf("partial read = %v, %v, budget=%+v, want %v", view, err, budget.Status(), test.err)
 		}
 	}
+}
+
+func TestReplayableReadBudgetWhileWaitingForEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 512
+		budget := membuffer.NewBudget(3 * size)
+		r, w := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			defer r.Close()
+			view, err := membuffer.Read(r, 4*size, budget)
+			view.Close()
+			done <- err
+		}()
+		if _, err := w.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		// A slow sender can pause at a growth boundary. Other streams must
+		// still be able to use the space of the old backing array.
+		other, err := budget.Reserve(size)
+		_ = w.Close()
+		if readErr := <-done; readErr != nil {
+			t.Fatal(readErr)
+		}
+		other.Close()
+		if err != nil || budget.Status().Used != 0 {
+			t.Fatalf("concurrent reservation: %v, final budget: %+v", err, budget.Status())
+		}
+	})
 }
 
 func TestReaderCloseConcurrentWithRead(t *testing.T) {
