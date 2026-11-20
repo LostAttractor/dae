@@ -121,6 +121,10 @@ func (w *worker) read() (response, error) {
 	if _, err := io.ReadFull(w.Output, data); err != nil {
 		return response{}, err
 	}
+	// A raw done frame has already passed the worker's host argument checks.
+	if data[0] == 0 {
+		return response{Kind: "host", Args: []string{"done", string(data[1:])}}, nil
+	}
 	var result response
 	err := json.Unmarshal(data, &result)
 	return result, err

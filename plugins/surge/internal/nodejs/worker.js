@@ -24,15 +24,25 @@ function read() {
   return JSON.parse(data.toString("utf8"));
 }
 function write(message) {
-  const data = Buffer.from(JSON.stringify(message));
-  if (data.length > maxFrame) process.exit(1);
-  const header = Buffer.allocUnsafe(4);
-  header.writeUInt32BE(data.length);
+  writeFrame(Buffer.from(JSON.stringify(message)));
+}
+function writeFrame(data, rawDone = false) {
+  const marker = Number(rawDone);
+  const size = data.length + marker;
+  if (size > maxFrame) process.exit(1);
+  const header = Buffer.allocUnsafe(4 + marker);
+  header.writeUInt32BE(size);
+  if (rawDone) header[4] = 0;
   for (const chunk of [header, data]) {
     let offset = 0;
     while (offset < chunk.length) offset += fs.writeSync(1, chunk, offset, chunk.length - offset);
   }
 }
+
+// A JSON string can expand to six bytes per UTF-16 unit when quoted. Preserve
+// the existing escaped frame limit for results close to the frame ceiling.
+const doneEnvelopeSize = JSON.stringify({kind: "host", args: ["done", ""]}).length;
+const rawDoneLimit = Math.floor((maxFrame - doneEnvelopeSize) / 6);
 
 // Only primitives cross back into the script realm, including host errors.
 // The injected functions are captured by realm-local wrappers and then deleted.
@@ -41,7 +51,11 @@ function host(argsJSON) {
     const args = JSON.parse(argsJSON);
     if (!Array.isArray(args) || args.length > 5 || args.some(arg => typeof arg !== "string"))
       return JSON.stringify({error: "host callback accepts at most 5 string arguments"});
-    write({kind: "host", args: args.map(arg => arg.toWellFormed())});
+    if (args.length === 2 && args[0] === "done" && args[1].length <= rawDoneLimit) {
+      writeFrame(Buffer.from(args[1].toWellFormed()), true);
+    } else {
+      write({kind: "host", args: args.map(arg => arg.toWellFormed())});
+    }
     const result = read();
     if (result.op !== "reply") process.exit(1);
     return JSON.stringify(result);
