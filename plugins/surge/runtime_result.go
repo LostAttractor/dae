@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -44,13 +45,7 @@ func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *
 		}
 	}()
 	if raw.Body != nil || raw.Binary != nil {
-		var reader io.Reader
-		if raw.Binary != nil {
-			reader = base64.NewDecoder(base64.StdEncoding, strings.NewReader(*raw.Binary))
-		} else {
-			reader = strings.NewReader(*raw.Body)
-		}
-		r.Body, err = membuffer.ReadComplete(reader, limit, budget)
+		r.Body, err = readScriptBody(raw.Body, raw.Binary, limit, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -69,4 +64,48 @@ func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *
 		}
 	}
 	return r, nil
+}
+
+func readScriptBody(text, binary *string, limit int64, budget *membuffer.Budget) (*membuffer.View, error) {
+	if limit <= 0 || limit >= int64(math.MaxInt) {
+		return nil, membuffer.ErrInvalidLimit
+	}
+	if binary == nil && int64(len(*text)) <= limit {
+		return membuffer.ReadExact(strings.NewReader(*text), int64(len(*text)), budget)
+	}
+	if binary != nil {
+		encoded := *binary
+		if size, ok := scriptBase64Size(encoded); ok && int64(size) <= limit {
+			view, err := membuffer.FillExact(size, budget, func(dst []byte) error {
+				n, err := base64.StdEncoding.Decode(dst, []byte(encoded))
+				if err != nil {
+					return err
+				}
+				if n != len(dst) {
+					return io.ErrUnexpectedEOF
+				}
+				return nil
+			})
+			if err == nil {
+				return view, nil
+			}
+			// Retain the streaming decoder's validation and error ordering.
+		}
+		return membuffer.ReadComplete(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)), limit, budget)
+	}
+	return membuffer.ReadComplete(strings.NewReader(*text), limit, budget)
+}
+
+func scriptBase64Size(encoded string) (int, bool) {
+	if len(encoded)%4 != 0 || strings.ContainsAny(encoded, "\r\n") {
+		return 0, false
+	}
+	size := base64.StdEncoding.DecodedLen(len(encoded))
+	if strings.HasSuffix(encoded, "=") {
+		size--
+		if strings.HasSuffix(encoded, "==") {
+			size--
+		}
+	}
+	return size, true
 }

@@ -18,8 +18,11 @@ import (
 )
 
 func TestBodyMemoryPressureForwardsOriginalRequestAndResponse(t *testing.T) {
+	original := strings.Repeat("o", 511)
 	for _, phase := range []string{"http-request", "http-response"} {
-		for _, limit := range []int64{500, 750, 4096} {
+		// The middle budget holds the original, but lacks six more bytes for
+		// the script's replacement while the original is still retained.
+		for _, limit := range []int64{500, 516, 4096} {
 			t.Run(fmt.Sprintf("%s/%d", phase, limit), func(t *testing.T) {
 				e := testProxyEngine(t, "[Script]\nedit = type="+phase+",pattern=.,requires-body=1,script-path=x.js", `$done({headers:{"X-Edited":"yes"},body:"edited"})`)
 				e.options.MaxBodySize = 1024
@@ -29,7 +32,7 @@ func TestBodyMemoryPressureForwardsOriginalRequestAndResponse(t *testing.T) {
 				e.options.Logger = testSurgeLogger(func(entry *log.Entry) {
 					logs = append(logs, fmt.Sprint(entry.Data["error"]))
 				})
-				req := httptest.NewRequest("POST", "https://example.com/", strings.NewReader("original"))
+				req := httptest.NewRequest("POST", "https://example.com/", strings.NewReader(original))
 				controlledReq, forward := newTestHostRequest(req, budget)
 				exchange := &plugin.Exchange{Request: controlledReq, Client: http.DefaultClient}
 				defer exchange.Request.Body().Close()
@@ -43,7 +46,7 @@ func TestBodyMemoryPressureForwardsOriginalRequestAndResponse(t *testing.T) {
 					req = forward(t)
 					body, header = req.Body, req.Header
 				} else {
-					resp := bodyRewriteResponse([]byte("original"), "")
+					resp := bodyRewriteResponse([]byte(original), "")
 					controlled := plugin.NewResponse(resp, budget)
 					defer controlled.Close()
 					if err := testProcessResponse(e, controlled, http.DefaultClient); err != nil {
@@ -57,14 +60,14 @@ func TestBodyMemoryPressureForwardsOriginalRequestAndResponse(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				want := "original"
+				want := original
 				if limit == 4096 {
 					want = "edited"
 				}
 				if string(got) != want {
 					t.Fatalf("body=%q want=%q", got, want)
 				}
-				if want == "original" && (header.Get("X-Edited") != "" || !strings.Contains(strings.Join(logs, "\n"), "memory budget exhausted")) {
+				if want == original && (header.Get("X-Edited") != "" || !strings.Contains(strings.Join(logs, "\n"), "memory budget exhausted")) {
 					t.Fatalf("partial rewrite or missing diagnostics: %v %v", header, logs)
 				}
 				if budget.Status().Used != 0 || budget.Status().Peak > limit {
