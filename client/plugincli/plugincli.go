@@ -295,33 +295,45 @@ func NewPluginsCommand(commands map[string]CommandBuilder, services Services, st
 }
 
 func renderFallbackStatus(cmd *cobra.Command, snapshot api.PluginStatus, theme clitable.Theme) error {
+	w := cmd.OutOrStdout()
 	if len(snapshot.Plugins) == 0 {
-		_, err := fmt.Fprintln(cmd.OutOrStdout(), "Plugins: no configured instances")
+		_, err := fmt.Fprintln(w, "Plugins: no configured instances")
 		return err
 	}
 	for i, inst := range snapshot.Plugins {
 		if i > 0 {
-			fmt.Fprintln(cmd.OutOrStdout())
+			if _, err := io.WriteString(w, "\n"); err != nil {
+				return err
+			}
 		}
-		title := terminaltext.Compact(inst.Type)
-		if id := terminaltext.Compact(inst.ID); id != "" {
-			title = fmt.Sprintf("%s (%s)", title, id)
-		}
-		fmt.Fprintln(cmd.OutOrStdout(), theme.Section(title))
-		if !HasDetails(inst.Details) {
-			fmt.Fprintln(cmd.OutOrStdout(), theme.Dim("(no details reported)"))
-			continue
-		}
-		trimmed := bytes.TrimSpace(inst.Details)
-		var pretty bytes.Buffer
-		if err := jsonv1.Indent(&pretty, trimmed, "", "  "); err == nil {
-			_, _ = cmd.OutOrStdout().Write(pretty.Bytes())
-			fmt.Fprintln(cmd.OutOrStdout())
-		} else {
-			fmt.Fprintln(cmd.OutOrStdout(), terminaltext.Plain(string(trimmed)))
+		if err := writeFallbackReport(w, inst, theme); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func writeFallbackReport(w io.Writer, inst api.PluginInstanceStatus, theme clitable.Theme) error {
+	title := terminaltext.Compact(inst.Type)
+	if id := terminaltext.Compact(inst.ID); id != "" {
+		title += " (" + id + ")"
+	}
+	if _, err := fmt.Fprintln(w, theme.Section(title)); err != nil {
+		return err
+	}
+	if !HasDetails(inst.Details) {
+		_, err := fmt.Fprintln(w, theme.Dim("(no details reported)"))
+		return err
+	}
+	trimmed := bytes.TrimSpace(inst.Details)
+	var pretty bytes.Buffer
+	if err := jsonv1.Indent(&pretty, trimmed, "", "  "); err != nil {
+		_, err := fmt.Fprintln(w, terminaltext.Plain(string(trimmed)))
+		return err
+	}
+	pretty.WriteByte('\n')
+	_, err := pretty.WriteTo(w)
+	return err
 }
 
 func hasCommandFlag(group, cmd *cobra.Command, name, flagType string) bool {
@@ -392,29 +404,13 @@ func RenderPluginReports(cmd *cobra.Command, factory CommandFactory, statuses ap
 		}
 		if !custom || err != nil || output.Len() == 0 {
 			for _, inst := range instances {
-				if !custom && err == nil && !HasDetails(inst.Details) {
+				if !custom && !HasDetails(inst.Details) {
 					continue
 				}
 				if output.Len() > 0 {
-					fmt.Fprintln(&output)
-				}
-				title := terminaltext.Compact(name)
-				if id := terminaltext.Compact(inst.ID); id != "" {
-					title = fmt.Sprintf("%s (%s)", title, id)
-				}
-				fmt.Fprintln(&output, theme.Section(title))
-				if !HasDetails(inst.Details) {
-					fmt.Fprintln(&output, theme.Dim("(no details reported)"))
-					continue
-				}
-				trimmed := bytes.TrimSpace(inst.Details)
-				var pretty bytes.Buffer
-				if indentErr := jsonv1.Indent(&pretty, trimmed, "", "  "); indentErr == nil {
-					output.Write(pretty.Bytes())
 					output.WriteByte('\n')
-				} else {
-					fmt.Fprintln(&output, terminaltext.Plain(string(trimmed)))
 				}
+				_ = writeFallbackReport(&output, inst, theme)
 			}
 		}
 		if output.Len() == 0 {

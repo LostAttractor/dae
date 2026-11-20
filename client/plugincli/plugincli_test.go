@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	jsonv1 "encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -176,6 +177,29 @@ func TestSelect(t *testing.T) {
 	if _, err := scoped(t.Context()); err == nil || !strings.Contains(err.Error(), `has type "dns-cache", not "surge"`) {
 		t.Fatalf("expected type mismatch error, got %v", err)
 	}
+}
+
+func TestFallbackStatusReturnsReportWriteError(t *testing.T) {
+	cmd := NewPluginsCommand(nil, Services{Status: func(context.Context) (api.PluginStatus, error) {
+		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{
+			ID: "cache1", Type: "dns-cache", Details: jsonv1.RawMessage(`{"hits":42}`),
+		}}}, nil
+	}}, nil)
+	cmd.SetArgs([]string{"status", "--color=never"})
+	cmd.SetOut(rejectReportDetails{})
+	cmd.SetErr(io.Discard)
+	if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("status error = %v, want %v", err, io.ErrClosedPipe)
+	}
+}
+
+type rejectReportDetails struct{}
+
+func (rejectReportDetails) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"hits"`)) {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
 }
 
 func TestNewPluginGroupAndRenderPluginReportsVerboseForwarding(t *testing.T) {
