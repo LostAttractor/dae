@@ -45,8 +45,18 @@ func commandArguments(cmd *cobra.Command) []string {
 func newRunCommand(definitions map[string]plugin.Definition) *cobra.Command {
 	runCmd := &cobra.Command{
 		Use:   "run",
-		Short: "To run dae in the foreground.",
+		Short: "Run the dae daemon in the foreground.",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+			if cfgFile == "" {
+				return errors.New("argument --config or -c is required")
+			}
+			if logFileMaxSize < 0 {
+				return errors.New("--logfile-maxsize must be non-negative")
+			}
+			if logFileMaxBackups < 0 {
+				return errors.New("--logfile-maxbackups must be non-negative")
+			}
 			cmd.SilenceUsage = true
 			log.SetFormatter(logger.NewTextFormatter(disableTimestamp))
 			if disableAuthSudo && os.Geteuid() != 0 {
@@ -65,9 +75,6 @@ func newRunCommand(definitions map[string]plugin.Definition) *cobra.Command {
 			defer startup.Close()
 			defer func() { startup.ReportInitializationError(runErr) }()
 			startup.MirrorLogs()
-			if cfgFile == "" {
-				return errors.New("argument --config or -c is required")
-			}
 			if handled, err := startup.Preflight(cfgFile, definitions); handled || err != nil {
 				return err
 			}
@@ -117,11 +124,12 @@ func newRunCommand(definitions map[string]plugin.Definition) *cobra.Command {
 			return err
 		},
 	}
-	runCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "Config file of dae.(required)")
-	runCmd.PersistentFlags().StringVar(&logFile, "logfile", "", "Log file to write. Empty means stderr.")
-	runCmd.PersistentFlags().IntVar(&logFileMaxSize, "logfile-maxsize", 30, "Unit: MB. The maximum size in megabytes of the log file before it gets rotated.")
-	runCmd.PersistentFlags().IntVar(&logFileMaxBackups, "logfile-maxbackups", 3, "The maximum number of old log files to retain.")
-	runCmd.PersistentFlags().BoolVar(&disableTimestamp, "disable-timestamp", false, "Disable timestamp.")
-	runCmd.PersistentFlags().BoolVar(&disableAuthSudo, "disable-sudo", false, "Disable sudo prompt ,may cause startup failure due to insufficient permissions")
+	runCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "Path to dae configuration file (required)")
+	runCmd.PersistentFlags().StringVar(&logFile, "logfile", "", "Log file path (empty writes to stderr)")
+	runCmd.PersistentFlags().IntVar(&logFileMaxSize, "logfile-maxsize", 30, "Maximum log file size in MiB before rotation")
+	runCmd.PersistentFlags().IntVar(&logFileMaxBackups, "logfile-maxbackups", 3, "Maximum number of rotated log files to retain")
+	runCmd.PersistentFlags().BoolVar(&disableTimestamp, "disable-timestamp", false, "Omit timestamps from log output")
+	runCmd.PersistentFlags().BoolVar(&disableAuthSudo, "disable-sudo", false, "Disable automatic privilege elevation (requires root or required capabilities)")
+	_ = runCmd.MarkPersistentFlagFilename("config", "dae")
 	return runCmd
 }

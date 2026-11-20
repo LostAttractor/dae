@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,5 +219,69 @@ func TestCAExplicitPathsOverrideEnvironmentDefaults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCAInfoJSONColorAndExportUX(t *testing.T) {
+	caDir := t.TempDir()
+	t.Setenv("DAE_LOCATION_CACHE", caDir)
+
+	// Missing default CA gives an actionable generate hint and suppresses usage.
+	output, err := runCACommand("info")
+	if err == nil || !strings.Contains(err.Error(), "dae ca generate") {
+		t.Fatalf("missing default CA error = %v", err)
+	}
+	if strings.Contains(output, "Usage:") {
+		t.Fatalf("runtime error dumped usage:\n%s", output)
+	}
+
+	if _, err := runCACommand("generate", "--name", "UX Test CA", "--valid-days", "40"); err != nil {
+		t.Fatal(err)
+	}
+
+	// JSON output parses cleanly with trailing newline.
+	jsonOut, err := runCACommand("info", "--json")
+	if err != nil {
+		t.Fatalf("info --json: %v", err)
+	}
+	if !strings.HasSuffix(jsonOut, "\n") {
+		t.Fatalf("info --json missing trailing newline: %q", jsonOut)
+	}
+	var parsed caInfoJSON
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("unmarshal info --json: %v\n%s", err, jsonOut)
+	}
+	if parsed.Name != "UX Test CA" || parsed.Status != "valid" || parsed.SHA256 == "" {
+		t.Fatalf("unexpected info JSON: %+v", parsed)
+	}
+
+	// Human output includes remaining validity and supports --color=always.
+	coloredOut, err := runCACommand("info", "--color", "always")
+	if err != nil || !strings.Contains(coloredOut, "remaining)") || !strings.Contains(coloredOut, "\x1b[") {
+		t.Fatalf("colored info = %q (err=%v)", coloredOut, err)
+	}
+
+	// Case-insensitive format + cer alias + stderr confirmation on file export.
+	cerOut := filepath.Join(t.TempDir(), "ca.cer")
+	command := newCACommand()
+	var stdout, stderr bytes.Buffer
+	command.SetOut(&stdout)
+	command.SetErr(&stderr)
+	command.SetArgs([]string{"export", "--format", "CER", "-o", cerOut})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("export CER: %v", err)
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), cerOut) {
+		t.Fatalf("unexpected export streams: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// Binary DER to a real PTY is refused.
+	_, slave := openTestPTY(t)
+	command = newCACommand()
+	command.SetOut(slave)
+	command.SetErr(&stderr)
+	command.SetArgs([]string{"export", "--format", "der"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "binary DER") {
+		t.Fatalf("expected binary DER TTY refusal, got %v", err)
 	}
 }

@@ -19,24 +19,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/dae/client/progress"
+	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/shirou/gopsutil/v4/net"
 	"github.com/spf13/cobra"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
-var (
-	sysdumpCmd = &cobra.Command{
+var sysdumpCmd = newSysdumpCommand()
+
+func newSysdumpCommand() *cobra.Command {
+	var output string
+	command := &cobra.Command{
 		Use:   "sysdump",
-		Short: "To dump up system network config",
+		Short: "Collect system network diagnostics into a tar.gz archive.",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
-			return dumpNetworkInfo(cmd.OutOrStdout())
+			spinner := progress.Start(cmd.ErrOrStderr(), "Collecting system network diagnostics...")
+			defer spinner.Stop()
+			return dumpNetworkInfoTo(cmd.OutOrStdout(), output, spinner.Stop)
 		},
 	}
-)
+	command.Flags().StringVarP(&output, "output", "o", "", "Output archive path (default dae-sysdump.<timestamp>.tar.gz)")
+	return command
+}
 
 func dumpNetworkInfo(out io.Writer) error {
+	return dumpNetworkInfoTo(out, "", nil)
+}
+
+func dumpNetworkInfoTo(out io.Writer, tarFile string, beforePrint func()) error {
 	tempDir, err := os.MkdirTemp("", "sysdump")
 	if err != nil {
 		return fmt.Errorf("create sysdump directory: %w", err)
@@ -47,13 +62,37 @@ func dumpNetworkInfo(out io.Writer) error {
 	collectErr := errors.Join(dumpRouting(tempDir), dumpNetInterfaces(tempDir),
 		dumpSysctl(tempDir), dumpNetfilter(tempDir), dumpIPTables(tempDir))
 
-	tarFile := fmt.Sprintf("dae-sysdump.%d.tar.gz", time.Now().Unix())
+	if tarFile == "" {
+		tarFile = fmt.Sprintf("dae-sysdump.%d.tar.gz", time.Now().Unix())
+	}
 	if err := archiveDirectory(tempDir, tarFile); err != nil {
 		return errors.Join(collectErr, fmt.Errorf("create sysdump archive: %w", err))
 	}
 
-	_, err = fmt.Fprintf(out, "System network information saved to %s\n", tarFile)
+	if beforePrint != nil {
+		beforePrint()
+	}
+	if info, statErr := os.Stat(tarFile); statErr == nil {
+		_, err = fmt.Fprintf(out, "System network information saved to %s (%s)\n", tarFile, formatByteSize(info.Size()))
+	} else {
+		_, err = fmt.Fprintf(out, "System network information saved to %s\n", tarFile)
+	}
 	return errors.Join(collectErr, err)
+}
+
+func formatByteSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB"}
+	val := float64(n)
+	i := -1
+	for val >= unit && i+1 < len(units) {
+		val /= unit
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", val, units[i])
 }
 
 func archiveDirectory(source, destination string) error {
@@ -214,7 +253,7 @@ func dumpSysctl(outputDir string) error {
 			}
 
 			relativePath := strings.TrimPrefix(path, sysctlPath+"/")
-			buffer.WriteString(fmt.Sprintf("%-60s = %s\n", relativePath, string(value)))
+			buffer.WriteString(fmt.Sprintf("%-60s = %s\n", relativePath, strings.TrimRight(string(value), "\r\n")))
 		}
 		return nil
 	})
@@ -222,10 +261,17 @@ func dumpSysctl(outputDir string) error {
 	return errors.Join(err, errors.Join(readErrors...), os.WriteFile(filepath.Join(outputDir, "sysctl.txt"), buffer.Bytes(), 0644))
 }
 
+func commandErrorDetail(output []byte) string {
+	return clitable.Truncate(terminaltext.Compact(string(output)), 200)
+}
+
 func dumpNetfilter(outputDir string) error {
 	cmd := exec.Command("nft", "list", "ruleset")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if detail := commandErrorDetail(output); detail != "" {
+			return fmt.Errorf("get nftables ruleset: %w (%s)", err, detail)
+		}
 		return fmt.Errorf("get nftables ruleset: %w", err)
 	}
 
@@ -237,7 +283,11 @@ func dumpIPTables(outputDir string) error {
 	for _, tool := range []string{"iptables", "ip6tables"} {
 		output, err := exec.Command(tool+"-save", "-c").CombinedOutput()
 		if err != nil {
-			errs = append(errs, fmt.Errorf("get %s rules: %w", tool, err))
+			if detail := commandErrorDetail(output); detail != "" {
+				errs = append(errs, fmt.Errorf("get %s rules: %w (%s)", tool, err, detail))
+			} else {
+				errs = append(errs, fmt.Errorf("get %s rules: %w", tool, err))
+			}
 			continue
 		}
 		errs = append(errs, os.WriteFile(filepath.Join(outputDir, tool+".txt"), output, 0644))

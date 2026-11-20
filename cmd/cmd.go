@@ -21,7 +21,7 @@ import (
 var (
 	Version = "unknown"
 	rootCmd = &cobra.Command{
-		Use:     "dae [flags] [command [argument ...]]",
+		Use:     "dae",
 		Short:   "dae is a high-performance transparent proxy solution.",
 		Long:    `dae is a high-performance transparent proxy solution.`,
 		Version: Version,
@@ -30,6 +30,47 @@ var (
 		},
 	}
 )
+
+const (
+	groupDaemon      = "daemon"
+	groupControl     = "control"
+	groupDiagnostics = "diagnostics"
+)
+
+func assignCommandGroups(root *cobra.Command) {
+	if !root.ContainsGroup(groupDaemon) {
+		root.AddGroup(
+			&cobra.Group{ID: groupDaemon, Title: "Daemon & Config:"},
+			&cobra.Group{ID: groupControl, Title: "Inspect & Control:"},
+			&cobra.Group{ID: groupDiagnostics, Title: "Diagnostics & Tools:"},
+		)
+	}
+	groups := map[string]string{
+		"run":          groupDaemon,
+		"reload":       groupDaemon,
+		"suspend":      groupDaemon,
+		"validate":     groupDaemon,
+		"check-kernel": groupDaemon,
+		"ca":           groupDaemon,
+		"status":       groupControl,
+		"selector":     groupControl,
+		"client":       groupControl,
+		"plugins":      groupControl,
+		"operation":    groupControl,
+		"explain":      groupDiagnostics,
+		"certificate":  groupDiagnostics,
+		"pprof":        groupDiagnostics,
+		"registry":     groupDiagnostics,
+		"sysdump":      groupDiagnostics,
+		"trace":        groupDiagnostics,
+		"completion":   groupDiagnostics,
+	}
+	for _, child := range root.Commands() {
+		if id, ok := groups[child.Name()]; ok {
+			child.GroupID = id
+		}
+	}
+}
 
 func init() {
 	config.Version = Version
@@ -51,5 +92,6 @@ func Execute() error {
 	plugins := newPluginsCommand(definitions, services)
 	connection.Bind(plugins.PersistentFlags())
 	rootCmd.AddCommand(newRunCommand(definitions), newValidateCommand(definitions), newReloadCommand(false), newReloadCommand(true), newRegistryCommand(), ca, plugins)
+	assignCommandGroups(rootCmd)
 	return rootCmd.Execute()
 }

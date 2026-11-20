@@ -121,3 +121,31 @@ func TestSpinnerRedirectedOutputIsSilent(t *testing.T) {
 		t.Fatalf("redirected file changed: %v, %v", info, err)
 	}
 }
+
+func TestSpinnerShowsElapsedAfterDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var output bytes.Buffer
+		spinner := start(output.WriteString, "Reloading...", 0, func() int { return 80 })
+		defer spinner.Stop()
+		synctest.Wait()
+		if strings.Contains(output.String(), "(") {
+			t.Fatalf("elapsed shown too early: %q", output.String())
+		}
+		time.Sleep(elapsedDelay + frameInterval)
+		synctest.Wait()
+		if !strings.Contains(output.String(), "Reloading... (2s)") {
+			t.Fatalf("missing 2s elapsed suffix: %q", output.String())
+		}
+		time.Sleep(63 * time.Second)
+		synctest.Wait()
+		if !strings.Contains(output.String(), "Reloading... (1m05s)") {
+			t.Fatalf("missing minute elapsed suffix: %q", output.String())
+		}
+		spinner.Stop()
+		for _, segment := range strings.Split(output.String(), clearLine) {
+			if strings.ContainsRune(segment, '\x1b') {
+				t.Fatalf("unexpected escape sequence in spinner frame: %q", segment)
+			}
+		}
+	})
+}

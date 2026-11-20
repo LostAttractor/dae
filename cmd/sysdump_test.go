@@ -123,3 +123,80 @@ func TestSysdumpPreservesPartialArchiveOnCollectorFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestSysdumpCustomOutputAndErrorDetail(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "custom.tar.gz")
+	fakeBin := t.TempDir()
+	for _, name := range []string{"nft", "iptables-save", "ip6tables-save"} {
+		script := filepath.Join(fakeBin, name)
+		if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'Operation not permitted' >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", fakeBin)
+
+	command := newSysdumpCommand()
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(io.Discard)
+	command.SetArgs([]string{"-o", outPath})
+	err := command.Execute()
+	if err == nil || !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Fatalf("expected collector stderr detail in error, got %v", err)
+	}
+	if _, statErr := os.Stat(outPath); statErr != nil {
+		t.Fatalf("custom output archive missing: %v", statErr)
+	}
+	if !strings.Contains(output.String(), outPath) || !strings.Contains(output.String(), "(") {
+		t.Fatalf("output missing path or size: %q", output.String())
+	}
+
+	// Verify sysctl.txt has no double-spaced blank lines.
+	file, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	foundSysctl := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Base(hdr.Name) == "sysctl.txt" {
+			foundSysctl = true
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(data, []byte("\n\n")) {
+				t.Fatalf("sysctl.txt contains double-spaced blank lines")
+			}
+		}
+	}
+	if !foundSysctl {
+		t.Fatal("sysctl.txt missing from sysdump archive")
+	}
+
+	// Reject unexpected positional arguments.
+	command = newSysdumpCommand()
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	command.SetArgs([]string{"extra-arg"})
+	if err := command.Execute(); err == nil {
+		t.Fatal("sysdump accepted unexpected positional argument")
+	}
+
+	if got := commandErrorDetail([]byte("  Error: Permission denied\nsecond line  ")); got != "Error: Permission denied second line" {
+		t.Fatalf("commandErrorDetail = %q", got)
+	}
+}

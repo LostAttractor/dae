@@ -156,6 +156,9 @@ func TestConfigRepairRequiresExplicitConsent(t *testing.T) {
 				if !strings.Contains(output.String(), "[y/N]") {
 					t.Fatalf("confirmation prompt missing: %q", &output)
 				}
+				if !strings.Contains(output.String(), "\n") {
+					t.Fatalf("reason line missing before prompt: %q", &output)
+				}
 				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0644 {
 					t.Fatalf("unconfirmed repair changed file: %v, %v", info, err)
 				}

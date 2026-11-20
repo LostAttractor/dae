@@ -15,20 +15,23 @@ import (
 
 var (
 	completionCmd = &cobra.Command{
-		Use:       "completion [bash|zsh|fish]",
-		Short:     "Output shell completion code for the specified shell (bash, zsh or fish)",
-		Long:      "Output shell completion code for the specified shell (bash, zsh or fish).",
+		Use:   "completion [bash|zsh|fish]",
+		Short: "Generate shell completion scripts for bash, zsh, or fish.",
+		Long: "Generate shell completion scripts for bash, zsh, or fish.\n\n" +
+			"To load completions:\n\n" +
+			"Bash:\n  source <(dae completion bash)\n\n" +
+			"Zsh:\n  dae completion zsh > \"${fpath[1]}/_dae\"\n\n" +
+			"Fish:\n  dae completion fish | source",
 		Args:      cobra.ExactArgs(1),
 		ValidArgs: []string{"bash", "zsh", "fish"},
-		Hidden:    true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out, err := getCompletion(args[0], cmd.Parent())
 			if err != nil {
 				return err
 			}
-
-			fmt.Print(out)
-			return nil
+			cmd.SilenceUsage = true
+			_, err = fmt.Fprint(cmd.OutOrStdout(), out)
+			return err
 		},
 	}
 )
@@ -40,7 +43,7 @@ func getCompletion(sh string, parent *cobra.Command) (string, error) {
 
 	switch sh {
 	case "bash":
-		err = parent.GenBashCompletion(&buf)
+		err = parent.GenBashCompletionV2(&buf, true)
 	case "zsh":
 		err = parent.GenZshCompletion(&buf)
 	case "fish":

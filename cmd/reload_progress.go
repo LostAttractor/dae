@@ -100,6 +100,7 @@ func (p *reloadProgress) openLogPipe() (*os.File, error) {
 		defer close(done)
 		seen, staged := false, false
 		lines := bufio.NewScanner(logs)
+		lines.Buffer(make([]byte, 0, 4096), 1<<20)
 		for lines.Scan() && !stopped.Load() {
 			seen = true
 			line, stage := strings.CutPrefix(lines.Text(), handoff.StagePrefix)

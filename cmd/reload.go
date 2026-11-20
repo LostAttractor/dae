@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/daeuniverse/dae/api"
@@ -90,6 +92,9 @@ func waitForOperation(ctx context.Context, opts operationWaitOptions) (string, e
 		}
 		return "", fmt.Errorf("%s timed out after %v (operation %s)", opts.kind, opts.timeout, opts.id)
 	}
+	if errors.Is(ctx.Err(), context.Canceled) && opts.id != "" {
+		return "", fmt.Errorf("interrupted while waiting for %s (operation %s continues on daemon; check with 'dae operation get %s'): %w", opts.kind, opts.id, opts.id, ctx.Err())
+	}
 	return "", ctx.Err()
 }
 
@@ -105,9 +110,13 @@ func retryOperationPoll(err error, replacing bool) bool {
 }
 
 func newReloadCommand(suspend bool) *cobra.Command {
-	kind, description := "reload", "To reload config file without interrupt connections."
+	kind := "reload"
+	short := "Reload configuration, or replace the local daemon when the executable has changed."
+	long := "Reload the running daemon's configuration without dropping established connections unless --abort is set.\nOn a local Unix API socket, if the executable on disk has changed (or --replace/--binary is given), performs a live daemon handoff."
 	if suspend {
-		kind, description = "suspend", "To suspend dae. This command puts dae into no-load state. Recover it by 'dae reload'."
+		kind = "suspend"
+		short = "Suspend traffic interception without stopping the daemon."
+		long = "Put the running dae daemon into a suspended (no-load) state without exiting. Recover it with 'dae reload'."
 	}
 	var connection cli.Connection
 	var abort bool
@@ -115,7 +124,8 @@ func newReloadCommand(suspend bool) *cobra.Command {
 	var binary string
 	command := &cobra.Command{
 		Use:   kind,
-		Short: description,
+		Short: short,
+		Long:  long,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("binary") && binary == "" {
@@ -127,15 +137,17 @@ func newReloadCommand(suspend bool) *cobra.Command {
 	connection.Bind(command.PersistentFlags())
 	command.PersistentFlags().BoolVarP(&abort, "abort", "a", false, "Abort established connections.")
 	if !suspend {
-		command.PersistentFlags().BoolVar(&replace, "replace", false, "Replace the local daemon even when its executable is unchanged.")
-		command.PersistentFlags().StringVar(&binary, "binary", "", "Replace the local daemon with the executable at this path.")
-		command.Short = "Reload configuration, or replace the local daemon when the executable has changed."
+		command.PersistentFlags().BoolVar(&replace, "replace", false, "Replace the local daemon even when its executable is unchanged (local Unix socket only).")
+		command.PersistentFlags().StringVar(&binary, "binary", "", "Replace the local daemon with the executable at this path (local Unix socket only).")
+		_ = command.MarkPersistentFlagFilename("binary")
 	}
 	return command
 }
 
 func runReloadCommand(cmd *cobra.Command, connection *cli.Connection, kind string, abort, force bool, binary string) error {
 	cmd.SilenceUsage = true
+	ctx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 	display := newReloadProgress(cmd.ErrOrStderr(), cmd.OutOrStdout(), kind)
 	defer display.Stop()
 	request := api.OperationRequest{Kind: kind, Abort: abort}
@@ -150,7 +162,7 @@ func runReloadCommand(cmd *cobra.Command, connection *cli.Connection, kind strin
 			request.ExecutablePID = os.Getpid()
 			if binary != "" {
 				display.Hint("Checking local API access...")
-				if err := authorizeBinaryReload(cmd, remote, binary, display.Stop); err != nil {
+				if err := authorizeBinaryReload(ctx, cmd, remote, binary, display.Stop); err != nil {
 					return err
 				}
 				display.Hint("Opening replacement executable...")
@@ -174,10 +186,10 @@ func runReloadCommand(cmd *cobra.Command, connection *cli.Connection, kind strin
 		if pipeErr != nil {
 			return fmt.Errorf("open reload log pipe: %w", pipeErr)
 		}
-		status, err = remote.SubmitReloadWithLogs(cmd.Context(), request, writer)
+		status, err = remote.SubmitReloadWithLogs(ctx, request, writer)
 		_ = writer.Close()
 	} else {
-		status, err = remote.SubmitOperation(cmd.Context(), request)
+		status, err = remote.SubmitOperation(ctx, request)
 	}
 	if err != nil {
 		// Only a local permission failure needs elevation. Remote APIs use
@@ -191,7 +203,7 @@ func runReloadCommand(cmd *cobra.Command, connection *cli.Connection, kind strin
 		return err
 	}
 	display.observe(status)
-	result, err := waitForOperation(cmd.Context(), operationWaitOptions{
+	result, err := waitForOperation(ctx, operationWaitOptions{
 		id: status.ID, kind: kind, timeout: reloadCommandTimeout, pollInterval: reloadPollInterval,
 		poll: remote.Operation, onStatus: display.observe,
 		replacing: request.ExecutablePID != 0,
@@ -206,11 +218,11 @@ func runReloadCommand(cmd *cobra.Command, connection *cli.Connection, kind strin
 
 // Establish socket access before opening the candidate, so elevation never
 // reopens a file the original process has already selected.
-func authorizeBinaryReload(cmd *cobra.Command, remote *client.Client, binary string, beforePrompt func()) error {
+func authorizeBinaryReload(ctx context.Context, cmd *cobra.Command, remote *client.Client, binary string, beforePrompt func()) error {
 	if os.Geteuid() == 0 {
 		return nil
 	}
-	_, denied := remote.ResourceRefreshStatus(cmd.Context())
+	_, denied := remote.ResourceRefreshStatus(ctx)
 	if !errors.Is(denied, os.ErrPermission) {
 		return denied
 	}

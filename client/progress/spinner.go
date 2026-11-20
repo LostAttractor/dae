@@ -4,8 +4,10 @@
 package progress
 
 import (
+	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,7 @@ import (
 
 const (
 	showDelay     = 150 * time.Millisecond
+	elapsedDelay  = 2 * time.Second
 	frameInterval = 80 * time.Millisecond
 	clearLine     = "\r\x1b[2K"
 )
@@ -113,6 +116,7 @@ func (s *Spinner) Stop() {
 
 func (s *Spinner) run(write func(string) (int, error), width func() int, delay time.Duration) {
 	defer close(s.done)
+	started := time.Now()
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	frame := -1
@@ -123,9 +127,14 @@ func (s *Spinner) run(write func(string) (int, error), width func() int, delay t
 	}()
 	status := func() string {
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		msg := s.message
+		s.mu.Unlock()
+		line := frames[frame] + " " + msg
+		if elapsed := time.Since(started); elapsed >= elapsedDelay {
+			line += " (" + formatElapsed(elapsed) + ")"
+		}
 		// Leave the final column unused to avoid wrapping into another line.
-		return text.Trim(frames[frame]+" "+s.message, max(0, width()-1))
+		return text.Trim(line, max(0, width()-1))
 	}
 	for {
 		var output string
@@ -146,4 +155,12 @@ func (s *Spinner) run(write func(string) (int, error), width func() int, delay t
 			return
 		}
 	}
+}
+
+func formatElapsed(d time.Duration) string {
+	secs := int(d / time.Second)
+	if secs < 60 {
+		return strconv.Itoa(secs) + "s"
+	}
+	return fmt.Sprintf("%dm%02ds", secs/60, secs%60)
 }

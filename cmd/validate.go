@@ -17,20 +17,39 @@ import (
 func newValidateCommand(definitions map[string]plugin.Definition) *cobra.Command {
 	var configFile string
 	command := &cobra.Command{
-		Use:   "validate",
-		Short: "To validate dae config.",
+		Use:   "validate [config-file]",
+		Short: "Validate a dae configuration file and plugin settings.",
+		Args:  cobra.MaximumNArgs(1),
+		ValidArgsFunction: func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+			return []string{"dae"}, cobra.ShellCompDirectiveFilterFileExt
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.SilenceUsage = true
-			if configFile == "" {
-				return fmt.Errorf("argument --config or -c is required")
+			if len(args) == 1 {
+				if cmd.Flags().Changed("config") {
+					return fmt.Errorf("specify the configuration file via either --config/-c or a positional argument, not both")
+				}
+				configFile = args[0]
 			}
-			conf, _, err := loadConfig(cmd.Context(), cmd, &configFile)
+			if configFile == "" {
+				return fmt.Errorf("argument --config or -c is required (or pass a config file path)")
+			}
+			cmd.SilenceUsage = true
+			conf, includes, err := loadConfig(cmd.Context(), cmd, &configFile)
 			if err != nil {
 				return err
 			}
-			return daemon.ValidateConfig(cmd.Context(), conf, definitions)
+			if err := daemon.ValidateConfig(cmd.Context(), conf, definitions); err != nil {
+				return err
+			}
+			if len(includes) > 1 {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Configuration valid: %s (%d files)\n", configFile, len(includes))
+			} else {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Configuration valid: %s\n", configFile)
+			}
+			return err
 		},
 	}
-	command.PersistentFlags().StringVarP(&configFile, "config", "c", "", "config file")
+	command.PersistentFlags().StringVarP(&configFile, "config", "c", "", "Path to dae configuration file")
+	_ = command.MarkPersistentFlagFilename("config", "dae")
 	return command
 }

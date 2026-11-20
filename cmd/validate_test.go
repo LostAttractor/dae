@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/spf13/cobra"
 )
 
 func TestValidateUsesStartupChecks(t *testing.T) {
@@ -68,5 +70,123 @@ func TestValidateUsesStartupChecks(t *testing.T) {
 				t.Fatalf("validation wrote daemon resources: %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+func TestValidatePositionalAndConfirmationOutput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.dae")
+	if err := os.WriteFile(path, []byte("global {}\nrouting { fallback: direct }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{{"-c", path}, {path}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			command := newValidateCommand(nil)
+			var out, errOut bytes.Buffer
+			command.SetOut(&out)
+			command.SetErr(&errOut)
+			command.SetArgs(args)
+			if err := command.ExecuteContext(t.Context()); err != nil {
+				t.Fatalf("validate failed: %v", err)
+			}
+			want := "Configuration valid: " + path + "\n"
+			if out.String() != want {
+				t.Fatalf("stdout = %q, want %q", out.String(), want)
+			}
+		})
+	}
+
+	// Includes count is reported when multiple files are loaded.
+	child := filepath.Join(dir, "child.dae")
+	if err := os.WriteFile(child, []byte("routing { fallback: direct }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mainCfg := filepath.Join(dir, "main.dae")
+	if err := os.WriteFile(mainCfg, []byte("include { child.dae }\nglobal {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := newValidateCommand(nil)
+	var out bytes.Buffer
+	command.SetOut(&out)
+	command.SetArgs([]string{mainCfg})
+	if err := command.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("validate with include failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "(2 files)") {
+		t.Fatalf("expected include file count, got %q", out.String())
+	}
+
+	// Reject passing both -c and positional path.
+	command = newValidateCommand(nil)
+	command.SetOut(&bytes.Buffer{})
+	command.SetErr(&bytes.Buffer{})
+	command.SetArgs([]string{"-c", path, mainCfg})
+	if err := command.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("expected mutual-exclusion error, got %v", err)
+	}
+}
+
+func TestCompletionWritesToCommandStdoutAndIsVisible(t *testing.T) {
+	if completionCmd.Hidden {
+		t.Fatal("completion command should be visible in help")
+	}
+	parent := &cobra.Command{Use: "dae"}
+	parent.AddCommand(&cobra.Command{
+		Use:       completionCmd.Use,
+		Args:      completionCmd.Args,
+		ValidArgs: completionCmd.ValidArgs,
+		RunE:      completionCmd.RunE,
+	})
+	for _, shell := range []string{"bash", "zsh", "fish"} {
+		t.Run(shell, func(t *testing.T) {
+			var out bytes.Buffer
+			parent.SetOut(&out)
+			parent.SetErr(&bytes.Buffer{})
+			parent.SetArgs([]string{"completion", shell})
+			if err := parent.Execute(); err != nil {
+				t.Fatalf("completion %s: %v", shell, err)
+			}
+			if out.Len() == 0 {
+				t.Fatalf("completion %s wrote nothing to command stdout", shell)
+			}
+		})
+	}
+}
+
+func TestAssignCommandGroups(t *testing.T) {
+	expected := []struct{ name, group string }{
+		{"run", groupDaemon},
+		{"reload", groupDaemon},
+		{"suspend", groupDaemon},
+		{"validate", groupDaemon},
+		{"check-kernel", groupDaemon},
+		{"ca", groupDaemon},
+		{"status", groupControl},
+		{"selector", groupControl},
+		{"client", groupControl},
+		{"plugins", groupControl},
+		{"operation", groupControl},
+		{"explain", groupDiagnostics},
+		{"certificate", groupDiagnostics},
+		{"pprof", groupDiagnostics},
+		{"registry", groupDiagnostics},
+		{"sysdump", groupDiagnostics},
+		{"trace", groupDiagnostics},
+		{"completion", groupDiagnostics},
+	}
+	root := &cobra.Command{Use: "dae"}
+	for _, tc := range expected {
+		root.AddCommand(&cobra.Command{Use: tc.name})
+	}
+	assignCommandGroups(root)
+	if !root.ContainsGroup(groupDaemon) || !root.ContainsGroup(groupControl) || !root.ContainsGroup(groupDiagnostics) {
+		t.Fatal("missing expected command groups")
+	}
+	for _, tc := range expected {
+		cmd, _, err := root.Find([]string{tc.name})
+		if err != nil || cmd.GroupID != tc.group {
+			t.Fatalf("command %s group = %q, want %q (err=%v)", tc.name, cmd.GroupID, tc.group, err)
+		}
 	}
 }

@@ -14,11 +14,11 @@ import (
 func newRegistryCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "registry",
-		Short: "Inspect persisted domain-IP evidence",
+		Short: "Inspect persisted domain-IP evidence.",
 	}
 	command.AddCommand(&cobra.Command{
 		Use:   "dump [directory]",
-		Short: "Print the persisted domain registry as JSON without changing it",
+		Short: "Print the persisted domain registry as JSON without changing it.",
 		Long: "Read the published baseline and replay its valid journal prefix. " +
 			"Expired evidence is included. This is a disk view, not the running daemon's live state. " +
 			"The directory defaults to DAE_LOCATION_CACHE or /var/lib/dae.",

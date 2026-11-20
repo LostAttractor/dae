@@ -2,7 +2,11 @@
 
 package cmd
 
-import "testing"
+import (
+	"io"
+	"strings"
+	"testing"
+)
 
 func TestRunArgumentsAfterConfigRepair(t *testing.T) {
 	for _, configArg := range [][]string{{"-c", "config"}, {"--config=config"}, {"-cconfig"}} {
@@ -26,5 +30,44 @@ func TestRunArgumentsAfterConfigRepair(t *testing.T) {
 				t.Fatalf("candidate arguments changed effective options: %v", launch)
 			}
 		})
+	}
+}
+
+func TestRunValidatesFlagsBeforeElevation(t *testing.T) {
+	prevCfg, prevSize, prevBackups, prevDisableSudo := cfgFile, logFileMaxSize, logFileMaxBackups, disableAuthSudo
+	t.Cleanup(func() {
+		cfgFile, logFileMaxSize, logFileMaxBackups, disableAuthSudo = prevCfg, prevSize, prevBackups, prevDisableSudo
+	})
+
+	cmd := newRunCommand(nil)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--config") {
+		t.Fatalf("expected missing --config error, got %v", err)
+	}
+
+	cmd = newRunCommand(nil)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"-c", "config.dae", "--logfile-maxsize", "-1"})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "logfile-maxsize") {
+		t.Fatalf("expected negative logfile-maxsize error, got %v", err)
+	}
+
+	cmd = newRunCommand(nil)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"-c", "config.dae", "--logfile-maxbackups", "-1"})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "logfile-maxbackups") {
+		t.Fatalf("expected negative logfile-maxbackups error, got %v", err)
+	}
+
+	cmd = newRunCommand(nil)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"config.dae"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("expected unexpected positional argument error")
 	}
 }

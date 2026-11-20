@@ -61,7 +61,7 @@ func loadConfig(ctx context.Context, cmd *cobra.Command, path *string) (*config.
 }
 
 func repairConfigFile(ctx context.Context, input *bufio.Reader, output io.Writer, entry string, loadErr error) (renamed string, repaired bool, err error) {
-	var path, question string
+	var path, reason, question, confirm string
 	if filenameErr, ok := errors.AsType[*config.InvalidFilenameError](loadErr); ok && filepath.Ext(filenameErr.Path) == "" {
 		path = filenameErr.Path
 		entry, err = filepath.Abs(entry)
@@ -75,14 +75,18 @@ func repairConfigFile(ctx context.Context, input *bufio.Reader, output io.Writer
 			return "", false, nil
 		}
 		renamed = path + ".dae"
+		reason = fmt.Sprintf("Config file %q must end with .dae.", path)
 		question = fmt.Sprintf("Rename config file %q to %q?", path, renamed)
+		confirm = fmt.Sprintf("Renamed %q to %q.", path, renamed)
 	} else if permissionErr, ok := errors.AsType[*config.UnsafePermissionsError](loadErr); ok {
 		path = permissionErr.Path
+		reason = fmt.Sprintf("Config file %q has permissions %04o; group/other access is not allowed.", path, permissionErr.Mode.Perm())
 		question = fmt.Sprintf("Change permissions of config file %q from %04o to 0600?", path, permissionErr.Mode.Perm())
+		confirm = fmt.Sprintf("Changed permissions of %q to 0600.", path)
 	} else {
 		return "", false, nil
 	}
-	if _, err := fmt.Fprintf(output, "%s [y/N]: ", question); err != nil {
+	if _, err := fmt.Fprintf(output, "%s\n%s [y/N]: ", reason, question); err != nil {
 		return "", false, err
 	}
 	answer, err := input.ReadString('\n')
@@ -103,6 +107,9 @@ func repairConfigFile(ctx context.Context, input *bufio.Reader, output io.Writer
 		err = unix.Renameat2(unix.AT_FDCWD, path, unix.AT_FDCWD, renamed, unix.RENAME_NOREPLACE)
 	} else {
 		err = os.Chmod(path, 0600)
+	}
+	if err == nil {
+		_, _ = fmt.Fprintln(output, confirm)
 	}
 	return renamed, err == nil, err
 }
