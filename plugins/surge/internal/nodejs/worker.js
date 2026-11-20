@@ -19,7 +19,9 @@ function readExact(size) {
 function read() {
   const size = readExact(4).readUInt32BE();
   if (!size || size > maxFrame) process.exit(1);
-  return JSON.parse(readExact(size).toString("utf8"));
+  const data = readExact(size);
+  if (data[0] === 0) return {op: "context", text: data.toString("utf8", 1)};
+  return JSON.parse(data.toString("utf8"));
 }
 function write(message) {
   const data = Buffer.from(JSON.stringify(message));

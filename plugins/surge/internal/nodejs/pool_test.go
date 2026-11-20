@@ -68,6 +68,17 @@ func TestPoolCancellationDuringCleanup(t *testing.T) {
 	}
 }
 
+func TestPoolContextFrame(t *testing.T) {
+	p := testPool(t, 64<<20)
+	vm := acquire(t, p)
+	if err := vm.SetInputJSON([]byte(`{"body":"你好\u0000🚀", "__proto__":{"inherited":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Eval(`if (__daeInput.body !== "你好\x00🚀" || __daeInput.inherited || !Object.hasOwn(__daeInput, "__proto__")) throw Error("invalid context")`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPoolPrewarmsWithoutRunningBootstrap(t *testing.T) {
 	// Kernel cgroup limits are page-rounded; the configured budget need not be.
 	p, err := NewPool(t.Context(), "", (64<<20)+1, 3, `throw Error("bootstrap must only be compiled during warmup")`)

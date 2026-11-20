@@ -28,7 +28,7 @@ type VM struct {
 }
 
 func (vm *VM) command(c command) (err error) {
-	if int64(len(c.Text)) > vm.pool.memoryLimit {
+	if int64(max(len(c.Text), len(c.InputJSON))) > vm.pool.memoryLimit {
 		return fmt.Errorf("nodejs: %s data exceeds memory limit", c.Op)
 	}
 	defer func() {
@@ -104,7 +104,7 @@ func (vm *VM) SetHostFunc(host func([]string) (any, error)) error {
 }
 
 func (vm *VM) SetInputJSON(data []byte) error {
-	return vm.command(command{Op: "context", Text: string(data)})
+	return vm.command(command{Op: "context", InputJSON: data})
 }
 
 func (vm *VM) Bootstrap() error { return vm.command(command{Op: "bootstrap"}) }

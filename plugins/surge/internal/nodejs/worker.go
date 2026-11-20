@@ -68,11 +68,12 @@ func (p *Pool) startWorker() (*worker, error) {
 }
 
 type command struct {
-	Op    string `json:"op"`
-	Text  string `json:"text,omitempty"`
-	ID    int    `json:"id,omitzero"`
-	Value any    `json:"value"`
-	Error string `json:"error,omitempty"`
+	Op        string `json:"op"`
+	Text      string `json:"text,omitempty"`
+	ID        int    `json:"id,omitzero"`
+	Value     any    `json:"value"`
+	Error     string `json:"error,omitempty"`
+	InputJSON []byte `json:"-"`
 }
 
 type response struct {
@@ -82,19 +83,28 @@ type response struct {
 }
 
 func (w *worker) write(value command) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
+	var header [5]byte
+	headerLen := 4
+	data := value.InputJSON
+	if value.Op == "context" {
+		// A leading NUL marks already encoded invocation JSON.
+		headerLen++
+	} else {
+		var err error
+		data, err = json.Marshal(value)
+		if err != nil {
+			return err
+		}
 	}
-	if uint64(len(data)) > uint64(w.maxFrame) {
+	size := uint64(len(data)) + uint64(headerLen-4)
+	if size > uint64(w.maxFrame) {
 		return errors.New("nodejs: message exceeds protocol limit")
 	}
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(data)))
-	if _, err := w.Input.Write(header[:]); err != nil {
+	binary.BigEndian.PutUint32(header[:], uint32(size))
+	if _, err := w.Input.Write(header[:headerLen]); err != nil {
 		return err
 	}
-	_, err = w.Input.Write(data)
+	_, err := w.Input.Write(data)
 	return err
 }
 
