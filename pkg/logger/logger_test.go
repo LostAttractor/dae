@@ -48,6 +48,11 @@ func TestSetLoggerRendersStableNonTTYFormat(t *testing.T) {
 	if string(rendered) != want {
 		t.Fatalf("rendered log = %q, want %q", rendered, want)
 	}
+	entry.Data["datapath"] = "kernel"
+	want = strings.Replace(want, "msg=route ", "msg=route datapath=kernel ", 1)
+	entry.Data["source"], entry.Data["destination"] = "laptop:1234", "router:53"
+	entry.Data["source_ip"], entry.Data["destination_ip"] = "10.0.0.2:1234", "10.0.0.1:53"
+	want = strings.Replace(want, "source=10.0.0.2:1234 destination=10.0.0.1:53", "source=laptop:1234 destination=router:53 source_ip=10.0.0.2:1234 destination_ip=10.0.0.1:53", 1)
 	entry.Data["plugin_instance"] = "personal"
 	for _, disableTimestamp := range []bool{false, true} {
 		SetLogger("info", disableTimestamp, nil)
@@ -207,7 +212,7 @@ func BenchmarkTextFormatter(b *testing.B) {
 			"network": "tcp4", "action": "forward", "source": "192.0.2.1:1234",
 			"destination": "198.51.100.2:443", "interface": "lan0", "outbound": "direct",
 			"direction": "lan_ingress", "datapath": "kernel", "reason": "policy",
-			"generation": uint32(123), "profile_id": uint32(5), "ifindex": uint32(128), "mark": uint32(0),
+			"generation": uint32(123), "profile_id": uint32(5), "mark": uint32(0),
 		}},
 		{"Diagnostic", "Read kernel route event ring", log.Fields{
 			"error": errors.New("bad \x1b[31mrecord\x1b[0m"), "interface": "lan0", "generation": uint32(123),

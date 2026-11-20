@@ -23,6 +23,8 @@ func TestReloadSeparatesServicesFromControlPlane(t *testing.T) {
 	before := Global{TproxyPort: 12345}
 	after := before
 	after.LogLevel = "debug"
+	after.LogLANHostnames = true
+	after.LogTrimDomainSuffixes = []string{"lan"}
 	after.DisableWaitingNetwork, after.ResourceCache = true, true
 	after.ResourceUpdateInterval = 123
 	if !reflect.DeepEqual(before.ControlPlaneConfig(), after.ControlPlaneConfig()) || before.CheckReload(after) != nil {

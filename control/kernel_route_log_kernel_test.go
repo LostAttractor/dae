@@ -14,6 +14,8 @@ import (
 	"github.com/cilium/ebpf/btf"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/internal/routingabi"
+	"github.com/daeuniverse/dae/pkg/dnscache"
+	"github.com/daeuniverse/dae/pkg/logger"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -179,32 +181,44 @@ dport(18445) -> proxy(mark:17)`))
 			}
 			run(wan, block, 1, 2, 0)
 			bpf.routingGeneration = generation
+			run(lan, block, 1, 2, 0)
 			bpf.RouteDebugEvents = collection.Maps["route_debug_events"]
 			bpf.RouteDebugBudget = budgetMap
 			bpf.RouteDebugLosses = collection.Maps["route_debug_losses"]
+			registry := newRoutingDomainRegistry()
+			registry.Upsert("blocked.example.", netip.MustParseAddr("2001:db8::2"), nil, 60, time.Now())
 			plane := &ControlPlane{
-				core:           &controlPlaneCore{bpf: bpf},
+				ctx:            t.Context(),
+				core:           &controlPlaneCore{bpf: bpf, domainRegistry: registry},
 				routingMatcher: matcher,
 				kernelRouteLog: KernelRouteLogEnabled("info"),
 			}
-			logger := log.StandardLogger()
-			level, output, formatter := logger.GetLevel(), logger.Out, logger.Formatter
+			plane.SetRouteLogNames(true, []string{"lan"})
+			t.Cleanup(func() { plane.SetRouteLogNames(false, nil) })
+			plane.logNames.Load().lan.cache.Put(netip.MustParseAddr("2001:db8::1"), dnscache.Record[string]{Value: "laptop.lan.", Expires: time.Now().Add(time.Minute)}, 0)
+			standard := log.StandardLogger()
+			level, output, formatter := standard.GetLevel(), standard.Out, standard.Formatter
 			var records bytes.Buffer
-			logger.SetLevel(log.InfoLevel)
-			logger.SetOutput(&records)
-			logger.SetFormatter(&log.TextFormatter{DisableColors: true, DisableTimestamp: true})
+			standard.SetLevel(log.InfoLevel)
+			standard.SetOutput(&records)
+			standard.SetFormatter(logger.NewTextFormatter(true))
 			t.Cleanup(func() {
-				logger.SetLevel(level)
-				logger.SetOutput(output)
-				logger.SetFormatter(formatter)
+				standard.SetLevel(level)
+				standard.SetOutput(output)
+				standard.SetFormatter(formatter)
 			})
 			plane.startKernelRouteLog()
 			if bpf.routeLog == nil {
 				t.Fatal("kernel route log not started at info")
 			}
 			bpf.routeLog.stop(true)
-			for _, want := range []string{"level=info msg=route ", "action=block", "datapath=kernel",
-				`level=info msg="kernel route log losses" `, "ring_full="} {
+			if bytes.Count(records.Bytes(), []byte("source_ip=")) != 1 {
+				t.Fatalf("expected only the LAN route to show the cached name: %s", &records)
+			}
+			for _, want := range []string{"level=info msg=route datapath=kernel network=tcp6 action=block ",
+				"source=laptop:53000 destination=blocked.example:18444 source_ip=[2001:db8::1]:53000 destination_ip=[2001:db8::2]:18444 destination_name_source=dns",
+				"source=[2001:db8::1]:53000 destination=blocked.example:18444 destination_ip=[2001:db8::2]:18444 destination_name_source=dns",
+				"level=info msg=kernel route log losses ", "ring_full="} {
 				if !bytes.Contains(records.Bytes(), []byte(want)) {
 					t.Errorf("missing %q from logs: %s", want, &records)
 				}

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
@@ -18,6 +19,7 @@ import (
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	"github.com/miekg/dns"
 )
 
 type patch func(params *Config) error
@@ -54,6 +56,13 @@ func validateSoMarkFromDae(params *Config) error {
 }
 
 func validateControlModes(params *Config) error {
+	for i, raw := range params.Global.LogTrimDomainSuffixes {
+		suffix := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "."), ".")
+		if _, ok := dns.IsDomainName(suffix); !ok || suffix == "" || strings.HasSuffix(suffix, ".") || strings.ContainsAny(suffix, "*?:/\\ \t\r\n") {
+			return fmt.Errorf("log_trim_domain_suffixes: invalid domain suffix %q", raw)
+		}
+		params.Global.LogTrimDomainSuffixes[i] = strings.ToLower(suffix)
+	}
 	if interval := params.Global.ResourceUpdateInterval; interval < 0 || interval > 0 && interval < time.Second {
 		return fmt.Errorf("resource_update_interval must be zero or at least 1s")
 	}

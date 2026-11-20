@@ -24,6 +24,8 @@ type Global struct {
 	TproxyPort                uint16                 `mapstructure:"tproxy_port" default:"12345" reload:"restart"`
 	SoMarkFromDae             uint32                 `mapstructure:"so_mark_from_dae" default:"0x100" reload:"plane"`
 	LogLevel                  string                 `mapstructure:"log_level" default:"info" reload:"services"`
+	LogLANHostnames           bool                   `mapstructure:"log_lan_hostnames" default:"true" reload:"services"`
+	LogTrimDomainSuffixes     []string               `mapstructure:"log_trim_domain_suffixes" reload:"services"`
 	UdpCheckDns               []string               `mapstructure:"udp_check_dns" default:"dns.google:53,8.8.8.8,2001:4860:4860::8888" reload:"plane"`
 	CheckInterval             time.Duration          `mapstructure:"check_interval" default:"3m" reload:"plane"`
 	CheckIntervalMax          time.Duration          `mapstructure:"check_interval_max" default:"1h" reload:"plane"`

@@ -19,19 +19,22 @@ import (
 )
 
 var fieldPriority = map[string]int{
-	"time":            0,
-	"plugin_instance": 1,
-	"level":           2,
-	"msg":             3,
-	"network":         4,
-	"application":     5,
-	"action":          6,
-	"source":          7,
-	"destination":     8,
-	"destination_ip":  9,
-	"interface":       10,
-	"qname":           11,
-	"qtype":           12,
+	"time":                    0,
+	"plugin_instance":         1,
+	"level":                   2,
+	"msg":                     3,
+	"datapath":                4,
+	"network":                 5,
+	"application":             6,
+	"action":                  7,
+	"source":                  8,
+	"destination":             9,
+	"source_ip":               10,
+	"destination_ip":          11,
+	"destination_name_source": 12,
+	"interface":               13,
+	"qname":                   14,
+	"qtype":                   15,
 }
 
 func sortFields(keys []string) {

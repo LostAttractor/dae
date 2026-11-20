@@ -10,6 +10,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/logger"
 	log "github.com/sirupsen/logrus"
 )
@@ -42,7 +43,7 @@ func decodeKernelRouteEvent(raw []byte) (kernelRouteEvent, bool) {
 		int(event.Reason) < len(kernelRouteReasons) && event.Flags&^(kernelRouteWAN|kernelRouteIPv6) == 0
 }
 
-func (e kernelRouteEvent) fields(iface, profile string, outbounds []string) log.Fields {
+func (e kernelRouteEvent) fields(c *ControlPlane, iface, profile string, outbounds []string) log.Fields {
 	var network common.NetworkType
 	switch consts.L4ProtoType(e.L4Proto) {
 	case consts.L4ProtoType_TCP:
@@ -59,25 +60,25 @@ func (e kernelRouteEvent) fields(iface, profile string, outbounds []string) log.
 		network.IpVersion = consts.IpVersionStr_4
 		src, dst = src.Unmap(), dst.Unmap()
 	}
-	result := &routingResult{bpfRoutingResult: bpfRoutingResult{Mac: e.MAC, Dscp: e.DSCP}}
+	result := &routingResult{Mac: e.MAC, Dscp: e.DSCP}
+	direction := "wan_egress"
+	if e.Flags&kernelRouteWAN == 0 {
+		direction = "lan_ingress"
+		result.SourceOrigin = uint8(plugin.SourceLAN)
+	}
 	// Reserve the common route fields and kernel decision metadata together.
 	fields := make(log.Fields, 16)
-	addRouteLogFields(fields, result, iface, network.String(),
-		RefineSourceToShow(netip.AddrPortFrom(src, binary.BigEndian.Uint16(e.Sport[:])), dst),
-		netip.AddrPortFrom(dst, binary.BigEndian.Uint16(e.Dport[:])).String())
+	c.addRouteLogFields(fields, result, iface, network.String(),
+		netip.AddrPortFrom(src, binary.BigEndian.Uint16(e.Sport[:])),
+		netip.AddrPortFrom(dst, binary.BigEndian.Uint16(e.Dport[:])),
+		routeLogTarget{dnsHint: c.core.domainRegistry.dnsHint(dst)})
 	fields["datapath"] = "kernel"
 	fields["generation"] = e.Generation
 	fields["profile_id"] = e.Profile
 	if profile != "" {
 		fields["profile"] = profile
 	}
-	fields["direction"] = "lan_ingress"
-	if e.Flags&kernelRouteWAN != 0 {
-		fields["direction"] = "wan_egress"
-	}
-	if e.Ifindex != 0 {
-		fields["ifindex"] = e.Ifindex
-	}
+	fields["direction"] = direction
 	fields["outbound"] = consts.OutboundIndex(e.Outbound).String()
 	if consts.OutboundIndex(e.Outbound) == consts.OutboundBlock {
 		fields["action"] = "block"
@@ -166,7 +167,7 @@ func (c *ControlPlane) startKernelRouteLog() {
 				return
 			}
 			if event, ok := decodeKernelRouteEvent(raw); ok && event.Generation == b.routingGeneration {
-				if fields := event.fields(c.interfaceName(event.Ifindex), profiles[event.Profile], outbounds); fields != nil {
+				if fields := event.fields(c, c.interfaceName(event.Ifindex), profiles[event.Profile], outbounds); fields != nil {
 					log.WithFields(fields).Log(routeLogLevel, routeLogMessage)
 				}
 			}

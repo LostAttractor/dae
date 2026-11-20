@@ -84,6 +84,9 @@ func (a *application) accept(conf *config.Config, inputs *controlInputs, server 
 	if a.conf.Global.LogLevel != conf.Global.LogLevel {
 		logger.SetLogger(conf.Global.LogLevel, a.options.DisableTimestamp, nil)
 	}
+	if a.conf.Global.LogLANHostnames != conf.Global.LogLANHostnames || !slices.Equal(a.conf.Global.LogTrimDomainSuffixes, conf.Global.LogTrimDomainSuffixes) {
+		a.plane.SetRouteLogNames(conf.Global.LogLANHostnames, conf.Global.LogTrimDomainSuffixes)
+	}
 	a.plane.SetPluginConfiguration(conf.Plugins, slices.Sorted(maps.Keys(a.definitions)))
 	a.conf, a.inputs = conf, inputs
 	pruneSubscriptions(conf, filepath.Dir(a.options.ConfigFile))

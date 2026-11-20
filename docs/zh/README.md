@@ -33,6 +33,16 @@
 
 内核和用户态选路日志均在 `global.log_level: info`（默认）、`debug` 或 `trace` 时可见。从 `msg=route` 记录中筛选 `datapath=kernel`，即可看到内核的实际直连或阻断决定，包括连通性回退。命中流缓存不会重新判定。内核事件会限速，丢失摘要也记在 `info`；限速与缓冲区满都不改变转发结果。
 
+选路日志的 `source` 和 `destination` 都带端口。某一端显示名称或改写后的目标时，后面对应的 `source_ip` 或 `destination_ip` 会保留数据包的原始 IP 和端口。例如，配置 `global.log_trim_domain_suffixes: 'home.arpa,lan'` 后，来自 `laptop.home.arpa` 的连接可以显示为：
+
+```text
+source=laptop:53000 destination=www.example.org:443 source_ip=10.0.0.10:53000 destination_ip=192.0.2.5:443
+```
+
+LAN 源设备名称默认开启。首次记录时，dae 在后台通过自身解析器反查源地址，默认使用系统 hosts 和 DNS，也可以用 `global.dns_resolver` 指定 DNS 服务器。查询中或查不到名称时显示数字端点，结果缓存一分钟。设置 `global.log_lan_hostnames: false` 并 reload 即可关闭反查。域名后缀裁剪可选，仅影响选路日志的名称显示。匹配忽略大小写，按完整 DNS 标签取最长的配置后缀。名称恰好等于后缀时保留全名。
+
+内核日志中的 `destination_name_source=dns` 表示共享 DNS 登记表里只有一个仍在保留期内的关联域名。一个 IP 关联多个域名（含 CNAME 别名）、记录不完整或登记表正忙时，日志显示 IP。用户态用嗅探到的名称标注原始目的端点时，会附上 `destination_name_source=sniffed`。拨号目标被改写时，日志显示改写后的主机和端口，嗅探到的主机若不同则另列在 `sniffed`。
+
 ## 内核配置选项
 
 `dae run` 会在等待网络、加载规则资源和下载订阅之前自动检查内核能力。你也可以在启动前独立检查（无需配置文件）：

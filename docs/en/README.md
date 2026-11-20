@@ -32,6 +32,16 @@ Set both `lan_interface` and `wan_interface` if you want dae to handle both loca
 
 Route logs are visible at `global.log_level: info` (the default), `debug`, or `trace` for both userspace and kernel routing. Filter `msg=route` records by `datapath=kernel` to see kernel direct or block decisions, including connectivity fallback. Cache hits do not produce new decisions. Kernel events are rate-limited; loss summaries are also logged at `info`, and neither limit nor buffer overflow changes forwarding.
 
+Route logs show `source` and `destination` with ports. When a name or rewritten target is shown, the corresponding `source_ip` or `destination_ip` follows with the packet's original IP and port. For example, with `global.log_trim_domain_suffixes: 'home.arpa,lan'`, a connection from `laptop.home.arpa` can appear as:
+
+```text
+source=laptop:53000 destination=www.example.org:443 source_ip=10.0.0.10:53000 destination_ip=192.0.2.5:443
+```
+
+LAN source names are enabled by default. The first log triggers a background reverse lookup through dae's resolver (system hosts and DNS by default, or the server in `global.dns_resolver`). Pending or unsuccessful lookups leave the numeric endpoint visible. Results are cached for one minute. Set `global.log_lan_hostnames: false` and reload to disable lookups. Suffix trimming is optional and applies only to names displayed in route logs. The longest configured suffix matches on whole labels, case-insensitively. A name equal to the suffix stays intact.
+
+Kernel logs use `destination_name_source=dns` when the shared DNS registry has one retained name for the destination IP. Multiple names (including CNAME aliases), incomplete records, or a busy registry leave the IP visible. Userspace logs mark a name taken from the packet with `destination_name_source=sniffed` when it labels the original endpoint. A rewritten dial target keeps its own host and port, with a differing observed host recorded in `sniffed`.
+
 ## Kernel Configurations
 
 `dae run` automatically probes kernel support before waiting for the network, loading rule resources, or downloading subscriptions. You can run the same check standalone without a config file:

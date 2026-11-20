@@ -275,6 +275,24 @@ type DomainVerification struct {
 	Paired     bool
 }
 
+// dnsHint reads the sole retained name for a kernel route log. A busy registry
+// can omit the hint so the ring reader never waits for DNS or kernel map writes.
+func (g *DomainRegistry) dnsHint(ip netip.Addr) string {
+	if g == nil || !g.mu.TryLock() {
+		return ""
+	}
+	defer g.mu.Unlock()
+	ip = ip.Unmap()
+	s := g.byIP[ip]
+	if s == nil || len(s.pairs) != 1 || !g.projectable(ip) {
+		return ""
+	}
+	if pair := s.pairs[0]; pair.retainUntil.After(time.Now()) {
+		return pair.record.name
+	}
+	return ""
+}
+
 // Verify is read-only. A capacity-evicted pair remains evidence until GC.
 func (g *DomainRegistry) Verify(name string, ip netip.Addr) (result DomainVerification) {
 	g.mu.Lock()

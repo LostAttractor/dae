@@ -41,6 +41,7 @@ type ControlPlane struct {
 
 	kernelReady            bool
 	kernelRouteLog         bool
+	logNames               atomic.Pointer[routeLogNames]
 	routingGeneration      uint32
 	deviceRoutes           *deviceRoutes
 	closeOnRouteChange     bool
@@ -157,6 +158,7 @@ func newControlPlane(
 		return nil, err
 	}
 	plane.initialize(core)
+	plane.SetRouteLogNames(global.LogLANHostnames, global.LogTrimDomainSuffixes)
 	plane.skipConnectivityWait = resources.SkipConnectivityWait
 	if resources.ProcessIdentity != nil {
 		plane.processIdentity = new(*resources.ProcessIdentity)

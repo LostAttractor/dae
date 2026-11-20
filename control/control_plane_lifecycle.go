@@ -197,6 +197,7 @@ func (c *ControlPlane) retireTraffic() error {
 		c.tcpConnections.waitForAbort()
 	}
 	c.cancel()
+	c.SetRouteLogNames(false, nil)
 	return ingressErr
 }
 

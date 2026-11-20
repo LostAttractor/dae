@@ -8,9 +8,12 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/plugin"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -43,7 +46,11 @@ func Mac2String(mac []uint8) string {
 	return net.HardwareAddr(mac).String()
 }
 
-func addRouteLogFields(fields log.Fields, routingResult *routingResult, interfaceName, network, source, destination string) {
+type routeLogTarget struct {
+	dial, sniffed, dnsHint string
+}
+
+func (c *ControlPlane) addRouteLogFields(fields log.Fields, routingResult *routingResult, interfaceName, network string, src, dst netip.AddrPort, target routeLogTarget) {
 	if routingResult.Pid != 0 {
 		fields["pid"] = routingResult.Pid
 	}
@@ -61,8 +68,62 @@ func addRouteLogFields(fields log.Fields, routingResult *routingResult, interfac
 	}
 	fields["action"] = "forward"
 	fields["network"] = network
+	names := c.logNames.Load()
+	if names == nil {
+		names = &routeLogNames{}
+	}
+	var name string
+	if routingResult.sourceOrigin() == plugin.SourceLAN {
+		name = names.lan.name(src.Addr())
+	}
+	src, dst = common.ConvergeAddrPort(src), common.ConvergeAddrPort(dst)
+	source := RefineSourceToShow(src, dst.Addr())
+	if name != "" || src.Addr() == dst.Addr() {
+		fields["source_ip"] = RefineAddrPortToShow(src)
+	}
+	if name != "" {
+		source = net.JoinHostPort(names.shortName(name), strconv.Itoa(int(src.Port())))
+	}
 	fields["source"] = source
-	fields["destination"] = destination
+	target.addFields(fields, names, dst)
+}
+
+func (t routeLogTarget) addFields(fields log.Fields, names *routeLogNames, dst netip.AddrPort) {
+	ip := RefineAddrPortToShow(dst)
+	fields["destination"] = ip
+	if t.dial != "" && t.dial != ip {
+		if addr, err := netip.ParseAddrPort(t.dial); err == nil {
+			t.dial = common.ConvergeAddrPort(addr).String()
+		}
+	}
+	// A changed dial target takes precedence over the name observed on ingress.
+	if t.dial != "" && t.dial != ip {
+		host, port, err := net.SplitHostPort(t.dial)
+		display := t.dial
+		if err == nil {
+			display = net.JoinHostPort(names.shortName(host), port)
+		}
+		fields["destination"], fields["destination_ip"] = display, ip
+		if t.sniffed != "" && !strings.EqualFold(strings.TrimSuffix(t.sniffed, "."), strings.TrimSuffix(host, ".")) {
+			fields["sniffed"] = names.shortName(t.sniffed)
+		}
+		return
+	}
+	name, origin := t.sniffed, "sniffed"
+	if t.dnsHint != "" {
+		name, origin = t.dnsHint, "dns"
+	}
+	if name == "" {
+		return
+	}
+	if addr, err := netip.ParseAddr(name); err == nil {
+		if t.sniffed != "" && addr.Unmap() != dst.Addr() {
+			fields["sniffed"] = name
+		}
+		return
+	}
+	fields["destination"] = net.JoinHostPort(names.shortName(name), strconv.Itoa(int(dst.Port())))
+	fields["destination_ip"], fields["destination_name_source"] = ip, origin
 }
 
 func (c *ControlPlane) interfaceName(ifindex uint32) string {
@@ -76,14 +137,10 @@ func (c *ControlPlane) logBlocked(src, dst netip.AddrPort, domain, network strin
 	if !log.IsLevelEnabled(routeLogLevel) {
 		return
 	}
-	destination := RefineAddrPortToShow(dst)
 	fields := log.Fields{}
-	addRouteLogFields(fields, routingResult, c.interfaceName(routingResult.Ifindex), network, RefineSourceToShow(src, dst.Addr()), destination)
+	c.addRouteLogFields(fields, routingResult, c.interfaceName(routingResult.Ifindex), network, src, dst, routeLogTarget{sniffed: domain})
 	fields["action"] = "block"
 	fields["outbound"] = consts.OutboundBlock.String()
-	if domain != "" {
-		fields["sniffed"] = domain
-	}
 	if blocked.original != nil {
 		addOriginalOutbound(fields, blocked.original)
 	}
@@ -102,22 +159,9 @@ func addOriginalOutbound(fields log.Fields, original *outbound.DialerGroup) {
 
 func (c *ControlPlane) logDial(src, dst netip.AddrPort, domain string, dialOption *DialOption, network string, routingResult *routingResult) {
 	if log.IsLevelEnabled(routeLogLevel) {
-		destinationIP := RefineAddrPortToShow(dst)
 		fields := log.Fields{}
-		addRouteLogFields(
-			fields, routingResult,
-			c.interfaceName(routingResult.Ifindex),
-			network,
-			RefineSourceToShow(src, dst.Addr()),
-			dialOption.DialTarget,
-		)
+		c.addRouteLogFields(fields, routingResult, c.interfaceName(routingResult.Ifindex), network, src, dst, routeLogTarget{dial: dialOption.DialTarget, sniffed: domain})
 		fields["target_kind"] = dialOption.Outbound.TargetKind.String()
-		if dialOption.DialTarget != destinationIP {
-			fields["destination_ip"] = destinationIP
-		}
-		if domain != "" {
-			fields["sniffed"] = domain
-		}
 		fields["dialer"] = dialOption.Dialer.Name
 		if consts.OutboundIndex(routingResult.Outbound) == consts.OutboundControlPlaneRouting {
 			fields["control_plane_route"] = true

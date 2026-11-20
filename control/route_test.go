@@ -93,7 +93,9 @@ func TestRefineAddrPortToShow(t *testing.T) {
 
 func TestRoutingLogFieldsOmitUnavailableMetadata(t *testing.T) {
 	base := log.Fields{}
-	addRouteLogFields(base, new(routingResult), "", "tcp4", "source", "destination")
+	c := new(ControlPlane)
+	src, dst := netip.MustParseAddrPort("192.0.2.1:1234"), netip.MustParseAddrPort("198.51.100.2:443")
+	c.addRouteLogFields(base, new(routingResult), "", "tcp4", src, dst, routeLogTarget{})
 	if len(base) != 4 {
 		t.Fatalf("unexpected metadata for zero routing result: %#v", base)
 	}
@@ -105,13 +107,13 @@ func TestRoutingLogFieldsOmitUnavailableMetadata(t *testing.T) {
 	}
 	copy(result.Pname[:], "curl")
 	fields := log.Fields{}
-	addRouteLogFields(fields, result, "lan0", "tcp4", "192.0.2.1:1234", "example.com:443")
+	c.addRouteLogFields(fields, result, "lan0", "tcp4", src, dst, routeLogTarget{})
 	if len(fields) != 9 || fields["pid"] != uint32(42) || fields["pname"] != "curl" ||
 		fields["interface"] != "lan0" || fields["dscp"] != uint8(4) || fields["mac"] != "02:42:ac:11:00:02" {
 		t.Fatalf("routing metadata = %#v", fields)
 	}
 	if fields["action"] != "forward" || fields["network"] != "tcp4" ||
-		fields["source"] != "192.0.2.1:1234" || fields["destination"] != "example.com:443" {
+		fields["source"] != "192.0.2.1:1234" || fields["destination"] != "198.51.100.2:443" {
 		t.Fatalf("route fields = %#v", fields)
 	}
 	if _, ok := fields["ifindex"]; ok {

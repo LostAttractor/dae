@@ -965,6 +965,7 @@ func TestDiagnosticsResolveAutoFillCacheAndDNS(t *testing.T) {
 func TestDiagnosticsMarksInjectedRulesAndKeepsMultiKeyDomainSingleStep(t *testing.T) {
 	prepared := prepareFlowRulesForTest(t, "", "domain(full: a.example, suffix: b.example, keyword: c.example) -> block\ndport(443) -> direct")
 	prepared.apiPort = 9080
+	prepared.apiScoped = true
 	prepared.apiBypass = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:9080")}
 	prepared.capture = &routingCapture{requestRouting: []plugin.Scope{{{Host: "capture.example", Ports: []uint16{443}}}}}
 	c := diagnosticPreparedPlane(t, prepared)
@@ -973,9 +974,11 @@ func TestDiagnosticsMarksInjectedRulesAndKeepsMultiKeyDomainSingleStep(t *testin
 		t.Fatal(err)
 	}
 	var internalCount, domainCount int
+	var apiIngress bool
 	for _, step := range resp.Current.Steps {
 		if step.Origin == "internal" {
 			internalCount++
+			apiIngress = apiIngress || strings.Contains(step.Expression, "api_ingress(")
 		}
 		if strings.Contains(step.Expression, "a.example") {
 			domainCount++
@@ -984,7 +987,7 @@ func TestDiagnosticsMarksInjectedRulesAndKeepsMultiKeyDomainSingleStep(t *testin
 			}
 		}
 	}
-	if internalCount < 2 {
+	if internalCount < 2 || !apiIngress {
 		t.Fatalf("expected api_bypass and http_request capture to carry origin=internal, got %d in %+v", internalCount, resp.Current.Steps)
 	}
 	if domainCount != 1 {

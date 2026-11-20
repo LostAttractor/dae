@@ -228,7 +228,7 @@ func (b *RoutingMatcherBuilder) compileAPIBypass(p *preparedRules) {
 		var value [16]byte
 		binary.LittleEndian.PutUint32(value[:], *b.apiIngressSlot)
 		b.rules = append(b.rules, bpfMatchSet{Type: uint8(consts.MatchType_APIIngress), Action: uint8(consts.MatchActionAnd), Value: value})
-		rule.AndFunctions = append(rule.AndFunctions, &config_parser.Function{Name: "ifindex", Params: []*config_parser.Param{{Val: "<API interfaces>"}}})
+		rule.AndFunctions = append(rule.AndFunctions, &config_parser.Function{Name: "api_ingress", Params: []*config_parser.Param{{Val: "<API interfaces>"}}})
 	}
 	b.rules = append(b.rules, bpfMatchSet{Type: uint8(consts.MatchType_L4Proto), Action: uint8(consts.MatchActionRoute), Flags: matchFlagBypass, Outbound: uint8(consts.OutboundDirect), Value: [16]byte{byte(consts.L4ProtoType_TCP)}})
 	rule.AndFunctions = append(rule.AndFunctions, &config_parser.Function{Name: "l4proto", Params: []*config_parser.Param{{Val: "tcp"}}})

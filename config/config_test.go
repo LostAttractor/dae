@@ -372,6 +372,13 @@ routing {
 	if g.LogLevel != "info" {
 		t.Errorf("LogLevel: got %v", g.LogLevel)
 	}
+	if !g.LogLANHostnames || parseConfig(t, "global { log_lan_hostnames: false } routing { fallback: direct }").Global.LogLANHostnames {
+		t.Error("log_lan_hostnames should default to true and accept false")
+	}
+	suffixes := parseConfig(t, "global { log_trim_domain_suffixes: '.Home.Example., lan' } routing { fallback: direct }").Global.LogTrimDomainSuffixes
+	if len(g.LogTrimDomainSuffixes) != 0 || !reflect.DeepEqual(suffixes, []string{"home.example", "lan"}) {
+		t.Fatalf("unexpected log suffixes: default %v, configured %v", g.LogTrimDomainSuffixes, suffixes)
+	}
 	if g.CheckInterval != 3*time.Minute {
 		t.Errorf("CheckInterval: got %v", g.CheckInterval)
 	}
@@ -540,8 +547,9 @@ routing { fallback: direct }
 
 func TestNewRejectsInvalidControlModes(t *testing.T) {
 	for field, value := range map[string]string{
-		"reroute_mode":      "always",
-		"sniff_verify_mode": "verify",
+		"reroute_mode":             "always",
+		"sniff_verify_mode":        "verify",
+		"log_trim_domain_suffixes": "'*.lan'",
 	} {
 		sections, err := config_parser.Parse(`
 global { ` + field + `: ` + value + ` }

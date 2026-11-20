@@ -59,6 +59,13 @@ global {
     # Surge console.log/info use info; console.debug/warn/error use their corresponding levels.
     log_level: info
 
+    # Display LAN clients as source=name:port after a background reverse lookup through the daemon's resolver.
+    # The original numeric endpoint then follows in source_ip.
+    log_lan_hostnames: true
+
+    # Optional domain suffixes to remove from names in route logs. The longest matching suffix wins.
+    #log_trim_domain_suffixes: 'home.arpa,lan'
+
     # Disable waiting for network before pulling subscriptions.
     disable_waiting_network: false
 
