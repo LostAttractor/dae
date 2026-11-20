@@ -222,6 +222,40 @@ func TestDNSTCPCompressesCachedAndLocalResponses(t *testing.T) {
 	}
 }
 
+func checkSignedDNSDelivery(t *testing.T, query plugin.DNSPacket, wire []byte, compressed bool, verify func([]byte) error) {
+	t.Helper()
+	message := plugin.DNSWire(wire).MessageCopy()
+	message.Compress = compressed
+	for _, network := range []string{"tcp", "udp"} {
+		for _, local := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/compressed=%t/local=%t", network, compressed, local), func(t *testing.T) {
+				response := plugin.DNSWire(wire)
+				if local {
+					response = plugin.DNSMessage(message)
+				}
+				terminal := func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+					return &plugin.DNSResponse{DNSPacket: response}, nil
+				}
+				request := &plugin.DNSExchange{DNSPacket: query, Network: network}
+				deliveries := 0
+				err := new(ControlPlane).processDNS(t.Context(), request, routingResult{}, false, terminal, func(got []byte) error {
+					deliveries++
+					if !local && !bytes.Equal(got, wire) {
+						t.Error("transparent signed response wire bytes changed")
+					}
+					return verify(got)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if deliveries != 1 {
+					t.Fatalf("delivered %d responses, want 1", deliveries)
+				}
+			})
+		}
+	}
+}
+
 func TestDNSPreservesLocalTSIG(t *testing.T) {
 	secret := base64.StdEncoding.EncodeToString([]byte("local test key"))
 	query := new(dns.Msg).SetQuestion("signed.example.", dns.TypeA)
@@ -240,32 +274,10 @@ func TestDNSPreservesLocalTSIG(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		message = plugin.DNSWire(wire).MessageCopy()
-		message.Compress = compressed
-		for _, network := range []string{"tcp", "udp"} {
-			for _, local := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/compressed=%t/local=%t", network, compressed, local), func(t *testing.T) {
-					response := plugin.DNSWire(wire)
-					if local {
-						response = plugin.DNSMessage(message)
-					}
-					terminal := func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
-						return &plugin.DNSResponse{DNSPacket: response}, nil
-					}
-					plane := new(ControlPlane)
-					request := &plugin.DNSExchange{DNSPacket: packet, Network: network}
-					if err := plane.processDNS(t.Context(), request, routingResult{}, false, terminal, func(got []byte) error {
-						if !local && !bytes.Equal(got, wire) {
-							t.Error("transparent TSIG response wire bytes changed")
-						}
-						// TsigVerify modifies the packet header while removing its signature.
-						return dns.TsigVerify(bytes.Clone(got), secret, requestMAC, false)
-					}); err != nil {
-						t.Fatal(err)
-					}
-				})
-			}
-		}
+		checkSignedDNSDelivery(t, packet, wire, compressed, func(got []byte) error {
+			// TsigVerify modifies the packet header while removing its signature.
+			return dns.TsigVerify(bytes.Clone(got), secret, requestMAC, false)
+		})
 	}
 }
 
@@ -289,30 +301,9 @@ func TestDNSPreservesLocalSIG0(t *testing.T) {
 		if err := signature.Verify(key, wire); err != nil {
 			t.Fatal(err)
 		}
-		message = plugin.DNSWire(wire).MessageCopy()
-		message.Compress = compressed
-		for _, network := range []string{"tcp", "udp"} {
-			for _, local := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/compressed=%t/local=%t", network, compressed, local), func(t *testing.T) {
-					response := plugin.DNSWire(wire)
-					if local {
-						response = plugin.DNSMessage(message)
-					}
-					terminal := func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
-						return &plugin.DNSResponse{DNSPacket: response}, nil
-					}
-					request := &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(query), Network: network}
-					if err := new(ControlPlane).processDNS(t.Context(), request, routingResult{}, false, terminal, func(got []byte) error {
-						if !local && !bytes.Equal(got, wire) {
-							t.Error("transparent SIG(0) response wire bytes changed")
-						}
-						return signature.Verify(key, got)
-					}); err != nil {
-						t.Fatal(err)
-					}
-				})
-			}
-		}
+		checkSignedDNSDelivery(t, plugin.DNSMessage(query), wire, compressed, func(got []byte) error {
+			return signature.Verify(key, got)
+		})
 	}
 }
 

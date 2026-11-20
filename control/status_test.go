@@ -24,11 +24,6 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
-func mustStatusSnapshot(t *testing.T, plane *ControlPlane) *api.StatusSnapshot {
-	t.Helper()
-	return plane.StatusSnapshot("test")
-}
-
 type statusTestDialer struct{}
 
 func (statusTestDialer) DialContext(context.Context, string, string) (net.Conn, error) {
@@ -125,7 +120,7 @@ func TestStatusSnapshotReportsDomainRegistryCounts(t *testing.T) {
 	} {
 		domainRegistry.Sweep(now.Add(test.elapsed))
 		evidence, evaluatedAt := domainRegistry.evidence(), domainRegistry.evaluatedAt
-		tables := mustStatusSnapshot(t, plane).Tables
+		tables := plane.StatusSnapshot("test").Tables
 		if !maps.EqualFunc(domainRegistry.evidence(), evidence, maps.Equal) || domainRegistry.evaluatedAt != evaluatedAt {
 			t.Fatal("status read mutated registry evidence or its clock")
 		}
@@ -149,12 +144,21 @@ func TestStatusSnapshotReportsDomainRegistryCounts(t *testing.T) {
 	}
 }
 
+func newStatusTestSelector(t *testing.T, option *dialer.GlobalOption) *outbound.DialerGroup {
+	t.Helper()
+	node := dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: statusTestDialer{}}), option, &dialer.Property{
+		Name: t.Name(),
+		Link: "test://" + t.Name(),
+	}, true, "")
+	group := outbound.NewDialerGroup(option, t.Name(), outbound.GroupKindSelector,
+		[]*dialer.Dialer{node}, []*dialer.Annotation{{}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed})
+	t.Cleanup(func() { _ = group.Close() })
+	return group
+}
+
 func TestStatusSnapshotAggregatesGroupHealth(t *testing.T) {
 	option := &dialer.GlobalOption{}
-	policy := dialer.DialerSelectionPolicy{
-		Policy:     consts.DialerSelectionPolicy_Fixed,
-		FixedIndex: 0,
-	}
 	directDialer := dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: statusTestDialer{}}), option, &dialer.Property{
 		Name: "direct",
 		Link: "direct://",
@@ -172,19 +176,7 @@ func TestStatusSnapshotAggregatesGroupHealth(t *testing.T) {
 		_ = block.Close()
 	})
 
-	node := dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: statusTestDialer{}}), option, &dialer.Property{
-		Name: t.Name(),
-		Link: "test://" + t.Name(),
-	}, true, "")
-	group := outbound.NewDialerGroup(
-		option,
-		t.Name(),
-		outbound.GroupKindSelector,
-		[]*dialer.Dialer{node},
-		[]*dialer.Annotation{{}},
-		policy,
-	)
-	defer group.Close()
+	group := newStatusTestSelector(t, option)
 
 	plane := &ControlPlane{
 		outbounds:         []*outbound.DialerGroup{direct, block, group},
@@ -192,7 +184,7 @@ func TestStatusSnapshotAggregatesGroupHealth(t *testing.T) {
 	}
 	before := stats.DefaultStore.DirectFallbackConnections()
 	stats.DefaultStore.OpenConnection(directDialer.StatsPath("direct", common.NetworkTCP4.NetworkType()), true).Close()
-	snapshot := mustStatusSnapshot(t, plane)
+	snapshot := plane.StatusSnapshot("test")
 	if snapshot.DirectFallbackConnections != before+1 {
 		t.Fatalf("snapshot lost the direct fallback counter: %d", snapshot.DirectFallbackConnections)
 	}
@@ -214,7 +206,7 @@ func TestStatusSnapshotAggregatesGroupHealth(t *testing.T) {
 	}
 
 	plane.criticalOutbounds[2] = false
-	snapshot = mustStatusSnapshot(t, plane)
+	snapshot = plane.StatusSnapshot("test")
 	if len(snapshot.Groups) != 2 || snapshot.DirectFallbackConnections != before+1 {
 		t.Fatal("status exposed block or duplicated fallback accounting")
 	}
@@ -225,29 +217,13 @@ func TestStatusSnapshotAggregatesGroupHealth(t *testing.T) {
 
 func TestStatusSnapshotDoesNotSelectUnknownNetwork(t *testing.T) {
 	option := &dialer.GlobalOption{}
-	policy := dialer.DialerSelectionPolicy{
-		Policy:     consts.DialerSelectionPolicy_Fixed,
-		FixedIndex: 0,
-	}
-	node := dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: statusTestDialer{}}), option, &dialer.Property{
-		Name: t.Name(),
-		Link: "test://" + t.Name(),
-	}, true, "")
-	group := outbound.NewDialerGroup(
-		option,
-		t.Name(),
-		outbound.GroupKindSelector,
-		[]*dialer.Dialer{node},
-		[]*dialer.Annotation{{}},
-		policy,
-	)
-	defer group.Close()
+	group := newStatusTestSelector(t, option)
 
 	plane := &ControlPlane{
 		outbounds:         []*outbound.DialerGroup{group},
 		criticalOutbounds: []bool{true},
 	}
-	snapshot := mustStatusSnapshot(t, plane)
+	snapshot := plane.StatusSnapshot("test")
 	status := snapshot.Groups[0]
 	if status.Nodes[0].Support[common.NetworkUDP4] != api.NetworkSupportUnknown {
 		t.Fatalf("udp4 status = %+v, want unknown and not advertised as supported", status.Nodes[0].Support)
@@ -285,7 +261,7 @@ func TestStatusSnapshotReportsSingletonNodeMetadata(t *testing.T) {
 		_ = group.Close()
 	})
 	plane := &ControlPlane{outbounds: []*outbound.DialerGroup{group}, outboundCheckAsync: []bool{true}}
-	status := mustStatusSnapshot(t, plane).Groups[0]
+	status := plane.StatusSnapshot("test").Groups[0]
 	if status.TargetKind != "node" || status.Policy != "" || !status.CheckAsync {
 		t.Fatalf("target metadata = kind %q, policy %q, check_async %v", status.TargetKind, status.Policy, status.CheckAsync)
 	}
