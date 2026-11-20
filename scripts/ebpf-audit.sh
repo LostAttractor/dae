@@ -2,7 +2,7 @@
 # shellcheck disable=SC2329 # Cleanup functions are invoked by signal traps.
 set -euo pipefail
 
-# CI builds on the host and loads the result in a supported-kernel VM.
+# CI audits the generic reference matcher; Kernel Test covers generated policies.
 AUDIT_PHASE="${EBPF_AUDIT_PHASE:-all}"
 case "${AUDIT_PHASE}" in
   all|build|run) ;;
@@ -34,7 +34,7 @@ if [[ "${OUT_DIR}" != "${EXPECTED_OUT_DIR}" ]]; then
   echo "output directory must be ${EXPECTED_OUT_DIR}: ${OUT_DIR}" >&2
   exit 1
 fi
-OBJECT_PATH="${OUT_DIR}/static/tproxy_${BPF_ENDIAN_TARGET}.o"
+OBJECT_PATH="${OUT_DIR}/static/tproxy_reference_${BPF_ENDIAN_TARGET}.o"
 AUDIT_BIN="${OUT_DIR}/dae-ebpf-audit"
 OUTPUT_MARKER="${OUT_DIR}/.dae-ebpf-audit-output"
 
@@ -121,6 +121,7 @@ if [[ "${AUDIT_PHASE}" != run ]]; then
   mkdir -p "${OUT_DIR}/static"
   printf '%s\n' 'dae-ebpf-audit-output-v1' > "${OUTPUT_MARKER}"
   {
+    echo "routing_scope=reference-matcher"
     echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "uname=$(uname -a)"
     echo "clang=$(${CLANG_BIN} --version | head -n1)"
@@ -213,6 +214,7 @@ trap 'handle_signal 130' INT
 trap 'handle_signal 143' TERM
 
 {
+  echo "routing_scope=reference-matcher"
   echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "uname=$(uname -a)"
   echo "bpftool=$(${BPFTOOL_BIN} version 2>&1 | tr '\n' ' ')"

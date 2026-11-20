@@ -119,6 +119,8 @@ sudo /tmp/dae-routing.test -test.run '^$' -test.bench '^BenchmarkKernelRoutingCo
 
 直接运行 `go test` 使用构建时生成的 BPF 对象，不需要传入运行时工具路径。
 
+`make ebpf-audit` 生成通用参考匹配器的验证器日志和反汇编，不包含按配置生成的生产策略。生产策略的内核验证由 Kernel Test 的 `kernel-control-lts` 和 `kernel-control-latest` 检查覆盖。
+
 `control/kern/tests` 的 C 用例各自加载独立 maps，Go 回归直接检查内核返回值与交接状态（不以最终出站名为 direct 代替内核直通）。fixture、功能回归与基准分别位于 `routing_test_helpers_test.go`、`routing_flow_test.go`、`routing_flow_benchmark_test.go`；`make ebpf-lint` 同时检查内核 C 与路由头文件。
 
 ```sh

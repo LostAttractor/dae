@@ -58,12 +58,12 @@ jobs:
       - name: Install host LLVM
         uses: ./.github/actions/setup-llvm
 
-      - name: Build eBPF audit
+      - name: Build the reference matcher audit
         env:
           EBPF_AUDIT_PHASE: build
         run: make ebpf-audit
 
-      - name: Run eBPF audit on a supported kernel
+      - name: Audit the reference matcher on a supported kernel
         uses: cilium/little-vm-helper@v0.0.28
         with:
           test-name: dae-ebpf-audit
@@ -77,9 +77,9 @@ jobs:
             cd /host
             EBPF_AUDIT_PHASE=run ./scripts/ebpf-audit.sh
 
-      - name: Upload eBPF audit artifacts
+      - name: Upload reference matcher audit artifacts
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: ebpf-audit
+          name: ebpf-audit-reference
           path: build/ebpf-audit
