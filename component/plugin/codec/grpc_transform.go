@@ -3,6 +3,7 @@
 package codec
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -30,14 +31,17 @@ func (c *Codec) GRPCTransform(source io.ReadCloser, httpEncoding, grpcEncoding s
 }
 
 type grpcTransform struct {
-	decoder  *Decoder
-	rewrite  func(*Message) (*membuffer.View, error)
-	closed   atomic.Bool
-	mu       sync.Mutex
-	output   *membuffer.Reader
-	bypass   io.Reader
-	prefix   *membuffer.Reader
-	terminal error
+	decoder      *Decoder
+	rewrite      func(*Message) (*membuffer.View, error)
+	closed       atomic.Bool
+	mu           sync.Mutex
+	output       *membuffer.Reader
+	header       [5]byte
+	headerN      int
+	headerMemory membuffer.Reservation
+	bypass       io.Reader
+	prefix       *membuffer.Reader
+	terminal     error
 }
 
 func (r *grpcTransform) Read(p []byte) (int, error) {
@@ -57,14 +61,23 @@ func (r *grpcTransform) Read(p []byte) (int, error) {
 			return 0, r.finish(err)
 		}
 		if r.output != nil {
-			n, err := r.output.Read(p)
+			header := 0
+			if r.headerN > 0 {
+				header = copy(p, r.header[len(r.header)-r.headerN:])
+				r.headerN -= header
+				if r.headerN != 0 {
+					return header, nil
+				}
+				r.headerMemory.Close()
+			}
+			n, err := r.output.Read(p[header:])
 			if err == io.EOF {
 				_ = r.output.Close()
 				r.output = nil
 				err = nil
 			}
-			if n != 0 || err != nil {
-				return n, err
+			if n+header != 0 || err != nil {
+				return n + header, err
 			}
 		}
 		if r.bypass != nil {
@@ -118,16 +131,27 @@ func (r *grpcTransform) transform(message *Message) (_ *membuffer.Reader, err er
 	if replacement.Budget() != c.budget {
 		return nil, ErrBudgetMismatch
 	}
-	frame, err := c.GRPCFrame(replacement.Bytes())
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	size := int64(len(replacement.Bytes()))
+	if size > c.grpcPayloadLimit() {
+		return nil, membuffer.ErrTooLarge
+	}
+	// The replacement already owns its payload allocation. Only admit the header.
+	memory, err := c.budget.Reserve(int64(len(r.header)))
 	if err != nil {
 		return nil, err
 	}
-	defer frame.Close()
-	return frame.Open(), nil
+	binary.BigEndian.PutUint32(r.header[1:], uint32(size))
+	r.headerN, r.headerMemory = len(r.header), memory
+	return replacement.Open(), nil
 }
 
 func (r *grpcTransform) finish(err error) error {
 	r.terminal = err
+	r.headerMemory.Close()
+	r.headerN = 0
 	if r.output != nil {
 		_ = r.output.Close()
 		r.output = nil

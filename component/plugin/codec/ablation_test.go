@@ -216,13 +216,18 @@ func TestCodecRewriteCoexistingBudget(t *testing.T) {
 	original := grpcFixture([]byte("x"), false)
 	payload := ablationPayload(508, false)
 	wanted := grpcFixture(payload, false)
-	exact := int64(len(original) + len(payload) + len(wanted))
+	exact := int64(len(original) + len(payload) + 5)
 	for _, limit := range []int64{exact, exact - 1} {
 		c, budget := grpcCodec(t, t.Context(), limit, Limits{1024, 1024})
 		r, _ := c.GRPCTransform(io.NopCloser(bytes.NewReader(original)), "", "", func(*Message) (*membuffer.View, error) {
 			return membuffer.Copy(payload, budget)
 		})
-		got, err := io.ReadAll(r)
+		var prefix [3]byte
+		if _, err := io.ReadFull(r, prefix[:]); err != nil {
+			t.Fatal(err)
+		}
+		tail, err := io.ReadAll(r)
+		got := append(prefix[:], tail...)
 		_ = r.Close()
 		want := wanted
 		if limit < exact {
@@ -230,9 +235,37 @@ func TestCodecRewriteCoexistingBudget(t *testing.T) {
 			if budget.Status().Denied == 0 {
 				t.Fatal("output exceeded its shared budget")
 			}
+		} else if budget.Status().Peak != exact {
+			t.Fatal(budget.Status())
 		}
 		if err != nil || !bytes.Equal(got, want) || budget.Status().Used != 0 {
 			t.Fatalf("coexisting representations: limit=%d bytes=%d err=%v budget=%+v", limit, len(got), err, budget.Status())
+		}
+	}
+}
+
+func TestCodecRewriteEmptyPayloadPartialHeader(t *testing.T) {
+	original := grpcFixture([]byte("x"), false)
+	for _, earlyClose := range []bool{false, true} {
+		c, budget := grpcCodec(t, t.Context(), 64, Limits{64, 64})
+		r, _ := c.GRPCTransform(io.NopCloser(bytes.NewReader(original)), "", "", func(*Message) (*membuffer.View, error) {
+			return membuffer.Copy(nil, budget)
+		})
+		var prefix [1]byte
+		if _, err := io.ReadFull(r, prefix[:]); err != nil || prefix[0] != 0 || budget.Status().Used != 5 {
+			_ = r.Close()
+			t.Fatalf("partial header: bytes=%x error=%v budget=%+v", prefix, err, budget.Status())
+		}
+		if !earlyClose {
+			rest, err := io.ReadAll(r)
+			if err != nil || !bytes.Equal(rest, grpcFixture(nil, false)[1:]) {
+				_ = r.Close()
+				t.Fatalf("remaining header: bytes=%x error=%v", rest, err)
+			}
+		}
+		_ = r.Close()
+		if budget.Status().Used != 0 {
+			t.Fatal(budget.Status())
 		}
 	}
 }

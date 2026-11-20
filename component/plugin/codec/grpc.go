@@ -201,11 +201,15 @@ type grpcReadError struct{ err error }
 
 func (r grpcReadError) Read([]byte) (int, error) { return 0, r.err }
 
+func (c *Codec) grpcPayloadLimit() int64 {
+	return min(c.limits.Decoded, c.limits.Wire-5, int64(math.MaxUint32))
+}
+
 func (c *Codec) GRPCFrame(parts ...[]byte) (*membuffer.View, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
-	limit := min(c.limits.Decoded, c.limits.Wire-5, int64(math.MaxUint32))
+	limit := c.grpcPayloadLimit()
 	var size int64
 	for _, part := range parts {
 		if int64(len(part)) > limit-size {
