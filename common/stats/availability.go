@@ -20,7 +20,7 @@ import (
 type availabilityStore struct {
 	mu         sync.Mutex
 	nodes      map[string]*nodeStats
-	groups     map[string]*groupStats
+	groups     map[string]*availability
 	selections []SelectionMetricsSource
 	metrics    availabilityMetrics
 }
@@ -28,7 +28,7 @@ type availabilityStore struct {
 func newAvailabilityStore() *availabilityStore {
 	return &availabilityStore{
 		nodes:   make(map[string]*nodeStats),
-		groups:  make(map[string]*groupStats),
+		groups:  make(map[string]*availability),
 		metrics: newAvailabilityMetrics(),
 	}
 }
@@ -58,11 +58,11 @@ func (s *availabilityStore) Reconcile(activeNodes map[string]NodeIdentity, activ
 	}
 	s.nodes = nodes
 
-	groups := make(map[string]*groupStats, len(activeGroups))
+	groups := make(map[string]*availability, len(activeGroups))
 	for name := range activeGroups {
 		group := s.groups[name]
 		if group == nil {
-			group = new(groupStats)
+			group = new(availability)
 		}
 		groups[name] = group
 	}
@@ -224,11 +224,6 @@ func (s *availabilityStore) GetNode(key string) api.Availability {
 	return state.snapshot(time.Now())
 }
 
-type groupStats struct {
-	availability
-	states recentGroupStates
-}
-
 func (s *availabilityStore) RecordGroup(name string, available bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -236,9 +231,7 @@ func (s *availabilityStore) RecordGroup(name string, available bool) {
 	if group == nil {
 		return
 	}
-	now := time.Now()
-	group.record(available, false, now, time.Time{})
-	group.states.record(now, available)
+	group.record(available, false, time.Now(), time.Time{})
 }
 
 func (s *availabilityStore) GetGroup(name string) api.GroupAvailability {
@@ -249,9 +242,8 @@ func (s *availabilityStore) GetGroup(name string) api.GroupAvailability {
 		return api.GroupAvailability{Recent: emptyGroupStateWindow()}
 	}
 	now := time.Now()
-	recent := group.states.snapshot(now)
 	return api.GroupAvailability{
 		Availability: group.snapshot(now),
-		Recent:       recent,
+		Recent:       group.recent.groupWindow(now),
 	}
 }

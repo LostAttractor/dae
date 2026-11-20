@@ -6,6 +6,7 @@
 package stats
 
 import (
+	"slices"
 	"time"
 
 	"github.com/daeuniverse/dae/api"
@@ -88,11 +89,7 @@ func (r *recentAvailability) snapshot(firstSeen, now time.Time) api.Availability
 	}
 
 	observed := now.Sub(start)
-	if up < 0 {
-		up = 0
-	} else if up > observed {
-		up = observed
-	}
+	up = min(max(0, up), observed)
 	window.UpRatio = float64(up) / float64(observed)
 	return window
 }
@@ -107,13 +104,8 @@ func (r *recentAvailability) prune(cutoff time.Time) {
 	}
 	// Keep the last transition before the cutoff as the state at the start of
 	// the window. All earlier transitions can no longer affect a snapshot.
-	keepFrom := firstInside
-	if keepFrom > 0 {
-		keepFrom--
-	}
-	if keepFrom > 0 {
-		copy(r.transitions, r.transitions[keepFrom:])
-		r.transitions = r.transitions[:len(r.transitions)-keepFrom]
+	if firstInside > 1 {
+		r.transitions = slices.Delete(r.transitions, 0, firstInside-1)
 	}
 }
 
@@ -129,9 +121,7 @@ func trimTimePoints(points []time.Time, cutoff time.Time) []time.Time {
 	// Periodically detach from a much larger backing array after old samples
 	// have expired. Normally this copies at most once per window.
 	if cap(points) > len(points)*2+64 {
-		compacted := make([]time.Time, len(points))
-		copy(compacted, points)
-		return compacted
+		return slices.Clone(points)
 	}
 	return points
 }
