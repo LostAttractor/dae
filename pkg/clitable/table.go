@@ -29,13 +29,20 @@ func New() table.Writer {
 	return writer
 }
 
-// RenderLog keeps full-width tables readable in journals and removes terminal controls.
-func RenderLog(header table.Row, rows []table.Row) string {
+// renderTable formats a borderless table using AlignRows while preserving
+// intentional ANSI styling. Sanitize untrusted cell values with terminaltext
+// before calling it.
+func renderTable(header table.Row, rows []table.Row) string {
 	writer := New()
 	aligned := AlignRows(append([]table.Row{header}, rows...))
 	if len(header) > 0 {
 		writer.AppendHeader(aligned[0])
 	}
 	writer.AppendRows(aligned[1:])
-	return terminaltext.Plain(writer.Render())
+	return writer.Render()
+}
+
+// RenderLog keeps full-width tables readable in journals and removes terminal controls.
+func RenderLog(header table.Row, rows []table.Row) string {
+	return terminaltext.Plain(renderTable(header, rows))
 }

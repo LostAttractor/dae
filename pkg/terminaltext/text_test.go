@@ -31,6 +31,9 @@ func TestPlainRemovesTerminalControls(t *testing.T) {
 	if got := Line("标题\n\t正文"); got != "标题  正文" {
 		t.Fatalf("identifier spans lines: %q", got)
 	}
+	if got := Compact("  标题\n\t \x1b[31m正文\x1b[0m\r\u009b  "); got != "标题 正文" {
+		t.Fatalf("Compact() = %q, want %q", got, "标题 正文")
+	}
 }
 
 func TestPlainPreservesTextAndRepairsUTF8(t *testing.T) {

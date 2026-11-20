@@ -36,3 +36,9 @@ func Line(value string) string {
 		return r
 	}, Plain(value))
 }
+
+// Compact sanitizes an external string to one line and collapses runs of
+// whitespace to single spaces.
+func Compact(value string) string {
+	return strings.Join(strings.Fields(Line(value)), " ")
+}

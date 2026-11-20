@@ -116,3 +116,57 @@ func TestCompositeRaggedRows(t *testing.T) {
 		t.Fatal("input cell was padded")
 	}
 }
+
+func TestSlashAndWithParenAlignment(t *testing.T) {
+	rows := []table.Row{
+		{Parts("AVG", "/", "MAX ↓"), "TOTAL ↑", "CONNS"},
+		{Slash("894Kbps", "3.19Mbps"), WithParen("1.84G", ""), Slash("12", "1045").WithParen("28.0%", "/", "32.0%")},
+		{Slash("255", "448Kbps"), WithParen("528M", "28%"), Slash("1", "28").WithParen("2.3%", "/", "0.9%")},
+		{Slash("13.1", "99.7Kbps"), WithParen("7.61M", "0.4%"), Slash("0", "0")},
+	}
+	out := AlignRows(rows)
+	for i, want := range []string{
+		"AVG    /MAX ↓   ",
+		"894Kbps/3.19Mbps",
+		"255    /448Kbps ",
+		"13.1   /99.7Kbps",
+	} {
+		if got := out[i][0]; got != want {
+			t.Fatalf("rate[%d]=%q want %q", i, got, want)
+		}
+	}
+	for i, want := range []string{
+		"TOTAL ↑",
+		"1.84G",
+		"528M  (28%) ",
+		"7.61M (0.4%)",
+	} {
+		if got := out[i][1]; got != want {
+			t.Fatalf("total[%d]=%q want %q", i, got, want)
+		}
+	}
+	for i, want := range []string{
+		"CONNS",
+		"12/1045 (28.0%/32.0%)",
+		"1 /28   (2.3% /0.9%) ",
+		"0 /0   ",
+	} {
+		if got := out[i][2]; got != want {
+			t.Fatalf("conns[%d]=%q want %q", i, got, want)
+		}
+	}
+	if got := Slash("1", "28").WithParen("2.3%", "/", "0.9%").String(); got != "1/28 (2.3%/0.9%)" {
+		t.Fatalf("compact String()=%q", got)
+	}
+	if got := WithParen("1.84G", "").String(); got != "1.84G" {
+		t.Fatalf("empty note String()=%q", got)
+	}
+	lat := []table.Row{
+		{Slash("9", "1020", "40")},
+		{Slash("10", "20", "30").WithSuffix(" @5m")},
+	}
+	latOut := AlignRows(lat)
+	if latOut[0][0] != "9 /1020/40" || latOut[1][0] != "10/20  /30 @5m" {
+		t.Fatalf("latency alignment mismatch: %q vs %q", latOut[0][0], latOut[1][0])
+	}
+}
