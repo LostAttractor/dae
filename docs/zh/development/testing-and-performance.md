@@ -99,6 +99,56 @@ python3 scripts/entry-egress-ablation.py --suite loopback-dns
 
 ## 性能测量
 
+### 回环出站和 MITM 协议基准
+
+在已初始化子模块的 Linux 开发环境中运行以下命令。首次构建需要生成 `control` 使用的 BPF 对象。默认流量只经过本机回环，无需挂载 BPF 或启动 dae 服务。
+
+```sh
+make ebpf
+GOWORK=off go test -p=1 -tags=no_webui -run '^$' \
+  -bench '^Benchmark(OutboundRelay|SmuxTCPRelayBulk|MITMSurgeResponse|MITMGRPCStream)$' \
+  -cpu=4 -benchtime=512x -count=6 ./control ./plugins/surge ./internal/mitmtest
+```
+
+- **出站**默认测 direct TCP/UDP 和 Shadowsocks 2022 TCP。TCP 每轮经用户态转发发送 1 MiB 并校验回显，UDP 每轮经出站关联发送 1200 B 并校验回包地址和内容，吞吐计入两个方向。`BenchmarkSmuxTCPRelayBulk` 另测 smux + Shadowsocks 2022 的 4 MiB 单向上传和下载，CPU-ms/GiB 包含进程内对端。
+- **HTTPS 正文改写**使用相同的 256 KiB 未压缩响应分别测 HTTP/1.1、HTTP/2 和 HTTP/3，两段都验证协议和 TLS。HTTP/1.1 使用连接池，HTTP/2 和 HTTP/3 在同一连接上并行传输多个流。Surge 脚本改写首尾字节，客户端校验完整正文。默认使用 QuickJS，在委派了 memory 控制器的 cgroup 中用 `-tags=no_webui,surge_nodejs` 测 Node.js。
+- **gRPC** 经双段 TLS 和 HTTP/2 调用真实的服务端流式 RPC。插件标记请求，客户端校验 32 条有序的 1 KiB 消息、成功状态和结尾的 trailer。
+
+`-p=1` 让各包依次运行。快速核对协议时可用 `-benchtime=1x -count=1`。比较性能时固定操作数、后端、工具链和 CPU 集合，在同一台空闲机器上交替运行两个版本，再用 `benchstat before.txt after.txt` 对比。MITM 基准在 `-cpu=4` 时最多四路并发，`-cpu=1` 时串行。`ns/op` 是总耗时除以完成数，`B/op` 只统计 Go 分配。
+
+定位分配时，可以给单个包加 `-memprofile allocs.out`，再用 `go tool pprof -alloc_space allocs.out` 查看调用栈。转发基准把进程内对端也算入 `B/op`，A/B 两侧应使用同一版对端。MITM 可以用 `BenchmarkRepeatedBodySnapshot` 对比 256 KiB 和 300 KiB 正文的扩容行为，用 `BenchmarkScriptHTTPRequestBody` 单测脚本 HTTP 请求的文本和 Base64 正文。
+
+#### 更换出站或插件
+
+设置 `DAE_BENCH_OUTBOUND_FILE=/绝对路径/outbound.dae` 即可让 `OutboundRelay/configured`、HTTPS 和 gRPC 走指定出站。文件只含一个原生 `node` 段，例如本机已有 SOCKS5 对端时可以这样写。
+
+```dae
+node {
+  entry: 'socks5://127.0.0.1:1080'
+}
+```
+
+多跳按声明顺序从入口连到末跳，可使用节点的多路复用选项。HTTP/3 需要支持 UDP 的出站链。若末跳在另一台主机，把 `DAE_BENCH_ORIGIN_IP` 设为末跳可达的本机 IP，回显和 HTTPS 源站会在该地址使用临时端口。
+
+也可以用本机 sing-box 自动启动测试对端。以下命令覆盖 HTTP CONNECT 的 TCP，以及 SOCKS5、Shadowsocks、Shadowsocks 2022、VLESS/WS、VMess、Trojan、AnyTLS、Hysteria2、TUIC 的 TCP 和 UDP。
+
+```sh
+DAE_BENCH_SING_BOX=sing-box GOWORK=off go test -tags=no_webui -run '^$' \
+  -bench '^BenchmarkOutboundRelay$/^sing-box$' -cpu=4 -benchtime=1x ./control
+```
+
+插件基准从当前编译的插件注册表加载原生 `.dae` 配置及实例顺序。以下命令运行内置 Surge 样例。使用自己的场景时，设置 `DAE_BENCH_PLUGIN_SCENARIO=/绝对路径/case.json`，让 JSON 中的 `config` 指向权限为 `0600` 的测试配置。HTTP 场景也可同时使用上面的出站文件。[场景示例](../../../internal/daemon/testdata/plugin-benchmark/http.json)
+
+```sh
+make plugins ebpf
+go test -tags=no_webui -run '^$' -bench '^BenchmarkConfiguredPlugins$' \
+  -cpu=4 -benchtime=8x ./internal/daemon
+```
+
+`http` 可指定方法、主机、路径、请求头、正文或 `body_file`，并校验响应状态、头、完整正文和 `trailers`。将 `origin.echo_request_body` 设为 `true`，可从回显验证插件对请求正文的改写。自定义 gRPC 消息可用 HTTP/2、带帧头的二进制文件和 `Grpc-Status` trailer。`dns` 使用宿主的 DNS 交换和观察接口，可校验 `rcode`、`answer` 和 `expect_cached`。
+
+默认用无插件对照检验预期效果，纯观察或透传场景可在对应的 `http` 或 `dns` 中设置 `allow_passthrough: true`。插件资源使用本地文件，网络辅助服务使用回环 IP。内核路由和设备事件需要单独的系统测试。
+
 ### Reload 消融（`scripts/runtime-ablation.py`）
 
 在临时副本与独立网络命名空间中执行 reload 消融（运行前需先生成生产及内核测试 BPF 对象，依赖 Go、Clang 与免密 sudo）：

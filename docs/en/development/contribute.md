@@ -34,6 +34,56 @@ Test affected Go packages first during iteration, and omit `-count=1` unless you
 - Direct `go test` uses the BPF object generated at build time; no runtime tool paths are needed.
 - [Queueing goals and validation](queueing-tests.md) for matched queueing benchmarks and ablation checks.
 
+### Loopback outbound and MITM protocol benchmarks
+
+Run from the Linux development environment with submodules initialized. Generate the BPF objects for the control package on the first build. The defaults use loopback sockets and need no running dae service or attached BPF programs.
+
+```sh
+make ebpf
+GOWORK=off go test -p=1 -tags=no_webui -run '^$' \
+  -bench '^Benchmark(OutboundRelay|SmuxTCPRelayBulk|MITMSurgeResponse|MITMGRPCStream)$' \
+  -cpu=4 -benchtime=512x -count=6 ./control ./plugins/surge ./internal/mitmtest
+```
+
+- **Outbound** covers direct TCP/UDP and Shadowsocks 2022 TCP by default. Each TCP iteration sends and verifies a 1 MiB echo through the userspace relay. UDP checks the source address and payload of a 1200-byte echo through the outbound association. Throughput counts both directions. `BenchmarkSmuxTCPRelayBulk` separately measures 4 MiB one-way uploads and downloads over smux + Shadowsocks 2022. CPU-ms/GiB includes the in-process peer.
+- **HTTPS body rewrite** uses the same 256 KiB uncompressed response for HTTP/1.1, HTTP/2 and HTTP/3. Both legs verify the protocol and TLS. HTTP/1.1 pools connections, while HTTP/2 and HTTP/3 multiplex streams. A Surge script changes the first and last bytes, and the client checks every byte. The default backend is QuickJS. In a cgroup with delegated memory, use `-tags=no_webui,surge_nodejs` for Node.js.
+- **gRPC** runs a server-streaming RPC over two HTTP/2 TLS legs. The plugin marks the request, and the client checks 32 ordered 1 KiB messages, successful completion and the final trailer.
+
+`-p=1` runs the packages sequentially. Use `-benchtime=1x -count=1` for a protocol smoke test. For A/B measurements fix the operation count, backend, toolchain and CPU set, alternate revisions on an idle machine and compare their output with `benchstat before.txt after.txt`. The MITM benchmarks run up to four requests concurrently with `-cpu=4` and serially with `-cpu=1`. Parallel `ns/op` is elapsed time divided by completed operations. `B/op` counts Go allocations in bytes.
+
+To locate allocations, add `-memprofile allocs.out` when benchmarking a single package and inspect the call stacks with `go tool pprof -alloc_space allocs.out`. The relay's `B/op` includes the in-process peer, so use the same peer implementation for both revisions. For MITM, `BenchmarkRepeatedBodySnapshot` compares buffer growth for 256 KiB and 300 KiB bodies. `BenchmarkScriptHTTPRequestBody` isolates text and Base64 input for script HTTP requests.
+
+#### Selecting an outbound or plugin
+
+Set `DAE_BENCH_OUTBOUND_FILE=/absolute/path/outbound.dae` to use the same outbound for `OutboundRelay/configured`, HTTPS and gRPC. Supply one native `node` section. For example, this uses an existing local SOCKS5 peer.
+
+```dae
+node {
+  entry: 'socks5://127.0.0.1:1080'
+}
+```
+
+List hops from entry to exit, including any per-node multiplex options. HTTP/3 requires UDP support along the path. For an off-host exit, set `DAE_BENCH_ORIGIN_IP` to a local address reachable by the exit. The echo and HTTPS origins listen on ephemeral ports at that address.
+
+A local sing-box executable can start the peers automatically. This covers TCP for HTTP CONNECT and both TCP and UDP for SOCKS5, Shadowsocks, Shadowsocks 2022, VLESS/WS, VMess, Trojan, AnyTLS, Hysteria2 and TUIC.
+
+```sh
+DAE_BENCH_SING_BOX=sing-box GOWORK=off go test -tags=no_webui -run '^$' \
+  -bench '^BenchmarkOutboundRelay$/^sing-box$' -cpu=4 -benchtime=1x ./control
+```
+
+The plugin benchmark loads instances in native `.dae` configuration order from the compiled registry. The command below runs the bundled Surge example. To supply a workload, set `DAE_BENCH_PLUGIN_SCENARIO=/absolute/path/case.json` and point its `config` at your test configuration (mode `0600`). HTTP cases also accept the outbound file above. [Example scenario](../../../internal/daemon/testdata/plugin-benchmark/http.json)
+
+```sh
+make plugins ebpf
+go test -tags=no_webui -run '^$' -bench '^BenchmarkConfiguredPlugins$' \
+  -cpu=4 -benchtime=8x ./internal/daemon
+```
+
+An `http` case can set the method, host, path, headers and body or `body_file`, and check the status, headers, full response body and `trailers`. Set `origin.echo_request_body` to `true` to observe a plugin's request body rewrite in the response. Custom gRPC messages can use HTTP/2, framed binary files and a `Grpc-Status` trailer. A `dns` case uses the host's exchange and observation interfaces and can check `rcode`, `answer` and `expect_cached`.
+
+By default the expected effect must differ from the plugin-free control. Set `allow_passthrough: true` inside `http` or `dns` for observation or passthrough cases. Use local files for plugin resources and loopback IP addresses for helper services. Kernel routing and device events require separate system tests.
+
 ## Pinned Kernel State and ABI
 
 Ordinary restarts reuse compatible canonical bpffs pins; in-process reloads share the `Runtime`'s maps. See [connection lifecycle](../design/connection-lifecycle.md) for full state transitions.
