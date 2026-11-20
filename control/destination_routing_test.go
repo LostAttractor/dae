@@ -14,7 +14,30 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 )
+
+func TestPrepareMITMPlanNormalizesDestinationPredicate(t *testing.T) {
+	param := config_parser.Param{Val: "example.com"}
+	plan := plugin.Plan{Destinations: plugin.DestinationRewrites{{
+		Filter: []*config_parser.Function{{Name: consts.Function_Domain, Params: []*config_parser.Param{new(param), new(param)}}},
+		To:     []netip.Addr{netip.MustParseAddr("192.0.2.20")},
+	}}}
+
+	prepared, err := PrepareMITMPlan(t.Context(), plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := prepared.plan.Destinations[0].Filter[0].Params
+	if len(got) != 1 || got[0].Key != string(consts.RoutingDomainKey_Suffix) || got[0].Val != param.Val {
+		t.Fatalf("prepared predicate = %v, want one suffix for %q", got, param.Val)
+	}
+	original := plan.Destinations[0].Filter[0].Params
+	if len(original) != 2 || original[0].Key != "" || original[1].Key != "" {
+		t.Fatalf("preparation changed the declared predicate: %v", original)
+	}
+}
 
 func TestDestinationRoutingPreservesIdentityAndUsesNewContext(t *testing.T) {
 	for _, proto := range []consts.L4ProtoStr{consts.L4ProtoStr_TCP, consts.L4ProtoStr_UDP} {

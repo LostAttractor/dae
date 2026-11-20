@@ -15,7 +15,6 @@ import (
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	"github.com/mohae/deepcopy"
 )
 
 type preparedRules struct {
@@ -44,13 +43,12 @@ func prepareDestinationRules(ctx context.Context, rules routing.DestinationRewri
 				return nil, fmt.Errorf("destination rule %d: invalid target IP", i+1)
 			}
 		}
-		filter := deepcopy.Copy(rule.Filter).([]*config_parser.Function)
-		if len(filter) == 0 {
+		if len(rule.Filter) == 0 {
 			return nil, fmt.Errorf("destination rule %d: missing predicate", i+1)
 		}
 		// Only predicate normalization applies here; rules with equal actions
 		// must retain their original order, without merging equal actions.
-		normalized, err := routing.ApplyRulesOptimizers([]*config_parser.RoutingRule{{AndFunctions: filter, Outbound: config_parser.Function{Name: "direct"}}}, &routing.AliasOptimizer{}, reader, &routing.DeduplicateParamsOptimizer{})
+		normalized, err := routing.ApplyRulesOptimizers([]*config_parser.RoutingRule{{AndFunctions: rule.Filter, Outbound: config_parser.Function{Name: "direct"}}}, &routing.AliasOptimizer{}, reader, &routing.DeduplicateParamsOptimizer{})
 		if err != nil {
 			return nil, fmt.Errorf("destination rule %d: %w", i+1, err)
 		}
