@@ -1,0 +1,8 @@
+{
+  "config": "bench.dae",
+  "http": {
+    "host": "benchmark.test",
+    "origin": {"body": "original"},
+    "expect": {"status": 200, "body": "modified"}
+  }
+}

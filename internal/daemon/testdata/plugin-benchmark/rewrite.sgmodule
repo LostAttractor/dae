@@ -1,0 +1,5 @@
+[MITM]
+hostname = benchmark.test
+
+[Body Rewrite]
+http-response . 'original' 'modified'

@@ -1,0 +1,8 @@
+global {}
+mitm { enabled: true }
+plugins {
+  surge {
+    module { rewrite: 'file:rewrite.sgmodule' }
+  }
+}
+routing { fallback: direct }
