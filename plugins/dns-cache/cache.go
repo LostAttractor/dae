@@ -19,9 +19,13 @@ import (
 	dns "github.com/miekg/dns"
 )
 
-var Plugin = plugin.Definition{Configure: Configure, Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-	return plugin.Resources{Plan: new(dnsPlan())}, nil
-}}
+var Plugin = plugin.Definition{
+	Configure: Configure,
+	Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
+		return plugin.Resources{Plan: new(dnsPlan())}, nil
+	},
+	Commands: Commands,
+}
 
 type settings struct {
 	Size        int
