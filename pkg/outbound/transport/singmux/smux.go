@@ -34,8 +34,11 @@ const (
 	// MaxFrameSize, and smuxFullFrame the size of such a frame.
 	smuxMaxFrame  = 32 << 10
 	smuxFullFrame = smuxHeaderSize + smuxMaxFrame
+	// Leave room for SS2022 length and authentication fields so two full
+	// stream frames fit in a 64 KiB ciphertext buffer.
+	smuxStreamFrameSize = smuxMaxFrame - 64
 	// smuxWriteBatch bounds each carrier write without changing socket policy.
-	smuxWriteBatch = 64 << 10
+	smuxWriteBatch = 2 * smuxStreamFrameSize
 	// smuxReceiveBuffer is the payload a session holds for its readers
 	// before it stops reading the carrier, the server's MaxReceiveBuffer. v1
 	// has no per-stream flow control: a stalled reader stalls the session.
@@ -511,7 +514,7 @@ func (st *smuxStream) writeFrame(b []byte) (int, error) {
 		default:
 		}
 		// Include the header in the pooled frame capacity.
-		const frame = smuxMaxFrame
+		const frame = smuxStreamFrameSize
 		if tail := st.flow.Tail(); tail != nil && (*tail)[1] == smuxCmdPSH {
 			n := min(len(b), min(cap(*tail), frame)-len(*tail))
 			if n > 0 {

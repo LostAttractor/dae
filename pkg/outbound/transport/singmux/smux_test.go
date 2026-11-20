@@ -178,12 +178,9 @@ func TestSmuxFramesKeepStreamOrderAndAlternate(t *testing.T) {
 	}
 }
 
-// smuxFrame includes the header in a pooled stream frame.
-const smuxFrame = smuxMaxFrame
-
 // fqStreamBytes is the stream data that fills a stream's queue: whole
 // frames up to fq.StreamLimit of buffers.
-const fqStreamBytes = fq.StreamLimit / smuxFrame * (smuxFrame - smuxHeaderSize)
+const fqStreamBytes = fq.StreamLimit / smuxMaxFrame * (smuxStreamFrameSize - smuxHeaderSize)
 
 // A stream queues fq.StreamLimit bytes of frame buffers; further writes wait
 // for the writer within their deadline and are woken by Close. A write past
@@ -215,7 +212,7 @@ func TestSmuxWriteWaitsForQueue(t *testing.T) {
 	_ = st.SetWriteDeadline(time.Time{})
 
 	// More than the old 1 MiB session queue held. Their SYNs queue too.
-	frames := func(n int) []byte { return make([]byte, n*(smuxFrame-smuxHeaderSize)) }
+	frames := func(n int) []byte { return make([]byte, n*(smuxStreamFrameSize-smuxHeaderSize)) }
 	for range 40 {
 		other, err := s.OpenStream(t.Context())
 		if err != nil {

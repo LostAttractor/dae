@@ -124,7 +124,8 @@ func TestSmuxBatchUsesAvailablePoolCapacity(t *testing.T) {
 	for _, frame := range batch {
 		wire, charged = wire+len(frame), charged+cap(frame)
 	}
-	if wire != fq.StreamLimit || charged != fq.StreamLimit || n < 30<<10 {
+	wantWire := fq.StreamLimit - (smuxMaxFrame - smuxStreamFrameSize)
+	if wire != wantWire || charged != fq.StreamLimit || n < 30<<10 {
 		t.Fatalf("wire=%d charged=%d next payload=%d", wire, charged, n)
 	}
 	if err := s.write(batch); err != nil {
