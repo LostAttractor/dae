@@ -200,6 +200,22 @@ func TestReaderReportsErrorAfterItsData(t *testing.T) {
 	}
 }
 
+func TestReaderReadsAheadAcrossBulkChunks(t *testing.T) {
+	payloads := testPayloads(4096, 4096, 4096)
+	wire := seal(testAEAD(t), payloads...)
+	conn := &scriptConn{steps: []step{{data: wire}}}
+	r := newTestReader(t, conn)
+	defer r.Close()
+	want := bytes.Join(payloads, nil)
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(r, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("ReadFull changed the payload: %v", err)
+	}
+	if conn.reads != 2 {
+		t.Fatalf("read %d times, want one header read and one bulk read", conn.reads)
+	}
+}
+
 func TestReaderBufferLifecycle(t *testing.T) {
 	payloads := testPayloads(65535, 3)
 	wire := seal(testAEAD(t), payloads...)
@@ -213,8 +229,8 @@ func TestReaderBufferLifecycle(t *testing.T) {
 	if _, err := io.ReadFull(r, buf[10:]); err != nil || !bytes.Equal(buf, payloads[0]) {
 		t.Fatal(err)
 	}
-	if r.buf != nil {
-		t.Fatalf("drained reader kept a %d-byte buffer", len(r.buf))
+	if r.buf != nil || r.plain != nil {
+		t.Fatalf("drained reader kept buffers with capacities %d and %d", cap(r.buf), cap(r.plain))
 	}
 	if n, err := r.Read(buf); n != 3 || err != nil || len(r.buf) != restSize {
 		t.Fatalf("small frame = %d, %v with a %d-byte buffer", n, err, len(r.buf))

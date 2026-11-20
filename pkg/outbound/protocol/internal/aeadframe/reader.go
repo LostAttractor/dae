@@ -92,7 +92,7 @@ func (r *Reader) Read(b []byte) (int, error) {
 		r.r, r.w = 0, 0
 		if len(r.buf) > restSize {
 			pool.PutBuffer(r.buf)
-			r.buf = nil
+			r.buf, r.plain = nil, nil
 		}
 	}
 	return n, nil
@@ -149,7 +149,9 @@ func (r *Reader) fill(n int) error {
 		if len(r.buf) >= n {
 			r.w = copy(r.buf, r.buf[r.r:r.w])
 		} else {
-			buf := pool.GetBuffer(max(n, restSize))
+			// Leave room beyond this chunk for queued bytes. Socket demand
+			// still waits only for the missing bytes of the current chunk.
+			buf := pool.GetBuffer(max(n, restSize, min(2*n, pool.MaxBufferSize)))
 			buf = buf[:cap(buf)]
 			r.w = copy(buf, r.buf[r.r:r.w])
 			pool.PutBuffer(r.buf)

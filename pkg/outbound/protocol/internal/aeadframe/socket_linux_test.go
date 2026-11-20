@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func (c *countConn) ReadPassthrough() net.Conn {
 	return c.TCPConn
 }
 
-func sockopt(t *testing.T, conn *net.TCPConn, opt int) int {
+func sockopt(t testing.TB, conn *net.TCPConn, opt int) int {
 	t.Helper()
 	raw, err := conn.SyscallConn()
 	if err != nil {
@@ -52,7 +53,7 @@ func sockopt(t *testing.T, conn *net.TCPConn, opt int) int {
 
 // loopback connects over 127.0.0.1. A positive rcvbuf locks the client's
 // receive buffer before the handshake sizes its window.
-func loopback(t *testing.T, listenMPTCP, dialMPTCP bool, rcvbuf int) (client *net.TCPConn, server net.Conn) {
+func loopback(t testing.TB, listenMPTCP, dialMPTCP bool, rcvbuf int) (client *net.TCPConn, server net.Conn) {
 	t.Helper()
 	var lc net.ListenConfig
 	lc.SetMultipathTCP(listenMPTCP)
@@ -273,5 +274,61 @@ func TestSocketDemandDoesNotAllocate(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("%v allocations in %d chunks", allocs, chunks)
+	}
+}
+
+// A persistent carrier keeps connection setup out of the measured burst.
+func BenchmarkReaderTCPBurst(b *testing.B) {
+	for _, size := range []int{256, 4096, 32768} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			aead := testAEAD(b)
+			var payloads [64][]byte
+			for i := range payloads {
+				payloads[i] = bytes.Repeat([]byte{byte(i)}, size)
+			}
+			wire := seal(aead, payloads[:]...)
+			client, server := loopback(b, false, false, 0)
+			if err := client.SetReadDeadline(time.Time{}); err != nil {
+				b.Fatal(err)
+			}
+			var peer sync.WaitGroup
+			peer.Go(func() {
+				var ready [1]byte
+				for {
+					if _, err := io.ReadFull(server, ready[:]); err != nil {
+						return
+					}
+					if _, err := server.Write(wire); err != nil {
+						return
+					}
+				}
+			})
+			defer func() {
+				server.Close()
+				peer.Wait()
+			}()
+			conn := &countConn{TCPConn: client}
+			r := &Reader{Conn: conn}
+			defer r.Close()
+			out := make([]byte, size*len(payloads))
+			nonce := make([]byte, aead.NonceSize())
+			ready := []byte{1}
+			b.SetBytes(int64(len(out)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := conn.Write(ready); err != nil {
+					b.Fatal(err)
+				}
+				clear(nonce)
+				r.Start(aead, nonce, -1)
+				if _, err := io.ReadFull(r, out); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(conn.reads)/float64(b.N), "reads/op")
+			if !bytes.Equal(out, bytes.Join(payloads[:], nil)) {
+				b.Fatal("read changed the payload")
+			}
+		})
 	}
 }
