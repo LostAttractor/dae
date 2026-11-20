@@ -92,13 +92,17 @@ func profileName(profile routingProfile) string {
 	return profile.Name
 }
 
-func (m *RoutingMatcher) diagnosticPolicy(input routingInput) string {
+func (m *RoutingMatcher) diagnosticProfile(id uint32) routingProfile {
 	for _, profile := range m.profileInfo {
-		if profile.ID == input.profileID || input.profileID == 0 && profile.ID == m.defaultProfileID {
-			return profileName(profile)
+		if profile.ID == id || id == 0 && profile.ID == m.defaultProfileID {
+			return profile
 		}
 	}
-	return "default"
+	return routingProfile{}
+}
+
+func (m *RoutingMatcher) diagnosticPolicy(input routingInput) string {
+	return profileName(m.diagnosticProfile(input.profileID))
 }
 
 // Policy selection is independent of destination predicates and rule order.
@@ -276,6 +280,8 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 	occurrence := 0
 	var blocks []diagnosticBlock
 	var base uint32
+	profile := m.diagnosticProfile(input.profileID)
+	policy := profileName(profile)
 	for spanIndex, span := range spans {
 		spanBase := base
 		base += span.End - span.Start
@@ -304,6 +310,9 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			}
 			metadata := m.ruleMetadata[start]
 			tail := m.matches[end]
+			if tail.Action == uint8(consts.MatchActionConditionalJump) {
+				metadata.sources = profile.useSites.sourcesAt(position, metadata)
+			}
 			if tail.Action == uint8(consts.MatchActionMiss) {
 				start = end + 1
 				continue
@@ -315,7 +324,7 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			case span.Global && (metadata.owner == "destination" || metadata.owner == "plugin_early" || metadata.owner == "plugin_late"):
 				origin = "plugin"
 			}
-			step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", stage, occurrence, start), Parent: m.diagnosticPolicy(input), Policy: m.diagnosticPolicy(input), Section: metadata.section, Origin: origin, Stage: stage,
+			step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", stage, occurrence, start), Parent: policy, Policy: policy, Section: metadata.section, Origin: origin, Stage: stage,
 				Expression: metadata.expression, Sources: metadata.sources, Action: diagnosticAction(tail.Action), Status: "not_reached", Match: "match", Reason: "earlier_terminal_rule"}
 			occurrence++
 			if parent.stepID != "" {

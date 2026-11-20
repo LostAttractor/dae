@@ -117,6 +117,10 @@ func (b *RoutingMatcherBuilder) buildUserspace(previous *RoutingMatcher) (matche
 		p := &profileInfo[i]
 		p.InterfaceNames = slices.Clone(p.InterfaceNames)
 		p.Spans = slices.Clone(p.Spans)
+		p.useSites = maps.Clone(p.useSites)
+		for pc, sources := range p.useSites {
+			p.useSites[pc] = slices.Clone(sources)
+		}
 		p.Destination.predicates = slices.Clone(p.Destination.predicates)
 		for j := range p.Destination.predicates {
 			p.Destination.predicates[j].targets = slices.Clone(p.Destination.predicates[j].targets)

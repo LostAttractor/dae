@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/routing"
@@ -25,11 +26,11 @@ type resolvedFlowBlock struct {
 	destinations      []*destinationFragment
 }
 
-func (b *resolvedFlowBlock) append(other resolvedFlowBlock) error {
-	if err := b.capture.appendBlock(other.capture); err != nil {
+func (b *resolvedFlowBlock) append(other resolvedFlowBlock, sources []api.DiagnosticSource) error {
+	if err := b.capture.appendUse(other.capture, sources); err != nil {
 		return err
 	}
-	if err := b.controls.appendBlock(other.controls); err != nil {
+	if err := b.controls.appendUse(other.controls, sources); err != nil {
 		return err
 	}
 	b.destinations = append(b.destinations, other.destinations...)
@@ -159,7 +160,7 @@ func (c *routingCompiler) flowProgram() ruleSetCompiler[resolvedFlowBlock] {
 }
 
 func (c *routingCompiler) resolveFlowSet(name string, condition []*config_parser.Function) (resolvedFlowBlock, error) {
-	return c.resolveRuleSet(c.flowProgram(), name, condition, nil)
+	return c.resolveRuleSet(c.flowProgram(), name, condition)
 }
 
 func (c *routingCompiler) resolveFlowStatements(name string, statements []config.RoutingStatement) (resolvedFlowBlock, error) {
@@ -194,14 +195,14 @@ func (c *routingCompiler) finish() error {
 // DNAT capture and controls execute in different phases and need independent
 // entry conditions. Exact destination selection is a separate userspace program
 // that retains the full filter against the original target.
-func (c *routingCompiler) conditionalFlowBlock(body resolvedFlowBlock, condition []*config_parser.Function, name string, sources []config_parser.RuleSource) (resolvedFlowBlock, error) {
+func (c *routingCompiler) conditionalFlowBlock(body resolvedFlowBlock, condition []*config_parser.Function, name string) (resolvedFlowBlock, error) {
 	var block resolvedFlowBlock
 	var err error
-	block.capture, err = c.builder.conditionalBlock(body.capture, condition, name, sources)
+	block.capture, err = c.builder.conditionalBlock(body.capture, condition, name)
 	if err != nil {
 		return block, err
 	}
-	block.controls, err = c.builder.conditionalBlock(body.controls, condition, name, sources)
+	block.controls, err = c.builder.conditionalBlock(body.controls, condition, name)
 	if err != nil {
 		return block, err
 	}

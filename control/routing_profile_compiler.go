@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/routing"
@@ -18,7 +19,8 @@ import (
 )
 
 type resolvedRoutingBlock struct {
-	spans []routingSpan
+	spans    []routingSpan
+	useSites routingUseSites
 }
 
 func (b *resolvedRoutingBlock) appendSpan(span routingSpan) error {
@@ -34,9 +36,25 @@ func (b *resolvedRoutingBlock) appendSpan(span routingSpan) error {
 }
 
 func (b *resolvedRoutingBlock) appendBlock(other resolvedRoutingBlock) error {
+	return b.appendUse(other, nil)
+}
+
+func (b *resolvedRoutingBlock) appendUse(other resolvedRoutingBlock, sources []api.DiagnosticSource) error {
 	otherLength := spanExecutionLen(other.spans)
-	if spanExecutionLen(b.spans) > consts.MaxMatchSetLen-otherLength {
+	offset := spanExecutionLen(b.spans)
+	if offset > consts.MaxMatchSetLen-otherLength {
 		return fmt.Errorf("executes too many match sets: more than %d", consts.MaxMatchSetLen)
+	}
+	if otherLength != 0 && (len(sources) != 0 || len(other.useSites) != 0) {
+		if b.useSites == nil {
+			b.useSites = make(routingUseSites)
+		}
+		if len(sources) != 0 {
+			b.useSites[uint32(offset)] = sources
+		}
+		for pc, site := range other.useSites {
+			b.useSites[uint32(offset)+pc] = site
+		}
 	}
 	for _, span := range other.spans {
 		b.spans = appendSpan(b.spans, span)
@@ -130,7 +148,8 @@ func (c *routingCompiler) compile(routingConfig *config.Routing) error {
 		if err := validator.builder.validatePredicates(); err != nil {
 			return err
 		}
-		c.builder.rememberInactive(validator.builder, "policy/"+policy.Name)
+		profile := validator.builder.profiles[0]
+		c.builder.rememberInactive(validator.builder, "policy/"+policy.Name, resolvedRoutingBlock{spans: profile.Spans, useSites: profile.useSites})
 	}
 	return c.validateUnusedRuleSets(routingConfig.RuleSets)
 }
@@ -189,7 +208,7 @@ func (c *routingCompiler) addProfile(id uint32, interfaceNames []string, policy 
 	if err := block.appendSpan(fallbackSpan); err != nil {
 		return fmt.Errorf("routing policy %q: %w", policy.Name, err)
 	}
-	c.builder.profiles = append(c.builder.profiles, routingProfile{ID: id, Name: policy.Name, InterfaceNames: slices.Clone(interfaceNames), Spans: block.spans})
+	c.builder.profiles = append(c.builder.profiles, routingProfile{ID: id, Name: policy.Name, InterfaceNames: slices.Clone(interfaceNames), Spans: block.spans, useSites: block.useSites})
 	c.profileDestinations[id] = slices.Concat(flow.destinations, c.shared.destinations.destinations)
 	return nil
 }
@@ -215,12 +234,12 @@ func (c *routingCompiler) routingProgram() ruleSetCompiler[resolvedRoutingBlock]
 			return block, err
 		},
 		condition: c.builder.conditionalBlock,
-		append:    (*resolvedRoutingBlock).appendBlock,
+		append:    (*resolvedRoutingBlock).appendUse,
 	}
 }
 
 func (c *routingCompiler) resolveSet(name string, condition []*config_parser.Function) (resolvedRoutingBlock, error) {
-	return c.resolveRuleSet(c.routingProgram(), name, condition, nil)
+	return c.resolveRuleSet(c.routingProgram(), name, condition)
 }
 
 func (c *routingCompiler) resolveStatements(name string, statements []config.RoutingStatement) (resolvedRoutingBlock, error) {
@@ -272,14 +291,19 @@ func (c *routingCompiler) validateUnusedRuleSets(ruleSets []config.RoutingRuleSe
 			continue
 		}
 		validator := c.newValidator()
-		var err error
+		var blocks []resolvedRoutingBlock
 		if c.setKinds[set.Name] == config.RoutingRuleSetFlow {
-			_, err = validator.resolveFlowSet(set.Name, nil)
+			block, err := validator.resolveFlowSet(set.Name, nil)
+			if err != nil {
+				return err
+			}
+			blocks = []resolvedRoutingBlock{block.capture, block.controls}
 		} else {
-			_, err = validator.resolveSet(set.Name, nil)
-		}
-		if err != nil {
-			return err
+			block, err := validator.resolveSet(set.Name, nil)
+			if err != nil {
+				return err
+			}
+			blocks = []resolvedRoutingBlock{block}
 		}
 		if err := validator.finish(); err != nil {
 			return err
@@ -287,7 +311,7 @@ func (c *routingCompiler) validateUnusedRuleSets(ruleSets []config.RoutingRuleSe
 		if err := validator.builder.validatePredicates(); err != nil {
 			return err
 		}
-		c.builder.rememberInactive(validator.builder, "rule_set/"+set.Name)
+		c.builder.rememberInactive(validator.builder, "rule_set/"+set.Name, blocks...)
 	}
 	return nil
 }

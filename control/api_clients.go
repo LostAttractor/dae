@@ -201,7 +201,7 @@ func (c *ControlPlane) ClientImpact(ctx context.Context, name string, request ap
 					if expr == "" {
 						expr = diagnosticAction(tail.Action)
 					}
-					step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", profileName(profile), occurrence, start), Parent: parentID, Policy: profileName(profile), Section: meta.section, Stage: "client_impact", Expression: expr, Sources: meta.sources, Conditions: conditions, Status: "referenced", Match: "unknown", Reason: reason, Action: diagnosticAction(tail.Action)}
+					step := api.ExplainStep{ID: fmt.Sprintf("%s/%d/%d", profileName(profile), occurrence, start), Parent: parentID, Policy: profileName(profile), Section: meta.section, Stage: "client_impact", Expression: expr, Sources: profile.useSites.sourcesAt(position, meta), Conditions: conditions, Status: "referenced", Match: "unknown", Reason: reason, Action: diagnosticAction(tail.Action)}
 					if tail.Action == uint8(consts.MatchActionRoute) {
 						step.Outbound, step.Mark = outboundNames[tail.Outbound], tail.Mark
 					}

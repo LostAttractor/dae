@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/geodata"
 	"google.golang.org/protobuf/proto"
 )
@@ -115,6 +117,172 @@ func TestConditionalUseSharesBodyAcrossConditions(t *testing.T) {
 			if err != nil || mark != want {
 				t.Fatalf("profile=%s source=%s: mark=%d err=%v, want=%d", name, source, mark, err, want)
 			}
+		}
+	}
+}
+
+func TestConditionalUseKeepsEachCallSiteSource(t *testing.T) {
+	dir := t.TempDir()
+	entry, included := filepath.Join(dir, "main.dae"), filepath.Join(dir, "extra.dae")
+	for path, contents := range map[string]string{
+		entry: `include { extra.dae }
+global {}
+routing {
+  rule_set { shared { dport(443) -> block } }
+  client(work) -> use(shared)
+  fallback: direct
+}
+`,
+		included: `routing {
+  client(work) -> use(shared)
+  policy {
+    guest {
+      client(work) -> use(shared)
+      fallback: direct
+    }
+    unbound {
+      client(work) -> use(shared)
+      client(work) -> use(shared)
+      fallback: direct
+    }
+  }
+  interface { lan1: guest }
+}
+`,
+	} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf, _, err := config.LoadContext(t.Context(), entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareRoutingRules(t.Context(), &conf.Routing, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matcher, builder := routingMatcherForTest(t, prepared)
+	var guards int
+	for _, rule := range builder.rules {
+		if consts.MatchAction(rule.Action) == consts.MatchActionConditionalJump {
+			guards++
+		}
+	}
+	if guards != 1 {
+		t.Fatalf("physical guards = %d, want one shared across active profiles", guards)
+	}
+	c := newControlPlaneTestBuilder(t).withSettings().withRouting(matcher, builder).build()
+	request := diagnosticRequest()
+	explanation, err := c.Explain(t.Context(), request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unboundBodies int
+	for _, step := range explanation.Current.Steps {
+		if step.Policy == "unbound" && len(step.Sources) == 1 && step.Sources[0].File == entry && step.Sources[0].Line == 4 {
+			unboundBodies++
+		}
+	}
+	if unboundBodies != 1 {
+		t.Errorf("unbound policy lists shared rule body %d times, want once", unboundBodies)
+	}
+	impact, err := c.ClientImpact(t.Context(), "work", api.ClientImpactRequest{Context: request.Context, Joined: new(true)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type site struct {
+		file string
+		line int
+	}
+	want := map[string][]site{
+		"default": {{entry, 5}, {included, 2}},
+		"guest":   {{included, 5}},
+		"unbound": {{included, 9}, {included, 10}},
+	}
+	for _, check := range []struct {
+		name  string
+		steps []api.ExplainStep
+	}{
+		{"Explain", explanation.Current.Steps},
+		{"ClientImpact", impact.Rules},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			got := make(map[string][]site)
+			for _, step := range check.steps {
+				if !strings.Contains(step.Expression, " -> use(") {
+					continue
+				}
+				if len(step.Sources) != 1 {
+					t.Fatalf("policy %s: expected one source for %q, got %+v", step.Policy, step.Expression, step.Sources)
+				}
+				source := step.Sources[0]
+				got[step.Policy] = append(got[step.Policy], site{source.File, source.Line})
+			}
+			for _, policy := range []string{"default", "guest", "unbound"} {
+				expected := want[policy]
+				if check.name == "ClientImpact" && policy == "unbound" {
+					expected = nil
+				}
+				if !slices.Equal(got[policy], expected) {
+					t.Errorf("policy %s call sites = %v, want %v", policy, got[policy], expected)
+				}
+			}
+		})
+	}
+}
+
+func TestConditionalFlowUseKeepsEachCallSiteSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "main.dae")
+	if err := os.WriteFile(path, []byte(`global {}
+routing {
+  rule_set {
+    rewrite {
+      dport(443) -> dnat('198.51.100.20:8443')
+      dport(8443) -> must
+    }
+  }
+  rules {
+    sip(192.0.2.0/24) -> use(rewrite)
+    sip(192.0.2.0/24) -> use(rewrite)
+  }
+  fallback: direct
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conf, _, err := config.LoadContext(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := diagnosticPreparedPlane(t, preparedRules{routing: &conf.Routing})
+	request := diagnosticRequest()
+	request.Flow.SNI = new("")
+	explanation, err := c.Explain(t.Context(), request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision := explanation.Current.Decision; !decision.Complete || !decision.Must || !slices.Equal(decision.Targets, []string{"198.51.100.20:8443"}) {
+		t.Fatalf("flow did not rewrite and apply its controls: %+v", decision)
+	}
+	linesByStage := make(map[string][]int)
+	for _, step := range explanation.Current.Steps {
+		if step.Action != "use" && step.Stage != "destination/0" {
+			continue
+		}
+		if len(step.Sources) != 1 || step.Sources[0].File != path {
+			t.Fatalf("expected one source in %s for %s: %+v", path, step.Stage, step)
+		}
+		linesByStage[step.Stage] = append(linesByStage[step.Stage], step.Sources[0].Line)
+	}
+	for stage, want := range map[string][]int{
+		"kernel":        {10, 11, 10, 11}, // Capture then flow control.
+		"userspace":     {10, 11},         // Ingress capture skipped after DNAT.
+		"destination/0": {5},              // Exact destination selection retains the dnat definition.
+	} {
+		if got := linesByStage[stage]; !slices.Equal(got, want) {
+			t.Errorf("%s source lines = %v, want %v", stage, got, want)
 		}
 	}
 }

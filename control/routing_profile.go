@@ -36,6 +36,7 @@ type routingProfile struct {
 	Name           string
 	InterfaceNames []string
 	Spans          []routingSpan
+	useSites       routingUseSites
 	Destination    DestinationProgram
 }
 
