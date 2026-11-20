@@ -15,36 +15,31 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
-	"path/filepath"
+	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/internal/benchfixture"
+	"github.com/daeuniverse/dae/internal/mitmtest"
+	"github.com/daeuniverse/dae/internal/testutil/https"
 	"github.com/sirupsen/logrus"
 )
 
-func integrationEngine(t *testing.T, scripts map[string]string, upstreamTLS *tls.Config) (*integrationFixture, *x509.CertPool) {
+func integrationEngine(t testing.TB, scripts map[string]string, upstreamTLS *tls.Config) (*integrationFixture, *x509.CertPool) {
 	t.Helper()
-	dir := t.TempDir()
-	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
-	if err := localca.Generate(certPath, keyPath, "proxy integration CA", time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	authority, err := localca.Load(certPath, keyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := localca.ReadCertificate(certPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
+	authority, roots := https.NewTLSAuthority(t)
+	return &integrationFixture{
+		Engine:      newIntegrationEngine(t, scripts),
+		hostOptions: mitm.Options{Authority: authority, UpstreamTLSConfig: upstreamTLS},
+	}, roots
+}
+
+func newIntegrationEngine(t testing.TB, scripts map[string]string) *Engine {
+	t.Helper()
 	runtime, err := NewRuntime(t.Context(), RuntimeOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +65,7 @@ func integrationEngine(t *testing.T, scripts map[string]string, upstreamTLS *tls
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &integrationFixture{Engine: engine, hostOptions: mitm.Options{Authority: authority, UpstreamTLSConfig: upstreamTLS}}, pool
+	return engine
 }
 
 type integrationFixture struct {
@@ -78,70 +73,28 @@ type integrationFixture struct {
 	hostOptions mitm.Options
 }
 
-func integrationClient(t *testing.T, engine *integrationFixture, roots *x509.CertPool, dial mitm.DialContext, http2 bool, hosts ...*mitm.Host) *http.Client {
+func integrationHost(t testing.TB, engine *Engine, opts mitm.Options) *mitm.Host {
+	t.Helper()
+	host, err := mitm.New(opts, mitm.Instance{ID: "surge", Type: "surge", Plugin: engine, Plan: modulePlan(engine.options.HTTPPolicies, engine.options.Modules)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	return host
+}
+
+func integrationClient(t testing.TB, engine *integrationFixture, roots *x509.CertPool, dial mitm.DialContext, http2 bool, hosts ...*mitm.Host) *http.Client {
 	t.Helper()
 	var host *mitm.Host
 	if len(hosts) != 0 {
 		host = hosts[0]
 	} else {
-		var err error
-		host, err = mitm.New(engine.hostOptions, mitm.Instance{ID: "surge", Type: "surge", Plugin: engine.Engine, Plan: modulePlan(engine.options.HTTPPolicies, engine.options.Modules)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = host.Close() })
+		host = integrationHost(t, engine.Engine, engine.hostOptions)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var connections sync.Map
-	var handlers sync.WaitGroup
-	acceptDone := make(chan struct{})
-	go func() {
-		defer close(acceptDone)
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			connections.Store(conn, struct{}{})
-			handlers.Go(func() {
-				defer connections.Delete(conn)
-				_ = host.ServeConn(conn, plugin.Flow{Host: "example.com", Port: 443}, testUpstream(mitm.DialContext(dial)))
-			})
-		}
-	}()
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
-		},
-		TLSClientConfig:   &tls.Config{RootCAs: roots},
-		ForceAttemptHTTP2: http2, DisableCompression: true,
-	}
-	if !http2 {
-		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-	}
-	t.Cleanup(func() {
-		transport.CloseIdleConnections()
-		_ = listener.Close()
-		<-acceptDone
-		connections.Range(func(key, _ any) bool {
-			_ = key.(net.Conn).Close()
-			return true
-		})
-		finished := make(chan struct{})
-		go func() { handlers.Wait(); close(finished) }()
-		select {
-		case <-finished:
-		case <-time.After(5 * time.Second):
-			t.Error("intercepted connection did not close after client disconnect")
-		}
-	})
-	return &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	return mitmtest.NewTCPClient(t, roots, host, plugin.Flow{Host: "example.com", Port: 443}, testUpstream(dial), http2)
 }
 
-func integrationUpstream(t *testing.T, handler http.Handler) (*httptest.Server, *tls.Config, mitm.DialContext) {
+func integrationUpstream(t testing.TB, handler http.Handler) (*httptest.Server, *tls.Config, mitm.DialContext) {
 	t.Helper()
 	upstream := httptest.NewUnstartedServer(handler)
 	upstream.EnableHTTP2 = true
@@ -161,6 +114,56 @@ func integrationUpstream(t *testing.T, handler http.Handler) (*httptest.Server, 
 		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
 	}
 	return upstream, trust, dial
+}
+
+func BenchmarkMITMSurgeResponse(b *testing.B) {
+	b.Run(compiledJSRuntime, func(b *testing.B) {
+		body := bytes.Repeat([]byte("0123456789abcdef"), (256<<10)/16)
+		want := bytes.Clone(body)
+		want[0] ^= 255
+		want[len(want)-1] ^= 255
+		length := fmt.Sprint(len(body))
+		for _, major := range []int{1, 2, 3} {
+			b.Run(fmt.Sprintf("h%d", major), func(b *testing.B) {
+				fixture := mitmtest.NewHTTP(b, major, "example.com", benchfixture.OriginIP(b), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Length", length)
+					_, _ = w.Write(body)
+				}))
+				engine := newIntegrationEngine(b, map[string]string{"http-response": `
+const body = $response.body;
+body[0] ^= 255;
+body[body.length - 1] ^= 255;
+$done({body});
+`})
+				engine.options.Modules[0].Scripts[0].BinaryBodyMode = true
+				host := integrationHost(b, engine, mitm.Options{Authority: fixture.Authority, UpstreamTLSConfig: &tls.Config{RootCAs: fixture.Roots}})
+				client := fixture.Client(b, host, benchfixture.ConfiguredOutbound(b))
+				buffers := make([]bytes.Buffer, min(runtime.GOMAXPROCS(0), cap(engine.slots)))
+				mitmtest.RunParallel(b, len(buffers), int64(len(body)), func(worker int) error {
+					resp, err := client.Get(fixture.URL + "/bytes")
+					if err != nil {
+						return err
+					}
+					defer resp.Body.Close()
+					if err := fixture.CheckResponse(resp); err != nil {
+						return err
+					}
+					if resp.StatusCode != http.StatusOK {
+						return fmt.Errorf("unexpected response: %s", resp.Status)
+					}
+					buf := &buffers[worker]
+					buf.Reset()
+					if _, err := buf.ReadFrom(resp.Body); err != nil {
+						return err
+					}
+					if !bytes.Equal(buf.Bytes(), want) {
+						return fmt.Errorf("incorrect rewritten body (%d bytes)", buf.Len())
+					}
+					return nil
+				})
+			})
+		}
+	})
 }
 
 func TestProxyIntegrationScriptTimeoutOverridesDefault(t *testing.T) {

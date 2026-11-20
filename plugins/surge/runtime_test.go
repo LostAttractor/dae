@@ -37,7 +37,7 @@ func (r *runtimeHarness) Run(ctx context.Context, source string, in Invocation) 
 	r.t.Cleanup(result.Close)
 	return result, err
 }
-func cleanupBackend(t *testing.T, backend *runtimeBackend) {
+func cleanupBackend(t testing.TB, backend *runtimeBackend) {
 	t.Helper()
 	t.Cleanup(func() {
 		if err := backend.Close(); err != nil {
