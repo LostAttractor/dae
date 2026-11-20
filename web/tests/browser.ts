@@ -2255,6 +2255,7 @@ try {
     assert.deepEqual(await iconsCentered(".trace-outcome h3"), []);
     assert.match(await js('document.querySelector(".trace-missing").textContent'), /Entering a hostname or SNI does not create a mapping/);
     assert.equal((await optionLabels(".trace-candidates [data-kumo-part=trigger]")).length, 90, "exclude IPv6 candidates for the inherited IPv4 identity");
+    assert.equal(await js('document.querySelector("#diagnostic-ip-candidates")'), null, "missing-context view avoids duplicating the cached IP picker");
     assert.equal(await js('document.querySelector(".check-candidate").disabled'), true);
     assert.equal(await js('document.querySelectorAll(".explanation .disclosure-trigger[aria-expanded=true]").length === 0'), true);
     assert.equal(await js('document.querySelector(".trace-outcome").textContent.includes("198.51.100.89")'), false, "large candidate lists are summarized");
@@ -2295,6 +2296,7 @@ try {
     assert.equal(lastRequest().body.flow?.destination.ip, "198.51.100.8");
     assert.equal(lastRequest().body.flow?.http?.url, "https://example.com");
     assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "198.51.100.8");
+    assert.match(await js('document.querySelector("#diagnostic-ip-candidates").textContent'), /Cached IPs \(90\)/, "completed check exposes the discovered cached IPs beside Destination IP");
     assert.equal(await js('document.querySelectorAll("#diagnostic-result img").length'), 0);
     await js('document.querySelector("#diagnostic-target").value = "other.example:443"; document.querySelector("#diagnostic-target").dispatchEvent(new Event("input", { bubbles: true }))');
     assert.equal(await js('document.querySelector("#diagnostic-result").textContent'), "", "editing inputs invalidates the previous conclusion");
@@ -2380,6 +2382,14 @@ try {
     assert.match(await js('document.querySelector(".trace-selected").textContent'), /domain\(geosite: "google"\) -> proxy/);
     assert.match(await js('document.querySelector(".trace-deciding-conditions").textContent'), /actual example\.com/);
     assert.equal(await js('document.querySelectorAll(".trace-stage").length'), 2, "completed flow opens structured stages by default");
+    assert.equal(await js('document.querySelector(".trace-ip-switcher")'), null, "duplicate IP switcher is removed from outcome card");
+    assert.equal(await js('document.querySelector("#diagnostic-ip-candidates")'), null, "a fresh DNS candidate cannot be rechecked as if it carried live mapping evidence");
+    assert.equal(await js('document.querySelectorAll(".trace-stage .trace-policy-indicator").length'), 0, "evaluated rule trace rows omit redundant policy dots");
+    assert.equal(await js(`(() => {
+      const stages = [...document.querySelectorAll(".trace-stage")];
+      return stages.every(stage => stage.querySelector(".trace-stage-header"))
+        && stages[1].getBoundingClientRect().top > stages[0].getBoundingClientRect().bottom + 8;
+    })()`), true, "stages render separated headers and distinct frames");
     // User no-match rules remain visible directly in execution flow; dae-injected rules and post-match rules fold.
     assert.match(await js('document.querySelector(".trace-stage").textContent'), /geoip: "private"/);
     assert.equal(await js('document.querySelectorAll(".trace-stage .trace-step[data-origin=internal]").length'), 0, "non-matching/skipped dae internal rules are folded by default");
@@ -2390,9 +2400,12 @@ try {
     assert.equal(await js('document.querySelectorAll(".trace-inactive-group").length'), 1, "inactive policies are separated from active stages");
     // Rule targets align across top-level and nested rows at desktop width.
     assert.equal(await js(`(() => {
-      const targets = [...document.querySelectorAll(".trace-stage .trace-target")].map(el => el.getBoundingClientRect().left);
-      return targets.length >= 4 && targets.every(left => Math.abs(left - targets[0]) < 1);
-    })()`), true, "rule targets align vertically across top-level and nested rules");
+      const targets = [...document.querySelectorAll(".trace-stage .trace-target")];
+      const lefts = targets.map(el => el.getBoundingClientRect().left);
+      return lefts.length >= 4
+        && lefts.every(left => Math.abs(left - lefts[0]) < 1)
+        && targets.every(el => getComputedStyle(el).borderLeftWidth === "1px");
+    })()`), true, "rule targets align vertically with a column separator across top-level and nested rules");
     // Expanding a step with outbound and no mark omits redundant "mark 0"; Technical details also omits Mark when 0.
     await setDisclosure('.trace-stage:nth-of-type(2) .trace-step:nth-of-type(2)', true);
     const expandedStepText = await js<string>('document.querySelector(".trace-stage:nth-of-type(2) .trace-step:nth-of-type(2) .trace-step-content").textContent');
@@ -2432,7 +2445,15 @@ try {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
       assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, `structured trace fits ${width}px`);
-      await readableText(".trace-stage .trace-step-badges > :first-child");
+      await readableText(".trace-stage .trace-step-badges > :first-child, .trace-stage-header h4, .trace-stage .trace-target");
+      if (width === 390) {
+        assert.equal(await js(`(() => {
+          const step = document.querySelector(".trace-children .trace-step");
+          const target = step.querySelector(".trace-target").getBoundingClientRect();
+          const hint = step.querySelector(".trace-step-hint").getBoundingClientRect();
+          return target.bottom <= hint.top + 1;
+        })()`), true, "on narrow screens target sits directly below condition above the hint");
+      }
       if (process.env.SCREENSHOT_DIR) {
         await js('window.scrollTo(0, 0)');
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
@@ -2457,21 +2478,39 @@ try {
     await js('document.querySelector("#diagnostic-form").requestSubmit()');
     await until('document.querySelector(".trace-pipeline") !== null');
     assert.equal(lastRequest().body.resolve, undefined);
-    assert.equal(await js('document.querySelector(".trace-ip-switcher")'), null, "a fresh DNS candidate cannot be rechecked as if it carried live mapping evidence");
+    assert.equal(await js('document.querySelector("#diagnostic-ip-candidates")'), null, "a fresh DNS candidate cannot be rechecked as if it carried live mapping evidence");
     await setDisclosure(".trace-domain-evidence");
     const evidence = await js<string>('document.querySelector(".trace-domain-evidence").textContent');
     assert.match(evidence, /198\.51\.100\.42.*simulated DNS mapping.*198\.51\.100\.43.*DNS candidate, not evaluated/);
     assert.doesNotMatch(evidence, /present in kernel/);
 
-    // Real retained mappings can still be rechecked by selecting a cached address.
+    // Real retained mappings can still be rechecked by selecting a cached address next to Destination IP.
+    await choose("#diagnostic-resolve", "Auto-fill from cache or DNS");
     fixture.explanation.context[1].source = "cache";
     fixture.explanation.current.domains = fixture.explanation.current.domains.map(entry => ({ ...entry, source: "registry" }));
     await js('document.querySelector("#diagnostic-form").requestSubmit()');
-    await until('document.querySelector(".trace-ip-switcher") !== null');
-    await choose(".trace-ip-switcher [data-kumo-part=trigger]", "198.51.100.43");
-    await js('document.querySelector(".trace-ip-switcher button:last-child").click()');
-    await until('document.querySelector(".trace-outcome h3") !== null');
+    await until('document.querySelector("#diagnostic-ip-candidates") !== null');
+    assert.equal(await js('document.querySelector("#diagnostic-flow-fields #diagnostic-ip-candidates")?.checkVisibility()'), true);
+    assert.match(await js('document.querySelector("#diagnostic-ip-candidates").textContent'), /Cached IPs \(2\)/);
+    await js('document.querySelector("#diagnostic-ip-candidates").click()');
+    await until('document.querySelector(".diagnostic-ip-menu") !== null');
+    assert.deepEqual(await js('[...document.querySelectorAll(".diagnostic-ip-option")].map(el => el.querySelector(".font-mono").textContent)'), ["198.51.100.42", "198.51.100.43"]);
+    assert.equal(await js('document.querySelectorAll(".diagnostic-ip-option [aria-label=Current]").length'), 1);
+    assert.equal(await js('document.querySelector(".diagnostic-ip-auto")'), null);
+    fixture.explanation.current.decision.targets = ["198.51.100.43:443"];
+    fixture.explanation.context[1] = { name: "destination.ip", value: "198.51.100.43", source: "input" };
+    await js('document.querySelectorAll(".diagnostic-ip-option")[1].click()');
+    await until('document.querySelector(".trace-facts")?.textContent.includes("198.51.100.43:443")');
     assert.equal(lastRequest().body.flow?.destination.ip, "198.51.100.43");
+    assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "198.51.100.43");
+    await js('document.querySelector("#diagnostic-ip-candidates").click()');
+    await until('document.querySelector(".diagnostic-ip-auto") !== null');
+    fixture.explanation.current.decision.targets = ["example.com:443"];
+    fixture.explanation.context[1] = { name: "destination.ip", value: "198.51.100.42", source: "cache" };
+    await js('document.querySelector(".diagnostic-ip-auto").click()');
+    await until('document.querySelector(".trace-facts")?.textContent.includes("cached IP 198.51.100.42")');
+    assert.equal(lastRequest().body.resolve, true);
+    assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "");
   });
 
   await test("advanced context exposes common flow, DNS, outbound and manual identity fields", async () => {
@@ -2508,6 +2547,7 @@ try {
     assert.equal(lastRequest().body.flow?.sni, "sni.example.com");
     assert.equal(lastRequest().body.flow?.http?.method, "POST");
     assert.equal(lastRequest().body.flow?.http?.host, "api.example.com");
+    assert.equal(await js('(() => { const scope = document.querySelector("#diagnostic-scope").getBoundingClientRect(); const origin = document.querySelector("#diagnostic-origin").getBoundingClientRect(); return Math.abs(scope.right - origin.right) < 1; })()'), true, "Test as aligns with the first column of Client identity");
     if (process.env.SCREENSHOT_DIR) {
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
       await elementShot(".diagnostic-advanced", "dae-web-advanced-context-1280-dark");

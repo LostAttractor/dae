@@ -5,8 +5,11 @@ interface Comparison { sets: Record<string, boolean>; label: string }
 interface ExplanationView { response: ExplainResponse; kind?: DiagnosticKind; target: string }
 import { Button } from "@cloudflare/kumo/components/button";
 import { Banner } from "@cloudflare/kumo/components/banner";
+import { Field } from "@cloudflare/kumo/components/field";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
+import { Popover } from "@cloudflare/kumo/components/popover";
 import { Select } from "@cloudflare/kumo/components/select";
+import { CaretDownIcon, CheckIcon } from "@phosphor-icons/react";
 import { createRef, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { flushSync } from "react-dom";
 import { request } from "./api.ts";
@@ -15,7 +18,7 @@ import { useRequest } from "./use-request.ts";
 import { Explanation } from "./trace.tsx";
 import { Disclosure } from "./disclosure.tsx";
 import { StatusBanner } from "./notice.tsx";
-import { codeBlock, groupLabel } from "./ui.ts";
+import { codeBlock, floating, groupLabel } from "./ui.ts";
 
 const kinds: Record<DiagnosticKind, string> = { flow: "Connection routing", dns: "DNS policy", domain: "Cached domain records", outbound: "Outbound nodes", plugins: "HTTP plugins" };
 const hint = "text-sm text-kumo-subtle";
@@ -72,6 +75,52 @@ function mergeFields(base: Record<string, unknown>, overrides: Record<string, un
   })]);
 }
 
+const popupLayer = { get current() { return document.getElementById("popup-layer"); } };
+
+interface IPCandidateItem {
+  ip: string;
+  resident?: boolean;
+  source?: string;
+}
+
+interface IPCandidateSet {
+  target: string;
+  activeIP?: string;
+  items: IPCandidateItem[];
+}
+
+function extractIPCandidates(response: ExplainResponse, target: string): IPCandidateSet | null {
+  const context = response.context;
+  const decision = response.current.decision;
+  const domains = response.current.domains || [];
+  const ipField = context.find(field => field.name === "destination.ip");
+  const domainField = context.find(field => field.name === "destination.domain")?.value
+    || context.find(field => field.name === "hostname")?.value;
+  const daemon = context.some(field => field.name === "origin" && field.value === "daemon");
+  const sourceIP = !daemon && context.find(field => field.name === "source_ip" && field.source !== "unknown")?.value;
+  const familyMatch = (ip: string) => !sourceIP || ip.includes(":") === sourceIP.includes(":");
+  const byIP = new Map<string, IPCandidateItem>();
+
+  if (domainField && (!decision.complete || ipField?.source === "cache")) {
+    const targetDomain = domainField.replace(/\.$/, "").toLowerCase();
+    for (const entry of domains) {
+      if (entry.source !== "registry" || entry.domain.replace(/\.$/, "").toLowerCase() !== targetDomain || !familyMatch(entry.ip)) continue;
+      const previous = byIP.get(entry.ip);
+      if (!previous || (!previous.resident && entry.resident)) {
+        byIP.set(entry.ip, { ip: entry.ip, resident: entry.resident, source: entry.source });
+      }
+    }
+  }
+  if (!decision.complete && decision.missing?.includes("destination.ip")) {
+    for (const candidateTarget of decision.targets || []) {
+      const ip = candidateTarget.match(/^\[([^\]]+)\]:\d+$/)?.[1] || candidateTarget.match(/^(\d+\.\d+\.\d+\.\d+):\d+$/)?.[1];
+      if (ip && familyMatch(ip) && !byIP.has(ip)) byIP.set(ip, { ip });
+    }
+  }
+  if (!byIP.size) return null;
+  return { target, activeIP: ipField?.value || undefined, items: [...byIP.values()] };
+}
+
 interface DiagnosticActions { invalidate: () => void }
 
 function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest: Comparison | null; deviceKey: string; ref: Ref<DiagnosticActions> }) {
@@ -86,23 +135,26 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
   const [network, setNetwork] = useState("");
   const [comparison, setComparison] = useState<Comparison | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [ipCandidates, setIPCandidates] = useState<IPCandidateSet | null>(null);
+  const [ipMenuOpen, setIPMenuOpen] = useState(false);
+  const [hasManualIP, setHasManualIP] = useState(false);
   const target = useRef<HTMLInputElement>(null), formRef = useRef<HTMLFormElement>(null), cachedIP = useRef<string | null>(null);
   const explanation = useRequest<ExplanationView>(), context = useRequest<DeviceContext>();
   const flow = kind === "flow" || kind === "plugins", dns = kind === "dns", outbound = kind === "outbound";
   const [label, placeholder] = fields[kind];
 
   useImperativeHandle(ref, () => ({ invalidate() {
-    explanation.reset(); context.reset(); setComparison(null);
+    explanation.reset(); context.reset(); setComparison(null); setIPCandidates(null); setIPMenuOpen(false);
   } }), [explanation.reset, context.reset]);
 
   useLayoutEffect(() => {
-    explanation.reset(); context.reset(); setComparison(null);
+    explanation.reset(); context.reset(); setComparison(null); setIPCandidates(null); setIPMenuOpen(false);
   }, [deviceKey, explanation.reset, context.reset]);
 
   useLayoutEffect(() => {
     if (!comparisonRequest) return;
     setComparison(comparisonRequest);
-    setKind("flow"); setScope("self"); explanation.reset();
+    setKind("flow"); setScope("self"); explanation.reset(); setIPCandidates(null); setIPMenuOpen(false);
     target.current!.closest("section")!.scrollIntoView({ block: "start" });
     target.current!.focus({ preventScroll: true });
   }, [comparisonRequest, explanation.reset]);
@@ -123,16 +175,36 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
   function useIP(ip: string) {
     formControl(formRef.current!, "ip").value = ip;
     cachedIP.current = ip;
+    setHasManualIP(true);
+    setIPMenuOpen(false);
+    formRef.current!.requestSubmit();
+  }
+
+  function clearIP() {
+    formControl(formRef.current!, "ip").value = "";
+    cachedIP.current = null;
+    setHasManualIP(false);
+    setIPMenuOpen(false);
     formRef.current!.requestSubmit();
   }
 
   function changeInput(event: FormEvent<HTMLFormElement>) {
     if (!(event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement)) return;
-    if (event.target.name === "target" && cachedIP.current) {
-      if (formControl(formRef.current!, "ip").value === cachedIP.current) formControl(formRef.current!, "ip").value = "";
-      cachedIP.current = null;
+    if (event.target.name === "target") {
+      if (cachedIP.current) {
+        if (formControl(formRef.current!, "ip").value === cachedIP.current) {
+          formControl(formRef.current!, "ip").value = "";
+          setHasManualIP(false);
+        }
+        cachedIP.current = null;
+      }
+      setIPCandidates(null);
+      setIPMenuOpen(false);
     }
-    if (event.target.name === "ip") cachedIP.current = null;
+    if (event.target.name === "ip") {
+      cachedIP.current = null;
+      setHasManualIP(Boolean(event.target.value.trim()));
+    }
     explanation.reset();
   }
 
@@ -160,6 +232,7 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
         Object.assign(payload.flow, parseTarget(value));
       }
       const ip = formValue(form, "ip").trim(), sni = formValue(form, "sni").trim();
+      setHasManualIP(Boolean(ip && !dns && !outbound));
       if (ip && !dns && !outbound) payload.flow.destination.ip = ip;
       if (sni && flow) payload.flow.sni = sni;
       if (flow && payload.flow.http) {
@@ -199,15 +272,39 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
       payload = mergeFields(payload, overrides) as ExplainRequest;
       if (comparison) payload.compare = { ...payload.compare, client_sets: { ...payload.compare?.client_sets, ...comparison.sets } };
       const response = await request<ExplainResponse>(scope === "self" ? "/api/device/diagnostics/explain" : "/api/diagnostics/explain", "POST", payload);
+      if (payload.kind === "flow") {
+        const extracted = extractIPCandidates(response, value);
+        const activeIP = response.context.find(field => field.name === "destination.ip")?.value || undefined;
+        const ipSource = response.context.find(field => field.name === "destination.ip")?.source;
+        setIPCandidates(previous => {
+          if (ipSource === "dns") return null;
+          if (extracted) return extracted;
+          if (previous && previous.target === value) {
+            return { ...previous, activeIP };
+          }
+          return null;
+        });
+      } else {
+        setIPCandidates(null);
+      }
       operation.resolve({ response, kind: payload.kind, target: value });
     } catch (error) { operation.reject(error); }
   }
+
+  const missingDestinationIP = Boolean(
+    explanation.value &&
+    !explanation.value.response.current.decision.complete &&
+    explanation.value.response.current.decision.missing?.includes("destination.ip") &&
+    (explanation.value.response.current.decision.targets || []).length > 0
+  );
+  const showIPCandidates = kind === "flow" && !missingDestinationIP && ipCandidates != null
+    && (ipCandidates.items.length > 1 || (ipCandidates.items.length === 1 && ipCandidates.activeIP !== ipCandidates.items[0].ip));
 
   return <>
     <form id="diagnostic-form" ref={formRef} onSubmit={explain} onInput={changeInput}>
       <div className="diagnostic-mode mb-4 max-w-sm">
         <Select label="What to check" className="w-full" value={kind} items={kinds} render={<button type="button" id="diagnostic-kind" />}
-          onValueChange={(value) => { if (typeof value === "string" && Object.hasOwn(fields, value)) setKind(value as DiagnosticKind); explanation.reset(); }} />
+          onValueChange={(value) => { if (typeof value === "string" && Object.hasOwn(fields, value)) { setKind(value as DiagnosticKind); setIPCandidates(null); setIPMenuOpen(false); } explanation.reset(); }} />
       </div>
       <div className={`diagnostic-target-row mb-4 grid gap-3 sm:gap-4 ${!flow && !dns ? "grid-cols-1" : "sm:grid-cols-[minmax(0,1fr)_9rem]"}`}>
         <Input ref={target} id="diagnostic-target" name="target" label={label} placeholder={placeholder} aria-describedby="diagnostic-target-hint" autoCapitalize="none" spellCheck={false} required className="w-full" />
@@ -220,8 +317,49 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
       </div>
       <p id="diagnostic-target-hint" className={`field-hint -mt-2 mb-4 ${hint}`}>{kind === "flow" ? "Enter a domain, HTTP(S) URL, domain:port or IP:port. For a domain or URL, leave Destination IP blank to auto-fill from cached records or DNS." : kind === "dns" ? "Evaluates DNS policy without sending a DNS query." : kind === "plugins" ? "Checks plugin rules without fetching the URL or running scripts." : kind === "domain" ? "Reads existing records without refreshing DNS." : "Reads the current node selection and health without probing nodes."}</p>
       <div className="diagnostic-fields diagnostic-address mb-4 max-w-xl" id="diagnostic-flow-fields" hidden={dns || outbound}>
-        <Input id="diagnostic-ip" name="ip" label="Destination IP" description={kind === "flow" ? (resolveMode === "auto" ? "Optional · auto-filled from cache or DNS when blank" : "Needed to check routing for a hostname without DNS lookup") : "Optional · filter by IP"}
-          placeholder={kind === "flow" && resolveMode === "auto" ? "Auto-fill for domains, or enter 203.0.113.10" : "203.0.113.10"} autoCapitalize="none" spellCheck={false} className="w-full" />
+        <Field label="Destination IP" description={kind === "flow" ? (resolveMode === "auto" ? "Optional · auto-filled from cache or DNS when blank" : "Needed to check routing for a hostname without DNS lookup") : "Optional · filter by IP"}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input id="diagnostic-ip" name="ip" aria-label="Destination IP"
+              placeholder={kind === "flow" && resolveMode === "auto" ? "Auto-fill for domains, or enter 203.0.113.10" : "203.0.113.10"}
+              autoCapitalize="none" spellCheck={false} className="min-w-[12rem] flex-1" />
+            {showIPCandidates && ipCandidates && (
+              <Popover open={ipMenuOpen} onOpenChange={setIPMenuOpen}>
+                <Popover.Trigger render={<Button id="diagnostic-ip-candidates" type="button" className="shrink-0" />}>
+                  Cached IPs ({ipCandidates.items.length})
+                  <CaretDownIcon className="text-kumo-subtle" size={14} weight="bold" aria-hidden />
+                </Popover.Trigger>
+                <Popover.Content container={popupLayer} side="bottom" align="end" sideOffset={6}
+                  className={`diagnostic-ip-menu [&>[data-side]]:hidden w-72 max-w-[calc(100vw-24px)] gap-0 p-1.5 text-sm outline-0 ${floating}`}>
+                  <Popover.Title className="sr-only">Choose a cached destination IP</Popover.Title>
+                  <ul className="grid max-h-64 gap-0.5 overflow-y-auto overscroll-contain">
+                    {ipCandidates.items.map(item => {
+                      const current = item.ip === ipCandidates.activeIP;
+                      const meta = [item.resident ? "in kernel" : item.resident === false ? "absent from kernel" : "", item.source ? item.source.replaceAll("_", " ") : ""].filter(Boolean).join(" · ");
+                      return <li key={item.ip}>
+                        <button type="button" onClick={() => useIP(item.ip)}
+                          className="diagnostic-ip-option flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-kumo-default outline-none hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand">
+                          <span className="grid min-w-0 gap-0.5">
+                            <span className="truncate font-mono text-sm font-medium">{item.ip}</span>
+                            {meta && <span className="truncate text-xs text-kumo-subtle">{meta}</span>}
+                          </span>
+                          {current && <CheckIcon className="shrink-0 text-kumo-success" size={14} weight="bold" aria-label="Current" />}
+                        </button>
+                      </li>;
+                    })}
+                  </ul>
+                  {hasManualIP && (
+                    <div className="mt-1 border-t border-kumo-hairline pt-1">
+                      <button type="button" onClick={clearIP}
+                        className="diagnostic-ip-auto flex w-full cursor-pointer items-center rounded-md px-2.5 py-2 text-left text-xs font-medium text-kumo-subtle outline-none hover:bg-kumo-tint hover:text-kumo-default focus-visible:ring-2 focus-visible:ring-kumo-brand">
+                        Auto-fill from cache or DNS
+                      </button>
+                    </div>
+                  )}
+                </Popover.Content>
+              </Popover>
+            )}
+          </div>
+        </Field>
       </div>
       <Disclosure className="diagnostic-advanced border-t border-kumo-hairline" title="Advanced context" meta="Optional" isOpen={advancedOpen} onOpenChange={setAdvancedOpen}>
         <div className="diagnostic-section grid gap-3" hidden={!flow && !dns && !outbound}>
@@ -275,10 +413,12 @@ function Diagnostics({ comparisonRequest, deviceKey, ref }: { comparisonRequest:
 
         <div className={`diagnostic-section grid gap-3 ${flow || dns || outbound ? "border-t border-kumo-hairline pt-4" : ""}`}>
           <h3 className={groupLabel}>Client identity</h3>
-          <div className="diagnostic-identity max-w-sm">
-            <Select label="Test as" className="w-full" value={scope} render={<button type="button" id="diagnostic-scope" />}
-              items={{ self: "This device", manual: "Custom identity" }}
-              onValueChange={(value) => { setScope(value === "manual" ? "manual" : "self"); explanation.reset(); }} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="diagnostic-identity">
+              <Select label="Test as" className="w-full" value={scope} render={<button type="button" id="diagnostic-scope" />}
+                items={{ self: "This device", manual: "Custom identity" }}
+                onValueChange={(value) => { setScope(value === "manual" ? "manual" : "self"); explanation.reset(); }} />
+            </div>
           </div>
           <div id="diagnostic-manual-identity" className="grid gap-3 sm:grid-cols-2" hidden={scope !== "manual"}>
             <div className="diagnostic-identity" id="diagnostic-origin-field">
