@@ -175,25 +175,26 @@ func (m *RoutingMatcher) evaluateSpans(spans []routingSpan, p routingInput) (rou
 	var uncertainUntil uint32
 	var captureFlags uint8
 	cursor := newRoutingCursor(spans)
+	if p.trace != nil {
+		p.trace.steps = make([]routingTraceStep, cursor.length)
+	}
 	for cursor.span < len(spans) {
 		spanIndex, i := cursor.span, cursor.instruction
 		if p.stage == routeAfterTarget && spans[spanIndex].Phase == routingPhaseIngress {
 			cursor.advance(spans[spanIndex].End - i)
 			continue
 		}
+		evaluate := subrule != predicateMatch
 		if p.trace != nil {
-			p.trace.visited[routingTracePosition{spanIndex, i}] = true
-			p.trace.last = routingTracePosition{spanIndex, i}
+			p.trace.steps[cursor.position] = routingTraceStep{visited: true, evaluated: evaluate}
+			p.trace.last = cursor.position
 		}
 		match := &m.matches[i]
 		action := consts.MatchAction(match.Action)
 		distance := uint32(1)
 		var clause predicateResult
 
-		if subrule != predicateMatch {
-			if p.trace != nil {
-				p.trace.evaluated[routingTracePosition{spanIndex, i}] = true
-			}
+		if evaluate {
 			result, err := predicates.match(m, match)
 			if err != nil {
 				return routingEvaluation{}, err
@@ -256,7 +257,7 @@ func (m *RoutingMatcher) evaluateSpans(spans []routingSpan, p routingInput) (rou
 		case consts.MatchActionRoute:
 			if match.Flags&matchFlagSkipNoalive != 0 && m.outboundUsable != nil && !m.outboundUsable(match.Outbound, p.l4proto, predicates.ipVersion) {
 				if p.trace != nil {
-					p.trace.noalive[routingTracePosition{spanIndex, i}] = true
+					p.trace.steps[cursor.position].noalive = true
 				}
 				goto nextRule
 			}

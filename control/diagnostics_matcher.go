@@ -18,17 +18,12 @@ import (
 )
 
 type routingExecution struct {
-	visited, evaluated, noalive map[routingTracePosition]bool
-	last                        routingTracePosition
+	steps []routingTraceStep // indexed by logical position, even for shared bytecode
+	last  uint32
 }
 
-type routingTracePosition struct {
-	span        int
-	instruction uint32
-}
-
-func newRoutingExecution() *routingExecution {
-	return &routingExecution{visited: make(map[routingTracePosition]bool), evaluated: make(map[routingTracePosition]bool), noalive: make(map[routingTracePosition]bool)}
+type routingTraceStep struct {
+	visited, evaluated, noalive bool
 }
 
 // Capture mutable instruction/interface bindings and dynamic tries together.
@@ -128,13 +123,13 @@ func (m *RoutingMatcher) annotatePolicyMatches(steps []api.ExplainStep, profileI
 
 // unknownFields is diagnostic uncertainty, distinct from the kernel's MAYBE
 // (shared-IP ambiguity). A known empty domain bitmap is a definite kernel miss.
-func diagnosticField(kind consts.MatchType, input routingInput, metadata routingMatchMetadata) (field, actual string) {
+func diagnosticField(kind consts.MatchType, input routingInput) (field, actual string) {
 	switch kind {
 	case consts.MatchType_HTTPClient:
 		return "mitm_client_identity", "HTTP client admission"
 	case consts.MatchType_SourceIpSet:
 		return "source_ip", input.src.Addr().String()
-	case consts.MatchType_IpSet:
+	case consts.MatchType_IpSet, consts.MatchType_IpVersion:
 		return "destination.ip", input.dst.Addr().String()
 	case consts.MatchType_Port:
 		return "destination.port", strconv.Itoa(int(input.dst.Port()))
@@ -155,8 +150,6 @@ func diagnosticField(kind consts.MatchType, input routingInput, metadata routing
 			return "domain_mapping", "current kernel DNS-IP evidence"
 		}
 		return "hostname", input.domain
-	case consts.MatchType_IpVersion:
-		return "destination.ip", input.dst.Addr().String()
 	case consts.MatchType_L4Proto:
 		return "protocol", fmt.Sprint(input.l4proto)
 	}
@@ -170,13 +163,13 @@ type diagnosticClause struct {
 	missing   []string
 }
 
-func (m *RoutingMatcher) explainClause(predicates *routingPredicates, spanIndex int, start, end uint32, execution *routingExecution, missing map[string]bool) (diagnosticClause, error) {
+func (m *RoutingMatcher) explainClause(predicates *routingPredicates, start, end uint32, trace []routingTraceStep, missing map[string]bool) (diagnosticClause, error) {
 	clause := diagnosticClause{condition: api.ExplainCondition{Status: "supplementary"}}
 	var actual []string
 	for i := start; i <= end; i++ {
 		match := &m.matches[i]
 		metadata := m.matchMetadata[i]
-		field, value := diagnosticField(consts.MatchType(match.Type), predicates.input, metadata)
+		field, value := diagnosticField(consts.MatchType(match.Type), predicates.input)
 		fieldUnknown := missing[field]
 		if consts.MatchType(match.Type) == consts.MatchType_IfIndex {
 			index := binary.LittleEndian.Uint32(match.Value[:])
@@ -229,15 +222,13 @@ func (m *RoutingMatcher) explainClause(predicates *routingPredicates, spanIndex 
 	if clause.unknown {
 		clause.condition.Match, clause.condition.Reason = "unknown", "missing_context"
 	}
-	if execution != nil {
-		for i := start; i <= end; i++ {
-			if execution.evaluated[routingTracePosition{spanIndex, i}] {
-				clause.condition.Status = "evaluated"
-				break
-			}
-			if execution.visited[routingTracePosition{spanIndex, i}] {
-				clause.condition.Status = "short_circuit"
-			}
+	for _, step := range trace {
+		if step.evaluated {
+			clause.condition.Status = "evaluated"
+			break
+		}
+		if step.visited {
+			clause.condition.Status = "short_circuit"
 		}
 	}
 	slices.Sort(actual)
@@ -266,7 +257,7 @@ type diagnosticBlock struct {
 // short-circuited predicates with independent analysis on the same snapshot.
 // Supplemental results never feed back into the production decision.
 func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, input routingInput, missing map[string]bool, names map[uint8]string, stage string) (routingEvaluation, []api.ExplainStep, []string, string, error) {
-	execution := newRoutingExecution()
+	execution := new(routingExecution)
 	input.trace = execution
 	result, err := m.evaluateSpans(spans, input)
 	if err != nil {
@@ -282,7 +273,7 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 	var base uint32
 	profile := m.diagnosticProfile(input.profileID)
 	policy := profileName(profile)
-	for spanIndex, span := range spans {
+	for _, span := range spans {
 		spanBase := base
 		base += span.End - span.Start
 		if input.stage == routeAfterTarget && span.Phase == routingPhaseIngress {
@@ -313,6 +304,7 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			if tail.Action == uint8(consts.MatchActionConditionalJump) {
 				metadata.sources = profile.useSites.sourcesAt(position, metadata)
 			}
+			tailPosition := position + (end - start)
 			if tail.Action == uint8(consts.MatchActionMiss) {
 				start = end + 1
 				continue
@@ -348,7 +340,7 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 						blockStepID = step.ID
 					}
 					blocks = append(blocks, diagnosticBlock{
-						end: position + end - start + tail.Mark, denied: true, reason: parent.reason, stepID: blockStepID,
+						end: tailPosition + tail.Mark, denied: true, reason: parent.reason, stepID: blockStepID,
 					})
 				} else if tail.Action != uint8(consts.MatchActionFlowEnd) {
 					steps = append(steps, step)
@@ -356,7 +348,9 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 				start = end + 1
 				continue
 			}
-			visited := false
+			ruleTrace := execution.steps[position : tailPosition+1]
+			// Jumps from outside the rule can only enter at its first instruction.
+			visited := ruleTrace[0].visited
 			ruleMissing := slices.Clone(parent.missing)
 			if parent.stepID == "" {
 				step.Conditions = slices.Clone(parent.conditions)
@@ -367,7 +361,7 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 				for clauseEnd < end && m.matches[clauseEnd].Action == uint8(consts.MatchActionOr) {
 					clauseEnd++
 				}
-				clause, err := m.explainClause(&predicates, spanIndex, clauseStart, clauseEnd, execution, missing)
+				clause, err := m.explainClause(&predicates, clauseStart, clauseEnd, ruleTrace[clauseStart-start:clauseEnd-start+1], missing)
 				if err != nil {
 					return result, nil, nil, "", err
 				}
@@ -379,9 +373,6 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 				knownMiss = knownMiss || !clause.unknown && clause.value == predicateMiss
 				ambiguous = ambiguous || clause.value == predicateUnknown
 				ruleMissing = append(ruleMissing, clause.missing...)
-				for i := clauseStart; i <= clauseEnd; i++ {
-					visited = visited || execution.visited[routingTracePosition{spanIndex, i}]
-				}
 				clauseStart = clauseEnd + 1
 			}
 			switch {
@@ -394,9 +385,9 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 			}
 			if visited {
 				step.Status, step.Reason = "evaluated", "predicate_"+step.Match
-				if execution.noalive[routingTracePosition{spanIndex, end}] {
+				if execution.steps[tailPosition].noalive {
 					step.Status, step.Reason = "skipped", "outbound_unavailable"
-				} else if tail.Action != uint8(consts.MatchActionConditionalJump) && execution.last == (routingTracePosition{spanIndex, end}) && step.Match != "miss" {
+				} else if tail.Action != uint8(consts.MatchActionConditionalJump) && execution.last == tailPosition && step.Match != "miss" {
 					step.Status, step.Reason = "selected", "terminal_decision"
 					if step.Match == "ambiguous" {
 						step.Reason = "ambiguous_handoff"
@@ -419,7 +410,7 @@ func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, 
 					steps = append(steps, step)
 				}
 				blocks = append(blocks, diagnosticBlock{
-					end: position + end - start + tail.Mark, knownMiss: knownMiss, ambiguous: ambiguous, unknown: unknown,
+					end: tailPosition + tail.Mark, knownMiss: knownMiss, ambiguous: ambiguous, unknown: unknown,
 					denied: parent.denied || visited && (knownMiss || unknown), reason: reason, stepID: blockStepID,
 					missing: ruleMissing, conditions: blockConditions,
 				})

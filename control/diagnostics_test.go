@@ -349,6 +349,11 @@ func TestDiagnosticsSharedFragmentOccurrences(t *testing.T) {
 	if len(steps) != 3 || steps[0].Status != "selected" || steps[1].Status != "not_reached" || steps[0].ID == steps[1].ID {
 		t.Fatalf("shared bytecode confused logical occurrences: %+v", steps)
 	}
+	for i, want := range []string{"evaluated", "supplementary"} {
+		if got := steps[i].Conditions; len(got) != 1 || got[0].Status != want {
+			t.Fatalf("shared predicate occurrence %d: conditions = %+v, want %s", i, got, want)
+		}
+	}
 }
 
 type diagnosticResolver struct{}

@@ -64,7 +64,7 @@ func TestHTTPClientAdmissionSkipsScopesAndSharesResult(t *testing.T) {
 				queries++
 				return tc.allowed
 			}
-			trace := newRoutingExecution()
+			trace := new(routingExecution)
 			spans := m.profiles[m.defaultProfileID]
 			got, err := m.evaluateSpans(spans, routingInput{
 				src: netip.MustParseAddrPort("192.0.2.1:41000"), dst: netip.MustParseAddrPort(tc.destination),
@@ -74,18 +74,21 @@ func TestHTTPClientAdmissionSkipsScopesAndSharesResult(t *testing.T) {
 				t.Fatalf("got %+v, %v, %d admission queries; want %+v, %d queries", got, err, queries, tc.want, tc.queries)
 			}
 			if !tc.allowed {
-				for spanIndex, span := range spans {
+				var base uint32
+				for _, span := range spans {
 					for i := span.Start; i < span.End; i++ {
 						jump := m.matches[i]
 						if jump.Action != uint8(consts.MatchActionConditionalJump) {
 							continue
 						}
-						for j := i + 1; j < i+jump.Mark; j++ {
-							if trace.visited[routingTracePosition{spanIndex, j}] {
+						pos := base + i - span.Start
+						for j := pos + 1; j < pos+jump.Mark; j++ {
+							if trace.steps[j].visited {
 								t.Fatalf("denied client visited HTTP scope instruction %d", j)
 							}
 						}
 					}
+					base += span.End - span.Start
 				}
 			}
 		})

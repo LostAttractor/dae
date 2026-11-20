@@ -69,12 +69,18 @@ func TestConditionalUseSkipsWholeSharedBody(t *testing.T) {
 		{"198.51.100.1", consts.L4ProtoType_TCP, 11, 3},
 		{"192.0.2.1", consts.L4ProtoType_UDP, 11, 3},
 	} {
-		trace := newRoutingExecution()
+		trace := new(routingExecution)
 		got, err := m.evaluateSpans(b.profiles[0].Spans, routingInput{
 			src: netip.AddrPortFrom(netip.MustParseAddr(tc.source), 12345), dst: netip.MustParseAddrPort("203.0.113.1:1499"), l4proto: tc.proto, trace: trace,
 		})
-		if err != nil || got.mark != tc.mark || len(trace.evaluated) > tc.maxEvaluated {
-			t.Fatalf("%+v: result=%+v err=%v evaluated=%d", tc, got, err, len(trace.evaluated))
+		evaluated := 0
+		for _, step := range trace.steps {
+			if step.evaluated {
+				evaluated++
+			}
+		}
+		if err != nil || got.mark != tc.mark || evaluated > tc.maxEvaluated {
+			t.Fatalf("%+v: result=%+v err=%v evaluated=%d", tc, got, err, evaluated)
 		}
 	}
 }
