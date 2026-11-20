@@ -32,19 +32,18 @@ func TestSpinnerUpdatesAndStopsBeforeResults(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var output bytes.Buffer
 		spinner := start(output.WriteString, "Waiting...", showDelay, func() int { return 80 })
-		defer spinner.Stop()
 		time.Sleep(showDelay)
 		synctest.Wait()
-		if !strings.Contains(output.String(), frames[0]+" Waiting...") {
-			t.Fatalf("missing initial frame: %q", output.String())
-		}
 		spinner.Update("Publishing routing...")
 		time.Sleep(frameInterval)
 		synctest.Wait()
+		spinner.Stop()
+		if !strings.Contains(output.String(), frames[0]+" Waiting...") {
+			t.Fatalf("missing initial frame: %q", output.String())
+		}
 		if !strings.Contains(output.String(), frames[1]+" Publishing routing...") {
 			t.Fatalf("stage did not update: %q", output.String())
 		}
-		spinner.Stop()
 		if !strings.HasSuffix(output.String(), clearLine) {
 			t.Fatalf("spinner left its last frame behind: %q", output.String())
 		}
@@ -61,17 +60,15 @@ func TestLiveSpinnerKeepsAuthoritativeStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var output bytes.Buffer
 		spinner := start(output.WriteString, "Connecting...", 0, func() int { return 80 })
-		defer spinner.Stop()
 		synctest.Wait()
-		if got := output.String(); got != clearLine+frames[0]+" Connecting..." {
-			t.Fatalf("initial frame = %q", got)
-		}
 		spinner.Update("Initializing...")
 		spinner.Hint("Queued...")
 		time.Sleep(frameInterval)
 		synctest.Wait()
-		if got := output.String(); !strings.HasSuffix(got, frames[1]+" Initializing...") {
-			t.Fatalf("fallback overwrote live stage: %q", got)
+		spinner.Stop()
+		want := clearLine + frames[0] + " Connecting..." + clearLine + frames[1] + " Initializing..." + clearLine
+		if got := output.String(); got != want {
+			t.Fatalf("stage transitions = %q, want %q", got, want)
 		}
 	})
 }
@@ -123,29 +120,28 @@ func TestSpinnerRedirectedOutputIsSilent(t *testing.T) {
 }
 
 func TestSpinnerShowsElapsedAfterDelay(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var output bytes.Buffer
-		spinner := start(output.WriteString, "Reloading...", 0, func() int { return 80 })
-		defer spinner.Stop()
-		synctest.Wait()
-		if strings.Contains(output.String(), "(") {
-			t.Fatalf("elapsed shown too early: %q", output.String())
-		}
-		time.Sleep(elapsedDelay + frameInterval)
-		synctest.Wait()
-		if !strings.Contains(output.String(), "Reloading... (2s)") {
-			t.Fatalf("missing 2s elapsed suffix: %q", output.String())
-		}
-		time.Sleep(63 * time.Second)
-		synctest.Wait()
-		if !strings.Contains(output.String(), "Reloading... (1m05s)") {
-			t.Fatalf("missing minute elapsed suffix: %q", output.String())
-		}
-		spinner.Stop()
-		for _, segment := range strings.Split(output.String(), clearLine) {
-			if strings.ContainsRune(segment, '\x1b') {
-				t.Fatalf("unexpected escape sequence in spinner frame: %q", segment)
+	for _, tc := range []struct {
+		elapsed time.Duration
+		want    string
+	}{
+		{elapsedDelay - frameInterval, "Reloading..."},
+		{elapsedDelay + frameInterval, "Reloading... (2s)"},
+		{65*time.Second + frameInterval, "Reloading... (1m05s)"},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var output bytes.Buffer
+			spinner := start(output.WriteString, "Reloading...", 0, func() int { return 80 })
+			time.Sleep(tc.elapsed)
+			synctest.Wait()
+			spinner.Stop()
+			if !strings.HasSuffix(output.String(), " "+tc.want+clearLine) {
+				t.Errorf("after %v, expected final frame to end with %q", tc.elapsed, tc.want)
 			}
-		}
-	})
+			for frame := range strings.SplitSeq(output.String(), clearLine) {
+				if strings.ContainsRune(frame, '\x1b') {
+					t.Fatalf("unexpected escape sequence in spinner frame: %q", frame)
+				}
+			}
+		})
+	}
 }
