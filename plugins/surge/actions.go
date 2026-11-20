@@ -8,11 +8,9 @@ import (
 	jsonv1 "encoding/json"
 	json "encoding/json/v2"
 	"errors"
-	"net"
 	"net/http"
 	"time"
 
-	"github.com/daeuniverse/dae/common/macaddr"
 	"github.com/daeuniverse/dae/common/persist"
 	"github.com/daeuniverse/dae/component/plugin"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
@@ -60,12 +58,6 @@ func (e *Engine) HandleAction(ctx context.Context, req plugin.ActionRequest) (pl
 		if err := decodeActionBody(req.Body, &request); err != nil {
 			return plugin.ActionResult{}, err
 		}
-		from, fromErr := macaddr.ParseClient(request.FromMAC)
-		to, toErr := macaddr.ParseClient(request.ToMAC)
-		if fromErr != nil || toErr != nil || from == to {
-			return plugin.ActionResult{}, &plugin.ActionError{Status: http.StatusBadRequest, Message: ErrScriptStoreInvalid.Error(), Err: ErrScriptStoreInvalid}
-		}
-		request.FromMAC, request.ToMAC = net.HardwareAddr(from[:]).String(), net.HardwareAddr(to[:]).String()
 		migrateCtx, cancel := context.WithTimeout(ctx, storeMigrateTimeout)
 		defer cancel()
 		response, err := e.MigrateScriptStore(migrateCtx, request)
