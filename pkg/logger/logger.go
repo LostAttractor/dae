@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"unicode/utf8"
 
@@ -74,17 +75,7 @@ func (f *textFormatter) Format(entry *log.Entry) ([]byte, error) {
 	// Keep the original message and typed fields intact for other log consumers.
 	local := *entry
 	local.Message = terminaltext.Plain(entry.Message)
-	local.Data = make(log.Fields, len(entry.Data))
-	for key, value := range entry.Data {
-		if str, ok := value.(string); ok {
-			if plain := terminaltext.Plain(str); plain != str {
-				value = plain
-			}
-		} else {
-			value = terminaltext.Plain(fmt.Sprint(value))
-		}
-		local.Data[terminaltext.Line(key)] = value
-	}
+	local.Data = textFields(entry.Data)
 	rendered, err := f.base.Format(&local)
 	if err != nil || !bytes.HasPrefix(rendered[start:], []byte("\x1b[")) {
 		return rendered, err
@@ -112,6 +103,43 @@ func (f *textFormatter) Format(entry *log.Entry) ([]byte, error) {
 		entry.Buffer.Truncate(len(rendered))
 	}
 	return rendered, nil
+}
+
+func plainField(value any) (any, bool) {
+	switch v := value.(type) {
+	case string:
+		if plain := terminaltext.Plain(v); plain != v {
+			return plain, true
+		}
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
+		// logrus and fmt.Sprint render these types identically.
+	default:
+		return terminaltext.Plain(fmt.Sprint(v)), true
+	}
+	return value, false
+}
+
+func textFields(fields log.Fields) log.Fields {
+	// logrus copies Data before resolving field name clashes.
+	var sanitized log.Fields
+	for key, value := range fields {
+		plainKey := terminaltext.Line(key)
+		plain, changed := plainField(value)
+		if sanitized == nil && (plainKey != key || changed) {
+			sanitized = maps.Clone(fields)
+		}
+		if sanitized != nil {
+			if plainKey != key {
+				delete(sanitized, key)
+			}
+			// Write every remaining field in iteration order when sanitized keys collide.
+			sanitized[plainKey] = plain
+		}
+	}
+	if sanitized == nil {
+		return fields
+	}
+	return sanitized
 }
 
 // EffectiveLevel resolves a configured level, defaulting to info.

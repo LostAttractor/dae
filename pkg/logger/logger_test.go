@@ -174,3 +174,56 @@ func TestTextFormatterFieldValues(t *testing.T) {
 		})
 	}
 }
+
+func TestTextFormatterKeepsReservedFields(t *testing.T) {
+	for _, color := range []bool{false, true} {
+		formatter := NewTextFormatter(true).(*textFormatter)
+		formatter.base.ForceColors = color
+		want := "level=info msg=check delta=-12 enabled=true fields.level=notice generation=123\n"
+		if color {
+			want = "\x1b[36mINFO\x1b[0m check \x1b[36mdelta\x1b[0m=-12 \x1b[36menabled\x1b[0m=true " +
+				"\x1b[36mfields.level\x1b[0m=notice \x1b[36mgeneration\x1b[0m=123\n"
+		}
+		for _, key := range []string{"level", "le\x1b[31mvel\x1b[0m"} {
+			fields := log.Fields{key: "notice", "enabled": true, "delta": int64(-12), "generation": uint32(123)}
+			entry := &log.Entry{Logger: log.New(), Level: log.InfoLevel, Message: "check", Data: fields}
+			got, err := formatter.Format(entry)
+			if err != nil || string(got) != want {
+				t.Fatalf("color=%v key=%q: got %q, %v; want %q", color, key, got, err, want)
+			}
+			if _, ok := entry.Data["fields.level"]; ok || entry.Data[key] != "notice" || entry.Data["generation"] != uint32(123) {
+				t.Fatalf("formatter mutated original fields: %v", entry.Data)
+			}
+		}
+	}
+}
+
+func BenchmarkTextFormatter(b *testing.B) {
+	for _, test := range []struct {
+		name, message string
+		fields        log.Fields
+	}{
+		{"Route", "route", log.Fields{
+			"network": "tcp4", "action": "forward", "source": "192.0.2.1:1234",
+			"destination": "198.51.100.2:443", "interface": "lan0", "outbound": "direct",
+			"direction": "lan_ingress", "datapath": "kernel", "reason": "policy",
+			"generation": uint32(123), "profile_id": uint32(5), "ifindex": uint32(128), "mark": uint32(0),
+		}},
+		{"Diagnostic", "Read kernel route event ring", log.Fields{
+			"error": errors.New("bad \x1b[31mrecord\x1b[0m"), "interface": "lan0", "generation": uint32(123),
+		}},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			formatter := NewTextFormatter(false)
+			entry := &log.Entry{Logger: log.New(), Level: log.InfoLevel, Message: test.message,
+				Data: test.fields, Buffer: new(bytes.Buffer), Time: time.Date(2026, time.August, 14, 1, 2, 3, 0, time.UTC)}
+			b.ReportAllocs()
+			for b.Loop() {
+				entry.Buffer.Reset()
+				if _, err := formatter.Format(entry); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
