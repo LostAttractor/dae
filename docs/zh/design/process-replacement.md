@@ -12,7 +12,7 @@
 
 - **单进程同 PID exec**：`dae run` 无常驻 supervisor 或主/从进程拆分。替换先关闭旧业务，再以同 PID exec 已打开的目标 ELF（PID 与 `/proc/<pid>/stat` starttime 不变，旧 Go heap、goroutine 和用户态连接全部消失）。因 exec 不跑旧映像 `defer`，Runtime 关闭、持久化 flush、API 排空与插件子进程回收都在 exec 前显式完成。
 - **实例锁（`/var/run/dae.lock`）**：读取配置前加排他锁，启动与 exec 期间同样拒绝同目录第二实例（遗留未上锁文件无害，勿删运行中实例的锁文件）。锁 FD 跨 exec 继承，最后持有者退出时由内核释放。CLI 与短命预检进程不算业务实例。
-- **预检与后代回收**：短生命周期预检进程只跑目标 ELF 的配置解析、`plugin.Preflight`、内核能力检查与不绑业务 BPF 的用户态控制面（读取并校验输入与插件静态 Plan，不建完整 Runtime、活插件实例、`Warm` 或 Worker）。预检借用锁 FD（不解锁）并用 `replacement_pid_map` 临时豁免（正常路径先撤销再 `Wait`，撤销失败禁止回收；异常退出由内核退出 hook 清除防 PID 复用）。daemon 自身设 Linux subreaper，在插件关闭与 `exec.Cmd.Wait` 后检查残留后代——有存活后代则有界终止、回收并判替换失败。
+- **预检与后代回收**：短生命周期预检进程只跑目标 ELF 的配置解析、`Configured.Preflight`、内核能力检查与不绑业务 BPF 的用户态控制面（读取并校验输入与插件静态 Plan，不建完整 Runtime、活插件实例或 Worker）。预检借用锁 FD（不解锁）并用 `replacement_pid_map` 临时豁免（正常路径先撤销再 `Wait`，撤销失败禁止回收；异常退出由内核退出 hook 清除防 PID 复用）。daemon 自身设 Linux subreaper，在插件关闭与 `exec.Cmd.Wait` 后检查残留后代——有存活后代则有界终止、回收并判替换失败。
 - **跨 exec 继承的固定对象**：`dae0`、`dae0peer`、`daens`、实例锁及未变动的 API/observability 监听器经 FD 保留身份。新运行时在提交与就绪确认均成功前只借用、无删除权；保留监听 FD 不等于 HTTP 零中断（旧 Go server 关闭到新 server 启动间可能超时或断连）。
 - **Maps、Pins 与 Guard Bundle**：普通 restart 复用兼容 canonical pins，同进程 reload 共享 Runtime maps；仅进程替换或遗留 guard 恢复创建私有业务 maps（不要求两代私有布局兼容），提交成功后显式发布自身 canonical pins。阻断防护把入口 link、两张 UDP timer maps（`udp_conn_state_map`、`udp_routing_cache_map`，内核 UDP timer 需 map FD/pin 续命，TCP 无 timer）、该代 socket 身份 writer links、exit hook 与 `daemon_identity_map` 成组 pin 在 `/sys/fs/bpf/dae/guards/<link-id>/`。撤旧 guard 须同时释放 canonical 与 guard 两处引用；旧身份 writer 不能经同名 pin 的 `Update` 被覆盖。失败启动关闭时按仍挂载入口与 guard 的实际引用回收无用 `runtime_*` timer pins（检查出错则保守保留）。导出共享网络 links 时先短暂冻结 Runtime links 再复制 FD，提交或释放快照时解冻。
 - **两份 sealed memfd**：
@@ -37,10 +37,10 @@
 
 ## 交接状态
 
-1. **用户态预取与静态准备**：旧 daemon 以自身环境、工作目录和有效参数拉起目标 ELF。校验私有 socket、父身份、继承锁与原期限后，目标执行非交互解析、插件 Preflight、kernel checks 与无业务 BPF 的用户态控制面，拉取配置、include/glob、订阅、模块/依赖、geodata 及插件静态 Plan 并封印原始输入（不读 settings/Registry，不建活插件/执行 `Warm`/启 Worker，不发布客户端集合）。此阶段旧数据面与 API 正常服务，新配置操作返 `409`。成功后父进程先撤 PID 豁免再 `Wait`，随后导出并冻结 kernel links。
+1. **用户态预取与静态准备**：旧 daemon 以自身环境、工作目录和有效参数拉起目标 ELF。校验私有 socket、父身份、继承锁与原期限后，目标执行非交互解析、插件 Preflight、kernel checks 与无业务 BPF 的用户态控制面，拉取配置、include/glob、订阅、模块/依赖、geodata 及插件静态 Plan 并封印原始输入（不读 settings/Registry，不建活插件或启 Worker，不发布客户端集合）。此阶段旧数据面与 API 正常服务，新配置操作返 `409`。成功后父进程先撤 PID 豁免再 `Wait`，随后导出并冻结 kernel links。
 2. **交割准备与 API 排空**：保存监听器与网络对象 FD，记交割起点并编码封印交接描述；成功后才暂停本地与管理 API 业务请求，在原期限内等在途请求结束（旧 server 收到的管理读写返 `503`；本地 operation 路由仅在 server 存活期可查）。排空取消可立即恢复原 handler。写 `STOPPING` 前再查取消；失败则清本轮新增 guard、解冻并按当前接口修补 hook。
 3. **阻断与关闭（不可逆边界）**：将捕获入口 link、UDP timer maps 及身份 hooks/maps 成组 pin 至 `/sys/fs/bpf/dae/guards/<link-id>/`，写 `STOPPING` 并交出固定对象删除权。随后在 Startup 持有的 **15 秒**停机宽限内调 `Runtime.Close()`：关 UDP、监听器与 backlog，对旧 TCP 做 abortive close，等待连接、任务、插件关闭并完成 flush（保留旧回程供发 RST 至旧业务结束；关闭错误不可忽略）。
-4. **同 PID exec 与重建**：收尾子进程回收，停信号接收器并查已排队真停止信号，复核原期限后 exec 目标 ELF。新映像校验并借用继承资源，首次读最终 settings，严格回放冻结输入并建用户态对象；完成后再加载完整私有业务 BPF、构正式插件实例、跑 `Warm`、在 `PrepareKernel` 首度恢复 DomainRegistry 并完成私有投影，最后建透明监听器。原 **3 分钟**事务期限不因 exec 重置。重绑前先释放停用的 wildcard 管理监听器；管理端口与 loopback 观测端口可互换但不跨监听地址复用旧 FD。
+4. **同 PID exec 与重建**：收尾子进程回收，停信号接收器并查已排队真停止信号，复核原期限后 exec 目标 ELF。新映像校验并借用继承资源，首次读最终 settings，严格回放冻结输入并建用户态对象；完成后再加载完整私有业务 BPF、构正式插件实例、在 `PrepareKernel` 首度恢复 DomainRegistry 并完成私有投影，最后建透明监听器。原 **3 分钟**事务期限不因 exec 重置。重绑前先释放停用的 wildcard 管理监听器；管理端口与 loopback 观测端口可互换但不跨监听地址复用旧 FD。
 5. **本地提交的安装阶段**：`CommitReplacement` 先准备当前 settings 的 client ipset/nft 导出，以 checked update 更新 socket lookup、peer 侧 DNS 回复出口及两侧入口 links，再通过 `AfterLink` 把新 host TCX links 挂到旧 guard 之后并 pin（撤旧 guard 前须关闭旧 host link 额外 FD，否则 unpin 仍保活旧入口）。新入口保持 `STOPPING`，`SK_LOOKUP` 在进 `ONLINE` 前拒绝交付（含越过旧入口的迟到包）。
 6. **数据面生效与就绪通知**：同次 `CommitReplacement` 发布已准备的 client ipset/nft 导出，经 `Host.Start` 启插件后台 worker 并启用 Registry 持久化；复核取消、期限与完整入口覆盖后，先落 `/sys/fs/bpf/dae/replacement_pending`，再发布自身 canonical pins（无捕获接口亦写恢复标记），随后逐步撤旧 guard 与旧身份 hooks，使新运行时进入 `ONLINE`。开放 API/observability 后，`ConfirmReady` 在接口仍冻结时校验全部 hook 与 guard 身份，在原期限内发 READY；成功后才移除恢复标记、清理冗余临时 bundles、解冻接口并取得 canonical pins、固定 netns 对象与 Unix API 的正常删除权，完成原 operation。若晚期 READY 失败或取消，新运行时重入 `STOPPING` 并终止，保留恢复标记和防护（不回退旧进程，也不忽略 READY 失败）。API handler 每次启动只发布一次，在继承监听器激活前备齐。
 
@@ -55,7 +55,7 @@
 | 阶段 | 失败后果 |
 | --- | --- |
 | Block 前（配置/端口重叠校验、下载、预取、API 排空取消） | 清理预检进程，保留旧服务与共享导出，重开原 API handler |
-| Block 后（坏 settings、外部占端口、插件构造/`Warm`、BPF 加载、回放失败、发布/READY 失败） | 不可恢复旧业务，保留 pinned guard 与已发布集合，维持 fail-closed 直至成功恢复（绝不靠重新下载绕过回放失败） |
+| Block 后（坏 settings、外部占端口、插件构造、BPF 加载、回放失败、发布/READY 失败） | 不可恢复旧业务，保留 pinned guard 与已发布集合，维持 fail-closed 直至成功恢复（绝不靠重新下载绕过回放失败） |
 
 - **部分发布与清理告警**：客户端集合部分发布或激活失败时保留已应用部分、清临时备份，不回滚共享导出。接管成功后的备份、冗余 guard bundle 与无引用旧 UDP timer pins 清理失败只记警告；状态/拓扑校验失败或提交前撤旧 guard 失败仍为 fatal。普通配置 reload 保留原事务回滚语义。
 - **防护覆盖约束**：guard 仅 pin 实际捕获流量的 LAN ingress 与 WAN egress（同 hook 回程程序不算替代入口）。恢复须覆盖全部旧受管 hook 才可撤旧（撤旧前失败回撤本轮新增 pin；开始撤旧后新防护必须保留；新接口集合覆盖不全则拒绝解除，绝不静默降级）。冷启动恢复期已登记 daemon 可借受限豁免取资源。
@@ -64,13 +64,13 @@
 ## 冻结输入的边界
 
 - 冻结包分别保存：配置原始 bytes 与 include/glob 选择集合（含空匹配）、资产路径与 geodata 内容、按完整加载组记录的资源 cache（已接受响应、依赖、最终位置、有效 cache fallback、普通失败及跳过订阅决定）。回放重做解释，但不重新下载或扫描文件，也不重新纳入预取跳过的订阅。`ErrInputRecording` 与 `ErrInputReplay` 为 fatal，不得被 fallback、兼容解码或可选 skip 吞掉。
-- `Configure → LoadResources → Plan` 无需活插件实例；启用插件缺失 `Resources.Plan` 直接报错，不构造实例兜底。原始输入录制/回放仅限本次初始化上下文，不传播给发布后服务、worker 或后续 reload。普通配置 reload 仍按输入相等复用实例；settings、Registry、Surge store 等可变业务状态不进输入包。
+- `Configure → Prepare → Plan`（`LoadResources`）无需活插件实例；静态与资源模式均在构造实例前提供完整 `Plan`，绝不构造实例兜底。原始输入录制/回放仅限本次初始化上下文，不传播给发布后服务、worker 或后续 reload。普通配置 reload 仍按输入相等复用实例；settings、Registry、Surge store 等可变业务状态不进输入包。
 
 ## 持久化恢复
 
 - **DomainRegistry**：预检不读 settings，也不执行 `Restore`、启用持久化、修补 `.tmp` 或删旧文件。首次 `Restore` 发生在旧 Runtime 关闭并完成 flush、同 PID exec 后的 `PrepareKernel` 中（此时新捕获入口未装，严守单写者约束）：在 control-plane lifecycle 锁内校验 baseline、重放 journal、回收过期记录并建私有内核投影；提交时装新附件并发布集合，随后启插件后台 worker、启用持久化并撤 guard。投影不全不开放流量；未 `Restore` 或启用持久化前失败不写回共享文件；已启用持久化但撤 guard 失败时按单写者正常落盘。健康文件续用原 epoch 与追加位置；坏文件遵循正常重建语义。普通同进程 reload 继续接管内存证据与文件。
 - **Settings**：旧 API 排空关闭并完成 exec 后，新启动只调一次 `settings.Open`，据此准备出站、私有路由与导出（不二次读取）。API 屏障只冻 daemon 写者，不锁外部编辑器；恢复服务后 watcher 照常处理外部变更。
-- **Surge persistent store**：延迟至首次真实 read/write 才读内容——构造、`Warm`、未触 store 的脚本和 `Close` 不读内容、不建目录/JSON/`.lock`（路径与 symlink 规范化仍可能读文件系统元数据）。普通刷新、跨进程写锁与原子保存不变（首次 write 先加载快照再改单键）；坏 JSON/FIFO 错延至真实读写暴露且不覆写坏文件。此机制仅属 Surge，非所有插件统一的延迟恢复协议。
+- **Surge persistent store**：延迟至首次真实 read/write 才读内容——构造、未触 store 的脚本和 `Close` 不读内容、不建目录/JSON/`.lock`（路径与 symlink 规范化仍可能读文件系统元数据）。普通刷新、跨进程写锁与原子保存不变（首次 write 先加载快照再改单键）；坏 JSON/FIFO 错延至真实读写暴露且不覆写坏文件。此机制仅属 Surge，非所有插件统一的延迟恢复协议。
 
 ## UDP 方向与接收权
 

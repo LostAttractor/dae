@@ -37,7 +37,7 @@ plugins {
 
 ## Prometheus metrics
 
-Scrape `/metrics` on dae's shared `api.listen` endpoint (with user authorization) or over the local Unix API; there is no separate port or switch. Collectors register via `plugin.Services.Metrics` with the `dae_plugin_` prefix and `plugin_type` / `plugin_instance` labels:
+Scrape `/metrics` on dae's shared `api.listen` endpoint (with user authorization) or over the local Unix API; there is no separate port or switch. Collectors register via `plugin.RuntimeServices.Metrics` with the `dae_plugin_` prefix and `plugin_type` / `plugin_instance` labels:
 
 | Local name | Type | Additional labels |
 | --- | --- | --- |

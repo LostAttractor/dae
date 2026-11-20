@@ -122,7 +122,7 @@ ServeConn / ServePacketConn
 - 宿主负责 HTTP 消息生命周期、预算、framing、重试与交付；插件负责协议识别与内容处理。中间件收发受控 Request/Response，标准库 Head 仅载元数据，`Body` 是唯一正文入口。
 - `Observe`（随消费推进、不预读不阻塞早响应）、`Snapshot`（有界缓冲、失败恢复原字节与错误）、`Replace` 和 `Transform`（创建新表示、清失效 metadata 并恢复默认交付）均按单条消息按需选择。因新表示要求完整，`206` 部分响应与 `101` 升级连接拒绝 `Replace`/`Transform`。
 - 流式交付属于最终 Response：插件装完变换后显式声明 `DeliveryStreaming`，宿主不猜交付意图（冷流可保留 `Content-Length`/`ETag` 且不必等缓冲满；外层 `Replace` 不继承内层流式策略）。
-- 请求 `Forward` 后不可再装正文，但 `next` 返回时上传可能未完，仍可读 Head 或停观察；响应正文可在 Handler 返回后继续变换，输出 reader 接管输入 `Close` 而不钉住整个 Exchange。辅助请求走 routed `http.Client`，仅转交为下游结果时经 `Exchange.NewResponse` 接管。`Snapshot` 与取消 `Close` 同步发布回放游标且不持锁等源 `Read`，保证取消可立即释放预算。详见[插件正文契约](../../../component/plugin/README.md#messages-bodies-and-ownership)。
+- 请求经宿主转发函数封存后不可再装正文，但 `next` 返回时上传可能未完，仍可读 Head 或停观察；响应正文可在 Handler 返回后继续变换，输出 reader 接管输入 `Close` 而不钉住整个 Exchange。辅助请求走 routed `http.Client`，仅转交为下游结果时经 `Exchange.NewResponse` 接管。`Snapshot(ctx, limit)` 与取消 `Close` 同步发布回放游标且不持锁等源 `Read`，保证取消可立即释放预算。详见[插件正文契约](../../../component/plugin/README.md#messages-bodies-and-ownership)。
 
 ### 按需内容解码与消息提交
 

@@ -54,7 +54,7 @@ Each subsection under `plugins` defines one plugin instance.
 ### Plugin pipeline and routing
 
 - **Execution order**: Plugins run in declaration order: requests follow `A → B → upstream`, and responses follow `B → A`. Each plugin evaluates its scope independently against the request's initial admitted host and port; URL or `Host` rewrites do not activate another plugin's scope. Inside a Surge instance, module declaration order and "first matching script per direction" remain unchanged.
-- **Request-routed vs. pure inspection**: Each `Plan.Scopes` entry carries both capture scope and routing behavior. By default, routing is resolved after HTTP processing; pure inspection plugins that never alter the target and always forward may set `PreserveRoute: true`. Request processing wins on overlapping scopes. Surge automatically marks modules with scripts, URL Rewrite, or Map Local as request-routed.
+- **Request-routed vs. pure inspection**: Each `Plan.HTTP` entry carries both capture scope and routing behavior. By default, routing is resolved after HTTP processing; pure inspection plugins that never alter the target and always forward may set `PreserveRoute: true`. Request processing wins on overlapping scopes. Surge automatically marks modules with scripts, URL Rewrite, or Map Local as request-routed.
 - **Routing resolution**: Request-routed connections pass scope and client admission, run HTTP rules, and then decide outbound, mark, `must`, and `block` from the effective target. A `block` on the original target does not prevent an admitted request from returning a local response or rewriting to an allowed target; a `block` on the new target still rejects it. Pure inspection preserves the existing kernel route, and unadmitted connections follow ordinary routing.
 - **Connection pooling**: Forwarding and script subrequests share connection pools isolated by target, node, outbound, and mark. Traffic stats are attributed to the actual upstream connection.
 
@@ -108,11 +108,11 @@ See [Management page/API](api.md) for status fields, the [Build Guide](../user-g
 
 ### Prometheus metrics
 
-Plugins can register Prometheus metrics via `Services.Metrics`, served alongside core metrics at `/metrics` on the unified API. Built-in `surge` and optional `dns-cache` and `dns-router` already expose metrics. The host automatically attaches `plugin_type` and `plugin_instance` labels, and metrics reset when an instance is rebuilt. See [Metrics and PromQL examples](metrics.md).
+Plugins can register Prometheus metrics via `RuntimeServices.Metrics`, served alongside core metrics at `/metrics` on the unified API. Built-in `surge` and optional `dns-cache` and `dns-router` already expose metrics. The host automatically attaches `plugin_type` and `plugin_instance` labels, and metrics reset when an instance is rebuilt. See [Metrics and PromQL examples](metrics.md).
 
 ### Go plugin persistent storage
 
-Go plugins can persist state through `Services.Storage` (`Get`, `Put`, `Delete`), with an 8 MiB per-value limit, atomic replacement, and disk sync:
+Go plugins can persist state through `RuntimeServices.Storage` (`Get`, `Put`, `Delete`), with an 8 MiB per-value limit, atomic replacement, and disk sync:
 
 - **Location and permissions**: Stored under `DAE_LOCATION_CACHE/plugins/state/` (default base `/var/lib/dae`), with mode `0700` for new directories and `0600` for files.
 - **Directory layout**: Default instances (where instance ID equals type) use `<type>/`; named instances use `<type>@<instance>/` (for example, `plugins/state/bilijump/` and `plugins/state/bilijump@personal/`). Type and instance names are escaped separately (including `@`), preventing collisions. Paths do not depend on instance count, so adding another instance never moves existing data.

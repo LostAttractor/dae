@@ -269,7 +269,7 @@ bilijump:example.com/dae-mitm-bilijump
 demo:example.com/dae-mitm-demo
 ```
 
-- Type names must be unique CLI names matching `[a-z][a-z0-9_-]*` (`ca`, `status`, and `help` are reserved). Runtime instance order belongs in `plugins {}`.
+- Type names must be unique CLI names matching `[a-z][a-z0-9_-]*` (`status` and `help` are reserved). Runtime instance order belongs in `plugins {}`.
 - Each plugin package exports `Plugin` (`plugin.Definition` with `Configure` and optional `Commands`).
 - For published modules, run `go get <module>@<version>`. For local development beside `dae`, create a local `go.work` (use `go work use` if one already exists; do not commit `go.work`):
 

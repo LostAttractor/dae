@@ -182,8 +182,7 @@ client {
 | `PUT /api/selectors/{name}` | 管理员：通过 `{"node_id":"状态返回的 ID"}` 选择节点 |
 | `DELETE /api/selectors/{name}` | 管理员：恢复显式 `selector(n)`；未配置默认返回 `409` |
 | `POST /api/probes` | 管理员：`{"outbound":"manual","node_id":"节点 ID"}` 探测单节点（省略或留空 `node_id` 探测整个出站）→ `202` 返回接受的节点 ID |
-| `POST /api/plugins/{instance}/scripts/run` | 管理员：`{"module":"tools","script":"demo.tool","mac":"02:00:00:00:00:50"}` 触发已有 cron/generic 任务 → `202` 返回运行编号与受理状态 |
-| `POST /api/plugins/{instance}/store/migrate` | 管理员：`{"from_mac":"02:00:00:00:00:11","to_mac":"02:00:00:00:00:22"}` 移动设备存储分区 → 同步 `200` 返回 `instance`、规范化 MAC 与 `keys_moved`（不返回值） |
+| `POST /api/plugins/{instance}/actions/{action}` | 管理员：调用活动插件实例定义的动作（如 Surge `scripts/run` → `202` 返回运行编号与受理状态；`store/migrate` → 同步 `200` 返回 `instance`、规范化 MAC 与 `keys_moved`，不返回值） |
 | `POST /api/resources/refresh` | 管理员：空正文，刷新已接受配置的资源 → `202` 返回操作 ID |
 | `GET /api/resources` | 管理员：最近一次 API/自动刷新操作及下次计划检查时间 |
 | `POST /api/operations` | 管理员：提交 `reload`、`suspend` 或 `refresh` → `202` 返回唯一操作 ID |
@@ -203,13 +202,13 @@ MITM 状态中 `override: null` 表示继承配置，`default` 为配置对该�
 
 ### Surge 脚本、存储迁移与通知
 
-- **手动触发脚本**：`POST /api/plugins/{instance}/scripts/run` 异步受理（`202`，响应结束后继续执行；后台 HTTP 始终走 daemon 路由）。省略 `mac` 恒在本机执行（绝不自动选中唯一 LAN 设备，不依赖 LAN 发现、MITM 或 CA）；显式 `mac` 仅限开启 LAN 隔离的脚本且目标设备当前已启用 MITM。cron 每次本机执行一次，开启隔离时另对各已启用 LAN 设备按 MAC 各执行一次（共享脚本仅本机一次）；显式启用 MAC 不要求在线，all/IP/CIDR 仅枚举宿主已知 LAN 设备。
+- **手动触发脚本**：`POST /api/plugins/{instance}/actions/scripts/run` 异步受理（`202`，响应结束后继续执行；后台 HTTP 始终走 daemon 路由）。省略 `mac` 恒在本机执行（绝不自动选中唯一 LAN 设备，不依赖 LAN 发现、MITM 或 CA）；显式 `mac` 仅限开启 LAN 隔离的脚本且目标设备当前已启用 MITM。cron 每次本机执行一次，开启隔离时另对各已启用 LAN 设备按 MAC 各执行一次（共享脚本仅本机一次）；显式启用 MAC 不要求在线，all/IP/CIDR 仅枚举宿主已知 LAN 设备。
   - 通过 `/api/status` 的 `plugins[].details.modules[].tasks` 查询进度（本机行在前，设备行按 MAC 排序；`unknown` 不可执行；status/list 只读快照不做设备发现 I/O；发现失败只影响设备行或模块告警，不阻断本机也不复用过期目标）。
   - `status.scope` 表示有效执行域（仅 device 含 `status.mac`），`type` 为 `cron`/`generic`，`runs` 按任务与执行域计数，`last_trigger` 为 `cron`/`http-api`。generic 任务空闲即 ready。按 `(instance, module, name)` 计数与消歧。只保留最新一次尝试；重载重置计数；手动执行不影响 cron 计划。不支持内联源码、参数覆盖或自动重试。
   - 错误码：`404` 实例或任务不存在；`400` 名称歧义、MAC 非法或未隔离脚本传入 MAC（应省略 MAC）；`409` 设备未启用或同执行域任务忙碌；`503` worker 未激活或设备发现不可用。
   - CLI 入口（需 daemon 运行中）：`dae plugins surge list`（支持 `--instance`、`--module`、`--json`）与 `dae plugins surge run demo.tool --instance surge --module tools`（`--json` 输出受理快照）。详见[手动触发](surge-module.md#手动触发)。
 - **LAN 隔离与持久化存储**：Surge 实例 `isolate_lan` 默认 `true`，可在模块描述符或 `script { name: '脚本名' isolate_lan: false }` 覆盖（优先级：脚本 > 模块 > 实例，不改 `.sgmodule` 语法）。本机始终使用本机分区；开启隔离的 LAN 按宿主确认的直连 MAC 分区（`unknown` 身份读返回 `null`、写/删返回 `false`、跳过 DNS 脚本缓存）；关闭隔离时全部来源共享本机分区与缓存（上报 scope 为 `local`，会跨客户端共享 Cookie/token）。capture 与 cron 须一致才能共享状态。修改隔离策略不会自动迁移、合并或删除已有分区。`store` 独立控制持久化（单文件结构为 分区 → keys → strings，每实例上限 64 MiB、单值上限 4 MiB）。
-- **设备存储迁移（`POST /api/plugins/{instance}/store/migrate`）**：同步移动所选实例旧 MAC 分区的全部 `$persistentStore` 键值至新 MAC 并删除旧分区（不按模块/脚本筛选；拒绝合并或覆盖，目标分区即使为空也返回 `409`）。
+- **设备存储迁移（`POST /api/plugins/{instance}/actions/store/migrate`）**：同步移动所选实例旧 MAC 分区的全部 `$persistentStore` 键值至新 MAC 并删除旧分区（不按模块/脚本筛选；拒绝合并或覆盖，目标分区即使为空也返回 `409`）。
   - 两个地址须为不同的非零单播 6 字节 MAC（不接受 `local`/`unknown`）；不要求设备在线或开启 MITM。
   - 错误码：`400` MAC 非法或相同；`404` 实例或源分区不存在；`409` 目标已存在或源/目标存在运行中脚本（含重载重叠代际）；`503` 能力/Runtime 不可用或固定 5 秒锁等待取消/超时（仅约束锁等待，不保证硬中断文件 I/O）。
   - 运行 `dae plugins surge store migrate 02:00:00:00:00:11 02:00:00:00:00:22 --instance surge` 前，请先停用旧 MAC 流量与后台资格、确认目标 MAC 无数据，并停止其他进程对同一存储文件的写入（跨进程文件锁仅串行化提交，不保护其他进程的整段脚本执行）。

@@ -29,7 +29,7 @@ plugins {
 - **布尔简写**：当实例名等于类型且无私有参数时，`plugins { youtube: true }` 等价于 `youtube {}`，`youtube: false` 等价于 `youtube { enabled: false }`。配置格式化输出优先使用简写，并在配置块中省略与实例名相同的 `type` 和默认的 `enabled: true`（不省略私有参数）。两种写法共用实例名、重复 ID 和布尔校验；简写不支持函数或 annotation。
 - **默认值与启停**：实例默认启用，设 `enabled: false` 关闭。`mitm.enabled` 默认关闭，只控制 HTTP/MITM，不影响 DNS、路由或后台任务。Surge 的 `store` 默认为 `true`，按实例 ID 自动保存在 `DAE_LOCATION_CACHE/plugins/<ID>/surge-store.json`（不同实例数据隔离；设 `store: false` 改为仅实例内存存储）。
 - **启用与关闭插件的校验差异**：启用插件若出现未编译类型、重复 ID 或未知字段会直接报错。关闭的插件会跳过配置解析、资源准备、实例构造和后台任务，允许在配置中保留尚未编入的类型及其私有参数。
-- **预检与重载**：启动和重载先校验所有启用实例的类型是否已编译，再调用 `Configure` 校验配置，并准备静态 `Plan` 与外部资源，之后才处理订阅、eBPF、连通性检查并构造正式实例。例如排在后面的 `bilijump` 未编译时会立即报错，不会先等前面的 Surge 模块下载。普通 `dae reload` 会刷新插件声明的外部资源，比较有效配置和资源内容（内置 Surge 比较模块及其依赖脚本），只重建发生变化的实例。刷新失败时回退到完整有效缓存或拒绝本次重载，不会把资源失败当成删除实例；静态校验或资源准备失败均保持当前控制平面不变。插件开发侧的 `Definition.Resources`、`LoadResources`/`BuildInstances` 及进程替换约束见[插件 API（英文）](../../../component/plugin/README.md#configuration-preflight-and-preparation)。
+- **预检与重载**：启动和重载先校验所有启用实例的类型是否已编译，再调用 `Configure` 校验配置，并准备静态 `Plan` 与外部资源，之后才处理订阅、eBPF、连通性检查并构造正式实例。例如排在后面的 `bilijump` 未编译时会立即报错，不会先等前面的 Surge 模块下载。普通 `dae reload` 会刷新插件声明的外部资源，比较有效配置和资源内容（内置 Surge 比较模块及其依赖脚本），只重建发生变化的实例。刷新失败时回退到完整有效缓存或拒绝本次重载，不会把资源失败当成删除实例；静态校验或资源准备失败均保持当前控制平面不变。插件开发侧的 `Configured`/`Prepared`、`LoadResources`/`BuildInstances` 及进程替换约束见[插件 API（英文）](../../../component/plugin/README.md#configuration-preflight-and-preparation)。
 - **交接与排空**：未变化的实例保留后台任务、缓存、内存状态和指标。被替换的实例在交接后，旧协议宿主会在默认 5 秒的排空预算内完成已开始的 HTTP 请求，超时后取消请求并关闭连接；待最后一个活动宿主释放实例且后台任务退出后，才取消后台任务并关闭实例资源。捕获与路由声明未变时，实例更新不会重建内核路由。后台任务队列、等待预算和缓存策略由各插件自行定义，宿主无法改写已经返回的响应。
 
 ### 路径、CA 与客户端设置
@@ -54,7 +54,7 @@ plugins {
 ### 插件链与路由判定
 
 - **执行顺序**：插件按声明顺序串联执行——请求按 `A → B → 上游`，响应按 `B → A`。每个插件独立评估 scope，判断依据是当前请求进入插件链前准入的主机与端口；URL 或 `Host` 改写不会激活其他插件的 scope。单个 Surge 实例内部仍维持模块声明顺序与“每方向仅运行首个匹配脚本”的行为。
-- **请求路由与纯检查**：每个 `Plan.Scopes` 条目同时携带捕获范围和路由属性。默认在 HTTP 处理后再决定路由；仅检查不改目标且始终转发的插件可声明 `PreserveRoute: true`。范围重叠时请求处理优先；Surge 会自动将含脚本、URL Rewrite 或 Map Local 的模块归为请求路由。
+- **请求路由与纯检查**：每个 `Plan.HTTP` 条目同时携带捕获范围和路由属性。默认在 HTTP 处理后再决定路由；仅检查不改目标且始终转发的插件可声明 `PreserveRoute: true`。范围重叠时请求处理优先；Surge 会自动将含脚本、URL Rewrite 或 Map Local 的模块归为请求路由。
 - **路由求值**：请求型连接先通过 scope 与客户端准入，执行 HTTP 规则后，再按有效目标决定出站、mark、`must` 和 `block`。原目标命中 `block` 不会阻断已准入请求生成本地响应或改写到允许的目标，但改写后的新目标命中 `block` 仍会拒绝。纯检查保留原有内核路由；未准入连接走普通路由。
 - **连接池**：转发和脚本子请求共用连接池，按目标、节点、出站和 mark 隔离；流量统计归属实际上游连接。
 
@@ -108,11 +108,11 @@ HTTP/3 复用同一 CA、客户端开关与插件 scope，没有单独开关：
 
 ### Prometheus 指标
 
-插件可通过 `Services.Metrics` 注册 Prometheus 指标，与核心指标一并由统一 API 的 `/metrics` 暴露。内置 `surge` 及可选的 `dns-cache`、`dns-router` 已提供指标。宿主会自动附加 `plugin_type` 和 `plugin_instance` 标签，指标随实例重建重置。详见[指标与 PromQL 示例](metrics.md)。
+插件可通过 `RuntimeServices.Metrics` 注册 Prometheus 指标，与核心指标一并由统一 API 的 `/metrics` 暴露。内置 `surge` 及可选的 `dns-cache`、`dns-router` 已提供指标。宿主会自动附加 `plugin_type` 和 `plugin_instance` 标签，指标随实例重建重置。详见[指标与 PromQL 示例](metrics.md)。
 
 ### Go 插件持久化存储
 
-Go 插件可通过 `Services.Storage` 使用 `Get`、`Put`、`Delete` 持久化实例状态，单值上限 8 MiB，支持原子替换并同步磁盘：
+Go 插件可通过 `RuntimeServices.Storage` 使用 `Get`、`Put`、`Delete` 持久化实例状态，单值上限 8 MiB，支持原子替换并同步磁盘：
 
 - **目录与权限**：保存在 `DAE_LOCATION_CACHE/plugins/state/`（默认基目录 `/var/lib/dae`），新目录权限 `0700`，文件权限 `0600`。
 - **路径命名**：默认实例（实例名等于类型名）使用 `<类型>/`，命名实例使用 `<类型>@<实例名>/`（如 `plugins/state/bilijump/` 与 `plugins/state/bilijump@personal/`）。类型名与实例名分别转义（含 `@`），避免状态串用。路径与实例总数无关，新增实例不会移动已有数据。

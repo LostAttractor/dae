@@ -15,9 +15,9 @@ dae 建立在 eBPF 数据路径之上：普通直连流量留在内核快速路�
 | `component/mitm`、`component/pluginhost`、`component/plugin` | 协议连接宿主、插件实例/后台任务/存储/指标所有权与公开 API |
 | `plugins/surge`、`plugins/dns-cache`、`plugins/dns-router` | sgmodule 支持、DNS 应答缓存与 DNS 解析策略/传输 |
 | `pkg/outbound` | 客户端协议、传输、拨号链与会话基础能力（不依赖控制面或业务插件） |
-| `pkg/config_parser` | 配置解析基础能力（`grammar` 存语法，`internal/dae_config` 存生成的 Go 解析器） |
+| `pkg/config_parser`、`pkg/dnswire` | 配置解析基础能力（`grammar` 存语法，`internal/dae_config` 存生成的 Go 解析器）及严格的 DNS 报文解包与校验 |
 | `api`、`api/client` | 公开数据契约与独立 HTTP/Unix 客户端 |
-| `client/cli`、`client/status` | 终端命令与 API 状态展示 |
+| `client/cli`、`client/plugincli`、`client/status` | 终端命令、不依赖守护进程的插件 CLI 辅助包与 API 状态展示 |
 | `web`、`internal/webui` | 独立前端源码与构建、产物嵌入及静态托管 |
 | `internal/apiserver` | TCP/Unix 监听、HTTP 路由、鉴权、请求校验与重载等待（经存储接口访问控制面） |
 | `component/settings`、`component/clientset` | 设置持久化与客户端集合 |
@@ -69,7 +69,7 @@ MITM 是可选组件，自有业务插件的实现、测试和文档集中在 `p
 
 ## DNS
 
-核心 `dns_relay.go` / `dns_stream.go` 透明转发 TCP/UDP 53；`dns_observer.go` 在交付前登记应答证据（包括缓存回放），插件 observer 在成功交付后观察。报文须经 `netutils.UnpackDnsMessage` 严格解析后才进入插件和证据登记。
+核心 `dns_relay.go` / `dns_stream.go` 透明转发 TCP/UDP 53；`dns_observer.go` 在交付前登记应答证据（包括缓存回放），插件 observer 在成功交付后观察。报文须经 `dnswire.UnpackMessage`（`pkg/dnswire`）严格解析后才进入插件和证据登记。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -159,7 +159,7 @@ policy 内的 `rules {}` 与出站规则共用过滤条件解析、别名和数�
 ### Runtime、ControlPlane 与接口管理
 
 - **`Runtime` 与代际状态**：`Runtime` 持有监听循环（TCP/UDP 原始监听 FD 经 `SyscallConn.Control` 注册并直接服务，无额外 FD 副本）、内核挂载、TCP 集合、UDP endpoint 与跨代连接 maps；`BPFState` 与 `ControlPlane` 仅属单一配置代。候选在独立规则、位图、LPM、策略、出站与 API 观察表中准备，失败可独立关闭。静态规则只上传一次；发布前排空旧 API 写入，仅刷新 selector 和变动的 client LPM 槽位。profile ID 在本代内从 1 分配（`0` 为用户态默认策略）。复制的域名证据按新条件重投影，TCX 按接口用 `link.Update` 原位替换（无全局暂停；多接口切换不是单一原子事务）。
-- **`ControlPlane` 构造**：先校验配置，在不绑定业务 BPF 的用户态核心中准备出站、路由、连通性和完整插件静态 Plan，再绑定内核准备结果并构造正式服务。正式 Runtime 在代理长连接前先装最小 socket-owner hooks，完整业务 BPF 留到用户态准备完成后；连通性在绑定前保留逻辑 lease，投影时才发 fallback token。插件拆分 `LoadResources` 与 `BuildInstances`，进程替换预取只执行前者，不创建 VM、`Warm` 或 Worker。失败候选先取消准备再走统一关闭顺序，保留构造与清理错误；内核与用户态关闭阶段保持独立。
+- **`ControlPlane` 构造**：先校验配置，在不绑定业务 BPF 的用户态核心中准备出站、路由、连通性和完整插件静态 Plan，再绑定内核准备结果并构造正式服务。正式 Runtime 在代理长连接前先装最小 socket-owner hooks，完整业务 BPF 留到用户态准备完成后；连通性在绑定前保留逻辑 lease，投影时才发 fallback token。插件拆分 `LoadResources` 与 `BuildInstances`，进程替换预取只执行前者，不创建 VM 或 Worker。失败候选先取消准备再走统一关闭顺序，保留构造与清理错误；内核与用户态关闭阶段保持独立。
 - **`InterfaceManager` 与 `HostNetworkMonitor`**：Runtime 的 `InterfaceManager` 持有唯一 link netlink 订阅和接口缓存，控制面与插件借用 scope。接口新增/删除/重命名回调有序；同名接口的 carrier/operstate 变化经可合并通知送往 `HostNetworkMonitor`，不重触绑定回调。监控器独立订阅地址、路由和策略规则事件，通过全量 dump 重建快照（事件只是刷新提示，不证明连通性；订阅中断与恢复亦触发刷新）。共享 link 事件源仅在完整进程退出时关闭。
 - **生命周期与直通边界**：交接 ABI、TCP 归属及退出/接管契约见[连接状态与重载生命周期（英文）](../../en/design/connection-lifecycle.md)，代际分发、插件准入与排空见[配置与插件交接（英文）](../../en/design/connection-lifecycle.md#configuration-and-plugin-handover)。除自动接管的 DNS 53 外，未命中显式捕获或用户态路由的 direct 流量始终走 eBPF 直通：正向域名条件缺 DNS 映射时不扩大捕获，内核只筛候选、MITM 主机名判断留在用户态，DNS 尊重 `must` 与 API 直通前缀且不影响无关 UDP 源会话。
 

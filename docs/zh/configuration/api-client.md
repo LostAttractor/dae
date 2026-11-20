@@ -227,6 +227,7 @@ server {
 | `api/client` | 可并发复用的 HTTP/Unix Go SDK、鉴权、JSON 与类型化错误 |
 | `client/status` | 本体状态快照与通用插件摘要渲染（无运行时访问） |
 | `client/cli` | 共用连接参数、实例筛选及显式插件命令注册 |
+| `client/plugincli` | 不依赖守护进程的插件 CLI 注册、强类型状态解码与动作调用辅助包（`dae` 与 `dae-client` 共用） |
 | `plugins/surge/api`、`plugins/surge/client` | Surge 报告 Schema、解码、展示与轻量 CLI 命令 |
 | `web` | 前端源码、浏览器请求层与独立构建 |
 | `internal/webui` | 嵌入与静态托管前端构建产物 |
@@ -255,7 +256,7 @@ server {
 | `GET /api/resources` | `ResourceRefreshStatus`；管理员；最近一次 API/自动刷新与 `next_check` |
 | `POST /api/operations` | `202` + `Operation`；管理员；提交 `reload`、`suspend` 或 `refresh` |
 | `GET /api/operations/{id}` | `Operation`；管理员（未知或过期 ID 返回 `404`） |
-| `POST /api/plugins/{instance}/store/migrate` | `200` + `ScriptStoreMigrateResponse`；管理员，`{from_mac, to_mac}`，同步移动，不返回存储值 |
+| `POST /api/plugins/{instance}/actions/{action}` | 管理员；调用活动插件实例定义的动作（如 Surge `scripts/run` → `202`、`store/migrate` → 同步 `200`，不返回存储值） |
 | `GET /api/device` | `DeviceState`；已识别直连 LAN，仅 TCP |
 | `GET /api/device/status` | `DeviceStatus`；按 MAC 归属的用户态上游统计，仅直连 LAN |
 | `POST /api/device/mitm-tests` | `201` + `MITMTest`；空正文，创建短期浏览器挑战 |
@@ -346,7 +347,7 @@ func main() {
 ```
 
 - 长期复用单个 `api/client.Client`，用可取消的 context 控制请求，通过 `errors.As(err, &apiErr)`（`*client.Error` → `StatusCode`）读取 HTTP 状态码。
-- 常用方法包括 `Status`、`Selectors`、`SelectNode`、`ResetSelector`、`Probe`（`api.ProbeRequest{Outbound, NodeID}`）、`Device`、`DeviceStatus`、`SetMembership`、`SetMITM(ctx, false, fingerprint)`（显式关闭）、`ResetMITM(ctx, fingerprint)`（恢复配置）、`Certificate`、`StartMITMTest`、`MITMTest`、`VerifyMITM`、`RefreshResources`、`ResourceRefreshStatus`、`SubmitOperation`（`api.OperationRequest{Kind, Abort}`，`Abort` 仅用于 `reload`/`suspend`，见[资源刷新](api.md#资源刷新)）、`Operation` 与 `MigrateScriptStore`（固定 `5s` 可取消锁等待预算，遇到 `500`/超时不得自动重试）。
+- 常用方法包括 `Status`、`Selectors`、`SelectNode`、`ResetSelector`、`Probe`（`api.ProbeRequest{Outbound, NodeID}`）、`Device`、`DeviceStatus`、`SetMembership`、`SetMITM(ctx, false, fingerprint)`（显式关闭）、`ResetMITM(ctx, fingerprint)`（恢复配置）、`Certificate`、`StartMITMTest`、`MITMTest`、`VerifyMITM`、`RefreshResources`、`ResourceRefreshStatus`、`SubmitOperation`（`api.OperationRequest{Kind, Abort}`，`Abort` 仅用于 `reload`/`suspend`，见[资源刷新](api.md#资源刷新)）、`Operation` 与 `InvokePluginAction`（调用 `POST /api/plugins/{instance}/actions/{action}`，如 Surge `scripts/run` 与 `store/migrate`；后者固定 `5s` 可取消锁等待预算，遇到 `500`/超时不得自动重试）。
 - 建议按需轮询（如 2 秒一次），遇到 `503` 时保留上一快照并退避。当前无推送流或跨请求事务，SDK 也不自动重试写请求——超时后请重新查询状态。
 
 ## 证书、远程操作与性能采集

@@ -244,8 +244,8 @@ SUDO="sudo -n" OUT=/tmp/qexp-ab scripts/tests/queueing/matrix.sh /tmp/before.tes
 
 ### 核心验证契约
 
-- **Block 前用户态预取**：目标 ELF 在 Block 前运行配置解析、插件 Preflight、内核能力检查与无业务 BPF 的用户态 plane，读取并封印原始输入（`handoff.Protocol` 须一致；64 KiB 交接描述与独立输入 memfd 分开，单输入/资源组上限 **128 MiB**，总包上限 **512 MiB**）。此阶段不构造活插件/VM、不跑 `Warm`/Worker、不读 settings/Registry；旧 API/数据面继续服务，新配置操作返回 409。
-- **严苛回放与初始化顺序**：exec 后仅初始化 reader 绑定严格回放（`ErrInputRecording`/`ErrInputReplay` 致命，不得回退 live I/O 或 skip），先恢复主线程 `/proc/self/comm`（确保 `pname()` 路由不变）与最小 socket-owner hooks，读取最终 `settings.Open` 一次，再绑定业务 BPF、执行 `Warm` 并在 `PrepareKernel` 首次恢复 `DomainRegistry`（旧写者已关闭并 flush）。经校验的 sealed exec 恢复会跳过目标 ELF 已通过的 `CheckKernelFeatures`，仍跑插件 Configure/Preflight 与业务 BPF 验证。
+- **Block 前用户态预取**：目标 ELF 在 Block 前运行配置解析、插件 Preflight、内核能力检查与无业务 BPF 的用户态 plane，读取并封印原始输入（`handoff.Protocol` 须一致；64 KiB 交接描述与独立输入 memfd 分开，单输入/资源组上限 **128 MiB**，总包上限 **512 MiB**）。此阶段不构造活插件/VM、不启 Worker、不读 settings/Registry；旧 API/数据面继续服务，新配置操作返回 409。
+- **严苛回放与初始化顺序**：exec 后仅初始化 reader 绑定严格回放（`ErrInputRecording`/`ErrInputReplay` 致命，不得回退 live I/O 或 skip），先恢复主线程 `/proc/self/comm`（确保 `pname()` 路由不变）与最小 socket-owner hooks，读取最终 `settings.Open` 一次，再绑定业务 BPF、构造插件实例并在 `PrepareKernel` 首次恢复 `DomainRegistry`（旧写者已关闭并 flush）。经校验的 sealed exec 恢复会跳过目标 ELF 已通过的 `CheckKernelFeatures`，仍跑插件 Configure/Preflight 与业务 BPF 验证。
 - **生效点、就绪与清理边界**：`ONLINE` 是本运行时数据面生效点，`ConfirmReady` 在接口冻结期间复核全部 hook 后发 READY，成功才解除冻结、清除恢复标记并取得正常删除权（晚期 READY 失败或取消须重新阻断并终止，不可忽略）。已提交运行时的冗余 guard-bundle、无引用旧 UDP timer pins 和成功接管后的导出备份清理失败仅记告警；状态/拓扑校验及提交前撤旧 guard 失败仍为 fatal。
 
 ### 测试命令与覆盖范围
@@ -254,7 +254,7 @@ SUDO="sudo -n" OUT=/tmp/qexp-ab scripts/tests/queueing/matrix.sh /tmp/before.tes
 | --- | --- | --- |
 | 协议与生命周期 | 无 root | 不同/同 ELF `TestSelfExec`（PID/starttime 恒定、新 heap、FD 白名单、子进程回收）、sealed memfd、信号屏障、撤销 PID 豁免后再回收、虚拟时间生命周期预算、快照 FD 一次性移交 |
 | Registry 与 settings 恢复 | 无 root | 单写者最终状态恢复与新规则投影、未启用持久化关闭不写回、投影失败保 staging、最终 settings 读取及坏配置拒绝 |
-| Surge 惰性存储（QuickJS & Node） | 无 root（Node 需 cgroup v2 委派） | 构造/`Warm`/无存储脚本/`Close` 不读盘不建文件、首次访问前共享、外部原子替换、坏 JSON/FIFO 失败与修复重试、跨进程合并 |
+| Surge 惰性存储（QuickJS & Node） | 无 root（Node 需 cgroup v2 委派） | 构造/无存储脚本/`Close` 不读盘不建文件、首次访问前共享、外部原子替换、坏 JSON/FIFO 失败与修复重试、跨进程合并 |
 | systemd exec 原语 | root（无 BPF） | 唯一命名临时 `Type=simple`/`Type=notify`（`NotifyAccess=main / Restart=no / KillMode=control-group`）单元：MainPID/starttime 恒定、代际证据、RELOADING → READY、正常 stop、`Result=signal`（退出自动清理） |
 | 端到端业务热替换 | root | 隔离 PID/网络/挂载命名空间、私有 `/run` 与 bpffs，详见下文 |
 

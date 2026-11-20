@@ -227,6 +227,7 @@ Proxy contract and boundaries:
 | `api/client` | Concurrent reusable HTTP/Unix SDK, authentication, JSON, typed errors |
 | `client/status` | Daemon snapshot rendering and generic plugin summaries (no runtime access) |
 | `client/cli` | Shared API flags, instance filtering, explicit plugin command registration |
+| `client/plugincli` | Daemon-free plugin CLI registration, typed status decoding, and action helpers shared by `dae` and `dae-client` |
 | `plugins/surge/api`, `plugins/surge/client` | Surge report schema, decoding, display, and lightweight CLI commands |
 | `web` | Frontend source, browser requests, and independent build |
 | `internal/webui` | Embedding and static serving of frontend build output |
@@ -255,7 +256,7 @@ See [Decision explanations and client management](explain.md) for read-only expl
 | `GET /api/resources` | `ResourceRefreshStatus`; admin; latest API/auto refresh and `next_check` |
 | `POST /api/operations` | `202` + `Operation`; admin; submit `reload`, `suspend`, or `refresh` |
 | `GET /api/operations/{id}` | `Operation`; admin (`404` for unknown/expired ID) |
-| `POST /api/plugins/{instance}/store/migrate` | `200` + `ScriptStoreMigrateResponse`; admin, `{from_mac, to_mac}`, synchronous, never returns values |
+| `POST /api/plugins/{instance}/actions/{action}` | Admin; invokes a plugin-defined action (e.g., Surge `scripts/run` → `202`, `store/migrate` → synchronous `200`, never returns stored values) |
 | `GET /api/device` | `DeviceState`; verified direct LAN caller, TCP only |
 | `GET /api/device/status` | `DeviceStatus`; MAC-attributed userspace upstream stats, verified direct LAN only |
 | `POST /api/device/mitm-tests` | `201` + `MITMTest`; empty body, creates short-lived browser challenge |
@@ -346,7 +347,7 @@ func main() {
 ```
 
 - Reuse a single `api/client.Client` across requests with cancelable contexts; inspect HTTP errors via `errors.As(err, &apiErr)` (`*client.Error` → `StatusCode`).
-- Available helpers include `Status`, `Selectors`, `SelectNode`, `ResetSelector`, `Probe` (`api.ProbeRequest{Outbound, NodeID}`), `Device`, `DeviceStatus`, `SetMembership`, `SetMITM(ctx, false, fingerprint)` (explicit off), `ResetMITM(ctx, fingerprint)` (restore default), `Certificate`, `StartMITMTest`, `MITMTest`, `VerifyMITM`, `RefreshResources`, `ResourceRefreshStatus`, `SubmitOperation` (`api.OperationRequest{Kind, Abort}`—`Abort` for `reload`/`suspend` only; see [resource refresh](api.md#resource-refresh)), `Operation`, and `MigrateScriptStore` (`5s` cancellable lock-wait budget; never auto-retry on `500`/timeout).
+- Available helpers include `Status`, `Selectors`, `SelectNode`, `ResetSelector`, `Probe` (`api.ProbeRequest{Outbound, NodeID}`), `Device`, `DeviceStatus`, `SetMembership`, `SetMITM(ctx, false, fingerprint)` (explicit off), `ResetMITM(ctx, fingerprint)` (restore default), `Certificate`, `StartMITMTest`, `MITMTest`, `VerifyMITM`, `RefreshResources`, `ResourceRefreshStatus`, `SubmitOperation` (`api.OperationRequest{Kind, Abort}`—`Abort` for `reload`/`suspend` only; see [resource refresh](api.md#resource-refresh)), `Operation`, and `InvokePluginAction` (calls `POST /api/plugins/{instance}/actions/{action}`, such as Surge `scripts/run` and `store/migrate`; `store/migrate` uses a `5s` cancellable lock-wait budget and must never auto-retry on `500`/timeout).
 - Poll at a sensible interval (e.g., 2 seconds), keep the last snapshot and back off on `503`. There is no push stream or cross-request transaction, and the SDK never auto-retries writes—re-query state after timeouts.
 
 ## Certificates, remote operations and profiling
