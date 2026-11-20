@@ -40,8 +40,9 @@ func (c *bulkCarrier) Write(b []byte) (int, error) {
 func (c *bulkCarrier) ReadPassthrough() net.Conn { return c.Conn }
 
 // BenchmarkSmuxTCPRelayBulk forwards 4 MiB blocks between loopback TCP peers
-// through the userspace relay, smux and SS2022. CPU and allocation totals
-// include the test peer, and the carrier counters observe dae's TCP calls.
+// through the userspace relay, smux and SS2022. Carrier counters observe dae's
+// TCP calls. CPU and allocation totals include the test peer. Compare B/op
+// using the same peer buffering on both sides of an A/B run.
 func BenchmarkSmuxTCPRelayBulk(b *testing.B) {
 	for _, direction := range []string{"upload", "download"} {
 		b.Run(direction, func(b *testing.B) {

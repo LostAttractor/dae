@@ -36,11 +36,13 @@ type Conn struct {
 	readMu    sync.Mutex
 	read      cipher.AEAD
 	readNonce [12]byte
-	plain     []byte // opened, not yet returned
+	readBuf   []byte
+	plain     []byte // unread plaintext aliases readBuf until the next open
 
 	writeMu    sync.Mutex
 	write      cipher.AEAD
 	writeNonce [12]byte
+	writeBuf   []byte
 }
 
 // Accept reads conn's request header and returns the connection with the
@@ -134,7 +136,11 @@ func increment(nonce *[12]byte) {
 
 // open reads and authenticates one sealed field of n plaintext bytes.
 func (c *Conn) open(n int) ([]byte, error) {
-	buf := make([]byte, n+tagSize)
+	size := n + tagSize
+	if cap(c.readBuf) < size {
+		c.readBuf = make([]byte, max(size, min(maxChunk+tagSize, 2*cap(c.readBuf))))
+	}
+	buf := c.readBuf[:size]
 	if _, err := io.ReadFull(c.Conn, buf); err != nil {
 		return nil, err
 	}
@@ -174,7 +180,7 @@ func (c *Conn) seal(dst, plain []byte) []byte {
 func (c *Conn) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	var out []byte
+	out := c.writeBuf[:0]
 	rest := b
 	if c.write == nil {
 		salt := make([]byte, KeySize)
@@ -194,9 +200,15 @@ func (c *Conn) Write(b []byte) (int, error) {
 	}
 	for len(rest) > 0 {
 		chunk := rest[:min(len(rest), maxChunk)]
-		out = c.seal(out, binary.BigEndian.AppendUint16(nil, uint16(len(chunk))))
+		start := len(out)
+		out = binary.BigEndian.AppendUint16(out, uint16(len(chunk)))
+		out = c.seal(out[:start], out[start:])
 		out = c.seal(out, chunk)
 		rest = rest[len(chunk):]
+	}
+	// Cache typical records without retaining an arbitrarily large Write.
+	if cap(out) <= 2*(maxChunk+tagSize) {
+		c.writeBuf = out
 	}
 	if _, err := c.Conn.Write(out); err != nil {
 		return 0, err
