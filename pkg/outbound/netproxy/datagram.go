@@ -40,13 +40,9 @@ func CanTryWriteTo(conn net.PacketConn) bool {
 
 // CanTryWrite is CanTryWriteTo for the connected carriers TryWrite supports.
 func CanTryWrite(conn net.Conn) bool {
-	switch c := conn.(type) {
+	switch c := untrackConn(conn).(type) {
 	case *BindPacketConn:
 		return CanTryWriteTo(c.PacketConn)
-	case *trackedSyscallConn:
-		return CanTryWrite(c.Conn)
-	case *trackedConn:
-		return CanTryWrite(c.Conn)
 	case *net.UDPConn:
 		return runtime.GOOS == "linux"
 	}
@@ -56,13 +52,9 @@ func CanTryWrite(conn net.Conn) bool {
 // TryWrite is TryWriteTo for a connection to one peer: a BindPacketConn, or a
 // connected kernel UDP socket, which drops b if its send buffer is full.
 func TryWrite(conn net.Conn, b []byte) (int, error) {
-	switch c := conn.(type) {
+	switch c := untrackConn(conn).(type) {
 	case *BindPacketConn:
 		return TryWriteTo(c.PacketConn, b, c.Address)
-	case *trackedSyscallConn:
-		return TryWrite(c.Conn, b)
-	case *trackedConn:
-		return TryWrite(c.Conn, b)
 	case *net.UDPConn:
 		raw, err := c.SyscallConn()
 		if err != nil {
@@ -91,19 +83,10 @@ type DatagramWriter struct {
 
 func NewDatagramWriter(conn net.Conn) DatagramWriter {
 	w := DatagramWriter{conn: conn}
-	for current := conn; ; {
-		switch c := current.(type) {
-		case *trackedSyscallConn:
-			current = c.Conn
-		case *trackedConn:
-			current = c.Conn
-		case *net.UDPConn:
-			w.socket = NewUDPSocket(c)
-			return w
-		default:
-			return w
-		}
+	if udp, ok := untrackConn(conn).(*net.UDPConn); ok {
+		w.socket = NewUDPSocket(udp)
 	}
+	return w
 }
 
 // TryWrite has the same drop and fallback semantics as TryWrite on the carrier.

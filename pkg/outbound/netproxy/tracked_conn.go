@@ -13,11 +13,8 @@ import (
 // fails. Nested tracking shares a single connection wrapper, preserving native
 // socket access, half-close and dependency identity through every owner.
 func TrackConn(conn net.Conn, release func()) net.Conn {
-	switch c := conn.(type) {
-	case *trackedSyscallConn:
-		return TrackConn(c.Conn, joinRelease(c.release, release))
-	case *trackedConn:
-		return TrackConn(c.Conn, joinRelease(c.release, release))
+	if c := trackedConnOf(conn); c != nil {
+		conn, release = c.Conn, joinRelease(c.release, release)
 	}
 	tracked := &trackedConn{Conn: conn, release: sync.OnceFunc(release)}
 	if raw, ok := conn.(syscall.Conn); ok {
@@ -65,17 +62,30 @@ func (c *trackedPacketConn) Unwrap() net.PacketConn  { return c.PacketConn }
 
 type trackedSyscallConn struct {
 	*trackedConn
-	raw syscall.Conn
+	syscall.Conn
 }
-
-func (c *trackedSyscallConn) SyscallConn() (syscall.RawConn, error) { return c.raw.SyscallConn() }
 
 type trackedSyscallPacketConn struct {
 	*trackedPacketConn
-	raw syscall.Conn
+	syscall.Conn
 }
 
-func (c *trackedSyscallPacketConn) SyscallConn() (syscall.RawConn, error) { return c.raw.SyscallConn() }
+func trackedConnOf(conn net.Conn) *trackedConn {
+	switch c := conn.(type) {
+	case *trackedSyscallConn:
+		return c.trackedConn
+	case *trackedConn:
+		return c
+	}
+	return nil
+}
+
+func untrackConn(conn net.Conn) net.Conn {
+	if c := trackedConnOf(conn); c != nil {
+		return c.Conn
+	}
+	return conn
+}
 
 // TCPSocket is a wrapper that adds no framing to its TCP socket.
 type TCPSocket interface{ TCPSocket() *net.TCPConn }
@@ -84,15 +94,11 @@ type TCPSocket interface{ TCPSocket() *net.TCPConn }
 // Protocol adapters are never unwrapped, and callers still close the original
 // connection.
 func NativeTCPConn(conn net.Conn) *net.TCPConn {
-	switch c := conn.(type) {
+	switch c := untrackConn(conn).(type) {
 	case *net.TCPConn:
 		return c
 	case TCPSocket:
 		return c.TCPSocket()
-	case *trackedSyscallConn:
-		return NativeTCPConn(c.Conn)
-	case *trackedConn:
-		return NativeTCPConn(c.Conn)
 	default:
 		return nil
 	}
@@ -101,15 +107,8 @@ func NativeTCPConn(conn net.Conn) *net.TCPConn {
 // BuffersWriterOf returns conn's vectorised writer, looking through ownership
 // tracking, or nil if conn has none.
 func BuffersWriterOf(conn net.Conn) BuffersWriter {
-	switch c := conn.(type) {
-	case *trackedSyscallConn:
-		return BuffersWriterOf(c.Conn)
-	case *trackedConn:
-		return BuffersWriterOf(c.Conn)
-	case BuffersWriter:
-		return c
-	}
-	return nil
+	writer, _ := untrackConn(conn).(BuffersWriter)
+	return writer
 }
 
 // PassthroughReader is implemented by adapters whose reads may become a
@@ -121,17 +120,11 @@ type PassthroughReader interface{ ReadPassthrough() net.Conn }
 // bytes unchanged, or nil. Unlike NativeTCPConn it also looks through
 // pass-through readers, so the socket only suits receive tuning.
 func ReadSocket(conn net.Conn) *net.TCPConn {
-	switch c := conn.(type) {
+	switch c := untrackConn(conn).(type) {
 	case *net.TCPConn:
 		return c
-	case *trackedSyscallConn:
-		return ReadSocket(c.Conn)
-	case *trackedConn:
-		return ReadSocket(c.Conn)
 	case PassthroughReader:
-		if inner := c.ReadPassthrough(); inner != nil {
-			return ReadSocket(inner)
-		}
+		return ReadSocket(c.ReadPassthrough())
 	}
 	return nil
 }

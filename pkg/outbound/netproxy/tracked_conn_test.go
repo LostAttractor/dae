@@ -85,6 +85,17 @@ func TestTrackedPacketReleasesEachOwnerOnce(t *testing.T) {
 	}
 }
 
+func TestTrackingDoesNotInventSyscallAccess(t *testing.T) {
+	for _, conn := range []any{
+		TrackConn(new(buffersTestConn), func() {}),
+		TrackPacketConn(new(queuedPacketConn), func() {}),
+	} {
+		if _, ok := conn.(syscall.Conn); ok {
+			t.Errorf("%T unexpectedly implements syscall.Conn", conn)
+		}
+	}
+}
+
 type passthroughTestConn struct {
 	net.Conn
 	open bool

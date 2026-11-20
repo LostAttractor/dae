@@ -21,8 +21,8 @@ func TestTryWritePacketDispatchAndFallback(t *testing.T) {
 	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
 	buf := make([]byte, 16)
 	queue := new(queuedPacketConn)
-	bound := &BindPacketConn{PacketConn: queue, Address: to}
-	if !CanTryWrite(TrackConn(bound, func() {})) {
+	bound := TrackConn(&BindPacketConn{PacketConn: queue, Address: to}, func() {})
+	if !CanTryWrite(bound) {
 		t.Fatal("queued carrier reported no capability")
 	}
 	if _, err := TryWrite(bound, []byte("datagram")); err != nil || len(queue.to) != 1 || queue.to[0] != to {
@@ -32,14 +32,15 @@ func TestTryWritePacketDispatchAndFallback(t *testing.T) {
 	pipe, peer := net.Pipe()
 	defer pipe.Close()
 	defer peer.Close()
-	if CanTryWrite(TrackConn(pipe, func() {})) {
+	conn := TrackConn(pipe, func() {})
+	if CanTryWrite(conn) {
 		t.Fatal("waiting carrier reported nonblocking capability")
 	}
-	if _, err := TryWrite(pipe, []byte("datagram")); err != errors.ErrUnsupported {
+	if _, err := TryWrite(conn, []byte("datagram")); err != errors.ErrUnsupported {
 		t.Fatalf("TryWrite on a pipe = %v", err)
 	}
 	go func() { _, _ = peer.Read(buf) }()
-	if n, err := WriteDatagram(pipe, []byte("datagram")); n != 8 || err != nil {
+	if n, err := WriteDatagram(conn, []byte("datagram")); n != 8 || err != nil {
 		t.Fatalf("WriteDatagram on a pipe = %d, %v", n, err)
 	}
 }
