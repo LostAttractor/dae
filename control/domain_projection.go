@@ -94,7 +94,8 @@ func (g *DomainRegistry) kernelRoutingBitmaps(ip netip.Addr) (bump, routing []ui
 func (s *ipRecord) rebuild() {
 	s.priority = time.Time{}
 	var matched, hasZero bool
-	for r, pair := range s.domains {
+	for _, pair := range s.pairs {
+		r := pair.record
 		if r.bitmap == nil {
 			hasZero = true
 			continue

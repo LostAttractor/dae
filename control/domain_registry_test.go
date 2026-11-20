@@ -122,7 +122,7 @@ func checkInvariants(t *testing.T, g *DomainRegistry, fake *fakeKernelDomainMaps
 			if r.expiry.After(pair.retainUntil) {
 				t.Fatal("record expiry can miss a retained deadline")
 			}
-			if s := g.byIP[ip]; s == nil || s.domains[r] != pair {
+			if s := g.byIP[ip]; s == nil || pair.record != r || pair.ipSlot >= len(s.pairs) || s.pairs[pair.ipSlot] != pair {
 				t.Fatal("domain and IP indexes disagree on pair identity")
 			}
 		}
@@ -131,15 +131,16 @@ func checkInvariants(t *testing.T, g *DomainRegistry, fake *fakeKernelDomainMaps
 		if ip.Is4() {
 			ipv4++
 		}
-		if len(s.domains) == 0 {
+		if len(s.pairs) == 0 {
 			t.Fatal("empty IP bucket")
 		}
 		matched := 0
-		for r, pair := range s.domains {
+		for slot, pair := range s.pairs {
+			r := pair.record
 			if !domainBitmapAllZero(r.bitmap) {
 				matched++
 			}
-			if !names[r] || r.addresses[ip] != pair {
+			if !names[r] || r.addresses[ip] != pair || pair.ipSlot != slot {
 				t.Fatal("IP index retained a removed pair")
 			}
 		}
@@ -744,12 +745,12 @@ func BenchmarkDomainIPBitmapStorage(b *testing.B) {
 		bitmap []uint32
 	}{{"zero", testBitmap()}, {"matched", testBitmap(0)}} {
 		b.Run(tc.name, func(b *testing.B) {
-			domains := map[*domainRecord]*domainPair{
-				{bitmap: cloneDomainBitmap(tc.bitmap)}: {retainUntil: time.Now()},
+			pairs := []*domainPair{
+				{record: &domainRecord{bitmap: cloneDomainBitmap(tc.bitmap)}, retainUntil: time.Now()},
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				s := ipRecord{domains: domains}
+				s := ipRecord{pairs: pairs}
 				s.rebuild()
 			}
 		})

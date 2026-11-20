@@ -26,7 +26,7 @@ func TestDomainCapacityReclaimsSparsePairIndexes(t *testing.T) {
 			g.Upsert(anchor, ip, testBitmap(0), i+1, now)
 			g.Upsert(fmt.Sprintf("d%d.example.", i), hub, nil, i+1, now)
 		}
-		oldAddresses, oldDomains := r.addresses, s.domains
+		oldAddresses, oldPairs := r.addresses, s.pairs
 		// A succession of small collections must reclaim the old backing
 		// just as one large collection does.
 		for range fanout {
@@ -34,9 +34,9 @@ func TestDomainCapacityReclaimsSparsePairIndexes(t *testing.T) {
 			g.Sweep(now)
 		}
 		delete(oldAddresses, hub)
-		delete(oldDomains, r)
-		if r.addresses[hub] != pair || s.domains[r] != pair || g.memoryUsed != baseline {
-			t.Fatal("sparse indexes still use their old maps, lost the retained pair, or kept its old charge")
+		clear(oldPairs)
+		if r.addresses[hub] != pair || len(s.pairs) != 1 || s.pairs[0] != pair || g.memoryUsed != baseline {
+			t.Fatal("sparse indexes still use their old backing storage, lost the retained pair, or kept its old charge")
 		}
 		checkInvariants(t, g, kernel)
 	}

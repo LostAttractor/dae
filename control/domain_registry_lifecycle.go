@@ -103,9 +103,10 @@ func (g *DomainRegistry) installRecords(records map[string]*domainRecord, matchB
 			r.bitmap = cloneDomainBitmap(matchBitmap(name))
 		}
 		g.memoryUsed += domainNameMemory(name, r.bitmap)
+		r.addressPeak = max(r.addressPeak, len(r.addresses))
 		first := true
 		for ip, pair := range r.addresses {
-			g.indexPair(r, ip, pair)
+			g.indexIPPair(r, ip, pair)
 			if first || pair.retainUntil.Before(r.expiry) {
 				r.expiry, first = pair.retainUntil, false
 			}

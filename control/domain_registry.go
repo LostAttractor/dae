@@ -19,6 +19,8 @@ type domainPair struct {
 	retainUntil time.Time
 	ordinal     uint32 // position in the persisted baseline and journal
 	listed      uint32 // persistence renewal window that last listed this pair
+	record      *domainRecord
+	ipSlot      int // position in its IP's reverse index
 }
 
 type domainRecord struct {
@@ -33,12 +35,11 @@ type domainRecord struct {
 }
 
 type ipRecord struct {
-	domains    map[*domainRecord]*domainPair
-	domainPeak int
-	matched    int // members with a nonzero rule bitmap
-	bump       []uint32
-	routing    []uint32
-	priority   time.Time
+	pairs    []*domainPair
+	matched  int // members with a nonzero rule bitmap
+	bump     []uint32
+	routing  []uint32
+	priority time.Time
 }
 
 // DomainRegistry owns domain-IP evidence with two lookup directions. Kernel
@@ -195,7 +196,9 @@ func (g *DomainRegistry) extend(r *domainRecord, s *ipRecord, pair *domainPair, 
 
 // Insertions lower the record's expiry immediately so no deadline is missed.
 func (g *DomainRegistry) addPair(r *domainRecord, ip netip.Addr, pair *domainPair) {
-	g.indexPair(r, ip, pair)
+	r.addresses[ip] = pair
+	r.addressPeak = max(r.addressPeak, len(r.addresses))
+	g.indexIPPair(r, ip, pair)
 	if r.slot == 0 {
 		r.expiry = pair.retainUntil
 		heap.Push(&g.due, r)
@@ -205,19 +208,18 @@ func (g *DomainRegistry) addPair(r *domainRecord, ip netip.Addr, pair *domainPai
 	}
 }
 
-func (g *DomainRegistry) indexPair(r *domainRecord, ip netip.Addr, pair *domainPair) {
+func (g *DomainRegistry) indexIPPair(r *domainRecord, ip netip.Addr, pair *domainPair) {
 	s := g.byIP[ip]
 	if s == nil {
-		s = &ipRecord{domains: make(map[*domainRecord]*domainPair)}
+		s = new(ipRecord)
 		g.byIP[ip] = s
 		g.memoryUsed += domainIPMemory
 		if ip.Is4() {
 			g.ipv4++
 		}
 	}
-	r.addresses[ip], s.domains[r] = pair, pair
-	r.addressPeak = max(r.addressPeak, len(r.addresses))
-	s.domainPeak = max(s.domainPeak, len(s.domains))
+	pair.record, pair.ipSlot = r, len(s.pairs)
+	s.pairs = append(s.pairs, pair)
 	g.pairs++
 	g.memoryUsed += domainPairMemory
 	if r.bitmap != nil {
@@ -228,10 +230,17 @@ func (g *DomainRegistry) indexPair(r *domainRecord, ip netip.Addr, pair *domainP
 	}
 }
 
-func (g *DomainRegistry) removePair(r *domainRecord, ip netip.Addr) {
+func (g *DomainRegistry) removePair(r *domainRecord, ip netip.Addr, pair *domainPair) {
 	delete(r.addresses, ip)
 	s := g.byIP[ip]
-	delete(s.domains, r)
+	last := len(s.pairs) - 1
+	moved := s.pairs[last]
+	s.pairs[pair.ipSlot] = moved
+	moved.ipSlot = pair.ipSlot
+	s.pairs[last] = nil
+	s.pairs = s.pairs[:last]
+	// The journal may keep the expired pair through its renewal window.
+	pair.record = nil
 	g.pairs--
 	g.memoryUsed -= domainPairMemory
 	if r.bitmap != nil {
@@ -240,7 +249,7 @@ func (g *DomainRegistry) removePair(r *domainRecord, ip netip.Addr) {
 			g.memoryUsed -= domainIPBitmapMemory()
 		}
 	}
-	if len(s.domains) == 0 {
+	if len(s.pairs) == 0 {
 		g.memoryUsed -= domainIPMemory
 		delete(g.byIP, ip)
 		if ip.Is4() {
@@ -303,7 +312,7 @@ func (g *DomainRegistry) gc(now time.Time) map[netip.Addr]struct{} {
 		for ip, pair := range r.addresses {
 			deadline := pair.retainUntil
 			if !deadline.After(cutoff) {
-				g.removePair(r, ip)
+				g.removePair(r, ip, pair)
 				g.gcCount++
 				if changed == nil {
 					changed = make(map[netip.Addr]struct{})
@@ -323,8 +332,8 @@ func (g *DomainRegistry) gc(now time.Time) map[netip.Addr]struct{} {
 		}
 	}
 	for ip := range changed {
-		if s := g.byIP[ip]; s != nil {
-			s.domains = trimDomainIndex(s.domains, &s.domainPeak)
+		if s := g.byIP[ip]; s != nil && cap(s.pairs) > 8 && len(s.pairs) <= cap(s.pairs)/4 {
+			s.pairs = slices.Clone(s.pairs)
 		}
 	}
 	return changed

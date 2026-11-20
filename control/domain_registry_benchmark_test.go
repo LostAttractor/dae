@@ -404,6 +404,56 @@ func BenchmarkDomainRegistryFootprint(b *testing.B) {
 	}
 }
 
+// Match the domain, pair and address-family counts from a router registry.
+// Every other pair uses one of 512 shared addresses.
+func BenchmarkDomainRegistryRestoreFootprint(b *testing.B) {
+	const names, pairs, ips, ipv4, shared = 8682, 124706, 23027, 14667, 512
+	now := time.Now()
+	deadline := now.Add(time.Hour).UnixNano()
+	dir := b.TempDir()
+	entries := make([]domainLogEntry, 0, pairs)
+	for i := range names {
+		name := fmt.Sprintf("d%d.example.", i)
+		for range (i+1)*pairs/names - i*pairs/names {
+			p := len(entries)
+			id := p / 2 % shared
+			if p%2 != 0 {
+				id = shared + p/2%(ips-shared)
+			}
+			ip := netip.AddrFrom4([4]byte{198, 18, byte(id >> 8), byte(id)})
+			if id >= ipv4 {
+				ip = netip.AddrFrom16([16]byte{0x20, 1, 0x0d, 0xb8, 14: byte(id >> 8), 15: byte(id)})
+			}
+			entries = append(entries, domainLogEntry{name, ip, deadline})
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, domainBaseFile), encodeDomainBase(1, entries), 0600); err != nil {
+		b.Fatal(err)
+	}
+	match := testBitmap(0)
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		g := newDomainRegistry(ips, time.Hour, func(netip.Addr, []uint32, []uint32) error { return nil }, nil)
+		b.StartTimer()
+		if err := g.Restore(dir, func(string) []uint32 { return match }, now); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		if usage := g.Usage(); usage.Domains != names || usage.UserUsed != pairs || usage.IPs != ips || usage.IPv4 != ipv4 {
+			b.Fatalf("unexpected workload shape: %+v", usage)
+		}
+		b.ReportMetric(float64(int64(after.HeapAlloc)-int64(before.HeapAlloc)), "retained-bytes")
+		b.ReportMetric(float64(int64(after.HeapObjects)-int64(before.HeapObjects)), "retained-objects")
+		b.StartTimer()
+	}
+}
+
 // Rotate a large address set across domains, keeping one long-lived pair per
 // domain. Retained heap after GC exposes oversized maps that survive expiry.
 func BenchmarkDomainRegistryChurnFootprint(b *testing.B) {

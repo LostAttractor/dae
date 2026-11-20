@@ -159,8 +159,8 @@ func (g *DomainRegistry) touch(key domainActivityKey, at time.Time) bool {
 		return false
 	}
 	reconsider := false
-	for r, pair := range s.domains {
-		if g.extend(r, s, pair, deadline) {
+	for _, pair := range s.pairs {
+		if g.extend(pair.record, s, pair, deadline) {
 			reconsider = true
 		}
 	}
