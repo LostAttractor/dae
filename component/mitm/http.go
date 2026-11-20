@@ -145,9 +145,8 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			return
 		}
 		chain := chainFor(requestFlow)
-		scoped := h.Match(requestFlow.Host, requestFlow.Port) != HTTPBypass
 		if observation != nil && requestFlow.Host != flow.Host {
-			observation.logger.WithFields(logrus.Fields{"event": "mitm_authority_coalesced", "plugin_scope": scoped}).Trace("MITM accepted alternate request authority")
+			observation.logger.WithFields(logrus.Fields{"event": "mitm_authority_coalesced", "plugin_scope": chain.scoped}).Trace("MITM accepted alternate request authority")
 		}
 		r.URL.Scheme, r.URL.Host = scheme, r.Host
 		r.RequestURI = ""
@@ -175,7 +174,7 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 				exchange.Request = managedReq
 				forwards.Store(managedReq, forward)
 				defer forwards.Delete(managedReq)
-				response, err := chain(exchange)
+				response, err := chain.handle(exchange)
 				h.httpStages.responseReady.Observe(time.Since(started).Seconds())
 				if observation != nil {
 					observation.event("mitm_response_ready")
@@ -220,8 +219,8 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 					response.Header.Del("Content-Length")
 					response.ContentLength = -1
 				}
-				if requestFlow.Host == flow.Host || scoped {
-					h.filterAltSvc(response.Header, scheme, requestFlow)
+				if requestFlow.Host == flow.Host || chain.scoped {
+					filterAltSvc(response.Header, scheme, requestFlow, chain.scoped)
 				}
 				if upload != nil && response.StatusCode >= 200 {
 					upload.responseStarted.Store(true)

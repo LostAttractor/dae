@@ -422,7 +422,13 @@ func (h *Host) stopWorkersLocked() {
 	}
 }
 
-func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) plugin.Handler {
+type httpChain struct {
+	handle plugin.Handler
+	scoped bool
+}
+
+func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) httpChain {
+	var scoped bool
 	instances := h.instances
 	for i := len(instances) - 1; i >= 0; i-- {
 		instance := instances[i]
@@ -436,6 +442,7 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) plugin.Handler {
 		if !matches {
 			continue
 		}
+		scoped = true
 		next := terminal
 		httpPlugin, ok := instance.Plugin.(plugin.HTTPPlugin)
 		if !ok {
@@ -454,5 +461,5 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) plugin.Handler {
 			return response, err
 		})
 	}
-	return terminal
+	return httpChain{handle: terminal, scoped: scoped}
 }

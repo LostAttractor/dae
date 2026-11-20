@@ -100,23 +100,23 @@ func requestScheme(r *http.Request, connectionScheme string) string {
 
 // Middleware belongs to each incoming authority, before any plugin rewrite.
 // Retain the original chain and the 32 most recently used coalesced chains.
-func (h *Host) chainsForFlow(original plugin.Flow, terminal func(plugin.Flow) plugin.Handler) func(plugin.Flow) plugin.Handler {
+func (h *Host) chainsForFlow(original plugin.Flow, terminal func(plugin.Flow) plugin.Handler) func(plugin.Flow) httpChain {
 	originalChain := h.chain(original, terminal(original))
 	type cachedChain struct {
 		host string
-		get  func() plugin.Handler
+		get  func() httpChain
 	}
 	chains := make(map[string]*list.Element)
 	var recent list.List
 	var mu sync.Mutex
-	return func(flow plugin.Flow) plugin.Handler {
+	return func(flow plugin.Flow) httpChain {
 		if flow.Host == original.Host {
 			return originalChain
 		}
 		mu.Lock()
 		element := chains[flow.Host]
 		if element == nil {
-			chain := cachedChain{host: flow.Host, get: sync.OnceValue(func() plugin.Handler {
+			chain := cachedChain{host: flow.Host, get: sync.OnceValue(func() httpChain {
 				return h.chain(flow, terminal(flow))
 			})}
 			element = recent.PushFront(chain)

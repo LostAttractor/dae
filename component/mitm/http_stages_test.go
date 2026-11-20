@@ -4,6 +4,7 @@ package mitm
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -100,12 +101,20 @@ func TestHTTPStageMetricsAndFirstEvents(t *testing.T) {
 }
 
 func BenchmarkHTTPHandler(b *testing.B) {
-	for _, level := range []log.Level{log.InfoLevel, log.DebugLevel} {
-		b.Run(level.String(), func(b *testing.B) {
+	for _, test := range []struct {
+		level  log.Level
+		scopes int
+	}{{log.InfoLevel, 1}, {log.DebugLevel, 1}, {log.InfoLevel, 128}} {
+		b.Run(fmt.Sprintf("%s/%d-scopes", test.level, test.scopes), func(b *testing.B) {
 			logger := log.New()
-			logger.SetLevel(level)
+			logger.SetLevel(test.level)
 			logger.SetOutput(io.Discard)
-			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler { return next }}
+			var scopes []plugin.HTTPScope
+			for i := 1; i < test.scopes; i++ {
+				scopes = append(scopes, plugin.HTTPScope{Scope: testScope(fmt.Sprintf("host%d.example.com", i))})
+			}
+			scopes = append(scopes, plugin.HTTPScope{Scope: testScope("example.com")})
+			p := &testPlugin{plan: plugin.Plan{HTTP: scopes}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler { return next }}
 			h := testHost(b, Options{Authority: &localca.Authority{}, Logger: log.NewEntry(logger)}, Instance{ID: "test", Plugin: p})
 			handler := h.handlerForFlow("http", plugin.Flow{Host: "example.com", Port: 80}, roundTripFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil

@@ -22,7 +22,7 @@ func TestAuthorityChainsEvictLeastRecentlyUsed(t *testing.T) {
 	})
 	check := func(host string) {
 		t.Helper()
-		_, err := chainFor(plugin.Flow{Host: host})(nil)
+		_, err := chainFor(plugin.Flow{Host: host}).handle(nil)
 		if err == nil || err.Error() != host {
 			t.Fatalf("wrong authority chain for %s: %v", host, err)
 		}

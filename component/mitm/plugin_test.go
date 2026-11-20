@@ -96,7 +96,7 @@ func TestPluginChainOrderAndScope(t *testing.T) {
 	})
 	for range 2 {
 		calls = nil
-		r, err := chain(&plugin.Exchange{Request: plugin.NewRequest(httptest.NewRequest("GET", "https://api.example.com/", nil), nil)})
+		r, err := chain.handle(&plugin.Exchange{Request: plugin.NewRequest(httptest.NewRequest("GET", "https://api.example.com/", nil), nil)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestPluginLocalResponse(t *testing.T) {
 		t.Error("local response reached upstream")
 		return nil, errors.New("unexpected upstream")
 	})
-	r, err := chain(&plugin.Exchange{Request: plugin.NewRequest(httptest.NewRequest("GET", "https://example.com/", nil), nil)})
+	r, err := chain.handle(&plugin.Exchange{Request: plugin.NewRequest(httptest.NewRequest("GET", "https://example.com/", nil), nil)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestPluginHandoffResetsReadDeadlineAndBindsResponse(t *testing.T) {
 	req, _ := plugin.NewHostRequest(httptest.NewRequest("GET", "https://example.com/", nil), plugin.RequestOptions{
 		SetReadDeadline: func(value time.Time) error { deadline = value; return nil },
 	})
-	r, err := chain(&plugin.Exchange{Request: req})
+	r, err := chain.handle(&plugin.Exchange{Request: req})
 	if err != nil {
 		t.Fatal(err)
 	}

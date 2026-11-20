@@ -16,10 +16,10 @@ import (
 // authority and its scoped port. Alternative ports preserve the origin's
 // authority in HTTP requests, which our destination-bound handler rejects.
 // Never manufacture an advertisement for an upstream that did not send one.
-func (h *Host) filterAltSvc(header http.Header, scheme string, flow plugin.Flow) {
+func filterAltSvc(header http.Header, scheme string, flow plugin.Flow, scoped bool) {
 	values := header.Values("Alt-Svc")
 	header.Del("Alt-Svc")
-	if scheme != "https" || h.Match(flow.Host, flow.Port) == HTTPBypass {
+	if scheme != "https" || !scoped {
 		return
 	}
 	var kept []string
