@@ -29,7 +29,7 @@ func TestStoreMigrationCommandUsesAPI(t *testing.T) {
 		{name: "automatic", count: 1, queries: 1, mutations: 1},
 		{name: "selected JSON", count: 2, instance: "personal", raw: true, queries: 1, mutations: 1},
 		{name: "none", count: 0, queries: 1, errorText: "exactly one"},
-		{name: "multiple", count: 2, queries: 1, errorText: "--instance"},
+		{name: "multiple", count: 2, queries: 1, errorText: "personal, work"},
 		{name: "missing instance", count: 1, instance: "missing", queries: 1, errorText: "not configured for this command"},
 		{name: "invalid", count: 1, from: "local", errorText: "distinct nonzero"},
 		{name: "same", count: 1, to: "02:00:00:00:00:aa", errorText: "distinct nonzero"},
@@ -104,6 +104,9 @@ func TestStoreMigrationCommandUsesAPI(t *testing.T) {
 			if test.errorText != "" {
 				if err == nil || !strings.Contains(err.Error(), test.errorText) || output.Len() != 0 {
 					t.Fatalf("error=%v output=%s", err, &output)
+				}
+				if test.name == "none" && strings.Contains(err.Error(), "--instance") {
+					t.Fatalf("0-instance error misleadingly suggested --instance: %v", err)
 				}
 				return
 			}

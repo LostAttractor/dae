@@ -12,6 +12,8 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/internal/testutil"
+	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/jedib0t/go-pretty/v6/text"
 )
 
 func TestSelectorCLIUsesCanonicalHealth(t *testing.T) {
@@ -30,7 +32,7 @@ func TestSelectorCLIUsesCanonicalHealth(t *testing.T) {
 				ID: "node", Name: "candidate", Health: test.health,
 				Healthy: test.health != api.NodeHealthHealthy, Tested: true, Checking: true,
 			}}}
-			if err := printSelector(&output, group, false); err != nil {
+			if err := printSelector(&output, group, false, clitable.PlainTheme(0)); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(output.String(), test.want+" (checking)") {
@@ -98,15 +100,63 @@ func TestSelectorCLIListsSelectsAndResets(t *testing.T) {
 	for _, args := range [][]string{{"set", "proxy/香港", "Duplicate"}, {"set", "proxy/香港", "unknown"}, {"set", "missing", "one"}, {"set", "proxy/香港"}} {
 		if _, err := run(args...); err == nil || writes != 1 {
 			t.Fatalf("invalid selection %v reached mutation API: %v", args, err)
+		} else if len(args) == 3 && args[2] == "Duplicate" && (!strings.Contains(err.Error(), "duplicate-a") || !strings.Contains(err.Error(), "duplicate-b")) {
+			t.Fatalf("ambiguous error did not list matching IDs: %v", err)
 		}
 	}
 	text, err := run("set", "proxy/香港", "duplicate-b", "--json")
+	if !strings.HasSuffix(text, "\n") {
+		t.Fatalf("selector JSON missing trailing newline: %q", text)
+	}
 	var selected api.SelectorState
 	if err != nil || json.Unmarshal([]byte(text), &selected) != nil || selected.NodeID != "duplicate-b" || writes != 2 {
 		t.Fatalf("ID selection: %s %v", text, err)
 	}
 	if _, err := run("reset", "proxy/香港"); err != nil || state.NodeID != "one" || state.Overridden || writes != 3 {
 		t.Fatalf("reset failed: %+v %v", state, err)
+	}
+}
+
+func TestSelectorSanitizesUntrustedText(t *testing.T) {
+	var output bytes.Buffer
+	group := api.SelectorState{
+		Name:   "proxy\x1b[31m-bad\x1b[0m",
+		NodeID: "one",
+		Nodes: []api.SelectorNode{
+			{ID: "one", Name: "香港\x1b[31m 01\x1b[0m", Health: api.NodeHealthHealthy},
+			{ID: "two", Name: "First", Health: api.NodeHealthHealthy},
+			{ID: "three", Name: "evil\x1b[2Jtail", Health: api.NodeHealthUnhealthy},
+		},
+	}
+	if err := printSelector(&output, group, false, clitable.PlainTheme(0)); err != nil {
+		t.Fatal(err)
+	}
+	rendered := output.String()
+	if strings.Contains(rendered, "\x1b") || strings.Contains(rendered, "[31m") || strings.Contains(rendered, "[2J") {
+		t.Fatalf("selector leaked escape sequence: %q", rendered)
+	}
+	if !strings.Contains(rendered, "── proxy-bad") || !strings.Contains(rendered, "香港 01") || !strings.Contains(rendered, "evil") {
+		t.Fatalf("unexpected selector output:\n%s", rendered)
+	}
+	var cjkCol, asciiCol int
+	for _, line := range strings.Split(rendered, "\n") {
+		if strings.Contains(line, "香港 01") {
+			prefix, _, ok := strings.Cut(line, "healthy")
+			if !ok {
+				t.Fatalf("missing healthy on CJK row: %q", line)
+			}
+			cjkCol = text.StringWidthWithoutEscSequences(prefix)
+		}
+		if strings.Contains(line, "First") {
+			prefix, _, ok := strings.Cut(line, "healthy")
+			if !ok {
+				t.Fatalf("missing healthy on ASCII row: %q", line)
+			}
+			asciiCol = text.StringWidthWithoutEscSequences(prefix)
+		}
+	}
+	if cjkCol == 0 || cjkCol != asciiCol {
+		t.Fatalf("CJK STATE column misaligned: cjkCol=%d asciiCol=%d\n%s", cjkCol, asciiCol, rendered)
 	}
 }
 

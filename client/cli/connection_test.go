@@ -5,8 +5,12 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,5 +60,51 @@ func TestConnectionExplicitTimeout(t *testing.T) {
 	defer cancel()
 	if _, err := connection.Status(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("request error = %v, context error = %v; want the API timeout first", err, ctx.Err())
+	}
+}
+
+func TestConnectionErrorsAndHints(t *testing.T) {
+	var connection Connection
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	connection.Bind(flags)
+	if usage := flags.Lookup("api-key-file").Usage; !strings.Contains(usage, "DAE_API_KEY") {
+		t.Fatalf("api-key-file help missing DAE_API_KEY: %q", usage)
+	}
+
+	dir := t.TempDir()
+	emptyKey := filepath.Join(dir, "empty.key")
+	if err := os.WriteFile(emptyKey, []byte(" \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := Connection{endpoint: "https://127.0.0.1:9443", keyFile: emptyKey}
+	if _, err := c.Open(); err == nil || !strings.Contains(err.Error(), emptyKey) {
+		t.Fatalf("empty key error missing path: %v", err)
+	}
+
+	emptyCA := filepath.Join(dir, "bad.pem")
+	if err := os.WriteFile(emptyCA, []byte("not pem"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c = Connection{endpoint: "https://127.0.0.1:9443", caFile: emptyCA}
+	if _, err := c.Open(); err == nil || !strings.Contains(err.Error(), emptyCA) {
+		t.Fatalf("bad CA error missing path: %v", err)
+	}
+
+	unixConn := Connection{endpoint: "unix:///run/test-dae.sock"}
+	permErr := unixConn.wrapError(fmt.Errorf("dial: %w", os.ErrPermission))
+	if !errors.Is(permErr, os.ErrPermission) || !strings.Contains(permErr.Error(), "/run/test-dae.sock") {
+		t.Fatalf("permission hint lost error or path: %v", permErr)
+	}
+	missingErr := unixConn.wrapError(fmt.Errorf("dial: %w", os.ErrNotExist))
+	if !errors.Is(missingErr, os.ErrNotExist) || !strings.Contains(missingErr.Error(), "is dae running?") {
+		t.Fatalf("missing socket hint lost error: %v", missingErr)
+	}
+	refusedErr := unixConn.wrapError(errors.New("dial unix /run/test-dae.sock: connect: connection refused"))
+	if !strings.Contains(refusedErr.Error(), "is dae running?") || !strings.Contains(refusedErr.Error(), "/run/test-dae.sock") {
+		t.Fatalf("connection-refused hint missing: %v", refusedErr)
+	}
+	apiErr := &client.Error{StatusCode: 401, Message: "unauthorized"}
+	if got := unixConn.wrapError(apiErr); got != apiErr {
+		t.Fatalf("wrapError altered API error: %v", got)
 	}
 }

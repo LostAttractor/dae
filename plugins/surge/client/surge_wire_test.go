@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/pkg/clitable"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
@@ -229,6 +230,54 @@ func TestSurgeNotificationsDisplayLimitAndVerbose(t *testing.T) {
 	if !slices.Equal(report.Notifications, before) {
 		t.Fatal("text rendering modified the full notification report")
 	}
+	if strings.Contains(RenderSurge(report, false), "── Surge modules") {
+		t.Fatalf("notifications-only status rendered an empty Surge modules section:\n%s", RenderSurge(report, false))
+	}
+}
+
+func TestSurgeLastRunAlignmentAndScriptListFormatting(t *testing.T) {
+	now := time.Date(2026, time.September, 29, 9, 5, 0, 0, time.UTC)
+	report := surgeapi.SurgeStatus{
+		Enabled: true,
+		Modules: []surgeapi.ModuleStatus{{
+			Instance: "personal", Name: "tools", State: "loaded",
+			Tasks: []api.ScriptTaskStatus{
+				{Name: "short", Scope: "local", Type: "cron", CronExp: "0 8 * * *", TimeoutSeconds: 30, State: "scheduled", NextRun: now, LastFinishedAt: now, LastDurationMS: 12, LastResult: "success", Runs: 2},
+				{Name: "longer", Scope: "device", MAC: "02:00:00:00:00:50", Type: "cron", CronExp: "5 9 * * *", Timezone: "Asia/Shanghai", TimeoutSeconds: 60, State: "scheduled", NextRun: now, LastFinishedAt: now, LastDurationMS: 60000, LastResult: "failed", LastError: "timeout", Runs: 10, Failures: 1},
+			},
+		}},
+	}
+	out := RenderSurge(report, false)
+	var taskLines []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "tools/short") || strings.HasPrefix(line, "tools/longer") {
+			taskLines = append(taskLines, line)
+		}
+	}
+	if len(taskLines) != 2 {
+		t.Fatalf("expected 2 task lines:\n%s", out)
+	}
+	if strings.Index(taskLines[0], " (2r)") != strings.Index(taskLines[1], " (10r") {
+		t.Fatalf("LAST RUN '(' misaligned:\n%s\n%s", taskLines[0], taskLines[1])
+	}
+
+	narrow := renderSurgeTheme(report, false, clitable.PlainTheme(80))
+	if !strings.Contains(narrow, "── Surge tasks (personal)") {
+		t.Fatalf("narrow Surge output missing tasks header:\n%s", narrow)
+	}
+
+	scripts := RenderSurgeScriptTasks([]SurgeScriptTask{
+		{Instance: "personal", Module: "tools", ScriptTaskStatus: api.ScriptTaskStatus{Name: "manual", Scope: "local", Type: "generic", State: "ready"}},
+		{Instance: "personal", Module: "tools", ScriptTaskStatus: api.ScriptTaskStatus{Name: "daily", Scope: "local", Type: "cron", State: "scheduled", CronExp: "5 9 * * *", Timezone: "Asia/Shanghai"}},
+	})
+	for _, want := range []string{"── Surge scripts (personal)", "5 9 * * * Asia/Shanghai", "ready      -"} {
+		if !strings.Contains(scripts, want) {
+			t.Fatalf("RenderSurgeScriptTasks missing %q:\n%s", want, scripts)
+		}
+	}
+	if strings.Contains(scripts, "INSTANCE") {
+		t.Fatalf("single-instance script list kept redundant INSTANCE column:\n%s", scripts)
+	}
 }
 
 func TestSurgeScopeLabelsUseExplicitScope(t *testing.T) {
@@ -247,7 +296,7 @@ func TestSurgeScopeLabelsUseExplicitScope(t *testing.T) {
 		if output := RenderSurgeScriptTasks([]SurgeScriptTask{{ScriptTaskStatus: task}}); !strings.Contains(output, test.want) {
 			t.Errorf("missing scope label: %s", output)
 		}
-		if output := renderSurgeNotifications([]surgeapi.SurgeNotification{{Scope: test.scope, MAC: test.mac}}, false); !strings.Contains(output, "["+test.want+"]") {
+		if output := renderSurgeNotificationsTheme([]surgeapi.SurgeNotification{{Scope: test.scope, MAC: test.mac}}, false, clitable.PlainTheme(0)); !strings.Contains(output, "["+test.want+"]") {
 			t.Errorf("missing notification scope: %s", output)
 		}
 	}

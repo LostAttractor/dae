@@ -60,11 +60,41 @@ func TestMITMPluginCommandsUseDaemonReportsWithoutSetup(t *testing.T) {
 	if !queried || !strings.Contains(output.String(), `"work"`) || strings.Contains(output.String(), `"personal"`) || strings.Contains(output.String(), `"other"`) {
 		t.Fatalf("scope leaked: %s", output.String())
 	}
+	for _, args := range [][]string{
+		{"--instance", "work", "custom", "inspect"},
+		{"--instance", "work", "status", "--json"},
+	} {
+		cmd := newPluginsCommand(definitions, services)
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("%v failed: %v", args, err)
+		}
+		if !strings.Contains(buf.String(), `"work"`) || strings.Contains(buf.String(), `"personal"`) {
+			t.Fatalf("%v leaked scope: %s", args, buf.String())
+		}
+	}
 	for _, path := range [][]string{{"status"}, {"demo", "status"}, {"custom", "status"}, {"surge", "status"}, {"surge", "configure"}} {
 		child, rest, err := command.Find(path)
 		if err != nil || len(rest) != 0 || child.RunE == nil {
 			t.Fatalf("missing %v: %v", path, err)
 		}
+	}
+	if !strings.Contains(command.Example, "dae plugins status") {
+		t.Fatalf("plugins command missing Example: %q", command.Example)
+	}
+	demoCmd, _, err := command.Find([]string{"demo"})
+	if err != nil || !strings.Contains(demoCmd.Short, "Inspect demo") || !strings.Contains(demoCmd.Example, "plugins demo status") {
+		t.Fatalf("generic plugin help mismatch: short=%q example=%q err=%v", demoCmd.Short, demoCmd.Example, err)
+	}
+	if demoCmd.PersistentFlags().Lookup("instance") != nil {
+		t.Fatal("attached dae plugin subgroup shadowed parent --instance flag")
+	}
+	surgeCmd, _, err := command.Find([]string{"surge"})
+	if err != nil || !strings.Contains(surgeCmd.Short, "Inspect and manage surge") {
+		t.Fatalf("multi-command plugin help mismatch: short=%q err=%v", surgeCmd.Short, err)
 	}
 	root := &cobra.Command{Use: "dae"}
 	root.AddCommand(command)

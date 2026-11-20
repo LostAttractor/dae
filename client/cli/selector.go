@@ -3,15 +3,16 @@
 package cli
 
 import (
-	"encoding/json/v2"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/status"
+	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
+	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/spf13/cobra"
 )
 
@@ -19,10 +20,18 @@ import (
 func NewSelectorCommand() *cobra.Command {
 	var connection Connection
 	var raw bool
+	var colorMode string
 	command := &cobra.Command{
-		Use: "selector [GROUP]", Short: "List selector choices and candidates.",
-		Args: cobra.MaximumNArgs(1), SilenceUsage: true,
+		Use:          "selector [GROUP]",
+		Short:        "List selector choices and candidates.",
+		Example:      "  selector\n  selector proxy\n  selector set proxy \"HK 01\"\n  selector reset proxy",
+		Args:         cobra.MaximumNArgs(1),
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			theme, err := clitable.NewTheme(cmd.OutOrStdout(), colorMode)
+			if err != nil {
+				return err
+			}
 			remote, err := connection.Open()
 			if err != nil {
 				return err
@@ -32,34 +41,49 @@ func NewSelectorCommand() *cobra.Command {
 				return remote.Selectors(cmd.Context())
 			})
 			if err != nil {
-				return err
+				return connection.wrapError(err)
 			}
 			if len(args) != 0 {
 				index := slices.IndexFunc(response.Selectors, func(group api.SelectorState) bool { return group.Name == args[0] })
 				if index == -1 {
 					return fmt.Errorf("selector %q not found", args[0])
 				}
-				return printSelector(cmd.OutOrStdout(), response.Selectors[index], raw)
+				return printSelector(cmd.OutOrStdout(), response.Selectors[index], raw, theme)
 			}
 			if raw {
-				return json.MarshalWrite(cmd.OutOrStdout(), response)
-			}
-			for _, group := range response.Selectors {
-				if err := printSelector(cmd.OutOrStdout(), group, false); err != nil {
-					return err
-				}
+				return WriteJSON(cmd.OutOrStdout(), response)
 			}
 			if len(response.Selectors) == 0 {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), "No active selector groups.")
+				return err
 			}
-			return err
+			for i, group := range response.Selectors {
+				if i > 0 {
+					if _, err := fmt.Fprintln(cmd.OutOrStdout()); err != nil {
+						return err
+					}
+				}
+				if err := printSelector(cmd.OutOrStdout(), group, false, theme); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 	connection.Bind(command.PersistentFlags())
 	command.PersistentFlags().BoolVar(&raw, "json", false, "Print the API response as JSON")
+	bindPersistentColorFlag(command, &colorMode)
 	set := &cobra.Command{
-		Use: "set GROUP NODE", Short: "Save a choice by exact node name or node ID.", Args: cobra.ExactArgs(2), SilenceUsage: true,
+		Use:          "set GROUP NODE",
+		Short:        "Save a choice by exact node name or node ID.",
+		Example:      "  selector set proxy \"HK 01\"\n  selector set proxy node-id-1",
+		Args:         cobra.ExactArgs(2),
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			theme, err := clitable.NewTheme(cmd.OutOrStdout(), colorMode)
+			if err != nil {
+				return err
+			}
 			remote, err := connection.Open()
 			if err != nil {
 				return err
@@ -69,7 +93,8 @@ func NewSelectorCommand() *cobra.Command {
 			defer spinner.Stop()
 			response, err := remote.Selectors(cmd.Context())
 			if err != nil {
-				return err
+				spinner.Stop()
+				return connection.wrapError(err)
 			}
 			index := slices.IndexFunc(response.Selectors, func(group api.SelectorState) bool { return group.Name == args[0] })
 			if index == -1 {
@@ -80,14 +105,18 @@ func NewSelectorCommand() *cobra.Command {
 			if i := slices.IndexFunc(nodes, func(node api.SelectorNode) bool { return node.ID == args[1] }); i != -1 {
 				id = nodes[i].ID
 			} else {
+				var matches []string
 				for _, node := range nodes {
-					if node.Name != args[1] {
-						continue
+					if node.Name == args[1] {
+						matches = append(matches, node.ID)
 					}
-					if id != "" {
-						return fmt.Errorf("node name %q is ambiguous in selector %q; use a node ID from `selector %q`", args[1], args[0], args[0])
-					}
-					id = node.ID
+				}
+				switch len(matches) {
+				case 1:
+					id = matches[0]
+				case 0:
+				default:
+					return fmt.Errorf("node name %q is ambiguous in selector %q (matching IDs: %s); specify a node ID", args[1], args[0], strings.Join(matches, ", "))
 				}
 			}
 			if id == "" {
@@ -96,14 +125,22 @@ func NewSelectorCommand() *cobra.Command {
 			state, err := remote.SelectNode(cmd.Context(), args[0], id)
 			spinner.Stop()
 			if err != nil {
-				return err
+				return connection.wrapError(err)
 			}
-			return printSelector(cmd.OutOrStdout(), *state, raw)
+			return printSelector(cmd.OutOrStdout(), *state, raw, theme)
 		},
 	}
 	reset := &cobra.Command{
-		Use: "reset GROUP", Short: "Clear a saved choice and restore the configured default.", Args: cobra.ExactArgs(1), SilenceUsage: true,
+		Use:          "reset GROUP",
+		Short:        "Clear a saved choice and restore the configured default.",
+		Example:      "  selector reset proxy",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			theme, err := clitable.NewTheme(cmd.OutOrStdout(), colorMode)
+			if err != nil {
+				return err
+			}
 			remote, err := connection.Open()
 			if err != nil {
 				return err
@@ -113,46 +150,90 @@ func NewSelectorCommand() *cobra.Command {
 				return remote.ResetSelector(cmd.Context(), args[0])
 			})
 			if err != nil {
-				return err
+				return connection.wrapError(err)
 			}
-			return printSelector(cmd.OutOrStdout(), *state, raw)
+			return printSelector(cmd.OutOrStdout(), *state, raw, theme)
 		},
 	}
 	command.AddCommand(set, reset)
 	return command
 }
 
-func printSelector(w io.Writer, group api.SelectorState, raw bool) error {
+func printSelector(w io.Writer, group api.SelectorState, raw bool, theme clitable.Theme) error {
 	if raw {
-		return json.MarshalWrite(w, group)
+		return WriteJSON(w, group)
 	}
 	var output strings.Builder
-	fmt.Fprintf(&output, "%s\n", group.Name)
+	title := terminaltext.Compact(group.Name)
+	if group.Overridden {
+		title += " (overridden)"
+	}
+	fmt.Fprintln(&output, theme.Section(title))
 	if saved := group.SavedSelection; saved != nil {
-		fmt.Fprintf(&output, "  Saved: %s (%s)\n", saved.Name, saved.Status)
+		fmt.Fprintf(&output, "Saved: %s (%s)\n", terminaltext.Compact(saved.Name), terminaltext.Compact(saved.Status))
 		if saved.Status != "matched" {
-			fmt.Fprintln(&output, "  Using the startup choice temporarily; the saved choice is retained.")
+			fmt.Fprintln(&output, theme.Warn("Using the startup choice temporarily; the saved choice is retained."))
 		}
 	}
-	table := tabwriter.NewWriter(&output, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(table, "  \tID\tNAME\tSTATE")
+	showLatency := slices.ContainsFunc(group.Nodes, func(node api.SelectorNode) bool { return node.LatencyMS != nil })
+	header := table.Row{"", "ID", "NAME", "STATE"}
+	if showLatency {
+		header = append(header, "LATENCY")
+	}
+	rows := make([]table.Row, 0, len(group.Nodes))
 	for _, node := range group.Nodes {
-		selected := ""
-		if node.ID == group.NodeID {
-			selected = "*"
+		selected := node.ID == group.NodeID
+		marker := ""
+		if selected {
+			marker = theme.Highlight("*")
 		}
-		state := status.NodeHealthLabel(node.Health)
-		if node.Checking {
-			state += " (checking)"
+		id := terminaltext.Compact(node.ID)
+		name := terminaltext.Compact(node.Name)
+		if selected {
+			id = theme.Highlight(id)
+			name = theme.Highlight(name)
 		}
-		if node.ID == group.DefaultNodeID {
-			state += ", default"
+		stateCell := selectorStateCell(node, node.ID == group.DefaultNodeID, theme)
+		row := table.Row{marker, id, name, stateCell}
+		if showLatency {
+			latency := "-"
+			if node.LatencyMS != nil {
+				latency = fmt.Sprintf("%.0fms", *node.LatencyMS)
+			}
+			row = append(row, latency)
 		}
-		fmt.Fprintf(table, "  %s\t%s\t%s\t%s\n", selected, node.ID, node.Name, state)
+		rows = append(rows, row)
 	}
-	if err := table.Flush(); err != nil {
-		return err
+	if len(rows) == 0 {
+		fmt.Fprintln(&output, theme.Dim("No candidate nodes."))
+	} else {
+		fmt.Fprintln(&output, theme.Table(header, rows))
 	}
 	_, err := io.WriteString(w, output.String())
 	return err
+}
+
+func selectorStateCell(node api.SelectorNode, isDefault bool, theme clitable.Theme) any {
+	label := status.NodeHealthLabel(node.Health)
+	var notes []string
+	if node.Checking {
+		notes = append(notes, "checking")
+	}
+	if isDefault {
+		notes = append(notes, "default")
+	}
+	colorFn := func(v string) string {
+		switch node.Health {
+		case api.NodeHealthHealthy:
+			return theme.OK(v)
+		case api.NodeHealthUnhealthy:
+			return theme.Error(v)
+		default:
+			return theme.Warn(v)
+		}
+	}
+	if len(notes) == 0 {
+		return colorFn(label)
+	}
+	return clitable.WithParen(label, strings.Join(notes, ", ")).Decorate(colorFn)
 }

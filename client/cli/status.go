@@ -5,10 +5,10 @@ package cli
 
 import (
 	jsonv1 "encoding/json"
-	json "encoding/json/v2"
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/status"
+	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/spf13/cobra"
 )
 
@@ -17,10 +17,21 @@ func NewStatusCommand() *cobra.Command {
 	var verbose, recent, raw bool
 	var colorMode string
 	command := &cobra.Command{
-		Use: "status", Short: "Show the status of the running dae daemon through its API.",
-		Args: cobra.NoArgs, SilenceUsage: true,
+		Use:          "status",
+		Short:        "Show the status of the running dae daemon through its API.",
+		Example:      "  status\n  status -v\n  status --recent\n  status --json",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := status.SetColorMode(colorMode); err != nil {
+			theme, err := clitable.NewTheme(cmd.OutOrStdout(), colorMode)
+			if err != nil {
+				return err
+			}
+			resolved := "never"
+			if theme.Color {
+				resolved = "always"
+			}
+			if err := status.SetColorMode(resolved); err != nil {
 				return err
 			}
 			snapshot, err := WithProgress(cmd, "Fetching status...", func() (*api.StatusSnapshot, error) {
@@ -30,7 +41,7 @@ func NewStatusCommand() *cobra.Command {
 				return err
 			}
 			if raw {
-				return json.MarshalWrite(cmd.OutOrStdout(), snapshot, jsonv1.FormatDurationAsNano(true))
+				return WriteJSON(cmd.OutOrStdout(), snapshot, jsonv1.FormatDurationAsNano(true))
 			}
 			if recent {
 				status.PrintRecent(cmd.OutOrStdout(), snapshot)
@@ -41,10 +52,10 @@ func NewStatusCommand() *cobra.Command {
 		},
 	}
 	connection.Bind(command.Flags())
-	command.Flags().StringVar(&colorMode, "color", "auto", "when to use colors: auto, always, or never")
-	command.Flags().BoolVar(&raw, "json", false, "print the API snapshot as JSON")
-	command.Flags().BoolVar(&verbose, "verbose", false, "show detailed network and path health")
-	command.Flags().BoolVar(&recent, "recent", false, "show group selections, recent connectivity and traffic")
+	BindColorFlag(command, &colorMode)
+	command.Flags().BoolVar(&raw, "json", false, "Print the API snapshot as JSON")
+	command.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show detailed network and path health")
+	command.Flags().BoolVar(&recent, "recent", false, "Show group selections, recent connectivity and traffic")
 	command.MarkFlagsMutuallyExclusive("verbose", "recent", "json")
 	return command
 }

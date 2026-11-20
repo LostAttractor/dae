@@ -9,6 +9,7 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/spf13/cobra"
 )
 
@@ -18,14 +19,18 @@ func Commands(fetch cli.MITMSource, trigger cli.ScriptTrigger, migrate cli.Scrip
 
 func NewSurgeStatusCommand(fetch cli.MITMSource) *cobra.Command {
 	var verbose bool
-	command := cli.NewReportCommand(fetch, func(cmd *cobra.Command, instances api.PluginStatus) error {
+	command := cli.NewReportCommand(fetch, func(cmd *cobra.Command, instances api.PluginStatus, theme clitable.Theme) error {
 		report, err := Surge(instances.Plugins)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(cmd.OutOrStdout(), RenderSurge(report, verbose))
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), renderSurgeTheme(report, verbose, theme))
 		return err
 	})
-	command.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all retained notifications instead of the latest 3 per script")
+	command.Short = "Show Surge modules, tasks, notifications, and runtime status."
+	command.Example = `  dae plugins surge status
+  dae plugins surge status -v
+  dae plugins --instance personal surge status --json`
+	command.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all retained notifications and full RFC3339 task timestamps")
 	return command
 }

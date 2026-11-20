@@ -36,7 +36,7 @@ func TestStatusCommandUsesConfiguredAPIAndOutput(t *testing.T) {
 	defer server.Close()
 	t.Setenv("DAE_API_CA", testutil.TLSFile(t, server))
 	t.Setenv("DAE_API_ENDPOINT", server.URL)
-	for _, mode := range []string{"", "--verbose", "--recent", "--json"} {
+	for _, mode := range []string{"", "-v", "--verbose", "--recent", "--json"} {
 		cmd := NewStatusCommand()
 		var output bytes.Buffer
 		cmd.SetOut(&output)
@@ -54,6 +54,9 @@ func TestStatusCommandUsesConfiguredAPIAndOutput(t *testing.T) {
 			t.Fatalf("mode %s did not render one API snapshot: %s", mode, output.String())
 		}
 		if mode == "--json" {
+			if !strings.HasSuffix(output.String(), "\n") {
+				t.Fatalf("JSON output missing trailing newline: %q", output.String())
+			}
 			var snapshot api.StatusSnapshot
 			if err := json.Unmarshal(output.Bytes(), &snapshot, jsonv1.FormatDurationAsNano(true)); err != nil || snapshot.Schema != api.StatusSchemaVersion || !reflect.DeepEqual(snapshot.Tables, tables) {
 				t.Fatalf("JSON changed table usage: %+v, %v", snapshot.Tables, err)

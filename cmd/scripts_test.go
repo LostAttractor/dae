@@ -178,7 +178,7 @@ func TestSurgeListCommandDiscovery(t *testing.T) {
 					}
 				}
 			} else if test.count > 0 {
-				if strings.Count(output.String(), "签到任务") != test.count || !strings.Contains(output.String(), "run <SCRIPT> --instance <INSTANCE> --module <MODULE>") {
+				if strings.Count(output.String(), "签到任务") != test.count || !strings.Contains(output.String(), "run <SCRIPT> [--instance <INSTANCE>] [--module <MODULE>] [--mac <MAC>]") {
 					t.Fatalf("missing tasks or execution instructions: %s", &output)
 				}
 			}

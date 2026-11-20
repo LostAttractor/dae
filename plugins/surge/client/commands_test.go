@@ -154,8 +154,8 @@ func TestSurgeRunSelectsDefinitionsNotScopeRows(t *testing.T) {
 			command.SetArgs(args)
 			err = command.ExecuteContext(t.Context())
 			if test.ambiguous {
-				if err == nil || !strings.Contains(err.Error(), "ambiguous") || calls != 0 {
-					t.Fatalf("ambiguous definition triggered: calls=%d err=%v", calls, err)
+				if err == nil || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "personal/other") || !strings.Contains(err.Error(), "personal/tools") || calls != 0 {
+					t.Fatalf("ambiguous definition triggered or lost candidates: calls=%d err=%v", calls, err)
 				}
 			} else {
 				want := "local"
@@ -235,6 +235,65 @@ func TestSurgeNotificationVerbosity(t *testing.T) {
 				}
 			} else if strings.Contains(output.String(), "3 older notifications hidden") == test.all {
 				t.Fatalf("incorrect omission hint: %s", &output)
+			}
+		})
+	}
+}
+
+func TestSurgeColorFlags(t *testing.T) {
+	report := surgeapi.SurgeStatus{
+		Enabled: true,
+		Modules: []surgeapi.ModuleStatus{{
+			Name: "tools", State: "loaded", Warnings: []string{"cached"},
+			Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "local", Type: "generic", State: "ready", LastResult: "success", Runs: 1}},
+		}},
+	}
+	details, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(context.Context) (api.PluginStatus, error) {
+		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "personal", Type: "surge", Details: details}}}, nil
+	}
+	for _, tc := range []struct {
+		name  string
+		build func() *cobra.Command
+	}{
+		{"status", func() *cobra.Command { return NewSurgeStatusCommand(fetch) }},
+		{"list", func() *cobra.Command { return NewSurgeListCommand(fetch) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := tc.build()
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{"--color", "always"})
+			if err := cmd.ExecuteContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "\x1b[") {
+				t.Fatalf("expected ANSI colors with --color always:\n%s", out.String())
+			}
+
+			out.Reset()
+			cmd = tc.build()
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{"--color", "never"})
+			if err := cmd.ExecuteContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "\x1b[") {
+				t.Fatalf("unexpected ANSI colors with --color never:\n%q", out.String())
+			}
+
+			out.Reset()
+			cmd = tc.build()
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{"--color", "invalid"})
+			if err := cmd.ExecuteContext(t.Context()); err == nil {
+				t.Fatal("expected error for invalid --color value")
 			}
 		})
 	}
