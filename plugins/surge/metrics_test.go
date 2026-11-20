@@ -64,7 +64,7 @@ func TestProtocolUpgradeFinishesMatchedScriptOnce(t *testing.T) {
 	response := &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: make(http.Header), Body: http.NoBody, Request: httptest.NewRequest("GET", "http://example.test/", nil)}
 	controlledResponse := plugin.NewResponse(response, e.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledResponse.Close() })
-	if err := e.processResponse(controlledResponse, http.DefaultClient); err != nil {
+	if err := testProcessResponse(e, controlledResponse, http.DefaultClient); err != nil {
 		t.Fatal(err)
 	}
 	response = takeTestResponse(t, controlledResponse)
@@ -136,12 +136,12 @@ func TestScriptMetricsDistinguishSkippedFromExecuted(t *testing.T) {
 				reason = "buffer_memory_limit"
 				request := httptest.NewRequest("POST", "http://a.test/", strings.NewReader("original"))
 				defer func() { _ = request.Body.Close() }()
-				controlledRequest := plugin.NewRequest(request, e.options.BodyMemory)
+				controlledRequest, forward := newTestHostRequest(request, e.options.BodyMemory)
 				t.Cleanup(func() { _ = controlledRequest.Body().Close() })
 				if _, err := e.processRequest(&plugin.Exchange{Request: controlledRequest}); err != nil {
 					t.Fatal(err)
 				}
-				request = forwardTestRequest(t, controlledRequest)
+				request = forward(t)
 				body, err := io.ReadAll(request.Body)
 				if err != nil || string(body) != "original" {
 					t.Fatalf("fallback body=%q error=%v", body, err)
@@ -151,7 +151,7 @@ func TestScriptMetricsDistinguishSkippedFromExecuted(t *testing.T) {
 				defer func() { _ = response.Body.Close() }()
 				controlledResponse := plugin.NewResponse(response, e.options.BodyMemory)
 				t.Cleanup(func() { _ = controlledResponse.Close() })
-				if err := e.processResponse(controlledResponse, nil); err != nil {
+				if err := testProcessResponse(e, controlledResponse, nil); err != nil {
 					t.Fatal(err)
 				}
 				response = takeTestResponse(t, controlledResponse)
@@ -204,7 +204,7 @@ func TestBodyRewriteDecodeFailureMetrics(t *testing.T) {
 			// during decoding rather than while buffering the original response.
 			controlledResponse := plugin.NewResponse(response, budget)
 			t.Cleanup(func() { _ = controlledResponse.Close() })
-			snapshot, err := controlledResponse.Body().Snapshot(test.bodyLimit)
+			snapshot, err := controlledResponse.Body().Snapshot(t.Context(), test.bodyLimit)
 			if err != nil {
 				t.Fatal(err)
 			}

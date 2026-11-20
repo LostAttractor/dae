@@ -39,6 +39,10 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 	}
 	diagnostics := read("diagnostics.json")
 	handler := NewHandler(Options{Certificates: &Certificates{}})
+	policies := make(map[string]accessPolicy, len(handler.policies))
+	for pattern, policy := range handler.policies {
+		policies[strings.ReplaceAll(pattern, "...}", "}")] = policy
+	}
 	// Stable monitoring operations; pprof.Index may additionally serve runtime-specific profiles.
 	monitoring := map[string]accessPolicy{"GET /metrics": accessUser, "POST /debug/pprof/symbol": accessAdmin}
 	for _, name := range []string{"", "profile", "heap", "allocs", "goroutine", "block", "mutex", "threadcreate", "trace", "cmdline", "symbol"} {
@@ -58,7 +62,7 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 				continue
 			}
 			route := strings.ToUpper(method) + " " + path
-			policy, ok := handler.policies[route]
+			policy, ok := policies[route]
 			if monitoringPath(path) {
 				policy, ok = monitoring[route]
 				delete(monitoring, route)
@@ -67,7 +71,7 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 				t.Errorf("unregistered operation %s", route)
 				continue
 			}
-			delete(handler.policies, route)
+			delete(policies, route)
 			var op operation
 			if err := json.Unmarshal(raw, &op); err != nil {
 				t.Fatal(err)
@@ -115,8 +119,8 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 			}
 		}
 	}
-	if len(handler.policies) != 0 {
-		t.Fatalf("undocumented routes: %v", handler.policies)
+	if len(policies) != 0 {
+		t.Fatalf("undocumented routes: %v", policies)
 	}
 
 	if len(monitoring) != 0 {

@@ -64,8 +64,7 @@ func (a *application) apiHandler() *apiserver.Handler {
 		Certificates: a.certificates.Public(), Metrics: a.metrics, Pprof: policy.Pprof,
 	}
 	if host := c.MITMHost(); host != nil {
-		options.Scripts = host
-		options.ScriptStorage = host
+		options.PluginActions = host
 	}
 	if tests := c.MITMTests(); tests != nil {
 		options.MITMTests = tests

@@ -46,7 +46,7 @@ func TestEmptyRequestTrailersAllowEarlyResponse(t *testing.T) {
 				} else {
 					udp = http3TestUpstream(t, ca.TLSConfig("example.com"), handler)
 				}
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}}
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}}
 				p.wrap = func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
 						if strings.HasPrefix(destination, "local") {

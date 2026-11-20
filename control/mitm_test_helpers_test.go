@@ -40,7 +40,7 @@ func mitmRoutingPlugin(hosts ...string) *controlTestPlugin {
 	for _, host := range hosts {
 		scope = append(scope, plugin.HostRule{Host: host, Ports: []uint16{80, 443}})
 	}
-	return &controlTestPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: scope, PreserveRoute: true}}}}
+	return &controlTestPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope, PreserveRoute: true}}}}
 }
 
 func rewriteTestPlugin(t *testing.T, targets map[string]string) *controlTestPlugin {
@@ -54,7 +54,7 @@ func rewriteTestPlugin(t *testing.T, targets map[string]string) *controlTestPlug
 		urls[path] = u
 	}
 	p := mitmRoutingPlugin("original.example")
-	p.plan.Scopes[0].PreserveRoute = false
+	p.plan.HTTP[0].PreserveRoute = false
 	p.handle = func(e *plugin.Exchange, next plugin.Handler) (*plugin.Response, error) {
 		if target := urls[e.Request.Head.URL.Path]; target != nil {
 			e.Request.Head.URL = target.Clone()
@@ -75,17 +75,25 @@ func testMITMAdmission(t *testing.T, host *mitm.Host) *mitm.Admission {
 	return admission
 }
 
+func testPluginPlan(p plugin.Plugin) plugin.Plan {
+	if planner, ok := p.(interface{ Plan() plugin.Plan }); ok {
+		return planner.Plan()
+	}
+	return plugin.Plan{}
+}
+
 func controlTestHost(t *testing.T, extension plugin.Plugin, authority *localca.Authority) *mitm.Host {
 	t.Helper()
-	if authority == nil && len(extension.Plan().Scopes) > 0 {
+	plan := testPluginPlan(extension)
+	if authority == nil && len(plan.HTTP) > 0 {
 		authority = &localca.Authority{}
 	}
 	options := mitm.Options{Authority: authority}
 	if diagnostic, ok := extension.(*mitmverify.Service); ok {
-		options.Diagnostic = pluginhost.Adopt("test", "test", diagnostic)
+		options.Diagnostic = pluginhost.Adopt("test", "test", diagnostic, diagnostic.Plan())
 		defer options.Diagnostic.Release()
 	}
-	host, err := mitm.New(options, mitm.Instance{ID: "test", Type: "test", Plugin: extension})
+	host, err := mitm.New(options, mitm.Instance{ID: "test", Type: "test", Plugin: extension, Plan: plan})
 	if err != nil {
 		t.Fatal(err)
 	}

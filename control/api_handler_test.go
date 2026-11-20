@@ -20,7 +20,7 @@ func (c *ControlPlane) apiHandlerWithPolicy(policy config.API, version string, r
 	options.Status = func() *contract.StatusSnapshot { return c.StatusSnapshot(version) }
 	options.DeviceStatus = c.DeviceStatus
 	if host := c.MITMHost(); host != nil {
-		options.Scripts = host
+		options.PluginActions = host
 	}
 	options.Certificates = certificates
 	if tests := c.MITMTests(); tests != nil {

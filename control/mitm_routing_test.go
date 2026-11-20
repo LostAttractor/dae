@@ -146,7 +146,7 @@ func TestMITMCapturePreservesUserspaceRoute(t *testing.T) {
 }
 
 func TestMITMCaptureRetainsHostnameAndPortConstraints(t *testing.T) {
-	extension := &controlTestPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{PreserveRoute: true, Scope: plugin.Scope{
+	extension := &controlTestPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{PreserveRoute: true, Scope: plugin.Scope{
 		{Host: "excluded.example", Ports: []uint16{80, 443}, Exclude: true},
 		{Host: "*.example", Ports: []uint16{80, 443}},
 		{Host: "node?.test", Ports: []uint16{80, 8443}},

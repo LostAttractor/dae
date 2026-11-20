@@ -40,18 +40,20 @@ func TestValidateUsesStartupChecks(t *testing.T) {
 				t.Fatal(err)
 			}
 			definitions := map[string]plugin.Definition{"fixture": {
-				Configure: func(spec plugin.Spec) (plugin.Factory, error) {
+				Configure: func(spec plugin.Spec) (plugin.Configured, error) {
 					err := plugin.DecodeSettings(spec.Config, &struct{}{})
-					return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-						t.Error("validation prepared plugin resources")
-						return nil, nil
+					return plugin.Configured{
+						Preflight: func(context.Context) error {
+							if test.preflightError {
+								return errors.New("runtime unavailable")
+							}
+							return nil
+						},
+						Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+							t.Error("validation prepared plugin resources")
+							return nil, nil
+						},
 					}, err
-				},
-				Preflight: func(context.Context, plugin.Spec) error {
-					if test.preflightError {
-						return errors.New("runtime unavailable")
-					}
-					return nil
 				},
 			}}
 			command := newValidateCommand(definitions)

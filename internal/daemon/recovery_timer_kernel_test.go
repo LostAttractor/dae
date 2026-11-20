@@ -45,11 +45,14 @@ func TestFailedRecoveryTimerPinsKernel(t *testing.T) {
 		must(err)
 		failure := errors.New("live plugin constructor failure")
 		definitions := map[string]plugin.Definition{"fixture": {
-			Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-				return plugin.Resources{Plan: new(plugin.Plan)}, nil
-			},
-			Configure: func(plugin.Spec) (plugin.Factory, error) {
-				return func(context.Context, plugin.Services) (plugin.Plugin, error) { return nil, failure }, nil
+			Configure: func(plugin.Spec) (plugin.Configured, error) {
+				return plugin.Configured{
+					Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+						return plugin.Prepared{
+							Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) { return nil, failure },
+						}, nil
+					},
+				}, nil
 			},
 		}}
 		err = Run(conf, dirs, definitions, resolver, Options{Startup: startup, ConfigFile: path})

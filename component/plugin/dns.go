@@ -4,6 +4,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -68,6 +69,17 @@ func PlainDNSEndpoint(hostport string) string {
 	return "dns://" + hostport
 }
 
+// DNSExchangeOptions configures host-owned dial, routing, cache, resolver, and
+// auxiliary HTTP services on a DNSExchange.
+type DNSExchangeOptions struct {
+	DialContext   func(ctx context.Context, network, address, hostname string) (net.Conn, error)
+	ListenPacket  func(ctx context.Context, address, hostname string) (net.PacketConn, error)
+	RouteUpstream func(context.Context, *DNSExchange, DNSUpstream) (*DNSExchange, error)
+	SelectCaches  func(DNSPacket) []DNSUpstreamCache
+	Resolve       func(context.Context, *DNSExchange, []string) (*DNSResponse, error)
+	Client        *http.Client
+}
+
 // DNSExchange belongs to one synchronous invocation. Copy retains its scoped
 // services; Fork additionally gives an auxiliary query an independent transport
 // lifetime. Neither may outlive the invocation. Background work retains only data.
@@ -77,18 +89,60 @@ type DNSExchange struct {
 	// Dial methods preserve the intercepted flow's identity while routing the
 	// requested IP:port and optional trusted endpoint hostname (not the question
 	// name). Hostname affects routing, while the selected IP remains the dial target.
-	DialContext  func(ctx context.Context, network, address, hostname string) (net.Conn, error)
-	ListenPacket func(ctx context.Context, address, hostname string) (net.PacketConn, error)
-	Resolve      func(context.Context, *DNSExchange, []string) (*DNSResponse, error)
-	// RouteUpstream routes the upstream and selects its node, sets Egress and
-	// installs dial methods bound to that selection. Only
-	// DNSUpstreamQuery.Prepare calls this hook.
-	RouteUpstream func(context.Context, *DNSExchange, DNSUpstream) (*DNSExchange, error)
-	// SelectCaches runs once per upstream query, on the actual query packet.
-	SelectCaches func(DNSPacket) []DNSUpstreamCache
+	DialContext   func(ctx context.Context, network, address, hostname string) (net.Conn, error)
+	ListenPacket  func(ctx context.Context, address, hostname string) (net.PacketConn, error)
+	resolve       func(context.Context, *DNSExchange, []string) (*DNSResponse, error)
+	routeUpstream func(context.Context, *DNSExchange, DNSUpstream) (*DNSExchange, error)
+	selectCaches  func(DNSPacket) []DNSUpstreamCache
 	// Client routes auxiliary HTTP requests with the same intercepted identity.
 	// Its connection pools belong to this invocation; do not retain it afterwards.
 	Client *http.Client
+}
+
+// NewDNSExchange constructs a DNSExchange with host-owned hooks encapsulated.
+func NewDNSExchange(req DNSRequest, opts DNSExchangeOptions) *DNSExchange {
+	return &DNSExchange{
+		DNSRequest:    req,
+		DialContext:   opts.DialContext,
+		ListenPacket:  opts.ListenPacket,
+		resolve:       opts.Resolve,
+		routeUpstream: opts.RouteUpstream,
+		selectCaches:  opts.SelectCaches,
+		Client:        opts.Client,
+	}
+}
+
+// WithHostHooks returns a shallow copy with updated host-owned resolver, cache
+// selector, and plugin chain identity for host execution.
+func (r *DNSExchange) WithHostHooks(chain uint64, resolve func(context.Context, *DNSExchange, []string) (*DNSResponse, error), selectCaches func(DNSPacket) []DNSUpstreamCache) *DNSExchange {
+	next := r.Copy()
+	next.Chain = chain
+	next.resolve = resolve
+	next.selectCaches = selectCaches
+	return next
+}
+
+// Resolve delegates an explicit server-list query to the host's DNSResolver
+// plugin, or returns errors.ErrUnsupported when no resolver plugin is configured.
+func (r *DNSExchange) Resolve(ctx context.Context, servers []string) (*DNSResponse, error) {
+	if r == nil || r.resolve == nil {
+		return nil, errors.ErrUnsupported
+	}
+	return r.resolve(ctx, r, servers)
+}
+
+// HasResolver reports whether a cross-plugin DNSResolver service is bound.
+func (r *DNSExchange) HasResolver() bool {
+	return r != nil && r.resolve != nil
+}
+
+// ValidateResponse correlates resp against this exchange's DNS query without
+// mutating either immutable packet.
+func (r *DNSExchange) ValidateResponse(resp *DNSResponse, allowEmptyQuestion bool) error {
+	if resp == nil {
+		return errors.New("empty DNS response")
+	}
+	return r.DNSPacket.ValidateResponse(resp.DNSPacket, allowEmptyQuestion)
 }
 
 type DNSResponse struct {
@@ -127,8 +181,8 @@ type DNSUpstreamQuery struct {
 
 func (r *DNSExchange) UpstreamQuery() *DNSUpstreamQuery {
 	query := &DNSUpstreamQuery{request: r}
-	if r.SelectCaches != nil {
-		query.caches = r.SelectCaches(r.DNSPacket)
+	if r.selectCaches != nil {
+		query.caches = r.selectCaches(r.DNSPacket)
 	}
 	return query
 }
@@ -141,9 +195,9 @@ func (q *DNSUpstreamQuery) Prepare(ctx context.Context, upstream DNSUpstream) (*
 		return nil, err
 	}
 	request := q.request.Copy()
-	if q.request.RouteUpstream != nil {
+	if q.request.routeUpstream != nil {
 		var err error
-		request, err = q.request.RouteUpstream(ctx, request, upstream)
+		request, err = q.request.routeUpstream(ctx, request, upstream)
 		if err != nil {
 			return nil, err
 		}
@@ -234,7 +288,6 @@ func (r *DNSExchange) ExchangeUpstream(ctx context.Context, upstream DNSUpstream
 // DNSUpstreamCache caches only raw transport answers, outside response policy.
 // It counts lookups per upstream query, not per candidate or attempt.
 type DNSUpstreamCache interface {
-	Plugin
 	// LookupDNSUpstream replays a cached answer without recording an outcome.
 	LookupDNSUpstream(*DNSExchange) *DNSResponse
 	// RecordDNSUpstream records one query's outcome: whether this cache answered.
@@ -248,7 +301,6 @@ type DNSUpstreamCache interface {
 // is request A -> B -> relay, response B -> A. Errors do not implicitly fall
 // through to a different resolver. Unsupported requests should call next.
 type DNSPlugin interface {
-	Plugin
 	WrapDNS(DNSHandler) DNSHandler
 }
 
@@ -298,7 +350,10 @@ func (s DNSScope) MatchPacket(packet DNSPacket) bool {
 func (s DNSScope) matchQuestion(q dns.Question) bool {
 	matched := len(s.Types) == 0
 	for _, t := range s.Types {
-		matched = matched || t == q.Qtype
+		if t == q.Qtype {
+			matched = true
+			break
+		}
 	}
 	if !matched {
 		return false
@@ -306,9 +361,12 @@ func (s DNSScope) matchQuestion(q dns.Question) bool {
 	if len(s.Names) == 0 {
 		return true
 	}
-	name := strings.TrimSuffix(q.Name, ".")
+	name := scopeHost(strings.TrimSuffix(q.Name, "."))
+	if name == "" {
+		return false
+	}
 	for _, pattern := range s.Names {
-		if (Scope{{Host: strings.TrimSuffix(pattern, ".")}}).Match(name, 53) {
+		if glob(scopeHost(strings.TrimSuffix(pattern, ".")), name) {
 			return true
 		}
 	}
@@ -325,7 +383,9 @@ func (r *DNSExchange) Fork() *DNSExchange {
 	return copy
 }
 
-func (r *DNSExchange) Independent() bool { return r.independent }
+// IsIndependent reports whether this exchange was forked as an auxiliary query
+// with an independent transport lifetime.
+func (r *DNSExchange) IsIndependent() bool { return r.independent }
 
 func (r *DNSResponse) Copy() *DNSResponse {
 	return new(*r)

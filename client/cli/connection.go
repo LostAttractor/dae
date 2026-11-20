@@ -71,7 +71,7 @@ func (c *Connection) Status(ctx context.Context) (*api.StatusSnapshot, error) {
 	return snapshot, c.wrapError(err)
 }
 
-func (c *Connection) MITM(ctx context.Context) (api.PluginStatus, error) {
+func (c *Connection) Plugins(ctx context.Context) (api.PluginStatus, error) {
 	snapshot, err := c.Status(ctx)
 	if err != nil {
 		return api.PluginStatus{}, err
@@ -79,24 +79,13 @@ func (c *Connection) MITM(ctx context.Context) (api.PluginStatus, error) {
 	return snapshot.PluginStatus, nil
 }
 
-func (c *Connection) TriggerScript(ctx context.Context, instance string, request api.ScriptRunRequest) (*api.ScriptRunResponse, error) {
+func (c *Connection) InvokePluginAction(ctx context.Context, instance, action string, req, resp any) error {
 	remote, err := c.Open()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer remote.Close()
-	resp, err := remote.TriggerScript(ctx, instance, request)
-	return resp, c.wrapError(err)
-}
-
-func (c *Connection) MigrateScriptStore(ctx context.Context, instance string, request api.ScriptStoreMigrateRequest) (*api.ScriptStoreMigrateResponse, error) {
-	remote, err := c.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer remote.Close()
-	resp, err := remote.MigrateScriptStore(ctx, instance, request)
-	return resp, c.wrapError(err)
+	return c.wrapError(remote.InvokePluginAction(ctx, instance, action, req, resp))
 }
 
 // Open creates a client using the bound flags and API credentials. The caller closes it.

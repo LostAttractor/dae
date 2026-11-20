@@ -13,7 +13,7 @@ import (
 	"sync"
 
 	"github.com/daeuniverse/dae/component/mitm"
-	"github.com/daeuniverse/dae/internal/pluginctx"
+	"github.com/daeuniverse/dae/component/plugin"
 )
 
 // httpRoutePlanner retains ingress identity and an optional inspection route.
@@ -82,7 +82,7 @@ func (p *httpRoutePlanner) plan(request *http.Request) (mitm.UpstreamPlan, error
 }
 
 func (p *httpRoutePlanner) originalRoute(ctx context.Context) (*DialOption, error) {
-	if p.retained != nil && pluginctx.HTTPPolicy(ctx) == "" {
+	if p.retained != nil && plugin.HTTPPolicy(ctx) == "" {
 		return p.retained, nil
 	}
 	// Keep the intercepted IP for the original authority.

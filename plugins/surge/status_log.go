@@ -8,6 +8,9 @@ import (
 )
 
 func logModuleStatus(status surgeapi.SurgeStatus, logger *log.Entry, instanceID string) {
+	if logger == nil {
+		return
+	}
 	for _, module := range status.Modules {
 		logger.WithFields(log.Fields{
 			"plugin_instance": instanceID, "module": module.Name,

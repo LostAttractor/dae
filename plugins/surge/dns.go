@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/plugin"
 	dns "github.com/miekg/dns"
 )
@@ -101,12 +100,12 @@ func (e *Engine) resolveHost(ctx context.Context, request *plugin.DNSExchange, n
 		response = response.Copy()
 		// The relay intentionally forwards uncorrelated datagrams. Rewriting
 		// must never turn one into an answer for the original client query.
+		if err := alias.ValidateResponse(response, true); err != nil {
+			return nil, err
+		}
 		message := response.MessageCopy()
 		if message == nil {
 			return nil, fmt.Errorf("Host alias returned an empty DNS response")
-		}
-		if err := netutils.ValidateDnsResponseAllowEmptyQuestion(aliasQuery, message, aliasQuery.Id); err != nil {
-			return nil, err
 		}
 		message.Id = query.Id
 		message.Question = query.Question
@@ -176,7 +175,7 @@ func resolveHostServers(ctx context.Context, request *plugin.DNSExchange, server
 			return next(ctx, redirected)
 		}
 	}
-	if request.Resolve == nil {
+	if !request.HasResolver() {
 		if len(servers) > 1 {
 			targets := make([]netip.AddrPort, 0, len(servers))
 			for _, server := range servers {
@@ -190,7 +189,7 @@ func resolveHostServers(ctx context.Context, request *plugin.DNSExchange, server
 		}
 		return nil, fmt.Errorf("Host server assignment requires a DNS resolver plugin")
 	}
-	return request.Resolve(ctx, request, servers)
+	return request.Resolve(ctx, servers)
 }
 
 func resolvePlainDNSServers(ctx context.Context, request *plugin.DNSExchange, targets []netip.AddrPort, next plugin.DNSHandler) (*plugin.DNSResponse, error) {

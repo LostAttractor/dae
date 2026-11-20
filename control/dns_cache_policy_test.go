@@ -44,17 +44,17 @@ func (p *clientDNSRewrite) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
 func TestDNSUpstreamCacheSharesClientsAfterPolicy(t *testing.T) {
 	for _, cacheFirst := range []bool{true, false} {
 		t.Run(map[bool]string{true: "cache first", false: "cache last"}[cacheFirst], func(t *testing.T) {
-			cachePlugin := integrationDNSPlugin(t, cache.Plugin, "")
-			routerPlugin := integrationDNSPlugin(t, router.Plugin, `
+			cacheInst := integrationDNSInstance(t, "cache", cache.Plugin, "")
+			routerInst := integrationDNSInstance(t, "router", router.Plugin, `
 upstream { test:'udp://192.0.2.54:53' }
 routing { request { sip(192.0.2.3) -> reject fallback:test } }
 `)
 			rewrite := new(clientDNSRewrite)
-			instances := []mitm.Instance{{ID: "rewrite", Plugin: rewrite}, {ID: "router", Plugin: routerPlugin}}
+			instances := []mitm.Instance{{ID: "rewrite", Plugin: rewrite, Plan: rewrite.Plan()}, routerInst}
 			if cacheFirst {
-				instances = append([]mitm.Instance{{ID: "cache", Plugin: cachePlugin}}, instances...)
+				instances = append([]mitm.Instance{cacheInst}, instances...)
 			} else {
-				instances = append(instances, mitm.Instance{ID: "cache", Plugin: cachePlugin})
+				instances = append(instances, cacheInst)
 			}
 			host, err := mitm.New(mitm.Options{DisableHTTP: true}, instances...)
 			if err != nil {
@@ -141,7 +141,7 @@ routing { request { sip(192.0.2.3) -> reject fallback:test } }
 }
 
 func TestDNSRawCacheSurvivesFailedClientDelivery(t *testing.T) {
-	host := integrationDNSHost(t, integrationDNSPlugin(t, cache.Plugin, ""))
+	host := integrationDNSHost(t, integrationDNSInstance(t, "test", cache.Plugin, ""))
 	plane := &ControlPlane{mitmHost: host, outbounds: dnsTestOutbounds(t)}
 	query, _, err := plane.dnsRequest(dnsTestWire(t, dnsTestRequest(t, "test.example.", 1)), "udp", netip.MustParseAddrPort("192.0.2.1:40000"), netip.MustParseAddrPort("192.0.2.53:53"), routingResult{CaptureFlags: captureDNS})
 	if err != nil {
@@ -170,7 +170,7 @@ func TestDNSTCPCompressesCachedAndLocalResponses(t *testing.T) {
 	name := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61) + "."
 	for _, local := range []bool{false, true} {
 		t.Run(map[bool]string{false: "wire", true: "local"}[local], func(t *testing.T) {
-			host := integrationDNSHost(t, integrationDNSPlugin(t, cache.Plugin, ""))
+			host := integrationDNSHost(t, integrationDNSInstance(t, "test", cache.Plugin, ""))
 			plane := &ControlPlane{mitmHost: host, outbounds: dnsTestOutbounds(t)}
 			var upstreamWire []byte
 			calls := 0
@@ -317,7 +317,7 @@ func TestDNSPreservesLocalSIG0(t *testing.T) {
 }
 
 func TestDNSCacheSeparatesClientSelectedServersAcrossReloads(t *testing.T) {
-	host := integrationDNSHost(t, integrationDNSPlugin(t, cache.Plugin, ""))
+	host := integrationDNSHost(t, integrationDNSInstance(t, "test", cache.Plugin, ""))
 	plane := &ControlPlane{mitmHost: host, outbounds: dnsTestOutbounds(t)}
 	calls := 0
 	terminal := func(_ context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {

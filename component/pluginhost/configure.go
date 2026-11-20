@@ -6,9 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"path/filepath"
 	"reflect"
 
-	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,17 +20,19 @@ import (
 const maxConcurrentResourceLoads = 4
 
 type Configuration struct{ instances []configuredPlugin }
+
 type configuredPlugin struct {
-	spec      plugin.Spec
-	factory   plugin.Factory
-	preflight func(context.Context, plugin.Spec) error
-	resources func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error)
+	spec       plugin.Spec
+	configured plugin.Configured
 }
+
 type instanceInput struct {
-	interfaces   *network.InterfaceManager
+	interfaces   plugin.InterfaceMonitor
 	config       any
 	resources    string
 	baseDir      string
+	dataDir      string
+	httpClient   *http.Client
 	bodyMemory   *membuffer.Budget
 	sharedStates plugin.SharedStates
 	devices      plugin.DeviceService
@@ -42,17 +45,21 @@ func sameService(a, b any) bool {
 	return reflect.ValueOf(a).Comparable() && reflect.ValueOf(b).Comparable() && a == b
 }
 
-// PreparedInstance owns a reference and candidate-local resource metadata.
+// PreparedInstance owns a reference and optional candidate-local commit hook.
 // Sharing a runtime does not publish the candidate's latest check prematurely.
 type PreparedInstance struct {
 	*Instance
-	Resources any
+	commit func(plugin.Plugin)
 }
 
 func (p PreparedInstance) CommitResources() {
-	if observer, ok := p.Plugin.(plugin.ResourceObserver); ok {
-		observer.AcceptResources(p.Resources)
+	if p.commit != nil && p.Instance != nil {
+		p.commit(p.Plugin)
 	}
+}
+
+func (p PreparedInstance) CommitFunc() func(plugin.Plugin) {
+	return p.commit
 }
 
 // Configure validates every enabled instance before any external I/O.
@@ -69,15 +76,15 @@ func Configure(definitions map[string]plugin.Definition, specs []plugin.Spec) (*
 	configuration := &Configuration{}
 	for _, spec := range specs {
 		definition := definitions[spec.Type]
-		factory, err := definition.Configure(spec)
-		if err == nil && factory == nil {
-			err = errors.New("Configure returned a nil factory")
+		configured, err := definition.Configure(spec)
+		if err == nil {
+			err = validateConfigured(configured)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("plugins.%s: %w", spec.ID, err))
 			continue
 		}
-		configuration.instances = append(configuration.instances, configuredPlugin{spec, factory, definition.Preflight, definition.Resources})
+		configuration.instances = append(configuration.instances, configuredPlugin{spec: spec, configured: configured})
 	}
 	if len(errs) != 0 {
 		return nil, errors.Join(errs...)
@@ -85,15 +92,33 @@ func Configure(definitions map[string]plugin.Definition, specs []plugin.Spec) (*
 	return configuration, nil
 }
 
+func validateConfigured(c plugin.Configured) error {
+	hasStatic := c.Build != nil
+	hasPrepare := c.Prepare != nil
+	switch {
+	case hasStatic && hasPrepare:
+		return errors.New("Configured must set either Build (static mode) or Prepare (resource mode), not both")
+	case !hasStatic && !hasPrepare:
+		return errors.New("Configured must set either Build (static mode) or Prepare (resource mode)")
+	case hasPrepare && !c.Plan.IsZero():
+		return errors.New("Configured in resource mode must leave Plan empty and declare it from Prepare")
+	default:
+		return nil
+	}
+}
+
 // Preflight checks local runtime dependencies without preparing plugin resources.
 func (c *Configuration) Preflight(ctx context.Context) error {
-	for _, configured := range c.instances {
+	if c == nil {
+		return nil
+	}
+	for _, entry := range c.instances {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if configured.preflight != nil {
-			if err := configured.preflight(ctx, configured.spec); err != nil {
-				return fmt.Errorf("plugins.%s preflight: %w", configured.spec.ID, err)
+		if entry.configured.Preflight != nil {
+			if err := entry.configured.Preflight(ctx); err != nil {
+				return fmt.Errorf("plugins.%s preflight: %w", entry.spec.ID, err)
 			}
 		}
 	}
@@ -104,7 +129,7 @@ func (c *Configuration) Preflight(ctx context.Context) error {
 // or loading contexts. It can build multiple candidates with their own services.
 type PreparedResources struct {
 	configuration *Configuration
-	resources     []plugin.Resources
+	prepared      []plugin.Prepared
 }
 
 // Plan returns the complete static declaration without constructing instances.
@@ -112,77 +137,107 @@ func (p *PreparedResources) Plan() plugin.Plan {
 	if p == nil {
 		return plugin.Plan{}
 	}
-	plans := make([]plugin.Plan, len(p.resources))
-	for i, resource := range p.resources {
-		plans[i] = *resource.Plan
+	plans := make([]plugin.Plan, len(p.prepared))
+	for i, item := range p.prepared {
+		plans[i] = item.Plan
 	}
 	return plugin.MergePlans(plans...)
 }
 
-func instanceServices(services plugin.Services, spec plugin.Spec) (plugin.Services, error) {
+func resourceServices(services plugin.ResourceServices, spec plugin.Spec) plugin.ResourceServices {
 	if services.Logger == nil {
 		services.Logger = log.NewEntry(log.StandardLogger())
 	}
 	services.Logger = services.Logger.WithField("plugin_instance", spec.ID)
+	return services
+}
+
+func runtimeServices(services plugin.RuntimeServices, spec plugin.Spec) (plugin.RuntimeServices, error) {
+	if services.Logger == nil {
+		services.Logger = log.NewEntry(log.StandardLogger())
+	}
+	services.Logger = services.Logger.WithField("plugin_instance", spec.ID)
+	if services.BaseDir != "" {
+		if !plugin.ValidID(spec.ID) {
+			return plugin.RuntimeServices{}, fmt.Errorf("plugins.%s: invalid plugin ID", spec.ID)
+		}
+		absBase, err := filepath.Abs(services.BaseDir)
+		if err != nil {
+			return plugin.RuntimeServices{}, fmt.Errorf("plugins.%s base dir: %w", spec.ID, err)
+		}
+		services.DataDir = filepath.Join(absBase, "plugins", spec.ID)
+	}
 	var err error
 	services.SharedStates, err = scopeStates(services.SharedStates, services.BaseDir, spec)
 	if err != nil {
-		return plugin.Services{}, fmt.Errorf("plugins.%s shared states: %w", spec.ID, err)
+		return plugin.RuntimeServices{}, fmt.Errorf("plugins.%s shared states: %w", spec.ID, err)
 	}
 	return services, nil
 }
 
 // LoadResources refreshes and validates all static declarations concurrently.
-// No factory runs; failed loads cancel and join all admitted resource work.
-func (c *Configuration) LoadResources(ctx context.Context, services plugin.Services) (*PreparedResources, error) {
+// Static plugins require no I/O; resource-loading plugins run Prepare concurrently.
+// No runtime Build runs; failed loads cancel and join all admitted resource work.
+func (c *Configuration) LoadResources(ctx context.Context, services plugin.ResourceServices) (*PreparedResources, error) {
 	if c == nil {
 		return &PreparedResources{}, nil
 	}
-	prepared := &PreparedResources{configuration: c, resources: make([]plugin.Resources, len(c.instances))}
+	prepared := &PreparedResources{configuration: c, prepared: make([]plugin.Prepared, len(c.instances))}
 	group, loadCtx := errgroup.WithContext(ctx)
 	group.SetLimit(maxConcurrentResourceLoads)
-	for i, configured := range c.instances {
+	for i, entry := range c.instances {
+		if entry.configured.Prepare == nil {
+			prepared.prepared[i] = plugin.Prepared{
+				Plan:  entry.configured.Plan,
+				Build: entry.configured.Build,
+			}
+			continue
+		}
 		group.Go(func() error {
 			if err := loadCtx.Err(); err != nil {
 				return err
 			}
-			if configured.resources == nil {
-				return fmt.Errorf("plugins.%s: static Plan declaration is required; plugin must implement Resources", configured.spec.ID)
-			}
-			local, err := instanceServices(services, configured.spec)
+			local := resourceServices(services, entry.spec)
+			item, err := entry.configured.Prepare(loadCtx, local)
 			if err != nil {
-				return err
+				return fmt.Errorf("plugins.%s resources: %w", entry.spec.ID, err)
 			}
-			resource, err := configured.resources(loadCtx, configured.spec, local)
-			if err != nil {
-				return fmt.Errorf("plugins.%s resources: %w", configured.spec.ID, err)
+			if item.Build == nil {
+				return fmt.Errorf("plugins.%s: Prepare returned a nil Build function", entry.spec.ID)
 			}
-			if resource.Plan == nil {
-				return fmt.Errorf("plugins.%s: Resources returned no static Plan declaration", configured.spec.ID)
-			}
-			prepared.resources[i] = resource
+			prepared.prepared[i] = item
 			return nil
 		})
 	}
 	if err := group.Wait(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return prepared, nil
 }
 
 // Prepare composes resource loading and instance construction for ordinary reload.
-func (c *Configuration) Prepare(ctx context.Context, services plugin.Services, previous []*Instance) ([]PreparedInstance, error) {
-	prepared, err := c.LoadResources(ctx, services)
+func (c *Configuration) Prepare(ctx context.Context, res plugin.ResourceServices, rt plugin.RuntimeServices, previous []*Instance) ([]PreparedInstance, error) {
+	prepared, err := c.LoadResources(ctx, res)
 	if err != nil {
 		return nil, err
 	}
-	return prepared.BuildInstances(ctx, services, previous)
+	return prepared.BuildInstances(ctx, rt, previous)
+}
+
+func configEqual(configured plugin.Configured, prev, next any) bool {
+	if configured.Equal != nil {
+		return configured.Equal(prev)
+	}
+	return reflect.DeepEqual(prev, next)
 }
 
 // BuildInstances borrows unchanged instances or builds in declaration order using
-// the caller's live context and services, never the resource group's context.
+// the caller's live context and runtime services, never the resource group's context.
 // The caller owns one reference per result; errors release candidate references.
-func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.Services, previous []*Instance) (instances []PreparedInstance, err error) {
+func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.RuntimeServices, previous []*Instance) (instances []PreparedInstance, err error) {
 	defer func() {
 		if err != nil {
 			for _, instance := range instances {
@@ -198,26 +253,45 @@ func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.
 	for _, instance := range previous {
 		old[instance.ID] = instance
 	}
-	for i, configured := range p.configuration.instances {
+	for i, entry := range p.configuration.instances {
 		if err = ctx.Err(); err != nil {
 			return instances, err
 		}
-		spec := configured.spec
-		resource := p.resources[i]
-		local, localErr := instanceServices(services, spec)
+		spec := entry.spec
+		prepared := p.prepared[i]
+		local, localErr := runtimeServices(services, spec)
 		if localErr != nil {
 			return instances, localErr
 		}
-		configuration := resource.Config
-		if configuration == nil {
-			configuration = spec.Config
+		cfgValue := entry.configured.Config
+		if cfgValue == nil && entry.configured.Equal == nil {
+			cfgValue = spec.Config
 		}
-		input := instanceInput{services.Interfaces, configuration, resource.Key, services.BaseDir, services.BodyMemory, services.SharedStates, services.Devices}
-		if existing := old[spec.ID]; existing != nil && existing.Type == spec.Type && existing.input.interfaces == input.interfaces && existing.input.bodyMemory == input.bodyMemory && sameService(existing.input.sharedStates, input.sharedStates) && sameService(existing.input.devices, input.devices) && existing.input.baseDir == input.baseDir && existing.input.resources == input.resources && reflect.DeepEqual(existing.input.config, input.config) && existing.Retain() {
-			instances = append(instances, PreparedInstance{existing, resource.Value})
+		input := instanceInput{
+			interfaces:   services.Interfaces,
+			config:       cfgValue,
+			resources:    prepared.Key,
+			baseDir:      services.BaseDir,
+			dataDir:      local.DataDir,
+			httpClient:   services.HTTPClient,
+			bodyMemory:   services.BodyMemory,
+			sharedStates: services.SharedStates,
+			devices:      services.Devices,
+		}
+		if existing := old[spec.ID]; existing != nil && existing.Type == spec.Type &&
+			sameService(existing.input.interfaces, input.interfaces) &&
+			existing.input.bodyMemory == input.bodyMemory &&
+			existing.input.httpClient == input.httpClient &&
+			sameService(existing.input.sharedStates, input.sharedStates) &&
+			sameService(existing.input.devices, input.devices) &&
+			existing.input.baseDir == input.baseDir &&
+			existing.input.dataDir == input.dataDir &&
+			existing.input.resources == input.resources &&
+			configEqual(entry.configured, existing.input.config, input.config) &&
+			existing.Retain() {
+			instances = append(instances, PreparedInstance{Instance: existing, commit: prepared.Commit})
 			continue
 		}
-		local.Prepared = resource.Value
 		local.Storage, err = newPluginStorage(local.BaseDir, spec)
 		if err != nil {
 			return instances, fmt.Errorf("plugins.%s storage: %w", spec.ID, err)
@@ -226,16 +300,16 @@ func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.
 		local.Metrics = prometheus.WrapRegistererWithPrefix("dae_plugin_", prometheus.WrapRegistererWith(prometheus.Labels{
 			"plugin_type": spec.Type, "plugin_instance": spec.ID,
 		}, registry))
-		implementation, buildErr := configured.factory(ctx, local)
+		implementation, buildErr := prepared.Build(ctx, local)
 		if buildErr != nil {
 			return instances, fmt.Errorf("plugins.%s: %w", spec.ID, buildErr)
 		}
 		if implementation == nil {
-			return instances, fmt.Errorf("plugins.%s: factory returned a nil plugin", spec.ID)
+			return instances, fmt.Errorf("plugins.%s: Build returned a nil plugin", spec.ID)
 		}
-		instance := adopt(spec.ID, spec.Type, implementation, *resource.Plan)
+		instance := adopt(spec.ID, spec.Type, implementation, prepared.Plan)
 		instance.input, instance.Metrics, instance.logger = input, registry, local.Logger
-		instances = append(instances, PreparedInstance{instance, resource.Value})
+		instances = append(instances, PreparedInstance{Instance: instance, commit: prepared.Commit})
 	}
 	return instances, nil
 }

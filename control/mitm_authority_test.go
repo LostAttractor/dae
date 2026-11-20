@@ -45,7 +45,7 @@ func TestHTTP2CoalescedAuthorityRoutes(t *testing.T) {
 			t.Error("unexpected fallback dial")
 			return nil, net.ErrClosed
 		})
-	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, mitm.Instance{Plugin: extension})
+	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, mitm.Instance{Plugin: extension, Plan: extension.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}

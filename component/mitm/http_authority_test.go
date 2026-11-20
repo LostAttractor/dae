@@ -47,7 +47,7 @@ func testDomainFrontingAuthorities(t *testing.T, protocol string, preserve bool)
 	wraps, dials, plans := make(map[string]int), make(map[string]int), make(map[string]int)
 	var instances []Instance
 	for _, host := range []string{"example.com", "app.example"} {
-		p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope(host), PreserveRoute: host == "example.com" && preserve}}}}
+		p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope(host), PreserveRoute: host == "example.com" && preserve}}}}
 		p.wrap = func(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			if flow.Host != host || !flow.Source.IsValid() || !flow.Destination.IsValid() {
 				t.Errorf("incorrect middleware flow for %s: %+v", host, flow)
@@ -250,7 +250,7 @@ func TestHTTPAuthorityAdmissionBoundaries(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logger, hook, ended := observationLogger()
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{
 				{Host: "private.example", Ports: []uint16{443}, Exclude: true},
 				{Host: "example.com", Ports: []uint16{80, 443}},
 				{Host: "app.example", Ports: []uint16{80, 443}},

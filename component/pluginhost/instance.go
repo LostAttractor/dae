@@ -7,7 +7,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"net/http"
 	"sync"
 	"time"
 
@@ -25,18 +24,21 @@ type Instance struct {
 	Plan     plugin.Plan
 	Metrics  *prometheus.Registry
 
-	input   instanceInput
-	mu      sync.Mutex
-	refs    int
-	active  int
-	started time.Time
-	cancel  context.CancelFunc
-	done    chan struct{}
-	logger  *log.Entry
+	input       instanceInput
+	mu          sync.Mutex
+	refs        int
+	active      int
+	liveParents int
+	nextStopID  uint64
+	parentStops map[uint64]func() bool
+	started     time.Time
+	cancel      context.CancelFunc
+	done        chan struct{}
+	logger      *log.Entry
 }
 
-func Adopt(id, typ string, implementation plugin.Plugin) *Instance {
-	return adopt(id, typ, implementation, implementation.Plan())
+func Adopt(id, typ string, implementation plugin.Plugin, plan plugin.Plan) *Instance {
+	return adopt(id, typ, implementation, plan)
 }
 
 func adopt(id, typ string, implementation plugin.Plugin, plan plugin.Plan) *Instance {
@@ -55,50 +57,106 @@ func (i *Instance) Retain() bool {
 	return true
 }
 
-func (i *Instance) Activate(client *http.Client) (time.Time, error) {
+// Activate starts the instance's optional Worker on first activation and binds
+// parent's cancellation. It returns the instance's initial start time and an
+// idempotent release function that retires this activation's ownership and
+// deregisters its parent cancellation hook. When shared across overlapping
+// hosts, the worker stays running until the final active owner releases or
+// every active parent cancels.
+func (i *Instance) Activate(parent context.Context) (time.Time, func(), error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return time.Time{}, nil, err
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.refs == 0 || i.active == 0 && i.cancel != nil {
-		return time.Time{}, net.ErrClosed
+	if i.refs == 0 || (i.active == 0 || i.liveParents <= 0) && i.cancel != nil {
+		return time.Time{}, nil, net.ErrClosed
 	}
 	i.active++
-	if !i.started.IsZero() {
-		return i.started, nil
-	}
-	i.started = time.Now()
-	if worker, ok := i.Plugin.(plugin.Worker); ok {
-		ctx, cancel := context.WithCancel(context.Background())
-		i.cancel, i.done = cancel, make(chan struct{})
-		go func() {
-			defer close(i.done)
-			if err := worker.Run(ctx, client); err != nil && ctx.Err() == nil {
-				i.logger.WithError(resource.RedactError(err)).Error("Plugin worker stopped")
+	i.liveParents++
+	parentLive := true
+	var stop func() bool
+	var stopID uint64
+	if parent.Done() != nil {
+		stopID = i.nextStopID
+		i.nextStopID++
+		stop = context.AfterFunc(parent, func() {
+			i.mu.Lock()
+			if parentLive {
+				parentLive = false
+				i.liveParents--
+				delete(i.parentStops, stopID)
+				if i.liveParents <= 0 && i.cancel != nil {
+					i.cancel()
+				}
 			}
-		}()
+			i.mu.Unlock()
+		})
+		if i.parentStops == nil {
+			i.parentStops = make(map[uint64]func() bool)
+		}
+		i.parentStops[stopID] = stop
 	}
-	return i.started, nil
-}
-
-// Deactivate stops a worker only after its final active host is replaced.
-// Request draining and the final Close are handled by Release.
-func (i *Instance) Deactivate() {
-	i.mu.Lock()
-	i.active--
-	if i.active == 0 && i.cancel != nil {
-		i.cancel()
+	if i.started.IsZero() {
+		i.started = time.Now()
+		if worker, ok := i.Plugin.(plugin.Worker); ok {
+			ctx, cancel := context.WithCancel(context.Background())
+			i.cancel, i.done = cancel, make(chan struct{})
+			go func() {
+				defer close(i.done)
+				if err := worker.Run(ctx); err != nil && ctx.Err() == nil {
+					i.logger.WithError(resource.RedactError(err)).Error("Plugin worker stopped")
+				}
+			}()
+		}
 	}
-	i.mu.Unlock()
+	started := i.started
+	release := sync.OnceFunc(func() {
+		i.mu.Lock()
+		i.active--
+		if parentLive {
+			parentLive = false
+			i.liveParents--
+		}
+		if stop != nil {
+			delete(i.parentStops, stopID)
+		}
+		if (i.active == 0 || i.liveParents <= 0) && i.cancel != nil {
+			i.cancel()
+		}
+		i.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+	})
+	return started, release, nil
 }
 
 func (i *Instance) Release() error {
 	i.mu.Lock()
 	i.refs--
 	last := i.refs == 0
-	if last && i.cancel != nil {
-		i.cancel()
+	var stops []func() bool
+	if last {
+		if len(i.parentStops) != 0 {
+			stops = make([]func() bool, 0, len(i.parentStops))
+			for _, stop := range i.parentStops {
+				stops = append(stops, stop)
+			}
+			i.parentStops = nil
+		}
+		if i.cancel != nil {
+			i.cancel()
+		}
 	}
 	done := i.done
 	i.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
 	if !last {
 		return nil
 	}

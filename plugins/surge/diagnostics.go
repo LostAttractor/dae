@@ -16,15 +16,20 @@ import (
 	dns "github.com/miekg/dns"
 )
 
-// Explain only evaluates immutable matchers and edits private header/URL copies.
+var (
+	_ plugin.HTTPExplainer = (*Engine)(nil)
+	_ plugin.DNSExplainer  = (*Engine)(nil)
+)
+
+// ExplainHTTP only evaluates immutable matchers and edits private header/URL copies.
 // It deliberately never enters Wrap, script execution or cache lookup paths.
-func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result plugin.Explanation) {
+func (e *Engine) ExplainHTTP(ctx context.Context, req plugin.HTTPExplainRequest) (result plugin.HTTPExplanation) {
 	ctx = withRegexBudget(ctx)
 	wait, cancel := context.WithTimeout(ctx, e.options.ScriptTimeout)
 	release, err := e.acquire(wait, "diagnostics")
 	cancel()
 	if err != nil {
-		return plugin.Explanation{Complete: false, Steps: []api.ExplainStep{{ID: "budget", Stage: "surge", Status: "unknown", Match: "unknown", Reason: traceErrorReason(err)}}}
+		return plugin.HTTPExplanation{Complete: false, Steps: []api.ExplainStep{{ID: "budget", Stage: "surge", Status: "unknown", Match: "unknown", Reason: traceErrorReason(err)}}}
 	}
 	defer release()
 	defer func() {
@@ -34,16 +39,13 @@ func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result 
 			e.metrics.skip("diagnostics", traceErrorReason(err))
 		}
 	}()
-	if input.Kind == "dns" {
-		return e.explainDNS(ctx)
-	}
-	result = plugin.Explanation{Complete: true}
-	if input.Flow.HTTP == nil {
+	result = plugin.HTTPExplanation{Complete: true}
+	if req.Flow.HTTP == nil {
 		result.Complete = false
 		result.Steps = append(result.Steps, api.ExplainStep{ID: "request", Stage: "surge", Expression: "HTTP request", Status: "unknown", Match: "unknown", Reason: "missing_http_request"})
 		return result
 	}
-	value := *input.Flow.HTTP
+	value := *req.Flow.HTTP
 	value.Headers = http.Header(value.Headers).Clone()
 	if value.Headers == nil {
 		value.Headers = make(map[string][]string)
@@ -54,10 +56,10 @@ func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result 
 		return result
 	}
 	host := u.Hostname()
-	if input.Flow.SNI != nil && *input.Flow.SNI != "" {
-		host = *input.Flow.SNI
+	if req.Flow.SNI != nil && *req.Flow.SNI != "" {
+		host = *req.Flow.SNI
 	}
-	scoped := e.forConnection(host, uint16(input.Flow.Destination.Port))
+	scoped := e.forConnection(host, uint16(req.Flow.Destination.Port))
 	appendStep := func(module *Module, kind string, index int, expression string, hit bool) *api.ExplainStep {
 		step := api.ExplainStep{ID: fmt.Sprintf("%s/%s/%d", module.Name, kind, index), Stage: "surge/" + kind, Expression: expression, Status: "evaluated", Match: "miss", Reason: "pattern_mismatch", Sources: []api.DiagnosticSource{{File: module.source, Expression: module.Name + ": " + expression}}}
 		if hit {
@@ -75,7 +77,7 @@ func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result 
 		return &result.Steps[len(result.Steps)-1]
 	}
 	for _, module := range e.options.Modules {
-		if !module.matchConnection(host, uint16(input.Flow.Destination.Port)) {
+		if !module.matchConnection(host, uint16(req.Flow.Destination.Port)) {
 			result.Steps = append(result.Steps, api.ExplainStep{ID: module.Name + "/scope", Stage: "surge/module", Expression: module.Name, Status: "skipped", Match: "miss", Reason: "module_scope_miss"})
 		}
 	}
@@ -101,7 +103,7 @@ func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result 
 	}
 	value.Host = headers.Get("Host")
 	if value.Host == "" {
-		value.Host = cmp.Or(input.Flow.HTTP.Host, u.Host)
+		value.Host = cmp.Or(req.Flow.HTTP.Host, u.Host)
 	}
 	headers.Del("Host")
 	selectedModule, selectedRule := scoped.firstURLRewrite(ctx, value.URL)
@@ -171,8 +173,8 @@ func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result 
 	urls := []string{value.URL}
 	if target, err := url.Parse(value.URL); err == nil {
 		var sni string
-		if input.Flow.SNI != nil {
-			sni = *input.Flow.SNI
+		if req.Flow.SNI != nil {
+			sni = *req.Flow.SNI
 		}
 		urls = scriptMatchURLs(target, value.Host, sni)
 	}
@@ -202,16 +204,34 @@ func (e *Engine) Explain(ctx context.Context, input api.ExplainRequest) (result 
 	return result
 }
 
-func (e *Engine) explainDNS(ctx context.Context) plugin.Explanation {
-	result := plugin.Explanation{Complete: true}
-	request, _ := plugin.DiagnosticDNSRequest(ctx)
+// ExplainDNS evaluates declarative [Host] rules without executing DNS scripts or I/O.
+func (e *Engine) ExplainDNS(ctx context.Context, req plugin.DNSExplainRequest) (result plugin.DNSExplanation) {
+	ctx = withRegexBudget(ctx)
+	wait, cancel := context.WithTimeout(ctx, e.options.ScriptTimeout)
+	release, err := e.acquire(wait, "diagnostics")
+	cancel()
+	if err != nil {
+		return plugin.DNSExplanation{Complete: false, Steps: []api.ExplainStep{{ID: "budget", Stage: "surge", Status: "unknown", Match: "unknown", Reason: traceErrorReason(err)}}}
+	}
+	defer release()
+	defer func() {
+		if err := regexBudgetError(ctx); err != nil {
+			result.Complete = false
+			result.Steps = append(result.Steps, api.ExplainStep{ID: "budget", Stage: "surge", Status: "unknown", Match: "unknown", Reason: traceErrorReason(err)})
+			e.metrics.skip("diagnostics", traceErrorReason(err))
+		}
+	}()
+	result = plugin.DNSExplanation{Complete: true}
+	request := req.Query
 	query := request.MessageCopy()
 	if query == nil || len(query.Question) != 1 {
 		result.Complete = false
 		return result
 	}
 	if !hostDNSPacket(request.DNSPacket) {
-		result.DNS = query
+		nextQuery := request
+		nextQuery.DNSPacket = plugin.DNSMessage(query)
+		result.NextQuery = &nextQuery
 		result.Steps = append(result.Steps, api.ExplainStep{ID: "question", Stage: "dns_host", Expression: "DNS question", Status: "skipped", Match: "miss", Reason: "unsupported_dns_question"})
 		return result
 	}
@@ -247,13 +267,15 @@ func (e *Engine) explainDNS(ctx context.Context) plugin.Explanation {
 			}
 		}
 		if matched == nil {
-			result.DNS = query
+			nextQuery := request
+			nextQuery.DNSPacket = plugin.DNSMessage(query)
+			result.NextQuery = &nextQuery
 			return result
 		}
 		if len(matched.Addresses) != 0 {
 			result.Terminal = true
 			request.DNSPacket = plugin.DNSMessage(query)
-			result.DNS = hostAddressResponse(&plugin.DNSExchange{DNSRequest: request}, matched.Addresses, 60).MessageCopy()
+			result.Response = hostAddressResponse(plugin.NewDNSExchange(request, plugin.DNSExchangeOptions{}), matched.Addresses, 60).MessageCopy()
 			return result
 		}
 		if matched.Alias != "" {
@@ -261,7 +283,7 @@ func (e *Engine) explainDNS(ctx context.Context) plugin.Explanation {
 				result.Terminal = true
 				response := new(dns.Msg).SetReply(query)
 				response.Answer = []dns.RR{&dns.CNAME{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: matched.Alias}}
-				result.DNS = response
+				result.Response = response
 				return result
 			}
 			query.Question[0].Name = matched.Alias

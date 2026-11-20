@@ -60,7 +60,8 @@ func TestMITMRefreshesGeodataWithSharedInstances(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("DAE_LOCATION_ASSET", dir)
 			writePluginGeodata(t, dir, "198.51.100.0/24", "old.example", "unused.example")
-			host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "fixture", Plugin: &controlTestPlugin{plan: pluginGeodataPlan(kind)}})
+			plan := pluginGeodataPlan(kind)
+			host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "fixture", Plugin: &controlTestPlugin{plan: plan}, Plan: plan})
 			if err != nil {
 				t.Fatal(err)
 			}

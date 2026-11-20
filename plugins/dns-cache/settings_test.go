@@ -51,19 +51,19 @@ func TestCacheStaticPlanMatchesInstance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := configuration.LoadResources(t.Context(), plugin.Services{})
+	prepared, err := configuration.LoadResources(t.Context(), plugin.ResourceServices{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(prepared.Plan(), plugin.Plan{DNS: []plugin.DNSScope{{}}}) {
 		t.Fatalf("unexpected static DNS cache plan: %+v", prepared.Plan())
 	}
-	instances, err := prepared.BuildInstances(t.Context(), plugin.Services{}, nil)
+	instances, err := prepared.BuildInstances(t.Context(), plugin.RuntimeServices{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer instances[0].Release()
-	if !reflect.DeepEqual(prepared.Plan(), instances[0].Plugin.Plan()) {
+	if !reflect.DeepEqual(prepared.Plan(), instances[0].Plan) {
 		t.Fatal("static cache plan differs from live plan")
 	}
 }

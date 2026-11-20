@@ -13,8 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/daeuniverse/dae/component/plugin"
 )
 
 func TestRuntimeMigrationProtectsExecutingScopes(t *testing.T) {
@@ -83,7 +81,7 @@ func TestRuntimeMigrationProtectsExecutingScopes(t *testing.T) {
 				}
 				moved, err := store.migrate(t.Context(), testDeviceMAC, to)
 				if test.busy {
-					if moved != 0 || !errors.Is(err, plugin.ErrScriptStoreBusy) || store.generation.Load() != 0 {
+					if moved != 0 || !errors.Is(err, ErrScriptStoreBusy) || store.generation.Load() != 0 {
 						t.Fatalf("active migration: %d %v", moved, err)
 					}
 				} else if err != nil || moved != 1 {
@@ -141,7 +139,7 @@ func TestRuntimeMigrationWaitsForCanceledHTTPWorker(t *testing.T) {
 	}
 	cancel()
 	to := [6]byte{2, 0, 0, 0, 0, 2}
-	if _, err := r.data.migrate(t.Context(), testDeviceMAC, to); !errors.Is(err, plugin.ErrScriptStoreBusy) {
+	if _, err := r.data.migrate(t.Context(), testDeviceMAC, to); !errors.Is(err, ErrScriptStoreBusy) {
 		t.Fatalf("cleanup released scope too early: %v", err)
 	}
 	select {

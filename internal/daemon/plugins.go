@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"path/filepath"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/mitm"
@@ -31,7 +32,7 @@ func configuredPluginSpecs(conf *config.Config) []plugin.Spec {
 	return specs
 }
 
-func logStartupMITMStatus(instances []plugin.InstanceStatus) {
+func logStartupPluginStatus(instances []api.PluginInstanceStatus) {
 	for _, instance := range instances {
 		log.WithFields(log.Fields{"plugin_instance": instance.ID, "type": instance.Type,
 			"state": instance.State, "scopes": instance.Scopes, "destination_rules": instance.DestinationRules,
@@ -53,7 +54,7 @@ func configurePlugins(conf *config.Config, definitions map[string]plugin.Definit
 	return pluginhost.Configure(definitions, configuredPluginSpecs(conf))
 }
 
-func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Authority, client *http.Client, background *http.Client, plugins *pluginhost.Configuration, previous *mitm.Host, geoDirs []string, runtime *control.Runtime) (control.PreparedMITM, error) {
+func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Authority, client *http.Client, background *http.Client, plugins *pluginhost.Configuration, previous *mitm.Host, geoDirs []string, runtime *control.Runtime, metrics *mitm.Metrics) (control.PreparedMITM, error) {
 	m := conf.MITM
 	if len(conf.Plugins) == 0 && !(m.Enabled && conf.API.Port() != 0) {
 		return control.PreparedMITM{}, nil
@@ -64,7 +65,17 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 	}
 	var err error
 
-	options := mitm.Options{DisableHTTP: !m.Enabled, BufferMemoryLimit: m.BufferMemoryLimit, Authority: authority, HTTPClient: background, Logger: log.NewEntry(log.StandardLogger()), Metrics: &pluginMetrics}
+	logger := log.NewEntry(log.StandardLogger())
+	options := mitm.Options{
+		DisableHTTP:       !m.Enabled,
+		BufferMemoryLimit: m.BufferMemoryLimit,
+		Authority:         authority,
+		Logger:            logger,
+		Metrics:           metrics,
+	}
+	if runtime != nil {
+		options.BodyMemory = runtime.BodyMemory()
+	}
 	var diagnosticPlan plugin.Plan
 	var targets [2]netip.Addr
 	var addresses []net.Addr
@@ -83,19 +94,25 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 		}
 	}
 
-	services := plugin.Services{BaseDir: base, PrepareClient: client, Logger: log.NewEntry(log.StandardLogger())}
+	resServices := plugin.ResourceServices{BaseDir: base, HTTPClient: client, Logger: logger}
+	if conf.Global.ResourceCache {
+		resServices.ResourceCacheDir = filepath.Join(base, "resources")
+	}
+	rtServices := plugin.RuntimeServices{
+		BaseDir:    base,
+		HTTPClient: background,
+		BodyMemory: options.BodyMemory,
+		Logger:     logger,
+	}
 	if runtime != nil {
-		services.Devices = runtime
-		services.SharedStates = runtime.SharedStates()
-		services.Interfaces, err = runtime.Interfaces()
+		rtServices.Devices = runtime
+		rtServices.SharedStates = runtime.SharedStates()
+		rtServices.Interfaces, err = runtime.PluginInterfaces()
 		if err != nil {
 			return control.PreparedMITM{}, err
 		}
 	}
-	if conf.Global.ResourceCache {
-		services.ResourceCacheDir = filepath.Join(base, "resources")
-	}
-	resources, err := plugins.LoadResources(ctx, services)
+	resources, err := plugins.LoadResources(ctx, resServices)
 	if err != nil {
 		return control.PreparedMITM{}, err
 	}
@@ -107,12 +124,9 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 	if err != nil {
 		return control.PreparedMITM{}, err
 	}
-	// The preparation client is joined before final routing is installed. Live
-	// factories receive no download transport or expired resource-load context.
-	services.PrepareClient = nil
 	prepared.BuildHost = func(liveCtx context.Context) (*mitm.Host, error) {
 		options := options
-		if len(diagnosticPlan.Scopes) != 0 {
+		if len(diagnosticPlan.HTTP) != 0 {
 			diagnostic, err := mitmverify.New(authority.Fingerprint(), targets, addresses)
 			if err != nil {
 				return nil, err
@@ -124,11 +138,11 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 				}
 			}
 			if options.Diagnostic == nil {
-				options.Diagnostic = pluginhost.Adopt(mitmverify.InstanceID, "mitm-test", diagnostic)
+				options.Diagnostic = pluginhost.Adopt(mitmverify.InstanceID, "mitm-test", diagnostic, diagnostic.Plan())
 				defer options.Diagnostic.Release()
 			}
 		}
-		return mitm.Build(liveCtx, resources, options, services, previous)
+		return mitm.Build(liveCtx, resources, options, rtServices, previous)
 	}
 	return prepared, nil
 }

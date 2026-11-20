@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/pluginhost"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -32,10 +32,10 @@ func TestNodeRuntimePreparationCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	engine, err := prepare(ctx, Config{
+	engine, err := buildEngine(ctx, "test", Config{
 		NodePath: path, MemoryLimit: 64 << 20, MaxBodySize: 1 << 20,
 		MaxConcurrentScripts: 1, ScriptTimeout: DefaultScriptTimeout,
-	}, plugin.Services{Prepared: []*Module{{TaskScripts: []Script{{Name: "manual", Type: "generic"}}}}, BodyMemory: testBodyMemory}, "test")
+	}, []*Module{{TaskScripts: []Script{{Name: "manual", Type: "generic"}}}}, plugin.RuntimeServices{BodyMemory: testBodyMemory})
 	if engine != nil {
 		_ = engine.Close()
 	}
@@ -57,7 +57,9 @@ $httpClient.get("https://task.test/", () => $done());`}, 1)
 		close(canceled)
 		return nil, r.Context().Err()
 	})}
-	host, err := mitm.New(mitm.Options{HTTPClient: client}, mitm.Instance{ID: "test", Type: "surge", Plugin: e})
+	e.options.InstanceID = "test"
+	e.options.HTTPClient = client
+	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +74,8 @@ $httpClient.get("https://task.test/", () => $done());`}, 1)
 		}
 		time.Sleep(time.Millisecond)
 	}
-	request := api.ScriptRunRequest{Script: "job"}
-	if _, err := host.TriggerScript(t.Context(), "test", request); err != nil {
+	request := surgeapi.ScriptRunRequest{Script: "job"}
+	if _, err := triggerTestScript(t.Context(), host, "test", request); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -81,7 +83,7 @@ $httpClient.get("https://task.test/", () => $done());`}, 1)
 	case <-time.After(5 * time.Second):
 		t.Fatal("Node task did not reach the host HTTP client")
 	}
-	if _, err := host.TriggerScript(t.Context(), "test", request); !errors.Is(err, plugin.ErrScriptBusy) {
+	if _, err := triggerTestScript(t.Context(), host, "test", request); !errors.Is(err, ErrScriptBusy) {
 		t.Fatalf("overlapping task accepted: %v", err)
 	}
 	if got, err := e.options.Runtime.data.read(t.Context(), testLocalScope, "state"); err != nil || got != "started" {
@@ -99,7 +101,7 @@ $httpClient.get("https://task.test/", () => $done());`}, 1)
 	if status.Runs != 1 || status.State != "stopped" || status.LastError != "canceled" || len(e.slots) != 0 {
 		t.Fatalf("retired task: %+v", status)
 	}
-	if _, err := host.TriggerScript(t.Context(), "test", request); !errors.Is(err, plugin.ErrScriptInactive) {
+	if _, err := triggerTestScript(t.Context(), host, "test", request); !errors.Is(err, mitm.ErrActionUnavailable) {
 		t.Fatalf("retired host accepted task: %v", err)
 	}
 }
@@ -159,19 +161,19 @@ request=type=http-request,pattern=.,script-path=request.js
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory, err := Configure(plugin.Spec{ID: "node", Type: "surge", Config: sections[0]})
+	configured, err := Configure(plugin.Spec{ID: "node", Type: "surge", Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
+	conf := configured.Config.(Config)
 	logger := log.New()
 	logger.SetOutput(io.Discard)
-	p, err := factory(t.Context(), plugin.Services{Prepared: []*Module{m}, BodyMemory: testBodyMemory, Logger: log.NewEntry(logger)})
+	e, err := buildEngine(t.Context(), "node", conf, []*Module{m}, plugin.RuntimeServices{BodyMemory: testBodyMemory, Logger: log.NewEntry(logger)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := p.(*Engine)
 	t.Cleanup(func() { _ = e.Close() })
-	owner := pluginhost.Adopt("node", "surge", p)
+	owner := pluginhost.Adopt("node", "surge", e, modulePlan(e.options.HTTPPolicies, e.options.Modules))
 	handler := e.Wrap(plugin.Flow{Host: "example.test", Port: 443}, func(*plugin.Exchange) (*plugin.Response, error) {
 		t.Fatal("synthetic response reached upstream")
 		return nil, nil

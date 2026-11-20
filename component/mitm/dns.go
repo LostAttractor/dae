@@ -31,32 +31,17 @@ func (a *Admission) HandleDNS(ctx context.Context, request *plugin.DNSExchange, 
 		}
 		return response, err
 	}
-	// An unchanged plugin instance can be shared with a new DNS chain. Results
-	// derived by plugins, including in observers invoked by the finalizer, stay
-	// separate per chain; raw upstream answers do not depend on it.
-	previousChain := request.Chain
-	request.Chain = h.dnsChain
-	defer func() { request.Chain = previousChain }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(h.forceContext, cancel)
 	defer stop()
-	request.Resolve = nil
-	previousCaches := request.SelectCaches
-	defer func() { request.SelectCaches = previousCaches }()
-	request.SelectCaches = nil
-	if len(h.dnsCaches) != 0 {
-		request.SelectCaches = h.selectDNSCaches
-	}
+	// An unchanged plugin instance can be shared with a new DNS chain. Results
+	// derived by plugins, including in observers invoked by the finalizer, stay
+	// separate per chain; raw upstream answers do not depend on it.
+	scoped := h.bindDNSExchange(request)
 	relay := terminal
 	terminal = func(ctx context.Context, query *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 		return query.ExchangeUpstream(ctx, plugin.DNSUpstream{Network: query.Network, Address: query.Destination}, relay)
-	}
-	for _, instance := range h.instances {
-		if resolver, ok := instance.Plugin.(plugin.DNSResolver); ok {
-			request.Resolve = resolver.ResolveDNS
-			break
-		}
 	}
 	for i := len(h.instances) - 1; i >= 0; i-- {
 		instance := h.instances[i]
@@ -65,13 +50,13 @@ func (a *Admission) HandleDNS(ctx context.Context, request *plugin.DNSExchange, 
 			continue
 		}
 		for _, scope := range instance.plan.DNS {
-			if scope.MatchPacket(request.DNSPacket) {
+			if scope.MatchPacket(scoped.DNSPacket) {
 				terminal = implementation.WrapDNS(terminal)
 				break
 			}
 		}
 	}
-	response, err := terminal(ctx, request)
+	response, err := terminal(ctx, scoped)
 	if err == nil && response != nil {
 		err = finalize(response)
 	}
@@ -97,14 +82,36 @@ func (i Instance) matchesDNS(packet plugin.DNSPacket) bool {
 	return false
 }
 
+func (h *Host) bindDNSExchange(request *plugin.DNSExchange) *plugin.DNSExchange {
+	if request == nil {
+		return nil
+	}
+	var resolve func(context.Context, *plugin.DNSExchange, []string) (*plugin.DNSResponse, error)
+	for _, instance := range h.instances {
+		if resolver, ok := instance.Plugin.(plugin.DNSResolver); ok {
+			resolve = resolver.ResolveDNS
+			break
+		}
+	}
+	var selectCaches func(plugin.DNSPacket) []plugin.DNSUpstreamCache
+	if len(h.dnsCaches) != 0 {
+		selectCaches = h.selectDNSCaches
+	}
+	return request.WithHostHooks(h.dnsChain, resolve, selectCaches)
+}
+
 // ObserveDNS must be called from HandleDNS's finalizer, under its admission.
+// Observers declaring non-empty Plan.DNS scopes receive only matching queries.
 func (h *Host) ObserveDNS(ctx context.Context, request *plugin.DNSExchange, response *plugin.DNSResponse) {
 	if h == nil {
 		return
 	}
 	for _, instance := range h.instances {
 		if observer, ok := instance.Plugin.(plugin.DNSObserver); ok {
-			observer.ObserveDNS(ctx, request.Copy(), response.Copy())
+			if len(instance.plan.DNS) != 0 && !instance.matchesDNS(request.DNSPacket) {
+				continue
+			}
+			observer.ObserveDNS(ctx, h.bindDNSExchange(request), response.Copy())
 		}
 	}
 }

@@ -67,7 +67,7 @@ func TestSurgeSlowBodyDoesNotConsumeExecutionBudget(t *testing.T) {
 					if phase == "http-request" {
 						request := response.Request
 						request.Body, request.Header, request.ContentLength = response.Body, response.Header, response.ContentLength
-						controlled := plugin.NewRequest(request, e.options.BodyMemory)
+						controlled, forward := newTestHostRequest(request, e.options.BodyMemory)
 						defer controlled.Body().Close()
 						var synthetic *plugin.Response
 						synthetic, err = e.processRequest(&plugin.Exchange{Request: controlled})
@@ -75,7 +75,7 @@ func TestSurgeSlowBodyDoesNotConsumeExecutionBudget(t *testing.T) {
 							t.Fatal("script unexpectedly synthesized a response")
 						}
 						if err == nil {
-							request = forwardTestRequest(t, controlled)
+							request = forward(t)
 							response.Body, response.Header = request.Body, request.Header
 						}
 					} else {
@@ -84,7 +84,7 @@ func TestSurgeSlowBodyDoesNotConsumeExecutionBudget(t *testing.T) {
 						if phase == "body-rewrite" {
 							err = e.rewriteResponseBody(controlled)
 						} else {
-							err = e.processResponse(controlled, nil)
+							err = testProcessResponse(e, controlled, nil)
 						}
 						if err == nil {
 							response = takeTestResponse(t, controlled)

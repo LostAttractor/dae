@@ -153,8 +153,8 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 		options: options, conf: conf, datapath: datapath,
 		settings: runtimeSettings, definitions: definitions, resolver: resolver, workerClient: worker,
 		geoDirs: geoDirs, operations: newOperations(), managementAPI: inheritedAPI,
-		metrics: newRuntimeMetricsHandler(datapath.DomainRegistryUsage),
 	}
+	app.metrics = newRuntimeMetricsHandler(datapath.DomainRegistryUsage, &app.pluginMetrics)
 	if incoming != nil {
 		op := incoming.manifest.Operation
 		app.operations.records[op.ID] = &operationRecord{status: op, request: api.OperationRequest{Kind: "reload"}}
@@ -167,7 +167,7 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 	var candidate *preparedPlane
 	if err == nil {
 		candidate, err = app.assemblePlane(ctx, loadCtx, conf, inputs, func(client *http.Client) (control.PreparedMITM, error) {
-			return loadMITM(loadCtx, conf, certificates.Authority(), client, worker, plugins, nil, geoDirs, datapath)
+			return loadMITM(loadCtx, conf, certificates.Authority(), client, worker, plugins, nil, geoDirs, datapath, &app.pluginMetrics)
 		})
 	}
 	if err != nil {
@@ -270,7 +270,7 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 	if err := app.finishStartup(ctx); err != nil {
 		return err
 	}
-	log.WithFields(log.Fields{"duration": time.Since(started), "targets": len(plane.GroupsStatus()), "plugins": len(plane.MITMStatus().Plugins)}).Info("Startup completed")
+	log.WithFields(log.Fields{"duration": time.Since(started), "targets": len(plane.GroupsStatus()), "plugins": len(plane.PluginStatus().Plugins)}).Info("Startup completed")
 	if incoming != nil {
 		startup.closeLogPipe()
 		app.operations.finish(incoming.manifest.Operation.ID, fmt.Sprintf("Replaced daemon; PID %d, version %s", os.Getpid(), options.Version), nil)

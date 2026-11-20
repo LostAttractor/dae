@@ -11,7 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 
-	"github.com/daeuniverse/dae/component/network"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/proxylink"
 	dnsmessage "github.com/miekg/dns"
@@ -29,7 +29,7 @@ type NewOption struct {
 	// InterfaceManager resolves interface names in request routing rules to ifindex and
 	// keeps it in sync with the interface lifecycle. It may be nil, in which
 	// case interface rules never match.
-	InterfaceManager *network.InterfaceScope
+	InterfaceManager plugin.InterfaceScope
 }
 
 // New builds DNS routing from rules prepared by the control-plane startup phase.

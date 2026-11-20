@@ -97,7 +97,7 @@ func TestSurgeStatusSelectsAndLabelsInstances(t *testing.T) {
 
 func TestSurgeTaskStatusWireAndTable(t *testing.T) {
 	next := time.Date(2026, time.September, 29, 9, 5, 0, 0, time.FixedZone("CST", 8*60*60))
-	status := surgeapi.SurgeStatus{Enabled: true, Modules: []surgeapi.ModuleStatus{{Name: "youpin", State: "loaded", Scripts: 2, Tasks: []api.ScriptTaskStatus{{
+	status := surgeapi.SurgeStatus{Enabled: true, Modules: []surgeapi.ModuleStatus{{Name: "youpin", State: "loaded", Scripts: 2, Tasks: []surgeapi.ScriptTaskStatus{{
 		Name: "有品签到", Scope: "device", MAC: "02:00:00:00:00:50", Type: "cron", CronExp: "5 9 * * *", Timezone: "Asia/Shanghai", TimeoutSeconds: 60,
 		State: "scheduled", NextRun: next, LastStartedAt: next.Add(-24 * time.Hour),
 		LastFinishedAt: next.Add(-24*time.Hour + time.Minute), LastDurationMS: 60000,
@@ -125,7 +125,7 @@ func TestSurgeTaskStatusWireAndTable(t *testing.T) {
 	if !strings.Contains(verboseOutput, "2026-09-29T09:05:00+08:00") {
 		t.Errorf("verbose cron table missing RFC3339 timestamp:\n%s", verboseOutput)
 	}
-	status.Modules[0].Tasks = []api.ScriptTaskStatus{{Name: "manual", Scope: "local", Type: "generic", State: "ready"}}
+	status.Modules[0].Tasks = []surgeapi.ScriptTaskStatus{{Name: "manual", Scope: "local", Type: "generic", State: "ready"}}
 	detail, err = json.Marshal(status)
 	if err != nil || strings.Contains(string(detail), "0001-") || strings.Contains(string(detail), "cronexp") || strings.Contains(string(detail), "timezone") {
 		t.Fatalf("generic includes schedule fields: %s (%v)", detail, err)
@@ -139,7 +139,7 @@ func TestSurgeTaskStatusWireAndTable(t *testing.T) {
 func TestSurgeTaskCountUsesDefinitions(t *testing.T) {
 	output := RenderSurge(surgeapi.SurgeStatus{Enabled: true, Modules: []surgeapi.ModuleStatus{{
 		Instance: "personal", Name: "tools", State: "loaded", Scripts: 2,
-		Tasks: []api.ScriptTaskStatus{
+		Tasks: []surgeapi.ScriptTaskStatus{
 			{Name: "job", Scope: "local", Type: "generic", State: "ready"},
 			{Name: "job", Scope: "device", MAC: "02:00:00:00:00:50", Type: "generic", State: "ready"},
 			{Name: "job", Scope: "device", MAC: "02:00:00:00:00:51", Type: "generic", State: "ready"},
@@ -241,7 +241,7 @@ func TestSurgeLastRunAlignmentAndScriptListFormatting(t *testing.T) {
 		Enabled: true,
 		Modules: []surgeapi.ModuleStatus{{
 			Instance: "personal", Name: "tools", State: "loaded",
-			Tasks: []api.ScriptTaskStatus{
+			Tasks: []surgeapi.ScriptTaskStatus{
 				{Name: "short", Scope: "local", Type: "cron", CronExp: "0 8 * * *", TimeoutSeconds: 30, State: "scheduled", NextRun: now, LastFinishedAt: now, LastDurationMS: 12, LastResult: "success", Runs: 2},
 				{Name: "longer", Scope: "device", MAC: "02:00:00:00:00:50", Type: "cron", CronExp: "5 9 * * *", Timezone: "Asia/Shanghai", TimeoutSeconds: 60, State: "scheduled", NextRun: now, LastFinishedAt: now, LastDurationMS: 60000, LastResult: "failed", LastError: "timeout", Runs: 10, Failures: 1},
 			},
@@ -267,8 +267,8 @@ func TestSurgeLastRunAlignmentAndScriptListFormatting(t *testing.T) {
 	}
 
 	scripts := RenderSurgeScriptTasks([]SurgeScriptTask{
-		{Instance: "personal", Module: "tools", ScriptTaskStatus: api.ScriptTaskStatus{Name: "manual", Scope: "local", Type: "generic", State: "ready"}},
-		{Instance: "personal", Module: "tools", ScriptTaskStatus: api.ScriptTaskStatus{Name: "daily", Scope: "local", Type: "cron", State: "scheduled", CronExp: "5 9 * * *", Timezone: "Asia/Shanghai"}},
+		{Instance: "personal", Module: "tools", ScriptTaskStatus: surgeapi.ScriptTaskStatus{Name: "manual", Scope: "local", Type: "generic", State: "ready"}},
+		{Instance: "personal", Module: "tools", ScriptTaskStatus: surgeapi.ScriptTaskStatus{Name: "daily", Scope: "local", Type: "cron", State: "scheduled", CronExp: "5 9 * * *", Timezone: "Asia/Shanghai"}},
 	})
 	for _, want := range []string{"── Surge scripts (personal)", "5 9 * * * Asia/Shanghai", "ready      -"} {
 		if !strings.Contains(scripts, want) {
@@ -292,7 +292,7 @@ func TestSurgeScopeLabelsUseExplicitScope(t *testing.T) {
 		if got := surgeScopeLabel(test.scope, test.mac); got != test.want {
 			t.Errorf("scope=%q mac=%q: got %q, want %q", test.scope, test.mac, got, test.want)
 		}
-		task := api.ScriptTaskStatus{Name: "job", Scope: test.scope, MAC: test.mac}
+		task := surgeapi.ScriptTaskStatus{Name: "job", Scope: test.scope, MAC: test.mac}
 		if output := RenderSurgeScriptTasks([]SurgeScriptTask{{ScriptTaskStatus: task}}); !strings.Contains(output, test.want) {
 			t.Errorf("missing scope label: %s", output)
 		}

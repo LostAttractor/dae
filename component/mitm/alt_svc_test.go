@@ -73,7 +73,7 @@ func TestHandlerAltSvc(t *testing.T) {
 				port = 443
 			}
 			p := &testPlugin{
-				plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{
+				plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{
 					{Host: host, Ports: []uint16{443, 8443}},
 					{Host: "other.example", Ports: []uint16{443}},
 				}}}},

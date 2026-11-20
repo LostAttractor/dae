@@ -8,15 +8,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/daeuniverse/dae/pkg/terminaltext"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/spf13/cobra"
 )
 
 // NewSurgeListCommand requires a non-nil daemon status source.
-func NewSurgeListCommand(fetch cli.MITMSource) *cobra.Command {
+func NewSurgeListCommand(fetch plugincli.StatusSource) *cobra.Command {
 	var module string
 	var raw bool
 	var colorMode string
@@ -40,7 +41,7 @@ Use --instance and --module to narrow the list, then run a script by its SCRIPT 
 				return err
 			}
 			if raw {
-				return cli.WriteJSON(cmd.OutOrStdout(), tasks)
+				return plugincli.WriteJSON(cmd.OutOrStdout(), tasks)
 			}
 			if _, err := fmt.Fprintln(cmd.OutOrStdout(), renderSurgeScriptTasksTheme(tasks, theme)); err != nil {
 				return err
@@ -54,12 +55,12 @@ Use --instance and --module to narrow the list, then run a script by its SCRIPT 
 	}
 	command.Flags().StringVar(&module, "module", "", "List only scripts in this module")
 	command.Flags().BoolVar(&raw, "json", false, "Print the task list as JSON")
-	cli.BindColorFlag(command, &colorMode)
+	plugincli.BindColorFlag(command, &colorMode)
 	return command
 }
 
-// NewSurgeRunCommand requires non-nil daemon status and trigger callbacks.
-func NewSurgeRunCommand(fetch cli.MITMSource, trigger cli.ScriptTrigger) *cobra.Command {
+// NewSurgeRunCommand requires non-nil daemon status and action callbacks.
+func NewSurgeRunCommand(fetch plugincli.StatusSource, action plugincli.ActionInvoker) *cobra.Command {
 	var module, mac string
 	var raw bool
 	command := &cobra.Command{
@@ -79,14 +80,14 @@ Use list to discover script names and status to inspect completion.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			listCmd := strings.TrimSuffix(cmd.CommandPath(), "run") + "list"
-			response, err := cli.WithProgress(cmd, "Submitting script run...", func() (*api.ScriptRunResponse, error) {
-				return triggerSurgeScript(cmd.Context(), fetch, trigger, api.ScriptRunRequest{Module: module, Script: args[0], MAC: mac}, listCmd)
+			response, err := cli.WithProgress(cmd, "Submitting script run...", func() (*surgeapi.ScriptRunResponse, error) {
+				return triggerSurgeScript(cmd.Context(), fetch, action, surgeapi.ScriptRunRequest{Module: module, Script: args[0], MAC: mac}, listCmd)
 			})
 			if err != nil {
 				return err
 			}
 			if raw {
-				return cli.WriteJSON(cmd.OutOrStdout(), response)
+				return plugincli.WriteJSON(cmd.OutOrStdout(), response)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Accepted %s %s/%s/%s (%s, run %d).\n", terminaltext.Line(response.Status.Type), terminaltext.Line(response.Instance), terminaltext.Line(response.Module), terminaltext.Line(response.Status.Name), surgeScopeLabel(response.Status.Scope, response.Status.MAC), response.Run)
 			return err
@@ -99,7 +100,10 @@ Use list to discover script names and status to inspect completion.
 }
 
 // triggerSurgeScript resolves a unique task from reports before issuing one API mutation.
-func triggerSurgeScript(ctx context.Context, fetch cli.MITMSource, trigger cli.ScriptTrigger, request api.ScriptRunRequest, listCmd string) (*api.ScriptRunResponse, error) {
+func triggerSurgeScript(ctx context.Context, fetch plugincli.StatusSource, action plugincli.ActionInvoker, request surgeapi.ScriptRunRequest, listCmd string) (*surgeapi.ScriptRunResponse, error) {
+	if fetch == nil || action == nil {
+		return nil, fmt.Errorf("script execution is unavailable")
+	}
 	tasks, err := surgeScriptTasks(ctx, fetch, request.Module)
 	if err != nil {
 		return nil, err
@@ -136,11 +140,18 @@ func triggerSurgeScript(ctx context.Context, fetch cli.MITMSource, trigger cli.S
 		return nil, fmt.Errorf("script task %q not found; use %q to see configured tasks", request.Script, listCmd)
 	}
 	request.Module = selected.Module
-	return trigger(ctx, selected.Instance, request)
+	var response surgeapi.ScriptRunResponse
+	if err := action(ctx, selected.Instance, "scripts/run", request, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
 }
 
 // Both list and run discover tasks from the same scoped daemon snapshot.
-func surgeScriptTasks(ctx context.Context, fetch cli.MITMSource, module string) ([]SurgeScriptTask, error) {
+func surgeScriptTasks(ctx context.Context, fetch plugincli.StatusSource, module string) ([]SurgeScriptTask, error) {
+	if fetch == nil {
+		return nil, fmt.Errorf("plugin status source is unavailable")
+	}
 	instances, err := fetch(ctx)
 	if err != nil {
 		return nil, err

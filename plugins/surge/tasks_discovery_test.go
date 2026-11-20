@@ -11,8 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/mitm"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -79,7 +79,7 @@ shared=type=cron,cronexp=* * * * * *,timeout=1,script-path=shared.js`)
 				default:
 					t.Fatal("discovery did not start")
 				}
-				if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "manual"}); err != nil {
+				if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "manual"}); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
@@ -243,7 +243,7 @@ func TestTaskDiscoveryDoesNotReplayCompletedOverlap(t *testing.T) {
 		}
 		e.options.Devices = devices
 		host := startCronTestHost(t, e, http.DefaultClient)
-		if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
+		if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -278,7 +278,9 @@ func TestTaskDiscoveryAllowsLocalManualExecution(t *testing.T) {
 		close(executed)
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
 	})}
-	host, err := mitm.New(mitm.Options{HTTPClient: client}, mitm.Instance{ID: "test", Type: "surge", Plugin: e})
+	e.options.InstanceID = "test"
+	e.options.HTTPClient = client
+	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +289,7 @@ func TestTaskDiscoveryAllowsLocalManualExecution(t *testing.T) {
 	}
 	defer host.Close()
 	<-entered
-	if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job"}); err != nil {
+	if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job"}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -325,7 +327,7 @@ func TestOlderTaskDiscoveryCannotReplaceManualSnapshot(t *testing.T) {
 			e.options.Devices = devices
 			host := startCronTestHost(t, e, http.DefaultClient)
 			<-entered
-			if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
+			if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()
@@ -395,9 +397,10 @@ func TestTaskDiscoveryDoesNotStartAfterCancellation(t *testing.T) {
 		return [][6]byte{testDeviceMAC}, nil
 	}}
 	e.options.Devices = devices
+	e.options.HTTPClient = http.DefaultClient
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := e.Run(ctx, http.DefaultClient); !errors.Is(err, context.Canceled) {
+	if err := e.Run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if devices.calls.Load() != 0 || cronStatus(t, e, 0).State != "stopped" {
@@ -418,7 +421,9 @@ func TestTaskDiscoveryCloseJoinsQuery(t *testing.T) {
 		return [][6]byte{testDeviceMAC}, nil
 	}
 	e.options.Devices = devices
-	host, err := mitm.New(mitm.Options{HTTPClient: http.DefaultClient}, mitm.Instance{ID: "test", Type: "surge", Plugin: e})
+	e.options.InstanceID = "test"
+	e.options.HTTPClient = http.DefaultClient
+	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}

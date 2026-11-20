@@ -18,7 +18,8 @@ func TestMITMGeodataReloadKernelCapture(t *testing.T) {
 	collection, state := dnsKernelCollection(t)
 	dir := t.TempDir()
 	t.Setenv("DAE_LOCATION_ASSET", dir)
-	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "fixture", Plugin: &controlTestPlugin{plan: pluginGeodataPlan("destinations")}})
+	plan := pluginGeodataPlan("destinations")
+	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "fixture", Plugin: &controlTestPlugin{plan: plan}, Plan: plan})
 	if err != nil {
 		t.Fatal(err)
 	}

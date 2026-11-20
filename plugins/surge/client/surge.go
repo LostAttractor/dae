@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/daeuniverse/dae/pkg/terminaltext"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
@@ -67,7 +68,7 @@ func renderSurgeTheme(status surgeapi.SurgeStatus, verbose bool, theme clitable.
 	type moduleJob struct {
 		instance string
 		module   string
-		job      api.ScriptTaskStatus
+		job      surgeapi.ScriptTaskStatus
 	}
 	var allJobs []moduleJob
 
@@ -244,7 +245,7 @@ func renderSurgeTheme(status surgeapi.SurgeStatus, verbose bool, theme clitable.
 	return strings.Join(sections, "\n\n")
 }
 
-func formatTaskSchedule(job api.ScriptTaskStatus) any {
+func formatTaskSchedule(job surgeapi.ScriptTaskStatus) any {
 	var schedule string
 	if job.Type == "cron" {
 		schedule = "cron " + terminaltext.Line(job.CronExp)
@@ -260,7 +261,7 @@ func formatTaskSchedule(job api.ScriptTaskStatus) any {
 	return schedule
 }
 
-func formatTaskLastRun(job api.ScriptTaskStatus, verbose bool, theme clitable.Theme) any {
+func formatTaskLastRun(job surgeapi.ScriptTaskStatus, verbose bool, theme clitable.Theme) any {
 	if job.Runs == 0 && job.LastStartedAt.IsZero() && job.LastFinishedAt.IsZero() && job.LastResult == "" && job.LastError == "" {
 		return theme.Dim("-")
 	}
@@ -382,21 +383,39 @@ func notificationDisplayText(value string) string {
 
 // Surge combines the plugin reports carried by a status snapshot.
 func Surge(instances []api.PluginInstanceStatus) (surgeapi.SurgeStatus, error) {
-	var status surgeapi.SurgeStatus
+	decoded := make([]plugincli.DecodedInstance[surgeapi.SurgeStatus], 0, len(instances))
 	for _, instance := range instances {
 		if instance.Type != "surge" || !instance.Enabled && len(instance.Details) == 0 {
 			continue
 		}
 		if len(instance.Details) == 0 {
-			return status, fmt.Errorf("plugins.%s: Surge status unavailable; plugin details require administrator access", instance.ID)
+			return surgeapi.SurgeStatus{}, fmt.Errorf("plugins.%s: Surge status unavailable; plugin details require administrator access", instance.ID)
 		}
 		var detail *surgeapi.SurgeStatus
 		if err := json.Unmarshal(instance.Details, &detail); err != nil {
-			return status, fmt.Errorf("plugins.%s: invalid Surge status: %w", instance.ID, err)
+			return surgeapi.SurgeStatus{}, fmt.Errorf("plugins.%s: invalid Surge status: %w", instance.ID, err)
 		}
 		if detail == nil {
-			return status, fmt.Errorf("plugins.%s: missing Surge status", instance.ID)
+			return surgeapi.SurgeStatus{}, fmt.Errorf("plugins.%s: missing Surge status", instance.ID)
 		}
+		decoded = append(decoded, plugincli.DecodedInstance[surgeapi.SurgeStatus]{
+			Status: instance, Report: *detail, HasDetails: true,
+		})
+	}
+	return combineSurgeReports(decoded)
+}
+
+func combineSurgeReports(instances []plugincli.DecodedInstance[surgeapi.SurgeStatus]) (surgeapi.SurgeStatus, error) {
+	var status surgeapi.SurgeStatus
+	for _, entry := range instances {
+		instance := entry.Status
+		if instance.Type != "surge" || !instance.Enabled && !entry.HasDetails {
+			continue
+		}
+		if !entry.HasDetails {
+			return status, fmt.Errorf("plugins.%s: Surge status unavailable; plugin details require administrator access", instance.ID)
+		}
+		detail := entry.Report
 		status.Enabled = status.Enabled || detail.Enabled
 		for _, runtime := range detail.Runtimes {
 			runtime.Instance = instance.ID

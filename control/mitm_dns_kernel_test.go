@@ -5,7 +5,10 @@ package control
 import (
 	"errors"
 	"net"
+	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,7 +17,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/mitm/verify"
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/pkg/membuffer"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/plugins/surge"
 	dnsmessage "github.com/miekg/dns"
 )
@@ -33,36 +36,43 @@ func TestMITMRequestRoutingKernelIntegration(t *testing.T) {
 func testHTTPKernelCapture(t *testing.T, requestRouting bool) {
 	collection, state := dnsKernelCollection(t)
 	prepared := prepareFlowRulesForTest(t, "", "")
-	module, err := surge.Parse(`#!requirement=CORE_VERSION>=999
+	dir := t.TempDir()
+	moduleContent := `#!requirement=CORE_VERSION>=999
 [MITM]
 #!REQUIREMENT SYSTEM='linux' hostname = grpc.biliapi.net, app.bilibili.com, api.bilibili.com, www.bilibili.com
 hostname = %APPEND% outside.example, 10.0.0.1:22 #!MACOS-ONLY
 hostname = %APPEND% * #!REQUIREMENT CORE_VERSION>=20 OR SYSTEM='iOS'
 [Body Rewrite]
 http-request . old new // request body rewriting keeps the declared capture scope
-`, nil)
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.sgmodule"), []byte(moduleContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "disabled.sgmodule"), []byte("#!system=ios\n[MITM]\nhostname = *\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sections, err := config_parser.Parse("surge { module { 'file:main.sgmodule' 'file:disabled.sgmodule' } }")
 	if err != nil {
 		t.Fatal(err)
 	}
-	disabled, err := surge.Parse("#!system=ios\n[MITM]\nhostname = *", nil)
+	configured, err := surge.Plugin.Configure(plugin.Spec{ID: "surge", Type: "surge", Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := surge.NewEngine(surge.EngineOptions{Modules: []*surge.Module{module, disabled}, BodyMemory: membuffer.NewBudget(1 << 20),
-		MaxBodySize: 1 << 20, MaxConcurrentScripts: 1, ScriptTimeout: time.Second})
+	preparedSurge, err := configured.Prepare(t.Context(), plugin.ResourceServices{BaseDir: dir, HTTPClient: http.DefaultClient})
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := engine.Plan()
+	plan := preparedSurge.Plan
 	if requestRouting {
 		// An old-target block/must/mark cannot precede request transformations.
 		prepared = prepareFlowRulesForTest(t, "dport(80,443) -> must", "domain(full: grpc.biliapi.net, full: app.bilibili.com, full: api.bilibili.com, full: www.bilibili.com) && dport(80,443) -> block(mark:37)")
-		for i := range plan.Scopes {
-			plan.Scopes[i].PreserveRoute = false
+		for i := range plan.HTTP {
+			plan.HTTP[i].PreserveRoute = false
 		}
 	}
 	prepared.enableMITMPlan(plan)
-	prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{
+	prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{
 		{Host: "service.example", Ports: []uint16{8443}},
 		{Host: "192.0.2.10", Ports: []uint16{8443}},
 		{Host: "2001:db8::10", Ports: []uint16{443}},

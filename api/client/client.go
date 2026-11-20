@@ -136,18 +136,18 @@ func (c *Client) request[T any](ctx context.Context, method, path string, body a
 	return c.requestStatus[T](ctx, method, path, body, fingerprint, http.StatusOK)
 }
 
-func (c *Client) requestStatus[T any](ctx context.Context, method, path string, body any, fingerprint string, status int, configureHeaders ...func(http.Header)) (*T, error) {
+func (c *Client) sendJSON(ctx context.Context, method, path string, body any, fingerprint string, acceptStatus func(int) bool, configureHeaders ...func(http.Header)) ([]byte, int, error) {
 	var payload []byte
 	var err error
 	if body != nil {
 		payload, err = json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if method == http.MethodPut || method == http.MethodDelete || method == http.MethodPost {
@@ -164,18 +164,19 @@ func (c *Client) requestStatus[T any](ctx context.Context, method, path string, 
 	}
 	response, err := c.send(req)
 	if err != nil {
-		return nil, fmt.Errorf("contact dae API: %w", err)
+		return nil, 0, fmt.Errorf("contact dae API: %w", err)
 	}
 	defer response.Body.Close()
+	accepted := acceptStatus(response.StatusCode)
 	limit := int64(maxResponseSize)
-	if response.StatusCode != status {
+	if !accepted {
 		limit = 8 << 10
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, response.StatusCode, err
 	}
-	if response.StatusCode != status {
+	if !accepted {
 		var detail struct {
 			Error string `json:"error"`
 		}
@@ -187,10 +188,18 @@ func (c *Client) requestStatus[T any](ctx context.Context, method, path string, 
 		if detail.Error == "" {
 			detail.Error = response.Status
 		}
-		return nil, &Error{StatusCode: response.StatusCode, Message: detail.Error}
+		return nil, response.StatusCode, &Error{StatusCode: response.StatusCode, Message: detail.Error}
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("dae API response exceeds %d bytes", limit)
+		return nil, response.StatusCode, fmt.Errorf("dae API response exceeds %d bytes", limit)
+	}
+	return data, response.StatusCode, nil
+}
+
+func (c *Client) requestStatus[T any](ctx context.Context, method, path string, body any, fingerprint string, status int, configureHeaders ...func(http.Header)) (*T, error) {
+	data, _, err := c.sendJSON(ctx, method, path, body, fingerprint, func(code int) bool { return code == status }, configureHeaders...)
+	if err != nil {
+		return nil, err
 	}
 	var result *T
 	if err := json.Unmarshal(data, &result, jsonv1.FormatDurationAsNano(true)); err != nil {
@@ -259,15 +268,44 @@ func (c *Client) Probe(ctx context.Context, request api.ProbeRequest) (*api.Prob
 	return c.requestStatus[api.ProbeResponse](ctx, "POST", "/api/probes", request, "", http.StatusAccepted)
 }
 
-// TriggerScript accepts one execution. A 202 response is not the script's result;
-// the plugin's status report tracks the returned run number and outcome.
-func (c *Client) TriggerScript(ctx context.Context, instance string, request api.ScriptRunRequest) (*api.ScriptRunResponse, error) {
-	return c.requestStatus[api.ScriptRunResponse](ctx, "POST", "/api/plugins/"+url.PathEscape(instance)+"/scripts/run", request, "", http.StatusAccepted)
+func escapeActionPath(action string) (string, error) {
+	if action == "" {
+		return "", fmt.Errorf("plugin action name is required")
+	}
+	segments := strings.Split(action, "/")
+	for i, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid plugin action name %q", action)
+		}
+		segments[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segments, "/"), nil
 }
 
-// MigrateScriptStore moves one device partition synchronously, without retries.
-func (c *Client) MigrateScriptStore(ctx context.Context, instance string, request api.ScriptStoreMigrateRequest) (*api.ScriptStoreMigrateResponse, error) {
-	return c.request[api.ScriptStoreMigrateResponse](ctx, "POST", "/api/plugins/"+url.PathEscape(instance)+"/store/migrate", request, "")
+// InvokePluginAction invokes a plugin-defined admin action without retries.
+// Any 2xx HTTP status is treated as success; if resp is non-nil and the
+// response has a JSON body, it is decoded into resp.
+func (c *Client) InvokePluginAction(ctx context.Context, instance, action string, req, resp any) error {
+	if instance == "" {
+		return fmt.Errorf("plugin instance is required")
+	}
+	escapedAction, err := escapeActionPath(action)
+	if err != nil {
+		return err
+	}
+	data, status, err := c.sendJSON(ctx, http.MethodPost, "/api/plugins/"+url.PathEscape(instance)+"/actions/"+escapedAction, req, "", func(code int) bool {
+		return code >= 200 && code < 300
+	})
+	if err != nil {
+		return err
+	}
+	if resp == nil || status == http.StatusNoContent || len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(data, resp, jsonv1.FormatDurationAsNano(true)); err != nil {
+		return fmt.Errorf("decode dae API response: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) RefreshResources(ctx context.Context) (*api.Operation, error) {

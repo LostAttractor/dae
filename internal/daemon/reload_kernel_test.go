@@ -32,7 +32,7 @@ type reloadWorker struct {
 }
 
 func (p *reloadWorker) Plan() plugin.Plan { return p.plan }
-func (p *reloadWorker) Run(ctx context.Context, _ *http.Client) error {
+func (p *reloadWorker) Run(ctx context.Context) error {
 	p.state.Store(p.store.Load())
 	p.starts.Add(1)
 	close(p.ready)
@@ -135,14 +135,20 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	}
 	var built, persisted atomic.Int32
 	persisted.Store(1)
-	definitions := map[string]plugin.Definition{"fixture": {Configure: func(plugin.Spec) (plugin.Factory, error) {
-		return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-			built.Add(1)
-			return &reloadWorker{plan: plan, store: &persisted, ready: make(chan struct{})}, nil
+	definitions := map[string]plugin.Definition{"fixture": {Configure: func(plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+				content, err := os.ReadFile(resourcePath)
+				return plugin.Prepared{
+					Key:  string(content),
+					Plan: plan,
+					Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+						built.Add(1)
+						return &reloadWorker{plan: plan, store: &persisted, ready: make(chan struct{})}, nil
+					},
+				}, err
+			},
 		}, nil
-	}, Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-		content, err := os.ReadFile(resourcePath)
-		return plugin.Resources{Key: string(content), Plan: &plan}, err
 	}}}
 	resolver, err := InstallDefaultResolver(conf.Global.SoMarkFromDae, conf.Global.DNSResolver)
 	if err != nil {
@@ -166,7 +172,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate, err := app.preparePlane(t.Context(), conf, app.inputs, func(download *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(t.Context(), conf, app.certificates.Authority(), download, client, plugins, nil, nil, datapath)
+		return loadMITM(t.Context(), conf, app.certificates.Authority(), download, client, plugins, nil, nil, datapath, nil)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +182,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	original, host := app.plane, app.plane.MITMHost()
-	initialStatus := app.plane.MITMStatus()
+	initialStatus := app.plane.PluginStatus()
 	if !reflect.DeepEqual(initialStatus.CompiledPlugins, []string{"fixture"}) || len(initialStatus.Plugins) != 1 || !initialStatus.Plugins[0].Enabled {
 		t.Fatalf("initial assembly omitted plugin configuration: %+v", initialStatus)
 	}
@@ -193,7 +199,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	if _, err := app.reload(t.Context(), false, false); err != nil {
 		t.Fatal(err)
 	}
-	status := app.plane.MITMStatus()
+	status := app.plane.PluginStatus()
 	if app.plane != original || app.plane.MITMHost() != host || built.Load() != 1 || len(status.Plugins) != 2 || status.Plugins[1].ID != "uncompiled" || status.Plugins[1].State != "disabled" {
 		t.Fatalf("disabled-only edit replaced runtime or lost status: %+v", status)
 	}
@@ -201,7 +207,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	if _, err := app.reload(t.Context(), false, false); err == nil {
 		t.Fatal("uncompiled enabled instance accepted")
 	}
-	if after := app.plane.MITMStatus(); !reflect.DeepEqual(after.Plugins, status.Plugins) || !reflect.DeepEqual(after.CompiledPlugins, status.CompiledPlugins) {
+	if after := app.plane.PluginStatus(); !reflect.DeepEqual(after.Plugins, status.Plugins) || !reflect.DeepEqual(after.CompiledPlugins, status.CompiledPlugins) {
 		t.Fatalf("failed reload changed plugin status: %+v", after)
 	}
 	management := "global { disable_waiting_network:true log_level:debug }\napi { admin_key:'new-key' }\nplugins { fixture {} }\nrouting { fallback:direct }"

@@ -51,7 +51,7 @@ func mitmClientTestHost(t *testing.T, authority *localca.Authority, upstreamTLS 
 		}
 		return response, err
 	}
-	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: upstreamTLS}, mitm.Instance{ID: "test", Type: "test", Plugin: extension})
+	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: upstreamTLS}, mitm.Instance{ID: "test", Type: "test", Plugin: extension, Plan: extension.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}

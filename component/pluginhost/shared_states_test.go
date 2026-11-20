@@ -58,30 +58,31 @@ type leasedStatePlugin struct {
 	release func() error
 }
 
-func (*leasedStatePlugin) Plan() plugin.Plan { return plugin.Plan{} }
-func (p *leasedStatePlugin) Close() error    { return p.release() }
+func (p *leasedStatePlugin) Close() error { return p.release() }
 
 func TestPreparationSharesStatesAcrossOverlappingGenerations(t *testing.T) {
 	var pool StatePool
-	definition := plugin.Definition{Resources: emptyPlanResources, Configure: func(plugin.Spec) (plugin.Factory, error) {
-		return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-			state, release, err := services.SharedStates.Acquire(ctx, "state", func() (io.Closer, error) { return new(poolTestState), nil })
-			if err != nil {
-				return nil, err
-			}
-			return &leasedStatePlugin{state, release}, nil
+	definition := plugin.Definition{Configure: func(plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				state, release, err := plugin.AcquireSharedState(ctx, services.SharedStates, "state", func() (*poolTestState, error) { return new(poolTestState), nil })
+				if err != nil {
+					return nil, err
+				}
+				return &leasedStatePlugin{state, release}, nil
+			},
 		}, nil
 	}}
 	configuration, err := Configure(map[string]plugin.Definition{"kind": definition}, []plugin.Spec{{Type: "kind", ID: "one"}, {Type: "kind", ID: "two"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	services := plugin.Services{BaseDir: t.TempDir(), SharedStates: &pool}
-	first, err := configuration.Prepare(t.Context(), services, nil)
+	services := plugin.RuntimeServices{BaseDir: t.TempDir(), SharedStates: &pool}
+	first, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, services, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	same, err := configuration.Prepare(t.Context(), services, []*Instance{first[0].Instance, first[1].Instance})
+	same, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, services, []*Instance{first[0].Instance, first[1].Instance})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +94,7 @@ func TestPreparationSharesStatesAcrossOverlappingGenerations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	next, err := configuration.Prepare(t.Context(), services, nil)
+	next, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, services, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,25 +122,27 @@ func TestPreparationFailureReleasesOwnedLeases(t *testing.T) {
 	var pool StatePool
 	failure := errors.New("factory failed")
 	var states []*poolTestState
-	definition := plugin.Definition{Resources: emptyPlanResources, Configure: func(spec plugin.Spec) (plugin.Factory, error) {
-		return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-			state, release, err := services.SharedStates.Acquire(ctx, "state", func() (io.Closer, error) { return new(poolTestState), nil })
-			if err != nil {
-				return nil, err
-			}
-			states = append(states, state.(*poolTestState))
-			if spec.ID == "broken" {
-				// Factory errors own cleanup; no plugin exists for the host to close.
-				return nil, errors.Join(failure, release())
-			}
-			return &leasedStatePlugin{state, release}, nil
+	definition := plugin.Definition{Configure: func(spec plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				state, release, err := plugin.AcquireSharedState(ctx, services.SharedStates, "state", func() (*poolTestState, error) { return new(poolTestState), nil })
+				if err != nil {
+					return nil, err
+				}
+				states = append(states, state)
+				if spec.ID == "broken" {
+					// Factory errors own cleanup; no plugin exists for the host to close.
+					return nil, errors.Join(failure, release())
+				}
+				return &leasedStatePlugin{state, release}, nil
+			},
 		}, nil
 	}}
 	configuration, err := Configure(map[string]plugin.Definition{"kind": definition}, []plugin.Spec{{Type: "kind", ID: "ready"}, {Type: "kind", ID: "broken"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances, err := configuration.Prepare(t.Context(), plugin.Services{SharedStates: &pool}, nil)
+	instances, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, plugin.RuntimeServices{SharedStates: &pool}, nil)
 	if !errors.Is(err, failure) || len(instances) != 0 || len(states) != 2 {
 		t.Fatalf("Prepare = %v, %v; states = %d", instances, err, len(states))
 	}
@@ -154,19 +157,23 @@ func TestPreparationFailureReleasesOwnedLeases(t *testing.T) {
 }
 
 func TestPreparationDoesNotReuseDifferentStatePool(t *testing.T) {
-	definition := plugin.Definition{Resources: emptyPlanResources, Configure: func(plugin.Spec) (plugin.Factory, error) {
-		return func(context.Context, plugin.Services) (plugin.Plugin, error) { return new(interfaceSourcePlugin), nil }, nil
+	definition := plugin.Definition{Configure: func(plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+				return new(interfaceSourcePlugin), nil
+			},
+		}, nil
 	}}
 	configuration, err := Configure(map[string]plugin.Definition{"kind": definition}, []plugin.Spec{{Type: "kind", ID: "one"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := configuration.Prepare(t.Context(), plugin.Services{SharedStates: new(StatePool)}, nil)
+	first, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, plugin.RuntimeServices{SharedStates: new(StatePool)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first[0].Release()
-	next, err := configuration.Prepare(t.Context(), plugin.Services{SharedStates: new(StatePool)}, []*Instance{first[0].Instance})
+	next, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, plugin.RuntimeServices{SharedStates: new(StatePool)}, []*Instance{first[0].Instance})
 	if err != nil {
 		t.Fatal(err)
 	}

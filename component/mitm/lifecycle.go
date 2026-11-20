@@ -8,8 +8,6 @@ import (
 	"io"
 	"net"
 	"sync"
-
-	"github.com/daeuniverse/dae/component/pluginhost"
 )
 
 // Track an admitted TCP connection or UDP association before any handshake.
@@ -57,22 +55,23 @@ func (h *Host) DrainFor(next *Host, abort bool) (func(), error) {
 	if h == nil || h.SameInstances(next) {
 		return func() {}, nil
 	}
-	var retained []*pluginhost.Instance
-	release := func() {
-		for _, instance := range retained {
-			instance.Deactivate()
+	var releases []func()
+	release := sync.OnceFunc(func() {
+		for _, release := range releases {
+			release()
 		}
-	}
+	})
 	for _, instance := range next.Instances() {
 		for _, previous := range h.instances {
 			if instance != previous.owner {
 				continue
 			}
-			if _, err := instance.Activate(next.options.HTTPClient); err != nil {
+			_, releaseInstance, err := instance.Activate(context.Background())
+			if err != nil {
 				release()
 				return nil, err
 			}
-			retained = append(retained, instance)
+			releases = append(releases, releaseInstance)
 			break
 		}
 	}

@@ -13,12 +13,14 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/plugins/surge"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
 func TestSurgeRunCommandSelection(t *testing.T) {
-	snapshot := []plugin.InstanceStatus{
+	snapshot := []api.PluginInstanceStatus{
 		{ID: "personal", Type: "surge", Details: []byte(`{"enabled":true,"modules":[{"name":"account","tasks":[{"name":"sign","scope":"local","type":"cron"}]},{"name":"another","tasks":[{"name":"sign","scope":"local","type":"generic"}]}]}`)},
 		{ID: "work", Type: "surge", Details: []byte(`{"enabled":true,"modules":[{"name":"account","tasks":[{"name":"sign","scope":"local","type":"cron"}]}]}`)},
 	}
@@ -38,28 +40,43 @@ func TestSurgeRunCommandSelection(t *testing.T) {
 		{name: "missing", instance: "work", script: "other", errorText: "not found"},
 		{name: "missing name", errorText: "surge list"},
 		{name: "API failure", script: "sign", fetchErr: errors.New("daemon unavailable"), errorText: "daemon unavailable"},
-		{name: "trigger conflict", instance: "work", module: "account", script: "sign", calls: 1, triggerErr: plugin.ErrScriptBusy, errorText: plugin.ErrScriptBusy.Error()},
+		{name: "trigger conflict", instance: "work", module: "account", script: "sign", calls: 1, triggerErr: &plugin.ActionError{Status: 409, Message: "script task is already running"}, errorText: "already running"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
 			definition := surge.Plugin
-			definition.Configure = func(plugin.Spec) (plugin.Factory, error) {
+			definition.Configure = func(plugin.Spec) (plugin.Configured, error) {
 				t.Fatal("run command initialized a local plugin")
-				return nil, nil
+				return plugin.Configured{}, nil
 			}
-			command := newPluginsCommand(map[string]plugin.Definition{"surge": definition}, plugin.CommandServices{
+			command := newPluginsCommand(map[string]plugin.Definition{"surge": definition}, plugincli.Services{
 				Status: func(context.Context) (api.PluginStatus, error) {
 					return api.PluginStatus{Plugins: snapshot}, test.fetchErr
 				},
-				TriggerScript: func(ctx context.Context, instance string, request api.ScriptRunRequest) (*api.ScriptRunResponse, error) {
+				Action: func(ctx context.Context, instance, action string, req, resp any) error {
 					calls++
-					if ctx != t.Context() || instance != test.instance || request.Module != test.module || request.Script != test.script || request.MAC != "" {
-						t.Errorf("wrong execution request: %s %+v", instance, request)
+					rawReq, err := json.Marshal(req)
+					if err != nil {
+						t.Errorf("marshal request: %v", err)
+					}
+					var request surgeapi.ScriptRunRequest
+					if err := json.Unmarshal(rawReq, &request); err != nil {
+						t.Errorf("unmarshal request: %v", err)
+					}
+					if ctx != t.Context() || instance != test.instance || action != "scripts/run" || request.Module != test.module || request.Script != test.script || request.MAC != "" {
+						t.Errorf("wrong execution request: %s %s %+v", instance, action, request)
 					}
 					if test.triggerErr != nil {
-						return nil, test.triggerErr
+						return test.triggerErr
 					}
-					return &api.ScriptRunResponse{Instance: instance, Module: request.Module, Run: 2, Status: api.ScriptTaskStatus{Name: request.Script, Type: test.scriptType, Scope: "local", State: "waiting", LastTrigger: "http-api"}}, nil
+					if resp != nil {
+						rawResp, err := json.Marshal(surgeapi.ScriptRunResponse{Instance: instance, Module: request.Module, Run: 2, Status: surgeapi.ScriptTaskStatus{Name: request.Script, Type: test.scriptType, Scope: "local", State: "waiting", LastTrigger: "http-api"}})
+						if err != nil {
+							return err
+						}
+						return json.Unmarshal(rawResp, resp)
+					}
+					return nil
 				},
 			})
 			var output bytes.Buffer
@@ -84,7 +101,7 @@ func TestSurgeRunCommandSelection(t *testing.T) {
 				return
 			}
 			if test.raw {
-				var response api.ScriptRunResponse
+				var response surgeapi.ScriptRunResponse
 				if err := json.Unmarshal(output.Bytes(), &response); err != nil || response.Instance != test.instance || response.Module != test.module || response.Run != 2 || response.Status.Type != test.scriptType || response.Status.State != "waiting" || response.Status.LastTrigger != "http-api" || response.Status.LastResult != "" || response.Status.Scope != "local" || response.Status.MAC != "" {
 					t.Fatalf("invalid acceptance snapshot: %+v %v", response, err)
 				}
@@ -96,7 +113,7 @@ func TestSurgeRunCommandSelection(t *testing.T) {
 }
 
 func TestSurgeListCommandDiscovery(t *testing.T) {
-	snapshot := []plugin.InstanceStatus{
+	snapshot := []api.PluginInstanceStatus{
 		{ID: "personal", Type: "surge", Details: []byte(`{"enabled":true,"modules":[{"name":"account","tasks":[{"name":"签到任务","scope":"local","type":"cron","cronexp":"5 9 * * *","state":"scheduled"}]},{"name":"another","tasks":[{"name":"签到任务","scope":"local","type":"generic","state":"ready"}]},{"name":"http-only","scripts":1}],"notifications":[{"title":"private-notification"}]}`)},
 		{ID: "work", Type: "surge", Details: []byte(`{"enabled":true,"modules":[{"name":"account","tasks":[{"name":"签到任务","scope":"local","type":"cron","cronexp":"5 9 * * *","state":"running"}]}]}`)},
 	}
@@ -122,11 +139,11 @@ func TestSurgeListCommandDiscovery(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			queries := 0
 			definition := surge.Plugin
-			definition.Configure = func(plugin.Spec) (plugin.Factory, error) {
+			definition.Configure = func(plugin.Spec) (plugin.Configured, error) {
 				t.Fatal("list initialized a local plugin")
-				return nil, nil
+				return plugin.Configured{}, nil
 			}
-			command := newPluginsCommand(map[string]plugin.Definition{"surge": definition}, plugin.CommandServices{
+			command := newPluginsCommand(map[string]plugin.Definition{"surge": definition}, plugincli.Services{
 				Status: func(ctx context.Context) (api.PluginStatus, error) {
 					queries++
 					if ctx != t.Context() {
@@ -134,9 +151,9 @@ func TestSurgeListCommandDiscovery(t *testing.T) {
 					}
 					return api.PluginStatus{Plugins: snapshot}, test.fetchErr
 				},
-				TriggerScript: func(context.Context, string, api.ScriptRunRequest) (*api.ScriptRunResponse, error) {
+				Action: func(context.Context, string, string, any, any) error {
 					t.Fatal("list triggered a script")
-					return nil, nil
+					return nil
 				},
 			})
 			var output bytes.Buffer

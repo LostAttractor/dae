@@ -4,7 +4,6 @@ package surge
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/daeuniverse/dae/common/resource"
@@ -77,14 +76,15 @@ type httpExecutionSlot struct {
 	release func()
 }
 
-func (e *Engine) beginHTTPProcessing(r *http.Request, kind string) (func(*error), error) {
+func (e *Engine) beginHTTPProcessing(req *plugin.Request, kind string) (func(*error), error) {
+	r := req.Head
 	ctx := withRegexBudget(r.Context())
 	release, err := e.acquire(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
 	slot := &httpExecutionSlot{slots: e.slots, kind: kind, release: release}
-	*r = *r.WithContext(context.WithValue(ctx, executionSlotKey{}, slot))
+	req.WithContext(context.WithValue(ctx, executionSlotKey{}, slot))
 	return func(result *error) {
 		defer func() {
 			if slot.release != nil {
@@ -92,7 +92,7 @@ func (e *Engine) beginHTTPProcessing(r *http.Request, kind string) (func(*error)
 				slot.release = nil
 			}
 		}()
-		defer func() { *r = *r.WithContext(ctx) }()
+		defer func() { req.WithContext(ctx) }()
 		if budgetErr := regexBudgetError(r.Context()); budgetErr != nil {
 			e.metrics.skip(kind, traceErrorReason(budgetErr))
 			*result = budgetErr
@@ -103,7 +103,7 @@ func (e *Engine) beginHTTPProcessing(r *http.Request, kind string) (func(*error)
 // snapshotHTTPBody retains the original representation for forwarding. Only
 // request cancellation interrupts a network read; execution timeouts begin
 // after this function returns. Memory and body-size limits still bound storage.
-func (e *Engine) snapshotHTTPBody(ctx context.Context, body *plugin.Body, limit int64, setReadDeadline func(time.Time) error) (view *membuffer.View, err error) {
+func (e *Engine) snapshotHTTPBody(ctx context.Context, body *plugin.Body, limit int64) (view *membuffer.View, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -119,22 +119,5 @@ func (e *Engine) snapshotHTTPBody(ctx context.Context, body *plugin.Body, limit 
 			}
 		}()
 	}
-	closed := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(closed)
-		// Closing an HTTP/1 server body alone cannot interrupt its Read.
-		if setReadDeadline != nil {
-			_ = setReadDeadline(time.Now())
-		}
-		_ = body.Close()
-	})
-	view, err = body.Snapshot(limit)
-	if !stop() {
-		<-closed
-	}
-	if cause := ctx.Err(); cause != nil {
-		view.Close()
-		return nil, cause
-	}
-	return view, err
+	return body.Snapshot(ctx, limit)
 }

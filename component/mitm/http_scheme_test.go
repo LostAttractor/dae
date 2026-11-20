@@ -26,7 +26,7 @@ func TestHTTPSRequestSchemeHandling(t *testing.T) {
 			ca, roots := http3TestAuthority(t)
 			logger, _, ended := observationLogger()
 			var calls atomic.Int32
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}},
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}},
 				wrap: func(_ plugin.Flow, _ plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
 						calls.Add(1)

@@ -7,6 +7,8 @@ import (
 	"context"
 	jsonv1 "encoding/json"
 	json "encoding/json/v2"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -14,25 +16,26 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/spf13/cobra"
 )
 
-func TestMITMVerboseDisabledSelectionPreservesSnapshot(t *testing.T) {
+func TestPluginsVerboseDisabledSelectionPreservesSnapshot(t *testing.T) {
 	snapshot := api.PluginStatus{CompiledPlugins: []string{"fixture", "unused"}, BufferMemory: api.BufferMemoryStatus{Limit: 4096},
 		Plugins: []api.PluginInstanceStatus{{ID: "disabled", Type: "fixture", State: "disabled", HTTPReason: "disabled"}, {ID: "other", Type: "other"}}}
 	fetch := func(context.Context) (api.PluginStatus, error) { return snapshot, nil }
 	called := false
-	command := NewMITMStatusCommand(SelectMITM(fetch, "", new("disabled")), func(kind string, scoped MITMSource) (*cobra.Command, bool) {
-		return NewMITMPluginCommand(kind, scoped, func(selected MITMSource) []*cobra.Command {
-			return []*cobra.Command{NewReportCommand(selected, func(_ *cobra.Command, got api.PluginStatus, _ clitable.Theme) error {
+	command := NewPluginStatusCommand(plugincli.Select(fetch, "", new("disabled")), func(kind string, scoped plugincli.StatusSource) (*cobra.Command, bool) {
+		return plugincli.NewPluginGroup(kind, plugincli.Services{Status: scoped}, nil, func(services plugincli.Services) []*cobra.Command {
+			return []*cobra.Command{plugincli.NewReportCommand(services.Status, func(_ *cobra.Command, got api.PluginStatus, _ clitable.Theme) error {
 				called = true
 				if !reflect.DeepEqual(got.CompiledPlugins, snapshot.CompiledPlugins) || got.BufferMemory != snapshot.BufferMemory || len(got.Plugins) != 1 || got.Plugins[0].ID != "disabled" {
 					t.Fatalf("filtered renderer lost snapshot: %+v", got)
 				}
 				return nil
 			})}
-		})
+		}, nil)
 	})
 	var output bytes.Buffer
 	command.SetOut(&output)
@@ -48,14 +51,14 @@ func TestMITMVerboseDisabledSelectionPreservesSnapshot(t *testing.T) {
 	}
 }
 
-func TestMITMProcessMemorySurvivesEmptySelection(t *testing.T) {
+func TestPluginsProcessMemorySurvivesEmptySelection(t *testing.T) {
 	memory := api.BufferMemoryStatus{Limit: 64 << 20, Used: 1 << 20, Peak: 2 << 20, Denied: 3}
 	for _, instances := range [][]api.PluginInstanceStatus{nil, {{ID: "other", Type: "other"}}} {
 		for _, raw := range []bool{false, true} {
 			fetch := func(context.Context) (api.PluginStatus, error) {
 				return api.PluginStatus{CompiledPlugins: []string{"selected", "other"}, BufferMemory: memory, Plugins: instances}, nil
 			}
-			command := NewMITMStatusCommand(SelectMITM(fetch, "selected", new("")), nil)
+			command := NewPluginStatusCommand(plugincli.Select(fetch, "selected", new("")), nil)
 			var output bytes.Buffer
 			command.SetOut(&output)
 			command.SetErr(&output)
@@ -79,7 +82,7 @@ func TestMITMProcessMemorySurvivesEmptySelection(t *testing.T) {
 	}
 }
 
-func TestMITMCommandParentInstanceReachesSubgroup(t *testing.T) {
+func TestPluginsCommandParentInstanceReachesSubgroup(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.MarshalWrite(w, api.StatusSnapshot{
@@ -97,10 +100,10 @@ func TestMITMCommandParentInstanceReachesSubgroup(t *testing.T) {
 	defer server.Close()
 
 	var seen []string
-	root := NewMITMCommand(map[string]MITMCommands{
-		"demo": func(scoped MITMSource, _ ScriptTrigger, _ ScriptStoreMigrator) []*cobra.Command {
+	root := NewPluginsCommand(map[string]plugincli.CommandBuilder{
+		"demo": func(services plugincli.Services) []*cobra.Command {
 			return []*cobra.Command{{Use: "inspect", RunE: func(cmd *cobra.Command, _ []string) error {
-				got, err := scoped(cmd.Context())
+				got, err := services.Status(cmd.Context())
 				if err != nil {
 					return err
 				}
@@ -135,36 +138,7 @@ func TestMITMCommandParentInstanceReachesSubgroup(t *testing.T) {
 	}
 }
 
-func TestSelectMITMErrorHintsAndTypeMismatch(t *testing.T) {
-	snapshot := api.PluginStatus{Plugins: []api.PluginInstanceStatus{
-		{ID: "surge-a", Type: "surge", State: "active"},
-		{ID: "yt-main", Type: "youtube", State: "active"},
-	}}
-	fetch := func(context.Context) (api.PluginStatus, error) { return snapshot, nil }
-
-	// Wrong type for existing instance ID.
-	if _, err := SelectMITM(fetch, "surge", new("yt-main"))(t.Context()); err == nil ||
-		!strings.Contains(err.Error(), "not configured for this command") ||
-		!strings.Contains(err.Error(), `type "youtube", not "surge"`) ||
-		!strings.Contains(err.Error(), "surge-a") {
-		t.Fatalf("unexpected type-mismatch error: %v", err)
-	}
-
-	// Unknown instance ID with available list.
-	if _, err := SelectMITM(fetch, "", new("missing"))(t.Context()); err == nil ||
-		!strings.Contains(err.Error(), "not configured for this command") ||
-		!strings.Contains(err.Error(), "available: surge-a, yt-main") {
-		t.Fatalf("unexpected missing-instance error: %v", err)
-	}
-
-	// No instances configured for this kind.
-	if _, err := SelectMITM(fetch, "bilijump", new("b1"))(t.Context()); err == nil ||
-		!strings.Contains(err.Error(), "no bilijump instances configured") {
-		t.Fatalf("unexpected empty-kind error: %v", err)
-	}
-}
-
-func TestMITMVerboseForwardsColorAndFormatsFallbackDetails(t *testing.T) {
+func TestPluginsVerboseForwardsColorAndFormatsFallbackDetails(t *testing.T) {
 	var seenColor bool
 	snapshot := api.PluginStatus{
 		CompiledPlugins: []string{"custom", "youtube"},
@@ -175,18 +149,18 @@ func TestMITMVerboseForwardsColorAndFormatsFallbackDetails(t *testing.T) {
 		},
 	}
 	fetch := func(context.Context) (api.PluginStatus, error) { return snapshot, nil }
-	command := NewMITMStatusCommand(fetch, func(kind string, scoped MITMSource) (*cobra.Command, bool) {
+	command := NewPluginStatusCommand(fetch, func(kind string, scoped plugincli.StatusSource) (*cobra.Command, bool) {
 		if kind != "custom" {
-			return NewMITMPluginCommand(kind, scoped, nil)
+			return plugincli.NewPluginGroup(kind, plugincli.Services{Status: scoped}, nil, nil, nil)
 		}
-		return NewMITMPluginCommand(kind, scoped, func(selected MITMSource) []*cobra.Command {
-			sub := NewReportCommand(selected, func(cmd *cobra.Command, _ api.PluginStatus, theme clitable.Theme) error {
+		return plugincli.NewPluginGroup(kind, plugincli.Services{Status: scoped}, nil, func(services plugincli.Services) []*cobra.Command {
+			sub := plugincli.NewReportCommand(services.Status, func(cmd *cobra.Command, _ api.PluginStatus, theme clitable.Theme) error {
 				seenColor = theme.Color
 				_, err := cmd.OutOrStdout().Write([]byte("custom rendered\n"))
 				return err
 			})
 			return []*cobra.Command{sub}
-		})
+		}, nil)
 	})
 
 	var out bytes.Buffer
@@ -241,7 +215,7 @@ func TestOutputHelpers(t *testing.T) {
 	}
 
 	fetched := false
-	reportCmd := NewReportCommand(func(context.Context) (api.PluginStatus, error) {
+	reportCmd := plugincli.NewReportCommand(func(context.Context) (api.PluginStatus, error) {
 		fetched = true
 		return api.PluginStatus{}, nil
 	}, func(*cobra.Command, api.PluginStatus, clitable.Theme) error { return nil })
@@ -250,5 +224,95 @@ func TestOutputHelpers(t *testing.T) {
 	reportCmd.SetArgs([]string{"--color=invalid"})
 	if err := reportCmd.ExecuteContext(t.Context()); err == nil || fetched {
 		t.Fatalf("invalid --color reached fetch=%v err=%v", fetched, err)
+	}
+}
+
+func TestPluginsOfflineNilStatusReturnsCleanError(t *testing.T) {
+	type report struct{}
+	builders := map[string]plugincli.CommandBuilder{
+		"custom": func(services plugincli.Services) []*cobra.Command {
+			return []*cobra.Command{plugincli.NewStatusCommand(services.Status, func(*cobra.Command, api.PluginStatus, []plugincli.DecodedInstance[report], clitable.Theme) error {
+				t.Fatal("render should not run when status source is nil")
+				return nil
+			})}
+		},
+		"fallback": nil,
+	}
+
+	for _, args := range [][]string{
+		{"status"},
+		{"status", "--json"},
+		{"custom", "status"},
+		{"fallback", "status"},
+	} {
+		root := NewPluginsCommandWithServices(builders, plugincli.Services{})
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		root.SetArgs(args)
+		err := root.ExecuteContext(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "unavailable") {
+			t.Fatalf("offline %v err = %v, want unavailable error", args, err)
+		}
+	}
+}
+
+func TestPluginsAggregateVerboseForwardsOnlyToVerboseSubcommands(t *testing.T) {
+	type report struct{}
+	var verboseFlagSaw bool
+	var nonVerboseCalled bool
+
+	builders := map[string]plugincli.CommandBuilder{
+		"plain": func(services plugincli.Services) []*cobra.Command {
+			return []*cobra.Command{plugincli.NewStatusCommand(services.Status, func(cmd *cobra.Command, _ api.PluginStatus, _ []plugincli.DecodedInstance[report], _ clitable.Theme) error {
+				nonVerboseCalled = true
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "plain status rendered")
+				return err
+			})}
+		},
+		"verbose": func(services plugincli.Services) []*cobra.Command {
+			var verbose bool
+			cmd := plugincli.NewStatusCommand(services.Status, func(cmd *cobra.Command, _ api.PluginStatus, _ []plugincli.DecodedInstance[report], _ clitable.Theme) error {
+				verboseFlagSaw = verbose
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "verbose status rendered=%v\n", verbose)
+				return err
+			})
+			cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show details")
+			return []*cobra.Command{cmd}
+		},
+	}
+
+	snapshot := api.PluginStatus{
+		CompiledPlugins: []string{"plain", "verbose"},
+		Plugins: []api.PluginInstanceStatus{
+			{ID: "p1", Type: "plain", Enabled: true, State: "active"},
+			{ID: "v1", Type: "verbose", Enabled: true, State: "active"},
+		},
+	}
+	services := plugincli.Services{
+		Status: func(context.Context) (api.PluginStatus, error) { return snapshot, nil },
+	}
+
+	root := NewPluginsCommandWithServices(builders, services)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"status", "-v", "--color=never"})
+	if err := root.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("aggregate plugins status -v failed: %v\n%s", err, out.String())
+	}
+	if !nonVerboseCalled || !verboseFlagSaw {
+		t.Fatalf("nonVerboseCalled=%v verboseFlagSaw=%v\n%s", nonVerboseCalled, verboseFlagSaw, out.String())
+	}
+	if !strings.Contains(out.String(), "plain status rendered") || !strings.Contains(out.String(), "verbose status rendered=true") {
+		t.Fatalf("unexpected aggregate output:\n%s", out.String())
+	}
+
+	// Non-verbose subcommand does not advertise or accept -v directly.
+	direct := NewPluginsCommandWithServices(builders, services)
+	direct.SetOut(io.Discard)
+	direct.SetErr(io.Discard)
+	direct.SetArgs([]string{"plain", "status", "-v"})
+	if err := direct.ExecuteContext(t.Context()); err == nil {
+		t.Fatal("expected plain status -v to fail with unknown flag")
 	}
 }

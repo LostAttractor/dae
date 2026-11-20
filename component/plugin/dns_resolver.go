@@ -46,7 +46,7 @@ func RaceDNSServers(ctx context.Context, request *DNSExchange, servers []string,
 				if response == nil {
 					err = errors.New("DNS server returned an empty response")
 				} else {
-					err = query.ValidateResponse(response.DNSPacket, true)
+					err = query.ValidateResponse(response, true)
 				}
 			}
 			results <- result{response, err}

@@ -30,7 +30,8 @@ func TestBodyMemoryPressureForwardsOriginalRequestAndResponse(t *testing.T) {
 					logs = append(logs, fmt.Sprint(entry.Data["error"]))
 				})
 				req := httptest.NewRequest("POST", "https://example.com/", strings.NewReader("original"))
-				exchange := &plugin.Exchange{Request: plugin.NewRequest(req, budget), Client: http.DefaultClient}
+				controlledReq, forward := newTestHostRequest(req, budget)
+				exchange := &plugin.Exchange{Request: controlledReq, Client: http.DefaultClient}
 				defer exchange.Request.Body().Close()
 				defer func() { _ = req.Body.Close() }()
 				var body io.ReadCloser
@@ -39,13 +40,13 @@ func TestBodyMemoryPressureForwardsOriginalRequestAndResponse(t *testing.T) {
 					if _, err := e.processRequest(exchange); err != nil {
 						t.Fatal(err)
 					}
-					req = forwardTestRequest(t, exchange.Request)
+					req = forward(t)
 					body, header = req.Body, req.Header
 				} else {
 					resp := bodyRewriteResponse([]byte("original"), "")
 					controlled := plugin.NewResponse(resp, budget)
 					defer controlled.Close()
-					if err := e.processResponse(controlled, http.DefaultClient); err != nil {
+					if err := testProcessResponse(e, controlled, http.DefaultClient); err != nil {
 						t.Fatal(err)
 					}
 					resp = takeTestResponse(t, controlled)

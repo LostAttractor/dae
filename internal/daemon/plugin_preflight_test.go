@@ -27,12 +27,16 @@ func TestPluginPreflightBeforeStartupResources(t *testing.T) {
 mitm { enabled:true }
 plugins { surge { module { 'https://invalid.example/module' } } `+last+` }`)
 			definition := surge.Plugin
-			definition.Configure = func(spec plugin.Spec) (plugin.Factory, error) {
-				_, err := surge.Configure(spec)
-				return func(context.Context, plugin.Services) (plugin.Plugin, error) {
+			definition.Configure = func(spec plugin.Spec) (plugin.Configured, error) {
+				configured, err := surge.Plugin.Configure(spec)
+				if err != nil {
+					return plugin.Configured{}, err
+				}
+				configured.Prepare = func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
 					t.Fatal("preflight prepared resources")
-					return nil, nil
-				}, err
+					return plugin.Prepared{}, nil
+				}
+				return configured, nil
 			}
 			definitions := map[string]plugin.Definition{"surge": definition}
 			if err := Run(conf, nil, definitions, nil, Options{Startup: startup}); err == nil || !strings.Contains(err.Error(), "plugins.") || strings.Contains(err.Error(), "secret") {
@@ -54,9 +58,16 @@ plugins { surge { module { 'https://invalid.example/module' } } `+last+` }`)
 func TestPluginPreflightSkipsDisabledInstances(t *testing.T) {
 	conf := mitmConfigForTest(t, `plugins { absent {enabled:false} invalid {type:surge enabled:false unknown:secret} }`)
 	definition := surge.Plugin
-	definition.Preflight = func(context.Context, plugin.Spec) error {
-		t.Fatal("disabled instance checked runtime dependencies")
-		return nil
+	definition.Configure = func(spec plugin.Spec) (plugin.Configured, error) {
+		configured, err := surge.Plugin.Configure(spec)
+		if err != nil {
+			return plugin.Configured{}, err
+		}
+		configured.Preflight = func(context.Context) error {
+			t.Fatal("disabled instance checked runtime dependencies")
+			return nil
+		}
+		return configured, nil
 	}
 	configured, err := configurePlugins(conf, map[string]plugin.Definition{"surge": definition})
 	if err != nil {
@@ -82,16 +93,19 @@ mitm { enabled:true }
 plugins { fixture {} }`)
 			unavailable := errors.New("runtime unavailable")
 			definitions := map[string]plugin.Definition{"fixture": {
-				Configure: func(plugin.Spec) (plugin.Factory, error) {
-					return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-						t.Fatal("runtime preflight prepared a plugin")
-						return nil, nil
+				Configure: func(plugin.Spec) (plugin.Configured, error) {
+					return plugin.Configured{
+						Preflight: func(context.Context) error { return unavailable },
+						Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+							t.Fatal("runtime preflight loaded resources")
+							return plugin.Prepared{
+								Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+									t.Fatal("runtime preflight prepared a plugin")
+									return nil, nil
+								},
+							}, nil
+						},
 					}, nil
-				},
-				Preflight: func(context.Context, plugin.Spec) error { return unavailable },
-				Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-					t.Fatal("runtime preflight loaded resources")
-					return plugin.Resources{}, nil
 				},
 			}}
 			var err error

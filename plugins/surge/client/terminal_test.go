@@ -16,9 +16,9 @@ import (
 
 func TestSurgeTextSinksRemoveTerminalControlsAndPreserveJSON(t *testing.T) {
 	const payload = "name\x1b]52;c;YWJj\a\r\u009b2J"
-	task := api.ScriptTaskStatus{Name: "probe", Scope: "device", MAC: payload, Type: "generic"}
+	task := surgeapi.ScriptTaskStatus{Name: "probe", Scope: "device", MAC: payload, Type: "generic"}
 	status := surgeapi.SurgeStatus{Enabled: true,
-		Modules:       []surgeapi.ModuleStatus{{Name: payload, Error: payload, Warnings: []string{payload}, Tasks: []api.ScriptTaskStatus{task}}},
+		Modules:       []surgeapi.ModuleStatus{{Name: payload, Error: payload, Warnings: []string{payload}, Tasks: []surgeapi.ScriptTaskStatus{task}}},
 		Runtimes:      []surgeapi.SurgeRuntimeStatus{{Instance: payload, Backend: payload}},
 		Notifications: []surgeapi.SurgeNotification{{Module: payload, Scope: "device", MAC: payload, Title: payload, Body: payload}},
 	}
@@ -29,11 +29,16 @@ func TestSurgeTextSinksRemoveTerminalControlsAndPreserveJSON(t *testing.T) {
 	fetch := func(context.Context) (api.PluginStatus, error) {
 		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "surge", Type: "surge", Details: details}}}, nil
 	}
-	trigger := func(_ context.Context, _ string, request api.ScriptRunRequest) (*api.ScriptRunResponse, error) {
+	action := func(_ context.Context, _ string, name string, req, resp any) error {
+		if name != "scripts/run" {
+			t.Fatalf("unexpected action %q", name)
+		}
+		request := req.(surgeapi.ScriptRunRequest)
 		if request.Module != payload {
 			t.Fatal("display sanitization altered the API request")
 		}
-		return &api.ScriptRunResponse{Instance: "surge", Module: payload, Status: task, Run: 1}, nil
+		*resp.(*surgeapi.ScriptRunResponse) = surgeapi.ScriptRunResponse{Instance: "surge", Module: payload, Status: task, Run: 1}
+		return nil
 	}
 	assertSafe := func(output string) {
 		t.Helper()
@@ -46,7 +51,7 @@ func TestSurgeTextSinksRemoveTerminalControlsAndPreserveJSON(t *testing.T) {
 	assertSafe(RenderSurge(status, true))
 	assertSafe(RenderSurgeScriptTasks([]SurgeScriptTask{{Module: payload, ScriptTaskStatus: task}}))
 	for _, raw := range []bool{false, true} {
-		command := NewSurgeRunCommand(fetch, trigger)
+		command := NewSurgeRunCommand(fetch, action)
 		var output bytes.Buffer
 		command.SetOut(&output)
 		command.SetErr(&output)
@@ -59,7 +64,7 @@ func TestSurgeTextSinksRemoveTerminalControlsAndPreserveJSON(t *testing.T) {
 			t.Fatal(err)
 		}
 		if raw {
-			var response api.ScriptRunResponse
+			var response surgeapi.ScriptRunResponse
 			if err := json.Unmarshal(output.Bytes(), &response); err != nil || response.Module != payload || response.Status.MAC != payload {
 				t.Fatalf("JSON lost original text: %s %v", output.String(), err)
 			}

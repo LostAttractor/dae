@@ -77,7 +77,7 @@ func TestStatusCommandUsesConfiguredAPIAndOutput(t *testing.T) {
 	if err := cmd.Execute(); err == nil || requests != before {
 		t.Fatal("invalid flags reached the API")
 	}
-	plugins := NewMITMCommand(nil)
+	plugins := NewPluginsCommand(nil)
 	var output bytes.Buffer
 	plugins.SetOut(&output)
 	plugins.SetArgs([]string{"status"})

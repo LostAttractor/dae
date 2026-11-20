@@ -57,7 +57,7 @@ func TestMITMWitnessRequiresVirtualDestinationAndDeviceMAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _, err := result.TakeHTTP()
+	raw, _, err := plugin.TakeHTTPResponse(result)
 	if err != nil {
 		result.Close()
 		t.Fatal(err)

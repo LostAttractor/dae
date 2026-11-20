@@ -11,8 +11,8 @@ import (
 	dns "github.com/miekg/dns"
 )
 
-func (r *Router) Explain(ctx context.Context, input api.ExplainRequest) plugin.Explanation {
-	result := r.policy.Explain(ctx, input, r.upstreamNames)
+func (r *Router) ExplainDNS(ctx context.Context, req plugin.DNSExplainRequest) plugin.DNSExplanation {
+	result := r.policy.ExplainDNS(ctx, req, r.upstreamNames)
 	if r.prefer != 0 {
 		qtype := dns.TypeToString[r.prefer]
 		if qtype == "" {

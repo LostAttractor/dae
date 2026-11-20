@@ -8,22 +8,22 @@ import (
 )
 
 type RequestRouting struct {
-	Rules    []*config_parser.RoutingRule `mapstructure:"_"`
-	Fallback *config_parser.Function      `mapstructure:"fallback"`
+	Rules    []*config_parser.RoutingRule `plugin:"_"`
+	Fallback *config_parser.Function      `plugin:"fallback"`
 }
 
 type ResponseRouting struct {
-	Rules    []*config_parser.RoutingRule `mapstructure:"_"`
-	Fallback *config_parser.Function      `mapstructure:"fallback"`
+	Rules    []*config_parser.RoutingRule `plugin:"_"`
+	Fallback *config_parser.Function      `plugin:"fallback"`
 }
 
 type Routing struct {
-	Request  RequestRouting  `mapstructure:"request"`
-	Response ResponseRouting `mapstructure:"response"`
+	Request  RequestRouting  `plugin:"request"`
+	Response ResponseRouting `plugin:"response"`
 }
 
 type Config struct {
-	IPVersionPrefer int                    `mapstructure:"ipversion_prefer"`
-	Upstream        []config.KeyableString `mapstructure:"upstream"`
-	Routing         Routing                `mapstructure:"routing"`
+	IPVersionPrefer int                    `plugin:"ipversion_prefer"`
+	Upstream        []config.KeyableString `plugin:"upstream"`
+	Routing         Routing                `plugin:"routing"`
 }

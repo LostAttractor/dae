@@ -20,7 +20,7 @@ func hostDNSRequest(t *testing.T, name string, typ uint16) *plugin.DNSExchange {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &plugin.DNSExchange{DNSPacket: plugin.DNSWire(wire), Network: "udp", Destination: netip.MustParseAddrPort("192.0.2.53:53")}
+	return plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSWire(wire), Network: "udp", Destination: netip.MustParseAddrPort("192.0.2.53:53")}, plugin.DNSExchangeOptions{})
 }
 
 func TestSurgeDNSHostAnswers(t *testing.T) {
@@ -79,15 +79,17 @@ func TestSurgeDNSScriptsAndServers(t *testing.T) {
 		t.Run(test.source, func(t *testing.T) {
 			m := moduleScopeModule(t, "dns", "", "[Host]\nscript.test=script:answer\n[Script]\nanswer=type=dns,script-path=answer.js", map[string]string{"answer": test.source})
 			e := moduleScopeEngine(t, m)
-			req := hostDNSRequest(t, "script.test.", dns.TypeA)
+			base := hostDNSRequest(t, "script.test.", dns.TypeA)
 			var target string
-			req.Resolve = func(_ context.Context, _ *plugin.DNSExchange, servers []string) (*plugin.DNSResponse, error) {
-				target = "resolver"
-				if len(servers) != 2 {
-					t.Fatal("multiple servers lost")
-				}
-				return hostAddressResponse(req, nil, 0), nil
-			}
+			req := plugin.NewDNSExchange(base.DNSRequest, plugin.DNSExchangeOptions{
+				Resolve: func(_ context.Context, _ *plugin.DNSExchange, servers []string) (*plugin.DNSResponse, error) {
+					target = "resolver"
+					if len(servers) != 2 {
+						t.Fatal("multiple servers lost")
+					}
+					return hostAddressResponse(base, nil, 0), nil
+				},
+			})
 			response, err := e.WrapDNS(func(_ context.Context, r *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 				target = r.Destination.String()
 				if target == "192.0.2.54:5353" && !r.ServerAssigned {

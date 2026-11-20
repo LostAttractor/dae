@@ -40,74 +40,75 @@ func TestCachedTCPFallbackRespectsRouting(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			factory, err := cache.Configure(plugin.Spec{Config: sections[0]})
+			configured, err := cache.Configure(plugin.Spec{Config: sections[0]})
 			if err != nil {
 				t.Fatal(err)
 			}
-			p, err := factory(t.Context(), plugin.Services{})
+			p, err := configured.Build(t.Context(), plugin.RuntimeServices{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			c := p.(*cache.Cache)
-			request := safetyRequest(dns.TypeA)
-			request.SelectCaches = func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} }
 			warm := false
 			preparations := make(map[string]int)
-			request.RouteUpstream = func(_ context.Context, r *plugin.DNSExchange, upstream plugin.DNSUpstream) (*plugin.DNSExchange, error) {
-				preparations[upstream.Network]++
-				if warm && test.blockTCP && upstream.Network == "tcp" {
-					return nil, errors.New("TCP blocked by policy")
-				}
-				r.Egress = "direct/0"
-				if test.differentPolicy && upstream.Network == "tcp" {
-					r.Egress = "path/proxy"
-				}
-				if warm && test.newPolicy {
-					r.Egress = "path/other"
-				}
-				return r, nil
-			}
 			udp, tcp := 0, 0
-			request.DialContext = func(ctx context.Context, network, target, hostname string) (net.Conn, error) {
-				answer := "198.51.100.1"
-				if network == "udp" {
-					udp++
-					if !warm || !test.udpRecovered {
-						<-ctx.Done()
-						return nil, ctx.Err()
+			request := plugin.NewDNSExchange(safetyRequest(dns.TypeA).DNSRequest, plugin.DNSExchangeOptions{
+				SelectCaches: func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} },
+				RouteUpstream: func(_ context.Context, r *plugin.DNSExchange, upstream plugin.DNSUpstream) (*plugin.DNSExchange, error) {
+					preparations[upstream.Network]++
+					if warm && test.blockTCP && upstream.Network == "tcp" {
+						return nil, errors.New("TCP blocked by policy")
 					}
-					answer = "198.51.100.2"
-				} else {
-					tcp++
-				}
-				conn, peer := net.Pipe()
-				go func() {
-					defer peer.Close()
-					var wire []byte
-					var err error
-					if network == "tcp" {
-						wire, err = netutils.ReadDNSFrame(peer)
+					r.Egress = "direct/0"
+					if test.differentPolicy && upstream.Network == "tcp" {
+						r.Egress = "path/proxy"
+					}
+					if warm && test.newPolicy {
+						r.Egress = "path/other"
+					}
+					return r, nil
+				},
+				DialContext: func(ctx context.Context, network, target, hostname string) (net.Conn, error) {
+					answer := "198.51.100.1"
+					if network == "udp" {
+						udp++
+						if !warm || !test.udpRecovered {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						answer = "198.51.100.2"
 					} else {
-						wire = make([]byte, 4096)
-						var n int
-						n, err = peer.Read(wire)
-						wire = wire[:n]
+						tcp++
 					}
-					query := new(dns.Msg)
-					if err != nil || query.Unpack(wire) != nil {
-						return
-					}
-					message := new(dns.Msg).SetReply(query)
-					message.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(answer)}}
-					wire, _ = message.Pack()
-					if network == "tcp" {
-						_ = netutils.WriteDNSFrame(peer, wire)
-					} else {
-						_, _ = peer.Write(wire)
-					}
-				}()
-				return conn, nil
-			}
+					conn, peer := net.Pipe()
+					go func() {
+						defer peer.Close()
+						var wire []byte
+						var err error
+						if network == "tcp" {
+							wire, err = netutils.ReadDNSFrame(peer)
+						} else {
+							wire = make([]byte, 4096)
+							var n int
+							n, err = peer.Read(wire)
+							wire = wire[:n]
+						}
+						query := new(dns.Msg)
+						if err != nil || query.Unpack(wire) != nil {
+							return
+						}
+						message := new(dns.Msg).SetReply(query)
+						message.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(answer)}}
+						wire, _ = message.Pack()
+						if network == "tcp" {
+							_ = netutils.WriteDNSFrame(peer, wire)
+						} else {
+							_, _ = peer.Write(wire)
+						}
+					}()
+					return conn, nil
+				},
+			})
 			upstream := &policy.Upstream{Scheme: policy.UpstreamScheme_TCP_UDP, Hostname: "192.0.2.53", Port: 53, Ip46: &netutils.Ip46{Ip4: netip.MustParseAddr("192.0.2.53")}}
 			ask := func() (*plugin.DNSResponse, error) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -133,37 +134,38 @@ func TestCachedTCPFallbackRespectsRouting(t *testing.T) {
 			if udp != test.wantUDP || tcp != test.wantTCP {
 				t.Fatalf("dials: UDP=%d TCP=%d, want UDP=%d TCP=%d", udp, tcp, test.wantUDP, test.wantTCP)
 			}
-			stats := c.Report().(map[string]any)
-			if test.wantCached && (stats["hits"] != uint64(1) || stats["misses"] != uint64(1)) {
-				t.Fatalf("each upstream query counts one lookup: %v", stats)
+			stats := c.Report().(cache.Report)
+			if test.wantCached && (stats.Hits != 1 || stats.Misses != 1) {
+				t.Fatalf("each upstream query counts one lookup: %+v", stats)
 			}
 		})
 	}
 }
 
 func TestFallbackRechecksPolicyAfterTransport(t *testing.T) {
-	request := safetyRequest(dns.TypeA)
-	request.SelectCaches = func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return nil }
 	blocked := false
 	denied := errors.New("TCP denied by updated routing policy")
 	tcpChecks, dials := 0, 0
-	request.RouteUpstream = func(_ context.Context, r *plugin.DNSExchange, upstream plugin.DNSUpstream) (*plugin.DNSExchange, error) {
-		if upstream.Network == "tcp" {
-			tcpChecks++
-			if blocked {
-				return nil, denied
+	request := plugin.NewDNSExchange(safetyRequest(dns.TypeA).DNSRequest, plugin.DNSExchangeOptions{
+		SelectCaches: func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return nil },
+		RouteUpstream: func(_ context.Context, r *plugin.DNSExchange, upstream plugin.DNSUpstream) (*plugin.DNSExchange, error) {
+			if upstream.Network == "tcp" {
+				tcpChecks++
+				if blocked {
+					return nil, denied
+				}
 			}
-		}
-		return r, nil
-	}
-	request.DialContext = func(_ context.Context, network, _, _ string) (net.Conn, error) {
-		dials++
-		if network != "udp" {
-			t.Fatal("fallback used the policy from before the UDP attempt")
-		}
-		blocked = true
-		return nil, net.ErrClosed
-	}
+			return r, nil
+		},
+		DialContext: func(_ context.Context, network, _, _ string) (net.Conn, error) {
+			dials++
+			if network != "udp" {
+				t.Fatal("fallback used the policy from before the UDP attempt")
+			}
+			blocked = true
+			return nil, net.ErrClosed
+		},
+	})
 	upstream := &policy.Upstream{Scheme: policy.UpstreamScheme_TCP_UDP, Hostname: "192.0.2.53", Port: 53, Ip46: &netutils.Ip46{Ip4: netip.MustParseAddr("192.0.2.53")}}
 	if _, err := exchangeForTest(t.Context(), request, upstream); !errors.Is(err, denied) || tcpChecks != 1 || dials != 1 {
 		t.Fatalf("stale fallback decision: TCP checks=%d, dials=%d, err=%v", tcpChecks, dials, err)
@@ -178,17 +180,16 @@ func TestRacedAddressesCountOneLookup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		factory, err := cache.Configure(plugin.Spec{Config: sections[0]})
+		configured, err := cache.Configure(plugin.Spec{Config: sections[0]})
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := factory(t.Context(), plugin.Services{})
+		p, err := configured.Build(t.Context(), plugin.RuntimeServices{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		c := p.(*cache.Cache)
-		request := safetyRequest(dns.TypeA)
-		request.SelectCaches = func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} }
+		request := safetyRequest(dns.TypeA).WithHostHooks(0, nil, func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} })
 		var mu sync.Mutex
 		dialed := make(map[string]int)
 		request.DialContext = func(ctx context.Context, network, target, hostname string) (net.Conn, error) {
@@ -232,8 +233,8 @@ func TestRacedAddressesCountOneLookup(t *testing.T) {
 				t.Fatal("the first query did not race both addresses")
 			}
 		}
-		if stats := c.Report().(map[string]any); stats["hits"] != uint64(1) || stats["misses"] != uint64(1) {
-			t.Fatalf("raced addresses counted %v, want one miss and one hit", stats)
+		if stats := c.Report().(cache.Report); stats.Hits != 1 || stats.Misses != 1 {
+			t.Fatalf("raced addresses counted %+v, want one miss and one hit", stats)
 		}
 	})
 }

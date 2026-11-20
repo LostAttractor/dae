@@ -22,26 +22,37 @@ import (
 	dns "github.com/miekg/dns"
 )
 
-func integrationDNSPlugin(t *testing.T, definition plugin.Definition, body string) plugin.Plugin {
+func integrationDNSInstance(t *testing.T, id string, definition plugin.Definition, body string) mitm.Instance {
 	t.Helper()
 	sections, err := config_parser.Parse("test {" + body + "}")
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory, err := definition.Configure(plugin.Spec{Config: sections[0]})
+	configured, err := definition.Configure(plugin.Spec{ID: id, Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := factory(t.Context(), plugin.Services{BaseDir: t.TempDir()})
+	var plan plugin.Plan
+	var build func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error)
+	if configured.Prepare != nil {
+		prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{BaseDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, build = prepared.Plan, prepared.Build
+	} else {
+		plan, build = configured.Plan, configured.Build
+	}
+	p, err := build(t.Context(), plugin.RuntimeServices{BaseDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p
+	return mitm.Instance{ID: id, Plugin: p, Plan: plan}
 }
 
-func integrationDNSHost(t *testing.T, p plugin.Plugin) *mitm.Host {
+func integrationDNSHost(t *testing.T, instance mitm.Instance) *mitm.Host {
 	t.Helper()
-	h, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "test", Plugin: p})
+	h, err := mitm.New(mitm.Options{DisableHTTP: true}, instance)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +67,7 @@ func TestDNSCacheEvidenceBoundary(t *testing.T) {
 			if malformed {
 				body = "fixed_domain_ttl { test.example: 60 }"
 			}
-			host := integrationDNSHost(t, integrationDNSPlugin(t, cache.Plugin, body))
+			host := integrationDNSHost(t, integrationDNSInstance(t, "test", cache.Plugin, body))
 			registry, _ := newTestRegistry(4, 168*time.Hour)
 			matcher, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", "domain(full:test.example) -> proxy"))
 			c := &ControlPlane{mitmHost: host, core: &controlPlaneCore{domainRegistry: registry}, routingMatcher: matcher}
@@ -102,7 +113,7 @@ func TestDNSCacheEvidenceBoundary(t *testing.T) {
 }
 
 func TestDNSPreferenceProbeLeavesDeliveryBudget(t *testing.T) {
-	host := integrationDNSHost(t, integrationDNSPlugin(t, router.Plugin, "ipversion_prefer:6"))
+	host := integrationDNSHost(t, integrationDNSInstance(t, "test", router.Plugin, "ipversion_prefer:6"))
 	c := &ControlPlane{mitmHost: host}
 	q := dnsTestRequest(t, "test.example.", 7)
 	q.Network, q.Source = "udp", netip.MustParseAddrPort("192.0.2.1:2345")
@@ -196,8 +207,9 @@ func (p budgetDNSPlugin) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
 func (p budgetDNSPlugin) Close() error { return p.DNSPlugin.(*router.Router).Close() }
 
 func TestDNSPreferenceTCPCancellationPreservesClientStream(t *testing.T) {
-	p := integrationDNSPlugin(t, router.Plugin, "ipversion_prefer:6").(plugin.DNSPlugin)
-	host := integrationDNSHost(t, budgetDNSPlugin{p})
+	inst := integrationDNSInstance(t, "test", router.Plugin, "ipversion_prefer:6")
+	inst.Plugin = budgetDNSPlugin{inst.Plugin.(plugin.DNSPlugin)}
+	host := integrationDNSHost(t, inst)
 	var streams atomic.Int32
 	group := downloadTestGroup(t, "direct", func(context.Context, string, string) (net.Conn, error) {
 		streams.Add(1)

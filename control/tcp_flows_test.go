@@ -46,7 +46,7 @@ func TestTCPProxyTupleBecomesInbound(t *testing.T) {
 				defer listener.Close()
 				src := listener.Addr().(*net.TCPAddr).AddrPort()
 				prepared := prepareFlowRulesForTest(t, "", "l4proto(tcp) -> direct(mark:17)")
-				prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
+				prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
 				builder, _ := routingMatcherForTest(t, prepared)
 				builder.bpf = state
 				if err := builder.BuildKernspace(); err != nil {
@@ -228,7 +228,7 @@ func TestTCPFlowStateOwnedByKernel(t *testing.T) {
 					t.Helper()
 					prepared := prepareFlowRulesForTest(t, "", fmt.Sprintf("l4proto(tcp) -> direct(mark:%d)", mark))
 					if capture {
-						prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
+						prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
 					}
 					builder, _ := routingMatcherForTest(t, prepared)
 					builder.bpf = state

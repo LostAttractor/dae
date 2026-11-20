@@ -91,7 +91,7 @@ func TestVerificationOriginsWithAPIHandler(t *testing.T) {
 					return
 				}
 				defer result.Close()
-				response, _, err := result.TakeHTTP()
+				response, _, err := plugin.TakeHTTPResponse(result)
 				if err != nil {
 					t.Error(err)
 					w.WriteHeader(http.StatusInternalServerError)

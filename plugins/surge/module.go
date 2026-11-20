@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/component/routing"
 	"github.com/dlclark/regexp2"
 	"github.com/robfig/cron/v3"
 )
@@ -41,7 +40,7 @@ type Module struct {
 	MapLocals        []MapLocal
 	BodyRewrites     []BodyRewrite
 	Rules            []ModuleRule
-	Hosts            routing.DestinationRewrites
+	Hosts            plugin.DestinationRewrites
 	DNSHosts         []HostEntry
 	UseHostsForProxy bool
 	Warnings         []string

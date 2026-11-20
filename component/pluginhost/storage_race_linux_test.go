@@ -39,14 +39,15 @@ func swapStoragePaths(t *testing.T, path, replacement string) {
 }
 
 func TestStorageNamespaceReplacementIsolation(t *testing.T) {
+	ctx := t.Context()
 	for _, operation := range []string{"Get", "Put", "Delete"} {
 		t.Run(operation, func(t *testing.T) {
 			base := t.TempDir()
 			one, two := testStorage(t, base, "fixture", "one"), testStorage(t, base, "fixture", "two")
-			if err := one.Put("value", []byte("one")); err != nil {
+			if err := one.Put(ctx, "value", []byte("one")); err != nil {
 				t.Fatal(err)
 			}
-			if err := two.Put("value", []byte("two")); err != nil {
+			if err := two.Put(ctx, "value", []byte("two")); err != nil {
 				t.Fatal(err)
 			}
 			state := filepath.Join(base, "plugins", "state")
@@ -58,15 +59,15 @@ func TestStorageNamespaceReplacementIsolation(t *testing.T) {
 			for range 1000 {
 				switch operation {
 				case "Get":
-					if value, err := one.Get("value"); err == nil && string(value) != "one" {
+					if value, err := one.Get(ctx, "value"); err == nil && string(value) != "one" {
 						t.Fatalf("read another instance: %q", value)
 					}
 				case "Put":
-					_ = one.Put("value", []byte("one"))
+					_ = one.Put(ctx, "value", []byte("one"))
 				case "Delete":
-					_ = one.Delete("value")
+					_ = one.Delete(ctx, "value")
 				}
-				if value, err := two.Get("value"); err != nil || string(value) != "two" {
+				if value, err := two.Get(ctx, "value"); err != nil || string(value) != "two" {
 					t.Fatalf("%s changed another instance: %q, %v", operation, value, err)
 				}
 			}
@@ -75,10 +76,11 @@ func TestStorageNamespaceReplacementIsolation(t *testing.T) {
 }
 
 func TestStorageValueReplacementRejectsSymlink(t *testing.T) {
+	ctx := t.Context()
 	base := t.TempDir()
 	storage := testStorage(t, base, "fixture", "one")
 	for _, key := range []string{"value", "other"} {
-		if err := storage.Put(key, []byte(key)); err != nil {
+		if err := storage.Put(ctx, key, []byte(key)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -89,7 +91,7 @@ func TestStorageValueReplacementRejectsSymlink(t *testing.T) {
 	}
 	swapStoragePaths(t, filepath.Join(dir, "value"), swap)
 	for range 1000 {
-		if value, err := storage.Get("value"); err == nil && string(value) != "value" {
+		if value, err := storage.Get(ctx, "value"); err == nil && string(value) != "value" {
 			t.Fatalf("read through a replaced symlink: %q", value)
 		}
 	}

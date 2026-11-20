@@ -94,10 +94,10 @@ func TestRequestTrailersThroughBufferedMiddlewareAndReplay(t *testing.T) {
 }
 
 func testRequestTrailerRewrite(t *testing.T, retainSnapshot bool, payload string) {
-	p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}},
+	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}},
 		wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 			return func(e *plugin.Exchange) (*plugin.Response, error) {
-				view, err := e.Request.Body().Snapshot(1024)
+				view, err := e.Request.Body().Snapshot(e.Request.Head.Context(), 1024)
 				if err != nil {
 					return nil, err
 				}
@@ -157,13 +157,13 @@ func TestBufferedEmptyRequestFraming(t *testing.T) {
 			t.Run(mode+"/"+method, func(t *testing.T) {
 				budget := membuffer.NewBudget(4096)
 				scope := plugin.Scope{{Host: "example.com", Ports: []uint16{80}}}
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: scope}}},
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope}}},
 					wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 						return func(e *plugin.Exchange) (*plugin.Response, error) {
 							var view *membuffer.View
 							var err error
 							if mode == "snapshot" {
-								view, err = e.Request.Body().Snapshot(1024)
+								view, err = e.Request.Body().Snapshot(e.Request.Head.Context(), 1024)
 							} else {
 								view, err = membuffer.Copy(nil, budget)
 								if err == nil {
@@ -214,11 +214,11 @@ func TestBufferedEmptyRequestFraming(t *testing.T) {
 func TestIncompleteSnapshotKeepsRequestReadError(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
 	r.Body = failedRequestBody{err: io.ErrUnexpectedEOF}
-	request := plugin.NewRequest(r, membuffer.NewBudget(4096))
-	if _, err := request.Body().Snapshot(1024); !errors.Is(err, io.ErrUnexpectedEOF) {
+	request, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: membuffer.NewBudget(4096)})
+	if _, err := request.Body().Snapshot(t.Context(), 1024); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
-	r, err := request.Forward()
+	r, err := forward()
 	if err != nil {
 		t.Fatal(err)
 	}

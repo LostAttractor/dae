@@ -70,7 +70,7 @@ func TestMITMDrain(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/complete=%t", protocol, complete), func(t *testing.T) {
 				authority, roots := http3TestAuthority(t)
 				started, release, canceled := make(chan struct{}), make(chan struct{}), make(chan struct{})
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
 						close(started)
 						select {
@@ -229,7 +229,7 @@ func TestMITMDrainWaitsForCleanup(t *testing.T) {
 	cleanupErr := fmt.Errorf("plugin cleanup failed: %w", context.DeadlineExceeded)
 	pluginClosed := make(chan struct{})
 	p := &drainCleanupPlugin{testPlugin: &testPlugin{
-		plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}},
+		plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}},
 		wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
 			return func(e *plugin.Exchange) (*plugin.Response, error) {
 				close(started)

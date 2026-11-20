@@ -23,12 +23,12 @@ func TestScriptURLRewriteAuthority(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			engine := testProxyEngine(t, "[Script]\nrewrite = type=http-request,pattern=.,script-path=a.js", "$done("+test.result+");")
-			req := plugin.NewRequest(httptest.NewRequest(http.MethodGet, "https://example.com/original", nil), engine.options.BodyMemory)
+			req, forward := newTestHostRequest(httptest.NewRequest(http.MethodGet, "https://example.com/original", nil), engine.options.BodyMemory)
 			defer req.Body().Close()
 			if response, err := engine.processRequest(&plugin.Exchange{Request: req}); err != nil || response != nil {
 				t.Fatalf("response=%v err=%v", response, err)
 			}
-			forwarded := forwardTestRequest(t, req)
+			forwarded := forward(t)
 			defer forwarded.Body.Close()
 			if forwarded.URL.String() != "https://mirror.example:8443/rewritten" || forwarded.Host != test.host || forwarded.Header.Get("Host") != "" {
 				t.Fatalf("URL=%s Host=%s headers=%v", forwarded.URL, forwarded.Host, forwarded.Header)
@@ -49,19 +49,19 @@ func TestScriptDecodeFailureReplaysOriginal(t *testing.T) {
 				if phase == "http-request" {
 					r := httptest.NewRequest(http.MethodPost, "https://example.com/", bytes.NewReader(raw))
 					r.Header = headers.Clone()
-					req := plugin.NewRequest(r, engine.options.BodyMemory)
+					req, forward := newTestHostRequest(r, engine.options.BodyMemory)
 					defer req.Body().Close()
 					if response, err := engine.processRequest(&plugin.Exchange{Request: req}); err != nil || response != nil {
 						t.Fatalf("response=%v err=%v", response, err)
 					}
-					r = forwardTestRequest(t, req)
+					r = forward(t)
 					body, forwarded = r.Body, r.Header
 				} else {
 					r := &http.Response{Request: httptest.NewRequest(http.MethodGet, "https://example.com/", nil), StatusCode: http.StatusOK,
 						Header: headers.Clone(), Body: io.NopCloser(bytes.NewReader(raw)), ContentLength: int64(len(raw))}
 					response := plugin.NewResponse(r, engine.options.BodyMemory)
 					defer response.Close()
-					if err := engine.processResponse(response, http.DefaultClient); err != nil {
+					if err := testProcessResponse(engine, response, http.DefaultClient); err != nil {
 						t.Fatal(err)
 					}
 					r = takeTestResponse(t, response)

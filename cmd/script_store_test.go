@@ -5,8 +5,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -14,17 +16,19 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/common/persist"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/internal/apiserver"
 	"github.com/daeuniverse/dae/internal/testutil"
 	"github.com/daeuniverse/dae/plugins/surge"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
-type commandStoreMigrator func(context.Context, string, api.ScriptStoreMigrateRequest) (api.ScriptStoreMigrateResponse, error)
+type commandActionFunc func(context.Context, string, string, jsonv1.RawMessage) (plugin.ActionResult, error)
 
-func (f commandStoreMigrator) MigrateScriptStore(ctx context.Context, instance string, request api.ScriptStoreMigrateRequest) (api.ScriptStoreMigrateResponse, error) {
-	return f(ctx, instance, request)
+func (f commandActionFunc) InvokeAction(ctx context.Context, instance, action string, body jsonv1.RawMessage) (plugin.ActionResult, error) {
+	return f(ctx, instance, action, body)
 }
 
 func TestSurgeStoreMigrationDaemonCommandAPI(t *testing.T) {
@@ -33,26 +37,30 @@ func TestSurgeStoreMigrationDaemonCommandAPI(t *testing.T) {
 		t.Run(map[bool]string{false: "success", true: "published"}[published], func(t *testing.T) {
 			var mutations atomic.Int32
 			server := httptest.NewTLSServer(apiserver.NewHandler(apiserver.Options{AdminKey: "secret", Status: func() *api.StatusSnapshot {
-				return &api.StatusSnapshot{Schema: api.StatusSchemaVersion, Plugins: []api.PluginInstanceStatus{{ID: "personal", Type: "surge"}}}
-			}, ScriptStorage: commandStoreMigrator(func(_ context.Context, instance string, request api.ScriptStoreMigrateRequest) (api.ScriptStoreMigrateResponse, error) {
+				return &api.StatusSnapshot{Schema: api.StatusSchemaVersion, PluginStatus: api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "personal", Type: "surge"}}}}
+			}, PluginActions: commandActionFunc(func(_ context.Context, instance, action string, body jsonv1.RawMessage) (plugin.ActionResult, error) {
 				mutations.Add(1)
-				if instance != "personal" || request.FromMAC != "02:00:00:00:00:aa" || request.ToMAC != "02:00:00:00:00:bb" {
-					t.Errorf("wrong request: %s %+v", instance, request)
+				var request surgeapi.ScriptStoreMigrateRequest
+				if err := json.Unmarshal(body, &request); err != nil {
+					t.Errorf("unmarshal request: %v", err)
+				}
+				if instance != "personal" || action != "store/migrate" || request.FromMAC != "02:00:00:00:00:aa" || request.ToMAC != "02:00:00:00:00:bb" {
+					t.Errorf("wrong request: %s %s %+v", instance, action, request)
 				}
 				if published {
-					return api.ScriptStoreMigrateResponse{}, persist.AfterPublish(io.ErrUnexpectedEOF)
+					return plugin.ActionResult{}, persist.AfterPublish(io.ErrUnexpectedEOF)
 				}
-				return api.ScriptStoreMigrateResponse{Instance: instance, FromMAC: request.FromMAC, ToMAC: request.ToMAC, KeysMoved: 3}, nil
+				return plugin.ActionResult{Status: http.StatusOK, Body: surgeapi.ScriptStoreMigrateResponse{Instance: instance, FromMAC: request.FromMAC, ToMAC: request.ToMAC, KeysMoved: 3}}, nil
 			})}))
 			defer server.Close()
 			t.Setenv("DAE_API_CA", testutil.TLSFile(t, server))
 			var connection cli.Connection
 			definition := surge.Plugin
-			definition.Configure = func(plugin.Spec) (plugin.Factory, error) {
+			definition.Configure = func(plugin.Spec) (plugin.Configured, error) {
 				t.Fatal("command initialized a local runtime")
-				return nil, nil
+				return plugin.Configured{}, nil
 			}
-			command := newPluginsCommand(map[string]plugin.Definition{"surge": definition}, plugin.CommandServices{Status: connection.MITM, MigrateScriptStore: connection.MigrateScriptStore})
+			command := newPluginsCommand(map[string]plugin.Definition{"surge": definition}, plugincli.Services{Status: connection.Plugins, Action: connection.InvokePluginAction})
 			connection.Bind(command.PersistentFlags())
 			var output bytes.Buffer
 			command.SetOut(&output)
@@ -67,7 +75,7 @@ func TestSurgeStoreMigrationDaemonCommandAPI(t *testing.T) {
 					t.Fatalf("published result: %v %s", err, &output)
 				}
 			} else {
-				var response api.ScriptStoreMigrateResponse
+				var response surgeapi.ScriptStoreMigrateResponse
 				if err != nil {
 					t.Fatal(err)
 				}

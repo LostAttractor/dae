@@ -124,7 +124,7 @@ func targetPlan(targets [2]netip.Addr) plugin.Plan {
 	for _, host := range targets {
 		scope = append(scope, plugin.HostRule{Host: host.String(), Ports: []uint16{443}})
 	}
-	return plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: scope}}}
+	return plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope}}}
 }
 
 func (s *Service) prune(now time.Time) {

@@ -181,7 +181,7 @@ func TestHTTPRequestAdmissionAndLocalResponses(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			extension := mitmRoutingPlugin("original.example")
-			extension.plan.Scopes[0].PreserveRoute = false
+			extension.plan.HTTP[0].PreserveRoute = false
 			extension.handle = func(e *plugin.Exchange, _ plugin.Handler) (*plugin.Response, error) {
 				return e.NewResponse(&http.Response{StatusCode: test.status, Header: http.Header{"Location": {"http://new.example/"}}, Body: http.NoBody}), nil
 			}

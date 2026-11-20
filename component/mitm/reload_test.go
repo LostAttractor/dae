@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,7 +25,7 @@ type reloadPlugin struct {
 	ctx     context.Context
 }
 
-func (p *reloadPlugin) Run(ctx context.Context, _ *http.Client) error {
+func (p *reloadPlugin) Run(ctx context.Context) error {
 	p.ctx = ctx
 	p.runs.Add(1)
 	close(p.started)
@@ -44,7 +43,7 @@ type persistedReloadPlugin struct {
 
 func (*persistedReloadPlugin) Plan() plugin.Plan { return plugin.Plan{} }
 
-func (p *persistedReloadPlugin) Run(ctx context.Context, _ *http.Client) error {
+func (p *persistedReloadPlugin) Run(ctx context.Context) error {
 	p.state.Store(p.store.Load())
 	close(p.started)
 	<-ctx.Done()
@@ -268,18 +267,27 @@ func TestReloadReusesInstancesWorkersAndMetrics(t *testing.T) {
 	versions := map[string]string{"one": "1", "two": "1"}
 	var constructed []*reloadPlugin
 	var refreshes atomic.Int32
-	definition := testDefinition(func(_ context.Context, _ plugin.Spec, services plugin.Services) (plugin.Plugin, error) {
-		p := &reloadPlugin{started: make(chan struct{}), stopped: make(chan struct{})}
-		p.counter = prometheus.NewCounter(prometheus.CounterOpts{Name: "fixture_events_total", Help: "Fixture events."})
-		constructed = append(constructed, p)
-		return p, services.Metrics.Register(p.counter)
-	})
-	definition.Resources = func(_ context.Context, spec plugin.Spec, _ plugin.Services) (plugin.Resources, error) {
-		refreshes.Add(1)
-		if versions[spec.ID] == "error" {
-			return plugin.Resources{}, errors.New("refresh failed")
-		}
-		return plugin.Resources{Key: versions[spec.ID], Plan: new(plugin.Plan)}, nil
+	definition := plugin.Definition{
+		Configure: func(spec plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Config: spec.ID,
+				Prepare: func(_ context.Context, _ plugin.ResourceServices) (plugin.Prepared, error) {
+					refreshes.Add(1)
+					if versions[spec.ID] == "error" {
+						return plugin.Prepared{}, errors.New("refresh failed")
+					}
+					return plugin.Prepared{
+						Key: versions[spec.ID],
+						Build: func(_ context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+							p := &reloadPlugin{started: make(chan struct{}), stopped: make(chan struct{})}
+							p.counter = prometheus.NewCounter(prometheus.CounterOpts{Name: "fixture_events_total", Help: "Fixture events."})
+							constructed = append(constructed, p)
+							return p, services.Metrics.Register(p.counter)
+						},
+					}, nil
+				},
+			}, nil
+		},
 	}
 	load := func(previous *Host, wantError bool) *Host {
 		t.Helper()
@@ -287,7 +295,7 @@ func TestReloadReusesInstancesWorkersAndMetrics(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		host, err := Load(t.Context(), configuration, Options{Metrics: &metrics}, plugin.Services{}, previous)
+		host, err := Load(t.Context(), configuration, Options{Metrics: &metrics}, plugin.ResourceServices{}, plugin.RuntimeServices{}, previous)
 		if (err != nil) != wantError {
 			t.Fatalf("load error = %v", err)
 		}
@@ -354,5 +362,90 @@ func TestReloadReusesInstancesWorkersAndMetrics(t *testing.T) {
 		if !constructed[index].closed.Load() {
 			t.Fatal("final host leaked an instance")
 		}
+	}
+}
+
+func TestReloadDrainForPartialHandoffStopsWorkerOnParentCancel(t *testing.T) {
+	versions := map[string]string{"one": "1", "two": "1"}
+	var constructed []*reloadPlugin
+	definition := plugin.Definition{
+		Configure: func(spec plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Config: spec.ID,
+				Prepare: func(_ context.Context, _ plugin.ResourceServices) (plugin.Prepared, error) {
+					return plugin.Prepared{
+						Key: versions[spec.ID],
+						Build: func(_ context.Context, _ plugin.RuntimeServices) (plugin.Plugin, error) {
+							p := &reloadPlugin{started: make(chan struct{}), stopped: make(chan struct{})}
+							constructed = append(constructed, p)
+							return p, nil
+						},
+					}, nil
+				},
+			}, nil
+		},
+	}
+	load := func(previous *Host) *Host {
+		t.Helper()
+		configuration, err := pluginhost.Configure(map[string]plugin.Definition{"fixture": definition}, []plugin.Spec{{ID: "one", Type: "fixture"}, {ID: "two", Type: "fixture"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, err := Load(t.Context(), configuration, Options{}, plugin.ResourceServices{}, plugin.RuntimeServices{}, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = host.Close() })
+		return host
+	}
+
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	current := load(nil)
+	if err := current.Start(parent); err != nil {
+		t.Fatal(err)
+	}
+	<-constructed[0].started
+	<-constructed[1].started
+	reused := constructed[1]
+
+	// Repeated partial hot reloads replace "one" while reusing "two" through DrainFor.
+	for i := 2; i <= 5; i++ {
+		versions["one"] = string(rune('0' + i))
+		next := load(current)
+		if current.instances[0].owner == next.instances[0].owner || current.instances[1].owner != next.instances[1].owner {
+			t.Fatal("partial reload did not reuse unchanged instance")
+		}
+		releaseWorkers, err := current.DrainFor(next, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextParent, nextCancel := context.WithCancel(t.Context())
+		if err := next.Start(nextParent); err != nil {
+			releaseWorkers()
+			nextCancel()
+			t.Fatal(err)
+		}
+		releaseWorkers()
+		cancel()
+		current, parent, cancel = next, nextParent, nextCancel
+
+		select {
+		case <-reused.stopped:
+			t.Fatalf("reused worker stopped during partial hot reload %d", i)
+		default:
+		}
+		if reused.runs.Load() != 1 || reused.ctx.Err() != nil {
+			t.Fatalf("reused worker state corrupted at reload %d: runs=%d err=%v", i, reused.runs.Load(), reused.ctx.Err())
+		}
+	}
+
+	// Canceling the active host's parent context must stop the reused worker
+	// immediately without requiring Close or StopWorkers.
+	cancel()
+	select {
+	case <-reused.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("reused worker kept running after all host parent contexts were canceled")
 	}
 }

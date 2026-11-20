@@ -190,7 +190,7 @@ func TestMITMRouteOwnershipAcrossReloads(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				extension := func() *controlTestPlugin {
 					p := mitmRoutingPlugin("original.example")
-					p.plan.Scopes[0].PreserveRoute = inspect
+					p.plan.HTTP[0].PreserveRoute = inspect
 					p.handle = func(e *plugin.Exchange, _ plugin.Handler) (*plugin.Response, error) {
 						return e.NewResponse(&http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody}), nil
 					}

@@ -148,13 +148,16 @@ func testReplacementKernel(t *testing.T, mode string) {
 		state.err = closeErr
 	}
 	definitions := map[string]plugin.Definition{"fixture": {
-		Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-			return plugin.Resources{Plan: new(plugin.Plan)}, nil
-		},
-		Configure: func(plugin.Spec) (plugin.Factory, error) {
-			return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-				shared, release, err := services.SharedStates.Acquire(ctx, "fixture", func() (io.Closer, error) { return state, nil })
-				return &sharedStatePlugin{shared, release}, err
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+					return plugin.Prepared{
+						Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+							shared, release, err := services.SharedStates.Acquire(ctx, "fixture", func() (io.Closer, error) { return state, nil })
+							return &sharedStatePlugin{shared, release}, err
+						},
+					}, nil
+				},
 			}, nil
 		},
 	}}
@@ -178,7 +181,7 @@ func testReplacementKernel(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	candidate, err := app.preparePlane(ctx, conf, app.inputs, func(download *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(ctx, conf, app.certificates.Authority(), download, worker, plugins, nil, nil, datapath)
+		return loadMITM(ctx, conf, app.certificates.Authority(), download, worker, plugins, nil, nil, datapath, nil)
 	})
 	if err != nil {
 		t.Fatal(err)

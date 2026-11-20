@@ -19,7 +19,7 @@ import (
 	"testing/iotest"
 	"time"
 
-	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/plugins/surge"
@@ -28,7 +28,7 @@ import (
 
 func runSurgeConfigure(input io.Reader, args ...string) (output, prompts string, err error) {
 	command := &cobra.Command{Use: "surge"}
-	command.AddCommand(surge.Commands(plugin.CommandServices{BaseDir: os.Getenv("DAE_LOCATION_CACHE")})...)
+	command.AddCommand(surge.Commands(plugincli.Services{BaseDir: os.Getenv("DAE_LOCATION_CACHE")})...)
 	var stdout, stderr bytes.Buffer
 	command.SetIn(input)
 	command.SetOut(&stdout)
@@ -501,7 +501,7 @@ func TestSurgeConfigureScriptReadCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	command := &cobra.Command{Use: "surge"}
-	command.AddCommand(surge.Commands(plugin.CommandServices{})...)
+	command.AddCommand(surge.Commands(plugincli.Services{})...)
 	var output, prompts bytes.Buffer
 	command.SetIn(strings.NewReader(""))
 	command.SetOut(&output)

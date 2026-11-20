@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/http"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -26,7 +25,7 @@ type reloadStatePlugin struct {
 }
 
 func (*reloadStatePlugin) Plan() plugin.Plan { return plugin.Plan{} }
-func (p *reloadStatePlugin) Run(ctx context.Context, _ *http.Client) error {
+func (p *reloadStatePlugin) Run(ctx context.Context) error {
 	p.state.Store(p.store.Load())
 	close(p.started)
 	<-ctx.Done()

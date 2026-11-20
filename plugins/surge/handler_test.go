@@ -192,13 +192,16 @@ func TestSurgeProxyRepeatedCookieHeaders(t *testing.T) {
 				req.Header[name] = []string{"mjclient=YouPin", "serviceToken=abc=123", "youpin_sessionid=session"}
 				original := req.Header.Clone()
 				req = req.WithContext(context.WithValue(req.Context(), scriptScopeKey{}, func(context.Context) ScriptScope { return testLocalScope }))
-				controlledRequest := plugin.NewRequest(req, engine.options.BodyMemory)
+				controlledRequest, forward := plugin.NewHostRequest(req, plugin.RequestOptions{Budget: engine.options.BodyMemory})
 				defer controlledRequest.Body().Close()
 				_, err := engine.processRequest(&plugin.Exchange{Request: controlledRequest})
 				if err != nil {
 					t.Fatal(err)
 				}
-				req = forwardTestRequest(t, controlledRequest)
+				req, err = forward()
+				if err != nil {
+					t.Fatal(err)
+				}
 				if got, err := engine.options.Runtime.data.read(t.Context(), testLocalScope, "captured"); err != nil || got != "serviceToken=abc=123" {
 					t.Fatalf("captured token=%v error=%v", got, err)
 				}
@@ -250,10 +253,12 @@ rewrite = type=http-response,pattern=.,requires-body=1,binary-body-mode=1,script
 	_, _ = z.Write([]byte{0, 1, 128})
 	_ = z.Close()
 	req := httptest.NewRequest("GET", "https://example.com/", nil)
-	response := &http.Response{Request: req, StatusCode: 200, Body: io.NopCloser(bytes.NewReader(compressed.Bytes())), ContentLength: int64(compressed.Len()), Header: http.Header{"Content-Encoding": {"gzip"}, "Etag": {"old"}}, Trailer: http.Header{"Grpc-Status": {"0"}}}
+	controlledRequest := plugin.NewRequest(req, engine.options.BodyMemory)
+	t.Cleanup(func() { _ = controlledRequest.Body().Close() })
+	response := &http.Response{Request: controlledRequest.Head, StatusCode: 200, Body: io.NopCloser(bytes.NewReader(compressed.Bytes())), ContentLength: int64(compressed.Len()), Header: http.Header{"Content-Encoding": {"gzip"}, "Etag": {"old"}}, Trailer: http.Header{"Grpc-Status": {"0"}}}
 	controlledResponse := plugin.NewResponse(response, engine.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledResponse.Close() })
-	if err := engine.processResponse(controlledResponse, http.DefaultClient); err != nil {
+	if err := engine.processResponse(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}, controlledResponse); err != nil {
 		t.Fatal(err)
 	}
 	response = takeTestResponse(t, controlledResponse)
@@ -271,9 +276,9 @@ func TestSurgeProxyRejectsOversizedDecompressedBody(t *testing.T) {
 bounded = type=http-request,pattern=.,requires-body=1,max-size=16,script-path=a.js
 `, `$done({});`)
 	req := httptest.NewRequest("POST", "https://example.com/", strings.NewReader(strings.Repeat("x", 17)))
-	controlledRequest := plugin.NewRequest(req, engine.options.BodyMemory)
+	controlledRequest, _ := plugin.NewHostRequest(req, plugin.RequestOptions{Budget: engine.options.BodyMemory, SetReadDeadline: http.NewResponseController(httptest.NewRecorder()).SetReadDeadline})
 	t.Cleanup(func() { _ = controlledRequest.Body().Close() })
-	if _, err := engine.processRequest(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient, SetReadDeadline: http.NewResponseController(httptest.NewRecorder()).SetReadDeadline}); err != membuffer.ErrTooLarge {
+	if _, err := engine.processRequest(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}); err != membuffer.ErrTooLarge {
 		t.Fatalf("error=%v", err)
 	}
 	var compressed bytes.Buffer
@@ -305,9 +310,12 @@ bounded = type=http-response,pattern=.,requires-body=1,max-size=64,script-path=a
 			headers := response.Header.Clone()
 			tracked := &bodyRewriteTrackedReader{Reader: bytes.NewReader(raw)}
 			response.Body = tracked
+			controlledRequest := plugin.NewRequest(response.Request, engine.options.BodyMemory)
+			t.Cleanup(func() { _ = controlledRequest.Body().Close() })
+			response.Request = controlledRequest.Head
 			controlledResponse := plugin.NewResponse(response, engine.options.BodyMemory)
 			t.Cleanup(func() { _ = controlledResponse.Close() })
-			if err := engine.processResponse(controlledResponse, http.DefaultClient); err != nil {
+			if err := engine.processResponse(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}, controlledResponse); err != nil {
 				t.Fatal(err)
 			}
 			response = takeTestResponse(t, controlledResponse)
@@ -339,10 +347,12 @@ func TestSurgeProxyPreservesUnbufferedStreaming(t *testing.T) {
 headers = type=http-response,pattern=.,script-path=a.js
 `, `$done({headers:{"X-Header":"done"}});`)
 	body := &unreadBody{}
-	response := &http.Response{Request: httptest.NewRequest("GET", "https://example.com/", nil), StatusCode: 200, Body: body, Header: make(http.Header)}
+	controlledRequest := plugin.NewRequest(httptest.NewRequest("GET", "https://example.com/", nil), engine.options.BodyMemory)
+	t.Cleanup(func() { _ = controlledRequest.Body().Close() })
+	response := &http.Response{Request: controlledRequest.Head, StatusCode: 200, Body: body, Header: make(http.Header)}
 	controlledResponse := plugin.NewResponse(response, engine.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledResponse.Close() })
-	if err := engine.processResponse(controlledResponse, http.DefaultClient); err != nil {
+	if err := engine.processResponse(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}, controlledResponse); err != nil {
 		t.Fatal(err)
 	}
 	response = takeTestResponse(t, controlledResponse)
@@ -384,9 +394,9 @@ func TestSurgeProxyAdmissionHonorsCancellation(t *testing.T) {
 			req := httptest.NewRequestWithContext(ctx, "POST", "https://example.com/", nil)
 			req.Body = body
 			start := time.Now()
-			controlledRequest := plugin.NewRequest(req, engine.options.BodyMemory)
+			controlledRequest, _ := plugin.NewHostRequest(req, plugin.RequestOptions{Budget: engine.options.BodyMemory, SetReadDeadline: http.NewResponseController(httptest.NewRecorder()).SetReadDeadline})
 			t.Cleanup(func() { _ = controlledRequest.Body().Close() })
-			if _, err := engine.processRequest(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient, SetReadDeadline: http.NewResponseController(httptest.NewRecorder()).SetReadDeadline}); err != context.DeadlineExceeded {
+			if _, err := engine.processRequest(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}); err != context.DeadlineExceeded {
 				t.Fatalf("error=%v", err)
 			}
 			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
@@ -406,7 +416,7 @@ func (b *unreadBody) Close() error             { return nil }
 
 func proxyTestHost(t *testing.T, engine *Engine) *mitm.Host {
 	t.Helper()
-	host, err := mitm.New(mitm.Options{Authority: &localca.Authority{}}, mitm.Instance{ID: "surge", Type: "surge", Plugin: engine})
+	host, err := mitm.New(mitm.Options{Authority: &localca.Authority{}}, mitm.Instance{ID: "surge", Type: "surge", Plugin: engine, Plan: modulePlan(engine.options.HTTPPolicies, engine.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,18 +424,28 @@ func proxyTestHost(t *testing.T, engine *Engine) *mitm.Host {
 	return host
 }
 
-func forwardTestRequest(t *testing.T, request *plugin.Request) *http.Request {
-	t.Helper()
-	wire, err := request.Forward()
-	if err != nil {
-		t.Fatal(err)
+func newTestHostRequest(raw *http.Request, budget *membuffer.Budget) (*plugin.Request, func(*testing.T) *http.Request) {
+	req, forward := plugin.NewHostRequest(raw, plugin.RequestOptions{Budget: budget})
+	return req, func(t *testing.T) *http.Request {
+		t.Helper()
+		wire, err := forward()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
 	}
-	return wire
+}
+
+func testProcessResponse(e *Engine, response *plugin.Response, client *http.Client) error {
+	req := plugin.NewRequest(response.Head.Request, e.options.BodyMemory)
+	defer req.Body().Close()
+	response.Head.Request = req.Head
+	return e.processResponse(&plugin.Exchange{Request: req, Client: client}, response)
 }
 
 func takeTestResponse(t *testing.T, response *plugin.Response) *http.Response {
 	t.Helper()
-	wire, _, err := response.TakeHTTP()
+	wire, _, err := plugin.TakeHTTPResponse(response)
 	if err != nil {
 		t.Fatal(err)
 	}

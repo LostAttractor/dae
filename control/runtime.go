@@ -20,6 +20,7 @@ import (
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/pluginhost"
 	"github.com/daeuniverse/dae/internal/routingabi"
+	"github.com/daeuniverse/dae/pkg/membuffer"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -98,13 +99,53 @@ type Runtime struct {
 	soMarkFromDae     uint32
 	outboundResources outbound.Resources
 	pluginStates      pluginhost.StatePool
+	bodyMemory        *membuffer.Budget
 	interfaces        *network.InterfaceManager
+	pluginInterfaces  plugin.InterfaceMonitor
 	clientNetlink     *clientNetlink
 }
 
 func NewRuntime() *Runtime {
 	return &Runtime{planes: make(map[uint32]*ControlPlane), shared: make(map[string]*ebpf.Map), udpEndpoints: new(UdpEndpointPool),
-		done: make(chan struct{}), errors: make(chan error, 1)}
+		bodyMemory: mitm.NewBodyMemoryBudget(),
+		done:       make(chan struct{}), errors: make(chan error, 1)}
+}
+
+// BodyMemory returns the process-wide HTTP body buffer memory budget shared
+// across reloads.
+func (r *Runtime) BodyMemory() *membuffer.Budget {
+	if r == nil {
+		return mitm.NewBodyMemoryBudget()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.bodyMemory == nil {
+		r.bodyMemory = mitm.NewBodyMemoryBudget()
+	}
+	return r.bodyMemory
+}
+
+// PluginInterfaces returns the cached plugin.InterfaceMonitor backed by this
+// Runtime's InterfaceManager so unchanged plugin instances can be reused across reloads.
+func (r *Runtime) PluginInterfaces() (plugin.InterfaceMonitor, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	select {
+	case <-r.done:
+		return nil, net.ErrClosed
+	default:
+	}
+	if r.interfaces == nil {
+		var err error
+		r.interfaces, err = network.NewInterfaceManager()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.pluginInterfaces == nil {
+		r.pluginInterfaces = network.NewPluginInterfaceMonitor(r.interfaces)
+	}
+	return r.pluginInterfaces, nil
 }
 
 // SharedStates is scoped to each plugin instance by pluginhost during preparation.

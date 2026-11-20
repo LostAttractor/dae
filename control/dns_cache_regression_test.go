@@ -44,7 +44,7 @@ func TestRandomGroupTCPDNSKeepsOneUpstreamStream(t *testing.T) {
 		plane, _ := checkedPlane(t, consts.DialerSelectionPolicy_Random, slices.Repeat([]*checkedTransport{transport}, 17)...)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "cache", Plugin: integrationDNSPlugin(t, cache.Plugin, "")})
+		host, err := mitm.New(mitm.Options{DisableHTTP: true}, integrationDNSInstance(t, "cache", cache.Plugin, ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +87,7 @@ func TestTCPDNSBeyondRetainedStreamsExchangesOnce(t *testing.T) {
 		plane, group := checkedPlane(t, consts.DialerSelectionPolicy_Selector, slices.Repeat([]*checkedTransport{transport}, 18)...)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "cache", Plugin: integrationDNSPlugin(t, cache.Plugin, "")})
+		host, err := mitm.New(mitm.Options{DisableHTTP: true}, integrationDNSInstance(t, "cache", cache.Plugin, ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -125,7 +125,7 @@ func TestTCPDNSBeyondRetainedStreamsExchangesOnce(t *testing.T) {
 }
 
 func TestDNSRetainedTCPStreamDoesNotPoisonNewRoute(t *testing.T) {
-	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "cache", Plugin: integrationDNSPlugin(t, cache.Plugin, "")}, mitm.Instance{ID: "redirect", Plugin: cachePolicyDNSRedirect{}})
+	host, err := mitm.New(mitm.Options{DisableHTTP: true}, integrationDNSInstance(t, "cache", cache.Plugin, ""), mitm.Instance{ID: "redirect", Plugin: cachePolicyDNSRedirect{}, Plan: cachePolicyDNSRedirect{}.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,8 +215,9 @@ func TestDNSDiagnosticWarmCacheFollowsEgress(t *testing.T) {
 		return nil, net.ErrClosed
 	}
 	plane.outbounds = []*outbound.DialerGroup{downloadTestGroup(t, "direct", unused), downloadTestGroup(t, "block", unused), downloadTestGroup(t, "proxy", unused)}
-	cachePlugin := integrationDNSPlugin(t, cache.Plugin, "").(*cache.Cache)
-	host := integrationDNSHost(t, cachePlugin)
+	cacheInst := integrationDNSInstance(t, "cache", cache.Plugin, "")
+	cachePlugin := cacheInst.Plugin.(*cache.Cache)
+	host := integrationDNSHost(t, cacheInst)
 	plane.mitmHost = host
 	query := dnsTestRequest(t, "cached.example.", 1)
 	request, _, err := plane.dnsRequest(dnsTestWire(t, query), "udp", netip.MustParseAddrPort("192.0.2.10:40000"), netip.MustParseAddrPort("192.0.2.53:53"), routingResult{CaptureFlags: captureDNS, Outbound: 2})
@@ -282,9 +283,9 @@ func TestDNSDiagnosticChecksCacheAfterRouterSelection(t *testing.T) {
 		t.Run(map[bool]string{true: "cache first", false: "cache last"}[cacheFirst], func(t *testing.T) {
 			plane := diagnosticPlane(t, "dip(192.0.2.54) -> proxy", "")
 			plane.core, plane.deviceRoutes, plane.noConnectivityOutbound = nil, new(deviceRoutes), consts.OutboundBlock
-			cached := integrationDNSPlugin(t, cache.Plugin, "")
-			resolver := integrationDNSPlugin(t, router.Plugin, "upstream { test:'udp://192.0.2.54' } routing { request { fallback:test } }")
-			instances := []mitm.Instance{{ID: "cache", Plugin: cached}, {ID: "router", Plugin: resolver}}
+			cached := integrationDNSInstance(t, "cache", cache.Plugin, "")
+			resolver := integrationDNSInstance(t, "router", router.Plugin, "upstream { test:'udp://192.0.2.54' } routing { request { fallback:test } }")
+			instances := []mitm.Instance{cached, resolver}
 			if !cacheFirst {
 				instances[0], instances[1] = instances[1], instances[0]
 			}

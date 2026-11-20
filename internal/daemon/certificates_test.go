@@ -48,7 +48,7 @@ func TestCertificatePreparationLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := loadMITM(t.Context(), conf, next.Authority(), http.DefaultClient, http.DefaultClient, plugins, nil, nil, nil)
+		prepared, err := loadMITM(t.Context(), conf, next.Authority(), http.DefaultClient, http.DefaultClient, plugins, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

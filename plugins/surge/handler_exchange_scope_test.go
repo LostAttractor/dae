@@ -48,13 +48,13 @@ request=type=http-request,pattern=.,script-path=shared.js`, map[string]string{
 			}
 			isolated.options.Devices, shared.options.Devices = devices, devices
 			flow := plugin.Flow{Host: "example.com", Port: 443, Source: netip.MustParseAddrPort("192.0.2.1:12345"), SourceOrigin: plugin.SourceLAN, SourceMAC: testDeviceMAC}
-			request := plugin.NewRequest(httptest.NewRequest("POST", "https://example.com/", strings.NewReader("request body")), isolated.options.BodyMemory)
+			request, forward := newTestHostRequest(httptest.NewRequest("POST", "https://example.com/", strings.NewReader("request body")), isolated.options.BodyMemory)
 			head := request.Head
 			terminal := func(exchange *plugin.Exchange) (*plugin.Response, error) {
 				if exchange.Request.Head != head {
 					t.Fatal("scope installation replaced the owned request head")
 				}
-				forwarded := forwardTestRequest(t, exchange.Request)
+				forwarded := forward(t)
 				body, err := io.ReadAll(forwarded.Body)
 				forwarded.Body.Close()
 				if err != nil || string(body) != "request body" {

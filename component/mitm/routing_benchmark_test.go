@@ -17,7 +17,7 @@ func BenchmarkHTTPScopes(b *testing.B) {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			plan := plugin.Plan{}
 			for i := range size {
-				plan.Scopes = append(plan.Scopes, plugin.HTTPScope{Scope: testScope(fmt.Sprintf("module%d.example", i))})
+				plan.HTTP = append(plan.HTTP, plugin.HTTPScope{Scope: testScope(fmt.Sprintf("module%d.example", i))})
 			}
 			instance := Instance{Plugin: &testPlugin{plan: plan}}
 			options := Options{Authority: &localca.Authority{}}

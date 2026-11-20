@@ -43,7 +43,7 @@ func TestDNSHTTPPreservesClientPolicyAndInvocationLifetime(t *testing.T) {
 		}
 		return nil, nil
 	}}
-	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "dns-http", Plugin: p})
+	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "dns-http", Plugin: p, Plan: p.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}

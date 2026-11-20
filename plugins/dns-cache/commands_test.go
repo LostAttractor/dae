@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 )
 
@@ -24,9 +24,12 @@ func TestCacheStatusCommandRendering(t *testing.T) {
 	fetch := func(context.Context) (api.PluginStatus, error) {
 		return api.PluginStatus{Plugins: instances}, nil
 	}
-	cmds := Commands(plugin.CommandServices{Status: fetch})
+	cmds := Commands(plugincli.Services{Status: fetch})
 	if len(cmds) != 1 || cmds[0].Name() != "status" {
 		t.Fatalf("unexpected commands: %v", cmds)
+	}
+	if cmds[0].Flags().Lookup("verbose") != nil || cmds[0].Flags().ShorthandLookup("v") != nil {
+		t.Fatal("dns-cache status should not register -v/--verbose")
 	}
 
 	var out bytes.Buffer
@@ -52,7 +55,7 @@ func TestCacheStatusCommandRendering(t *testing.T) {
 
 	// JSON output preserves full PluginStatus with trailing newline.
 	out.Reset()
-	jsonCmd := Commands(plugin.CommandServices{Status: fetch})[0]
+	jsonCmd := Commands(plugincli.Services{Status: fetch})[0]
 	jsonCmd.SetOut(&out)
 	jsonCmd.SetErr(&out)
 	jsonCmd.SetArgs([]string{"--json"})
@@ -65,7 +68,7 @@ func TestCacheStatusCommandRendering(t *testing.T) {
 
 	// Color output works when requested.
 	out.Reset()
-	colorCmd := Commands(plugin.CommandServices{Status: fetch})[0]
+	colorCmd := Commands(plugincli.Services{Status: fetch})[0]
 	colorCmd.SetOut(&out)
 	colorCmd.SetErr(&out)
 	colorCmd.SetArgs([]string{"--color", "always"})
@@ -77,11 +80,16 @@ func TestCacheStatusCommandRendering(t *testing.T) {
 	}
 
 	// Multi-instance aligns "/" and "(" across rows.
-	multi, err := renderCacheStatus([]api.PluginInstanceStatus{
-		instances[0],
+	multi, err := renderCacheStatus([]plugincli.DecodedInstance[Report]{
 		{
-			ID: "secondary", Type: "dns-cache", Enabled: true, State: "active",
-			Details: json.RawMessage(`{"entries":1200,"limit":32768,"bytes":4194304,"memory_limit":67108864,"hits":5,"misses":5}`),
+			Status:     instances[0],
+			HasDetails: true,
+			Report:     Report{Entries: 42, Limit: 32768, Bytes: 131072, MemoryLimit: 67108864, Hits: 100, Misses: 25},
+		},
+		{
+			Status:     api.PluginInstanceStatus{ID: "secondary", Type: "dns-cache", Enabled: true, State: "active"},
+			HasDetails: true,
+			Report:     Report{Entries: 1200, Limit: 32768, Bytes: 4194304, MemoryLimit: 67108864, Hits: 5, Misses: 5},
 		},
 	}, clitable.PlainTheme(0))
 	if err != nil {
@@ -96,15 +104,26 @@ func TestCacheStatusCommandRendering(t *testing.T) {
 	}
 
 	// Null / whitespace details: disabled renders cleanly, enabled hints administrator access.
-	disabled, err := renderCacheStatus([]api.PluginInstanceStatus{
-		{ID: "off", Type: "dns-cache", Enabled: false, State: "disabled", Details: json.RawMessage(` null `)},
+	disabled, err := renderCacheStatus([]plugincli.DecodedInstance[Report]{
+		{Status: api.PluginInstanceStatus{ID: "off", Type: "dns-cache", Enabled: false, State: "disabled", Details: json.RawMessage(` null `)}, HasDetails: false},
 	}, clitable.PlainTheme(0))
 	if err != nil || !strings.Contains(disabled, "disabled") {
 		t.Fatalf("disabled null details: out=%q err=%v", disabled, err)
 	}
-	if _, err := renderCacheStatus([]api.PluginInstanceStatus{
-		{ID: "priv", Type: "dns-cache", Enabled: true, Details: json.RawMessage(`null`)},
+	if _, err := renderCacheStatus([]plugincli.DecodedInstance[Report]{
+		{Status: api.PluginInstanceStatus{ID: "priv", Type: "dns-cache", Enabled: true, Details: json.RawMessage(`null`)}, HasDetails: false},
 	}, clitable.PlainTheme(0)); err == nil || !strings.Contains(err.Error(), "administrator access") {
 		t.Fatalf("enabled null details expected admin error, got %v", err)
+	}
+
+	// Offline construction with nil Status returns a clean error without panicking.
+	offlineCmds := Commands(plugincli.Services{})
+	if len(offlineCmds) != 1 {
+		t.Fatalf("expected offline status command, got %v", offlineCmds)
+	}
+	offlineCmds[0].SetOut(&bytes.Buffer{})
+	offlineCmds[0].SetErr(&bytes.Buffer{})
+	if err := offlineCmds[0].ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("offline dns-cache status err = %v, want unavailable error", err)
 	}
 }

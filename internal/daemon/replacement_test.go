@@ -143,36 +143,39 @@ func TestReplacementPreflightProcess(t *testing.T) {
 	}
 	defer startup.Close()
 	definitions := map[string]plugin.Definition{"fixture": {
-		Configure: func(plugin.Spec) (plugin.Factory, error) {
-			return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-				t.Fatal("lightweight preflight constructed a plugin")
-				return nil, nil
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+					return plugin.Prepared{
+						Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+							t.Fatal("lightweight preflight constructed a plugin")
+							return nil, nil
+						},
+					}, nil
+				},
+				Preflight: func(ctx context.Context) error {
+					path := os.Getenv("DAE_REPLACEMENT_TEST_CONTROL")
+					if path == "" {
+						return nil
+					}
+					var dialer net.Dialer
+					control, err := dialer.DialContext(ctx, "unix", path)
+					if err != nil {
+						return err
+					}
+					defer control.Close()
+					stop := context.AfterFunc(ctx, func() { _ = control.Close() })
+					defer stop()
+					if _, err := control.Write([]byte{1}); err != nil {
+						return err
+					}
+					var release [1]byte
+					if _, err := io.ReadFull(control, release[:]); err != nil {
+						return err
+					}
+					return errors.New("fixture preflight rejected")
+				},
 			}, nil
-		},
-		Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-			return plugin.Resources{Plan: new(plugin.Plan)}, nil
-		},
-		Preflight: func(ctx context.Context, _ plugin.Spec) error {
-			path := os.Getenv("DAE_REPLACEMENT_TEST_CONTROL")
-			if path == "" {
-				return nil
-			}
-			var dialer net.Dialer
-			control, err := dialer.DialContext(ctx, "unix", path)
-			if err != nil {
-				return err
-			}
-			defer control.Close()
-			stop := context.AfterFunc(ctx, func() { _ = control.Close() })
-			defer stop()
-			if _, err := control.Write([]byte{1}); err != nil {
-				return err
-			}
-			var release [1]byte
-			if _, err := io.ReadFull(control, release[:]); err != nil {
-				return err
-			}
-			return errors.New("fixture preflight rejected")
 		},
 	}}
 	if handled, err := startup.Preflight(os.Getenv("DAE_REPLACEMENT_TEST_CONFIG"), definitions); !handled || err != nil {

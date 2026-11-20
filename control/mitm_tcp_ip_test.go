@@ -59,7 +59,7 @@ func TestMITMTCPIPScopeKernelIntegration(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var dials, pluginCalls atomic.Int32
-			extension := &controlTestPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: test.scope}}},
+			extension := &controlTestPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: test.scope}}},
 				handle: func(e *plugin.Exchange, _ plugin.Handler) (*plugin.Response, error) {
 					pluginCalls.Add(1)
 					return e.NewResponse(&http.Response{StatusCode: 403, Header: make(http.Header), Body: http.NoBody}), nil

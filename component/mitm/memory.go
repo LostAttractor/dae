@@ -7,19 +7,21 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
-const defaultBufferMemoryLimit int64 = 256 << 20
+const DefaultBufferMemoryLimit int64 = 256 << 20
 
-// bodyMemory is the MITM policy: shared across instances and overlapping hosts.
-// Other components supply their own budgets to membuffer.
-var bodyMemory = membuffer.NewBudget(defaultBufferMemoryLimit)
-
-func BodyBufferStatus() api.BufferMemoryStatus {
-	return api.BufferMemoryStatus(bodyMemory.Status())
+// NewBodyMemoryBudget creates a process- or runtime-owned MITM body memory budget.
+func NewBodyMemoryBudget() *membuffer.Budget {
+	return membuffer.NewBudget(DefaultBufferMemoryLimit)
 }
 
 func (o Options) bodyMemory() *membuffer.Budget {
-	if o.BodyMemory != nil {
-		return o.BodyMemory
+	return o.BodyMemory
+}
+
+// BufferMemoryStatus returns the status of this host's body buffer budget.
+func (h *Host) BufferMemoryStatus() api.BufferMemoryStatus {
+	if h == nil || h.options.BodyMemory == nil {
+		return api.BufferMemoryStatus{}
 	}
-	return bodyMemory
+	return api.BufferMemoryStatus(h.options.BodyMemory.Status())
 }

@@ -24,7 +24,7 @@ import (
 func passthroughClients(t *testing.T, downstream, upstream string, handler http.Handler) (direct, intercepted *http.Client) {
 	t.Helper()
 	ca, roots := http3TestAuthority(t)
-	p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: true}}},
+	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: true}}},
 		wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler { return next }}
 	h := testHost(t, Options{Authority: ca, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, Instance{Plugin: p})
 	if upstream == "h3" {

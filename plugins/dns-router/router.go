@@ -19,12 +19,11 @@ import (
 
 	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/common/netutils"
-	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	"github.com/daeuniverse/dae/pkg/dnswire"
 	"github.com/daeuniverse/dae/pkg/outbound/happyeyeballs"
 	"github.com/daeuniverse/dae/pkg/proxylink"
 	policy "github.com/daeuniverse/dae/plugins/dns-router/policy"
@@ -32,15 +31,14 @@ import (
 	dns "github.com/miekg/dns"
 )
 
-var Plugin = plugin.Definition{Configure: Configure, Resources: prepareResources}
+var Plugin = plugin.Definition{Configure: Configure}
 
 type Router struct {
-	policy          *policy.Dns
-	prefer          uint16
-	interfaces      *network.InterfaceScope
-	ownedInterfaces *network.InterfaceManager
-	metrics         *routerMetrics
-	upstreamNames   []string
+	policy        *policy.Dns
+	prefer        uint16
+	interfaces    plugin.InterfaceScope
+	metrics       *routerMetrics
+	upstreamNames []string
 }
 
 func parseSettings(spec plugin.Spec) (policy.Config, uint16, error) {
@@ -111,35 +109,36 @@ func decodeRoutingSettings(section *config_parser.Section, rules *[]*config_pars
 	})
 }
 
-func Configure(spec plugin.Spec) (plugin.Factory, error) {
+func Configure(spec plugin.Spec) (plugin.Configured, error) {
 	conf, prefer, err := parseSettings(spec)
 	if err != nil {
-		return nil, err
+		return plugin.Configured{}, err
 	}
-	return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-		return prepare(ctx, conf, prefer, services)
+	return plugin.Configured{
+		Config: conf,
+		Prepare: func(ctx context.Context, services plugin.ResourceServices) (plugin.Prepared, error) {
+			expanded, err := expandRules(ctx, conf, services.BaseDir)
+			if err != nil {
+				return plugin.Prepared{}, err
+			}
+			// Geodata contents enter the reuse identity as a digest of the expanded
+			// rules; the host retains only the parsed configuration for comparison.
+			digest := sha256.New()
+			for _, rules := range [][]*config_parser.RoutingRule{expanded.Routing.Request.Rules, expanded.Routing.Response.Rules} {
+				for _, rule := range rules {
+					digest.Write([]byte(rule.String(false, true, true) + "\n"))
+				}
+				digest.Write([]byte{0})
+			}
+			return plugin.Prepared{
+				Key:  hex.EncodeToString(digest.Sum(nil)),
+				Plan: dnsPlan(),
+				Build: func(_ context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+					return buildRouter(expanded, prefer, services)
+				},
+			}, nil
+		},
 	}, nil
-}
-
-func prepareResources(ctx context.Context, spec plugin.Spec, services plugin.Services) (plugin.Resources, error) {
-	conf, _, err := parseSettings(spec)
-	if err != nil {
-		return plugin.Resources{}, err
-	}
-	expanded, err := expandRules(ctx, conf, services.BaseDir)
-	if err != nil {
-		return plugin.Resources{}, err
-	}
-	// Geodata contents enter the reuse identity as a digest of the expanded
-	// rules; the host retains only the parsed configuration for comparison.
-	digest := sha256.New()
-	for _, rules := range [][]*config_parser.RoutingRule{expanded.Routing.Request.Rules, expanded.Routing.Response.Rules} {
-		for _, rule := range rules {
-			digest.Write([]byte(rule.String(false, true, true) + "\n"))
-		}
-		digest.Write([]byte{0})
-	}
-	return plugin.Resources{Config: conf, Key: hex.EncodeToString(digest.Sum(nil)), Value: expanded, Plan: new(dnsPlan())}, nil
 }
 
 func expandRules(ctx context.Context, conf policy.Config, baseDir string) (policy.Config, error) {
@@ -153,26 +152,12 @@ func expandRules(ctx context.Context, conf policy.Config, baseDir string) (polic
 	return conf, err
 }
 
-func prepare(ctx context.Context, conf policy.Config, prefer uint16, services plugin.Services) (plugin.Plugin, error) {
-	var err error
-	if prepared, ok := services.Prepared.(policy.Config); ok {
-		conf = prepared
-	} else {
-		conf, err = expandRules(ctx, conf, services.BaseDir)
-		if err != nil {
-			return nil, err
-		}
+func buildRouter(conf policy.Config, prefer uint16, services plugin.RuntimeServices) (plugin.Plugin, error) {
+	var interfaces plugin.InterfaceScope
+	if services.Interfaces != nil {
+		interfaces = services.Interfaces.NewScope()
 	}
-	source := services.Interfaces
-	var ownedInterfaces *network.InterfaceManager
-	if source == nil {
-		source, err = network.NewInterfaceManager()
-		ownedInterfaces = source
-	}
-	if err != nil {
-		return nil, err
-	}
-	r := &Router{prefer: prefer, interfaces: source.NewScope(), ownedInterfaces: ownedInterfaces, metrics: newRouterMetrics()}
+	r := &Router{prefer: prefer, interfaces: interfaces, metrics: newRouterMetrics()}
 	p, err := policy.New(&conf, conf.Routing.Request.Rules, conf.Routing.Response.Rules, &policy.NewOption{InterfaceManager: r.interfaces})
 	if err != nil {
 		return nil, errors.Join(err, r.Close())
@@ -194,18 +179,14 @@ func prepare(ctx context.Context, conf policy.Config, prefer uint16, services pl
 	return r, nil
 }
 
-func (r *Router) Close() (err error) {
+func (r *Router) Close() error {
 	if r.interfaces != nil {
-		err = r.interfaces.Close()
+		return r.interfaces.Close()
 	}
-	if r.ownedInterfaces != nil {
-		err = errors.Join(err, r.ownedInterfaces.Close())
-	}
-	return err
+	return nil
 }
 
-func dnsPlan() plugin.Plan        { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
-func (*Router) Plan() plugin.Plan { return dnsPlan() }
+func dnsPlan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 
 func (r *Router) ResolveDNS(ctx context.Context, request *plugin.DNSExchange, servers []string) (_ *plugin.DNSResponse, err error) {
 	defer func(parent context.Context, started time.Time) {
@@ -296,7 +277,7 @@ func responseMessage(request *plugin.DNSExchange, response *plugin.DNSResponse) 
 	if message == nil || query == nil {
 		return nil
 	}
-	if netutils.ValidateDnsResponseAllowEmptyQuestion(query, message, query.Id) != nil {
+	if dnswire.ValidateResponseAllowEmptyQuestion(query, message, query.Id) != nil {
 		return nil
 	}
 	return message

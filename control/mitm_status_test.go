@@ -29,7 +29,7 @@ func TestPluginConfigurationStatusWithoutHost(t *testing.T) {
 	specs := config.Plugins{{Name: "future", Type: "not-compiled", Config: &config_parser.Section{Name: "private-credential"}}}
 	plane.SetPluginConfiguration(specs, compiled)
 	compiled[0], specs[0].Name = "mutated", "mutated"
-	status := plane.MITMStatus()
+	status := plane.PluginStatus()
 	if !reflect.DeepEqual(status.CompiledPlugins, []string{"fixture"}) || len(status.Plugins) != 1 {
 		t.Fatalf("lost accepted configuration: %+v", status)
 	}
@@ -42,11 +42,11 @@ func TestPluginConfigurationStatusWithoutHost(t *testing.T) {
 		t.Fatalf("configuration leaked: %s, %v", wire, err)
 	}
 	status.CompiledPlugins[0], status.Plugins[0].ID = "mutated", "mutated"
-	if next := plane.MITMStatus(); next.CompiledPlugins[0] != "fixture" || next.Plugins[0].ID != "future" {
+	if next := plane.PluginStatus(); next.CompiledPlugins[0] != "fixture" || next.Plugins[0].ID != "future" {
 		t.Fatalf("snapshot mutation changed accepted status: %+v", next)
 	}
 	plane.SetPluginConfiguration(nil, nil)
-	wire, err = jsonv2.Marshal(plane.MITMStatus())
+	wire, err = jsonv2.Marshal(plane.PluginStatus())
 	if err != nil || !strings.Contains(string(wire), `"compiled_plugins":[]`) {
 		t.Fatalf("empty compiled list missing: %s, %v", wire, err)
 	}
@@ -55,7 +55,7 @@ func TestPluginConfigurationStatusWithoutHost(t *testing.T) {
 func TestReplaceMITMPublishesConfigurationOnlyAfterActivation(t *testing.T) {
 	plane := &ControlPlane{core: &controlPlaneCore{bpf: &BPFState{}}, ctx: t.Context()}
 	plane.SetPluginConfiguration(config.Plugins{{Name: "old", Type: "uncompiled"}}, []string{"test"})
-	before := plane.MITMStatus()
+	before := plane.PluginStatus()
 	rejected := controlTestHost(t, &controlTestPlugin{}, nil)
 	if err := rejected.Close(); err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestReplaceMITMPublishesConfigurationOnlyAfterActivation(t *testing.T) {
 	if err := plane.ReplaceMITM(PreparedMITM{Host: rejected}, plugins); err == nil {
 		t.Fatal("closed candidate was accepted")
 	}
-	if after := plane.MITMStatus(); !reflect.DeepEqual(after, before) || plane.MITMHost() != nil {
+	if after := plane.PluginStatus(); !reflect.DeepEqual(after, before) || plane.MITMHost() != nil {
 		t.Fatalf("failed activation published status: %+v", after)
 	}
 	host := controlTestHost(t, &controlTestPlugin{}, nil)
@@ -78,7 +78,7 @@ func TestReplaceMITMPublishesConfigurationOnlyAfterActivation(t *testing.T) {
 				return
 			default:
 			}
-			status := plane.MITMStatus()
+			status := plane.PluginStatus()
 			old := len(status.Plugins) == 1 && status.Plugins[0].ID == "old" && !status.Plugins[0].Enabled
 			current := len(status.Plugins) == 2 && status.Plugins[0].ID == "test" && status.Plugins[0].State == "active" && status.Plugins[1].ID == "new"
 			if !old && !current {
@@ -92,7 +92,7 @@ func TestReplaceMITMPublishesConfigurationOnlyAfterActivation(t *testing.T) {
 	if err := plane.ReplaceMITM(PreparedMITM{Host: host}, plugins); err != nil {
 		t.Fatal(err)
 	}
-	status := plane.MITMStatus()
+	status := plane.PluginStatus()
 	if plane.MITMHost() != host || !reflect.DeepEqual(status.CompiledPlugins, []string{"test"}) || len(status.Plugins) != 2 || status.Plugins[0].State != "active" || !status.Plugins[0].Enabled || status.Plugins[1].ID != "new" || status.Plugins[1].State != "disabled" {
 		t.Fatalf("host and accepted envelope disagree: %+v", status)
 	}
@@ -102,7 +102,7 @@ func TestPluginStatusPreservesSystemInstances(t *testing.T) {
 	host := controlTestHost(t, &controlTestPlugin{}, nil)
 	plane := &ControlPlane{mitmHost: host}
 	plane.SetPluginConfiguration(config.Plugins{{Name: "disabled", Type: "future"}}, []string{"compiled"})
-	status := plane.MITMStatus()
+	status := plane.PluginStatus()
 	if len(status.Plugins) != 2 || status.Plugins[0].ID != "disabled" || status.Plugins[1].ID != "test" || !status.Plugins[1].Enabled {
 		t.Fatalf("system instance was dropped: %+v", status)
 	}
@@ -179,13 +179,13 @@ func TestAPIPluginsFollowPublishedPlane(t *testing.T) {
 
 // A status poll waits for plugin reports without holding mitmMu: a reload
 // publishing its configuration is not queued behind it.
-func TestMITMStatusReportsOutsideTheLock(t *testing.T) {
+func TestPluginStatusReportsOutsideTheLock(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	extension := &blockingReportPlugin{entered: entered, release: release}
 	plane := &ControlPlane{}
 	plane.mitmHost = controlTestHost(t, extension, nil)
 	polled := make(chan api.PluginStatus, 1)
-	go func() { polled <- plane.MITMStatus() }()
+	go func() { polled <- plane.PluginStatus() }()
 	<-entered
 	published := make(chan struct{})
 	go func() {

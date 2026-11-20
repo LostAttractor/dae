@@ -13,7 +13,7 @@ func TestHostDNSAndLiteralDestinationPlans(t *testing.T) {
 			t.Fatal(err)
 		}
 		engine := newTestEngine(t, EngineOptions{Modules: []*Module{module}})
-		plan := engine.Plan()
+		plan := modulePlan(engine.options.HTTPPolicies, engine.options.Modules)
 		if len(plan.Destinations) != 1 || len(plan.DNS) != 1 || len(module.DNSHosts) != 1 || len(module.Warnings) != 0 {
 			t.Fatalf("domain Host must be DNS-only: module=%+v plan=%+v", module, plan)
 		}

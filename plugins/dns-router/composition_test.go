@@ -38,7 +38,7 @@ func TestDNSPluginComposition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := mitm.Load(t.Context(), configured, mitm.Options{DisableHTTP: true}, plugin.Services{BaseDir: dir, PrepareClient: http.DefaultClient}, nil)
+	h, err := mitm.Load(t.Context(), configured, mitm.Options{DisableHTTP: true}, plugin.ResourceServices{BaseDir: dir, HTTPClient: http.DefaultClient}, plugin.RuntimeServices{BaseDir: dir}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,11 +97,19 @@ func TestDNSPluginComposition(t *testing.T) {
 	for _, name := range []string{"local.example.", "alias.example.", "assigned.example.", "router.example."} {
 		t.Run(name, func(t *testing.T) {
 			m := new(dns.Msg).SetQuestion(name, dns.TypeA)
-			request := &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(m), Network: "udp", Source: netip.MustParseAddrPort("192.0.2.1:1000"), OriginalDestination: netip.MustParseAddrPort("192.0.2.1:53"), Destination: netip.MustParseAddrPort("192.0.2.1:53"), DialContext: dial,
+			request := plugin.NewDNSExchange(plugin.DNSRequest{
+				DNSPacket:           plugin.DNSMessage(m),
+				Network:             "udp",
+				Source:              netip.MustParseAddrPort("192.0.2.1:1000"),
+				OriginalDestination: netip.MustParseAddrPort("192.0.2.1:53"),
+				Destination:         netip.MustParseAddrPort("192.0.2.1:53"),
+			}, plugin.DNSExchangeOptions{
+				DialContext: dial,
 				RouteUpstream: func(_ context.Context, request *plugin.DNSExchange, _ plugin.DNSUpstream) (*plugin.DNSExchange, error) {
 					request.Egress = "direct/0"
 					return request, nil
-				}}
+				},
+			})
 			var first time.Time
 			for attempt := range 2 {
 				m.Id++
@@ -147,7 +155,7 @@ func TestMultiServerCancellationJoinsLoser(t *testing.T) {
 	r := new(router.Router)
 	started, stopped := make(chan struct{}), make(chan struct{})
 	m := new(dns.Msg).SetQuestion("race.example.", dns.TypeA)
-	request := &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(m)}
+	request := plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSMessage(m)}, plugin.DNSExchangeOptions{})
 	request.DialContext = func(ctx context.Context, network, target, hostname string) (net.Conn, error) {
 		if target == "192.0.2.54:53" {
 			close(started)

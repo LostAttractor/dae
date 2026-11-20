@@ -14,7 +14,6 @@ import (
 	"testing/synctest"
 	"unicode/utf8"
 
-	"github.com/daeuniverse/dae/api"
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
@@ -251,7 +250,9 @@ job=type=cron,cronexp="0 0 31 2 *",script-path=job.js`)
 		t.Fatal(err)
 	}
 	runtimeFakeClockTest(t, func(t *testing.T) {
-		host, err := mitm.New(mitm.Options{Authority: &localca.Authority{}, HTTPClient: http.DefaultClient}, mitm.Instance{ID: "personal", Type: "surge", Plugin: e})
+		e.options.InstanceID = "personal"
+		e.options.HTTPClient = http.DefaultClient
+		host, err := mitm.New(mitm.Options{Authority: &localca.Authority{}}, mitm.Instance{ID: "personal", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -260,7 +261,7 @@ job=type=cron,cronexp="0 0 31 2 *",script-path=job.js`)
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if _, err := host.TriggerScript(t.Context(), "personal", api.ScriptRunRequest{Script: "job"}); err != nil {
+		if _, err := triggerTestScript(t.Context(), host, "personal", surgeapi.ScriptRunRequest{Script: "job"}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()

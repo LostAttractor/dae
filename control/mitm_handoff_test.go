@@ -20,13 +20,12 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/internal/pluginctx"
 )
 
 type handoffHTTPPlugin struct{ *reloadStatePlugin }
 
 func (*handoffHTTPPlugin) Plan() plugin.Plan {
-	return plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "original.example", Ports: []uint16{80}}}}}}
+	return plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "original.example", Ports: []uint16{80}}}}}}
 }
 
 func (*handoffHTTPPlugin) Wrap(_ plugin.Flow, _ plugin.Handler) plugin.Handler {
@@ -225,7 +224,7 @@ func (handoffTestLink) Close() error { return nil }
 func TestPublishKeepsMITMInstancesWithRoutingGeneration(t *testing.T) {
 	for _, rebuild := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rebuild=%t", rebuild), func(t *testing.T) {
-			plan := plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "original.example", Ports: []uint16{80}}}}}}
+			plan := plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "original.example", Ports: []uint16{80}}}}}}
 			old, _, original := newHTTPRequestRouteTest(t, "l4proto(tcp) -> proxy", &controlTestPlugin{plan: plan}, nil)
 			plan.RequiredOutbounds = []string{"new-policy"}
 			next, _, _ := newHTTPRequestRouteTest(t, "l4proto(tcp) -> direct", &controlTestPlugin{plan: plan}, nil)
@@ -294,7 +293,7 @@ func TestPublishKeepsMITMInstancesWithRoutingGeneration(t *testing.T) {
 						if !errors.Is(err, net.ErrClosed) || route != nil {
 							var planningErr error
 							if route != nil {
-								request := httptest.NewRequestWithContext(pluginctx.WithHTTPPolicy(t.Context(), "new-policy"), "GET", "http://original.example/", nil)
+								request := httptest.NewRequestWithContext(plugin.WithHTTPPolicy(t.Context(), "new-policy"), "GET", "http://original.example/", nil)
 								_, planningErr = route.planner(request)
 							}
 							t.Fatalf("old generation admitted rebuilt plugin: route=%v err=%v policy=%v", route != nil, err, planningErr)
@@ -311,7 +310,7 @@ func TestPublishKeepsMITMInstancesWithRoutingGeneration(t *testing.T) {
 				t.Fatalf("new-generation admission: %v", err)
 			}
 			defer route.Release()
-			request := httptest.NewRequestWithContext(pluginctx.WithHTTPPolicy(t.Context(), "new-policy"), "GET", "http://original.example/", nil)
+			request := httptest.NewRequestWithContext(plugin.WithHTTPPolicy(t.Context(), "new-policy"), "GET", "http://original.example/", nil)
 			if _, err := route.planner(request); err != nil {
 				t.Fatalf("new generation lost its new policy: %v", err)
 			}

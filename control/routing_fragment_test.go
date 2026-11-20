@@ -253,8 +253,11 @@ func TestDNSCacheUsesSelectedEgressInsteadOfProfileIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		routed, err := request.RouteUpstream(t.Context(), request.Copy(), upstream)
-		if err != nil {
+		var routed *plugin.DNSExchange
+		if _, err := request.ExchangeUpstream(t.Context(), upstream, func(_ context.Context, q *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+			routed = q
+			return &plugin.DNSResponse{}, nil
+		}); err != nil {
 			t.Fatal(err)
 		}
 		contexts[i] = routed.Egress

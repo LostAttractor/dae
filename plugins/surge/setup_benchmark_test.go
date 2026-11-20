@@ -14,16 +14,16 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func moduleLoadingFixture(count int, wait func(*http.Request) error) (Config, plugin.Services) {
+func moduleLoadingFixture(count int, wait func(*http.Request) error) (Config, plugin.ResourceServices) {
 	conf := Config{}
 	for i := range count {
 		conf.Modules = append(conf.Modules, ModuleSource{Name: fmt.Sprintf("module-%d", i), Link: fmt.Sprintf("https://modules.example/%d.sgmodule", i)})
 	}
 	logger := log.New()
 	logger.SetOutput(io.Discard)
-	return conf, plugin.Services{
+	return conf, plugin.ResourceServices{
 		Logger: log.NewEntry(logger),
-		PrepareClient: &http.Client{Transport: runtimeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		HTTPClient: &http.Client{Transport: runtimeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if err := wait(req); err != nil {
 				return nil, err
 			}

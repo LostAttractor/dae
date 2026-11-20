@@ -16,7 +16,9 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/internal/testutil"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
 func TestStoreMigrationCommandUsesAPI(t *testing.T) {
@@ -56,12 +58,12 @@ func TestStoreMigrationCommandUsesAPI(t *testing.T) {
 					if err := json.MarshalWrite(w, api.StatusSnapshot{Schema: api.StatusSchemaVersion, Plugins: instances}, jsonv1.FormatDurationAsNano(true)); err != nil {
 						t.Error(err)
 					}
-				case "POST /api/plugins/personal/store/migrate":
+				case "POST /api/plugins/personal/actions/store/migrate":
 					mutations.Add(1)
 					if r.Header.Get("X-Dae-API") != "1" {
 						t.Error("missing mutation marker")
 					}
-					var request api.ScriptStoreMigrateRequest
+					var request surgeapi.ScriptStoreMigrateRequest
 					if err := json.UnmarshalRead(r.Body, &request); err != nil || request.FromMAC != "02:00:00:00:00:aa" || request.ToMAC != "02:00:00:00:00:bb" {
 						t.Errorf("request order/normalization: %+v %v", request, err)
 					}
@@ -70,7 +72,7 @@ func TestStoreMigrationCommandUsesAPI(t *testing.T) {
 						_ = json.MarshalWrite(w, map[string]string{"error": test.errorText})
 						return
 					}
-					_ = json.MarshalWrite(w, api.ScriptStoreMigrateResponse{Instance: "personal", FromMAC: request.FromMAC, ToMAC: request.ToMAC, KeysMoved: 7})
+					_ = json.MarshalWrite(w, surgeapi.ScriptStoreMigrateResponse{Instance: "personal", FromMAC: request.FromMAC, ToMAC: request.ToMAC, KeysMoved: 7})
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(404)
@@ -78,7 +80,7 @@ func TestStoreMigrationCommandUsesAPI(t *testing.T) {
 			}))
 			defer server.Close()
 			t.Setenv("DAE_API_CA", testutil.TLSFile(t, server))
-			command := cli.NewMITMCommand(map[string]cli.MITMCommands{"surge": Commands})
+			command := cli.NewPluginsCommand(map[string]plugincli.CommandBuilder{"surge": Commands})
 			var output bytes.Buffer
 			command.SetOut(&output)
 			command.SetErr(io.Discard)
@@ -114,7 +116,7 @@ func TestStoreMigrationCommandUsesAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.raw {
-				var response api.ScriptStoreMigrateResponse
+				var response surgeapi.ScriptStoreMigrateResponse
 				if err := json.Unmarshal(output.Bytes(), &response); err != nil || response.KeysMoved != 7 || response.Instance != "personal" {
 					t.Fatalf("JSON result: %s %v", &output, err)
 				}
@@ -129,13 +131,17 @@ func TestStoreMigrationCommandNilCallbacksAndTerminalText(t *testing.T) {
 	fetch := func(context.Context) (api.PluginStatus, error) {
 		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "one"}}}, nil
 	}
-	migrate := func(context.Context, string, api.ScriptStoreMigrateRequest) (*api.ScriptStoreMigrateResponse, error) {
-		return &api.ScriptStoreMigrateResponse{Instance: "evil\x1b[31m\ninstance", FromMAC: "old\nmac", ToMAC: "new\x1b[2Jmac"}, nil
+	migrate := func(_ context.Context, _, action string, _, resp any) error {
+		if action != "store/migrate" {
+			t.Fatalf("unexpected action: %s", action)
+		}
+		*resp.(*surgeapi.ScriptStoreMigrateResponse) = surgeapi.ScriptStoreMigrateResponse{Instance: "evil\x1b[31m\ninstance", FromMAC: "old\nmac", ToMAC: "new\x1b[2Jmac"}
+		return nil
 	}
 	for _, test := range []struct {
 		name    string
-		fetch   cli.MITMSource
-		migrate cli.ScriptStoreMigrator
+		fetch   plugincli.StatusSource
+		migrate plugincli.ActionInvoker
 		fail    bool
 	}{
 		{"no fetch", nil, migrate, true}, {"no migrator", fetch, nil, true}, {"terminal", fetch, migrate, false},

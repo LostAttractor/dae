@@ -11,10 +11,10 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/pluginhost"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -30,7 +30,8 @@ $done({response:{status:200,body:String(n)}});`,
 			t.Fatal(err)
 		}
 	}
-	services := plugin.Services{BaseDir: base, PrepareClient: http.DefaultClient, BodyMemory: testBodyMemory, Devices: newTestDevices()}
+	resServices := plugin.ResourceServices{BaseDir: base, HTTPClient: http.DefaultClient}
+	rtServices := plugin.RuntimeServices{BaseDir: base, BodyMemory: testBodyMemory, Devices: newTestDevices()}
 	var previous *pluginhost.Instance
 	t.Cleanup(func() {
 		if previous != nil {
@@ -63,7 +64,7 @@ $done({response:{status:200,body:String(n)}});`,
 		if previous != nil {
 			old = []*pluginhost.Instance{previous}
 		}
-		prepared, err := configuration.Prepare(t.Context(), services, old)
+		prepared, err := configuration.Prepare(t.Context(), resServices, rtServices, old)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -126,18 +127,22 @@ $done();`,
 		if err != nil {
 			t.Fatal(err)
 		}
-		factory, err := Configure(plugin.Spec{ID: instance, Type: "surge", Config: sections[0]})
+		configured, err := Configure(plugin.Spec{ID: instance, Type: "surge", Config: sections[0]})
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := factory(t.Context(), plugin.Services{BaseDir: base, PrepareClient: http.DefaultClient, BodyMemory: testBodyMemory, Logger: log.NewEntry(logger)})
+		prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{BaseDir: base, HTTPClient: http.DefaultClient, Logger: log.NewEntry(logger)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := prepared.Build(t.Context(), plugin.RuntimeServices{BaseDir: base, DataDir: filepath.Join(base, "plugins", instance), BodyMemory: testBodyMemory, Logger: log.NewEntry(logger)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		e := p.(*Engine)
 		runtimeFakeClockTest(t, func(t *testing.T) {
 			host := startCronTestHost(t, e, http.DefaultClient)
-			if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: script}); err != nil {
+			if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: script}); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()

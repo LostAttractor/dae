@@ -100,24 +100,36 @@ func (c *ControlPlane) dnsRequest(wire []byte, network string, src, dst netip.Ad
 		}
 		bypass = bypass || must
 	}
-	request := &plugin.DNSExchange{DNSPacket: plugin.DNSWire(wire), Network: network,
-		Source: src, SourceMAC: identity.Mac, SourceOrigin: identity.sourceOrigin(), OriginalDestination: dst, Destination: target, Interface: identity.Ifindex}
-	request.RouteUpstream = func(ctx context.Context, query *plugin.DNSExchange, upstream plugin.DNSUpstream) (*plugin.DNSExchange, error) {
-		option, err := c.dnsUpstreamOption(ctx, upstream.Network, upstream.Address.String(), upstream.Hostname, query, identity)
-		if err != nil {
-			return nil, err
-		}
-		query.Egress = c.dnsEgress(option.Outbound, option.Dialer, option.Direct, option.Mark)
-		query.DialContext, query.ListenPacket = c.dnsDialers(identity, func(_ context.Context, network, address, hostname string) (*DialOption, error) {
-			if network != upstream.Network || address != upstream.Address.String() || hostname != upstream.Hostname {
-				return nil, errors.New("DNS transport changed its prepared upstream")
-			}
-			return option, nil
-		})
-		return query, nil
-	}
-	request.DialContext, request.ListenPacket = c.dnsDialers(identity, func(ctx context.Context, network, address, hostname string) (*DialOption, error) {
+	var request *plugin.DNSExchange
+	dialContext, listenPacket := c.dnsDialers(identity, func(ctx context.Context, network, address, hostname string) (*DialOption, error) {
 		return c.dnsUpstreamOption(ctx, network, address, hostname, request, identity)
+	})
+	request = plugin.NewDNSExchange(plugin.DNSRequest{
+		DNSPacket:           plugin.DNSWire(wire),
+		Network:             network,
+		Source:              src,
+		SourceMAC:           identity.Mac,
+		SourceOrigin:        identity.sourceOrigin(),
+		OriginalDestination: dst,
+		Destination:         target,
+		Interface:           identity.Ifindex,
+	}, plugin.DNSExchangeOptions{
+		DialContext:  dialContext,
+		ListenPacket: listenPacket,
+		RouteUpstream: func(ctx context.Context, query *plugin.DNSExchange, upstream plugin.DNSUpstream) (*plugin.DNSExchange, error) {
+			option, err := c.dnsUpstreamOption(ctx, upstream.Network, upstream.Address.String(), upstream.Hostname, query, identity)
+			if err != nil {
+				return nil, err
+			}
+			query.Egress = c.dnsEgress(option.Outbound, option.Dialer, option.Direct, option.Mark)
+			query.DialContext, query.ListenPacket = c.dnsDialers(identity, func(_ context.Context, network, address, hostname string) (*DialOption, error) {
+				if network != upstream.Network || address != upstream.Address.String() || hostname != upstream.Hostname {
+					return nil, errors.New("DNS transport changed its prepared upstream")
+				}
+				return option, nil
+			})
+			return query, nil
+		},
 	})
 	return request, bypass, nil
 }
@@ -492,12 +504,12 @@ func (c *ControlPlane) serveDNSTCP(conn net.Conn, src, dst netip.AddrPort, ident
 	}()
 	terminal := func(operation context.Context, request *plugin.DNSExchange, delivery *dnsTCPDelivery) (*plugin.DNSResponse, error) {
 		if dnsZoneTransfer(request) {
-			if delivery == nil || request.Independent() {
+			if delivery == nil || request.IsIndependent() {
 				return nil, errors.New("auxiliary DNS exchange cannot return a zone transfer")
 			}
 			return exchangeUnpooledDNS(ctx, operation, request, delivery, write)
 		}
-		if request.Independent() {
+		if request.IsIndependent() {
 			return exchangeUnpooledDNS(ctx, operation, request, nil, write)
 		}
 		streamsMu.Lock()

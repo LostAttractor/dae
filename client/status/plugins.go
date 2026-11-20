@@ -16,7 +16,7 @@ import (
 	"github.com/jedib0t/go-pretty/v6/text"
 )
 
-func colorMITMState(state string) text.Color {
+func colorPluginState(state string) text.Color {
 	switch strings.ToLower(state) {
 	case "active", "running", "loaded", "ready":
 		return text.FgGreen
@@ -29,7 +29,7 @@ func colorMITMState(state string) text.Color {
 	}
 }
 
-func colorMITMHTTP(theme clitable.Theme, httpState string, active bool) string {
+func colorPluginHTTP(theme clitable.Theme, httpState string, active bool) string {
 	if active {
 		return theme.OK(httpState)
 	}
@@ -39,7 +39,7 @@ func colorMITMHTTP(theme clitable.Theme, httpState string, active bool) string {
 	return theme.Warn(httpState)
 }
 
-func RenderMITM(snapshot api.PluginStatus, withSummary bool) string {
+func RenderPlugins(snapshot api.PluginStatus, withSummary bool) string {
 	termWidth := getStatusTerminalWidth()
 	wrapWidth := 100
 	if termWidth > 0 {
@@ -88,7 +88,7 @@ func RenderMITM(snapshot api.PluginStatus, withSummary bool) string {
 			if stateText == "" || stateText == "disabled" {
 				state = theme.Dim("disabled")
 			} else {
-				color := colorMITMState(stateText)
+				color := colorPluginState(stateText)
 				state = clitable.WithParen(stateText, "disabled").Decorate(func(value string) string {
 					return theme.Style(value, color)
 				})
@@ -97,19 +97,19 @@ func RenderMITM(snapshot api.PluginStatus, withSummary bool) string {
 			if stateText == "" {
 				state = "-"
 			} else {
-				state = theme.Style(stateText, colorMITMState(stateText))
+				state = theme.Style(stateText, colorPluginState(stateText))
 			}
 		}
 		rows = append(rows, table.Row{
 			terminaltext.Line(instance.ID),
 			terminaltext.Line(instance.Type),
 			state,
-			colorMITMHTTP(theme, httpState, instance.HTTPActive),
+			colorPluginHTTP(theme, httpState, instance.HTTPActive),
 			clitable.Slash(fmt.Sprint(instance.Scopes), fmt.Sprint(instance.DeclaredScopes)),
 			fmt.Sprint(instance.DestinationRules),
 		})
 		if withSummary {
-			if summary := mitmReportSummary(instance); len(summary) > 0 {
+			if summary := pluginReportSummary(instance); len(summary) > 0 {
 				label := terminaltext.Line(instance.ID) + ": "
 				cont := strings.Repeat(" ", text.StringWidthWithoutEscSequences(label))
 				for _, line := range wrapTheme.WrapParts(label, cont, summary, " · ", theme.Dim) {
@@ -186,7 +186,7 @@ func summarizeOperationList(raw any) ([]string, bool) {
 }
 
 // Nested reports stay available through --verbose, --json or the plugin's status command.
-func mitmReportSummary(instance api.PluginInstanceStatus) []string {
+func pluginReportSummary(instance api.PluginInstanceStatus) []string {
 	var fields map[string]any
 	if json.Unmarshal(instance.Details, &fields) != nil {
 		return nil

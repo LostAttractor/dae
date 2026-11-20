@@ -55,7 +55,7 @@ func TestAccessGatePrecedesBodyAndResourceAccess(t *testing.T) {
 		{"admin", 401, []string{
 			"PUT /api/session", "GET /api/status", "GET /api/selectors",
 			"PUT /api/selectors/unknown", "DELETE /api/selectors/unknown",
-			"POST /api/probes", "POST /api/plugins/unknown/scripts/run",
+			"POST /api/probes", "POST /api/plugins/unknown/actions/scripts/run",
 			"POST /api/resources/refresh", "GET /api/resources", "POST /api/operations",
 			"GET /api/operations/unknown", "POST /api/diagnostics/explain",
 			"POST /api/clients/unknown/impact", "GET /api/clients", "GET /api/clients/unknown",

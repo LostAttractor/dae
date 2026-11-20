@@ -3,6 +3,7 @@
 package plugin
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -22,6 +23,7 @@ type Body struct {
 	sealed          bool
 	mu              sync.Mutex
 	closed          bool
+	setReadDeadline func(time.Time) error
 	observeSnapshot func(time.Duration)
 }
 
@@ -41,32 +43,37 @@ func (b *Body) editable() error {
 	return nil
 }
 
-func (b *Body) Observe(limit int64, complete func([]byte)) (stop func()) {
+func (b *Body) Observe(limit int64, complete func([]byte)) (func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.editable(); err != nil {
-		panic(err)
+		return func() {}, err
 	}
 	if b.response != nil && b.response.Head.StatusCode == http.StatusSwitchingProtocols {
-		return func() {}
+		return func() {}, nil
 	}
 	length := b.contentLength()
 	if complete == nil || limit <= 0 || limit >= int64(math.MaxInt) || length > limit {
-		return func() {}
+		return func() {}, nil
 	}
 	if b.reader == nil || b.reader == http.NoBody {
 		if length <= 0 {
 			complete(nil)
 		}
-		return func() {}
+		return func() {}, nil
 	}
 	observer := &bodyObserver{source: b.reader, length: length, complete: complete,
 		buffer: membuffer.Buffer{Budget: b.budget, Limit: limit}}
 	b.reader = ownBody(observer)
-	return observer.stop
+	return observer.stop, nil
 }
 
-func (b *Body) Snapshot(limit int64) (*membuffer.View, error) {
+func (b *Body) Snapshot(ctx context.Context, limit int64) (*membuffer.View, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	b.mu.Lock()
 	if err := b.editable(); err != nil {
 		b.mu.Unlock()
@@ -78,7 +85,19 @@ func (b *Body) Snapshot(limit int64) (*membuffer.View, error) {
 		started := time.Now()
 		defer func() { observe(time.Since(started)) }()
 	}
+	var stopCancel func() bool
+	var cancelDone chan struct{}
+	if ctx != nil {
+		cancelDone = make(chan struct{})
+		stopCancel = context.AfterFunc(ctx, func() {
+			defer close(cancelDone)
+			_ = b.Close()
+		})
+	}
 	view, err := snapshotBody(&reader, limit, b.budget)
+	if stopCancel != nil && !stopCancel() {
+		<-cancelDone
+	}
 	b.mu.Lock()
 	closed := b.closed
 	if !closed {
@@ -92,16 +111,28 @@ func (b *Body) Snapshot(limit int64) (*membuffer.View, error) {
 		if view != nil {
 			view.Close()
 		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errors.Join(io.ErrClosedPipe, err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if view != nil {
+			view.Close()
+		}
+		return nil, ctx.Err()
 	}
 	return view, err
 }
 
 func (b *Body) Replace(view *membuffer.View) error {
+	if view == nil {
+		return errors.New("plugin: replacement body view is required")
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.editable(); err != nil {
-		panic(err)
+		return err
 	}
 	if err := b.replaceable(); err != nil {
 		return err
@@ -147,13 +178,32 @@ func (b *Body) Transform(install func(io.ReadCloser) (io.ReadCloser, error)) err
 
 func (b *Body) Close() error {
 	b.mu.Lock()
+	wasClosed := b.closed
 	b.closed = true
 	reader := b.reader
+	setDeadline := b.setReadDeadline
+	// Closing an HTTP/1 server body alone cannot interrupt a blocked Read or
+	// prevent net/http.(*body).Close from hanging while draining unread bytes.
+	interrupt := !wasClosed && !b.sealed && setDeadline != nil && !bodyBufferedComplete(reader)
 	b.mu.Unlock()
+	if interrupt {
+		_ = setDeadline(time.Now())
+	}
 	if reader != nil {
 		return reader.Close()
 	}
 	return nil
+}
+
+func bodyBufferedComplete(reader io.ReadCloser) bool {
+	if reader == nil || reader == http.NoBody {
+		return true
+	}
+	if view := membuffer.Snapshot(reader); view != nil {
+		view.Close()
+		return true
+	}
+	return false
 }
 
 // A replaced body is a complete representation, not an upgraded stream or a range.

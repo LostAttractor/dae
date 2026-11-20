@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	dns "github.com/miekg/dns"
 )
@@ -81,7 +80,7 @@ func parseHost(line string, m *Module) error {
 	if kind, source, ok := strings.Cut(key, ":"); ok && (kind == "DOMAIN-SET" || kind == "RULE-SET") {
 		host.SetKind, host.SetSource = kind, source
 	} else if source, err := netip.ParseAddr(key); err == nil && source.Zone() == "" {
-		mapping := routing.DestinationRewrite{Filter: []*config_parser.Function{{Name: "dip", Params: []*config_parser.Param{{Val: source.Unmap().String()}}}}}
+		mapping := plugin.DestinationRewrite{Filter: []*config_parser.Function{{Name: "dip", Params: []*config_parser.Param{{Val: source.Unmap().String()}}}}}
 		for target := range strings.SplitSeq(value, ",") {
 			ip, err := netip.ParseAddr(strings.TrimSpace(target))
 			if err != nil || ip.Zone() != "" {

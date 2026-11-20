@@ -13,7 +13,6 @@ import (
 
 var (
 	metricsRegistry = prometheus.NewRegistry()
-	pluginMetrics   mitm.Metrics
 )
 
 func init() { metricsRegistry.MustRegister(stats.DefaultStore) }
@@ -50,8 +49,12 @@ func (m registryMetrics) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(registryOmissions, prometheus.CounterValue, float64(usage.OmittedPairs))
 }
 
-func newRuntimeMetricsHandler(usage func() (control.RegistryUsage, bool)) http.Handler {
+func newRuntimeMetricsHandler(usage func() (control.RegistryUsage, bool), pluginMetrics *mitm.Metrics) http.Handler {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(registryMetrics{usage: usage})
-	return promhttp.HandlerFor(prometheus.Gatherers{metricsRegistry, &pluginMetrics, registry}, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
+	gatherers := prometheus.Gatherers{metricsRegistry, registry}
+	if pluginMetrics != nil {
+		gatherers = prometheus.Gatherers{metricsRegistry, pluginMetrics, registry}
+	}
+	return promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
 }

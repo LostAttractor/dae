@@ -15,7 +15,7 @@ import (
 
 func TestReloadKernelPreservesEstablishedTCP(t *testing.T) {
 	prepared := prepareFlowRulesForTest(t, "dport(8443) -> must", "dport(8443) -> direct(mark:37)")
-	prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "198.51.100.1", Ports: []uint16{443}}, {Host: "service.example", Ports: []uint16{443}}}, PreserveRoute: true}}})
+	prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "198.51.100.1", Ports: []uint16{443}}, {Host: "service.example", Ports: []uint16{443}}}, PreserveRoute: true}}})
 	prepared.bypassAPI(443, []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)}})
 	builder, _ := routingMatcherForTest(t, prepared)
 	collection := compiledKernelGeneration(t, builder, nil, 0)

@@ -12,13 +12,13 @@ import (
 	cachepolicy "github.com/daeuniverse/dae/pkg/dnscache"
 )
 
-// Explain peeks at the exact cache key without moving its LRU position,
+// ExplainDNSCache peeks at the exact cache key without moving its LRU position,
 // removing expired entries, extending TTL or incrementing any counter.
-func (c *Cache) Explain(ctx context.Context, input api.ExplainRequest) plugin.Explanation {
+func (c *Cache) ExplainDNSCache(_ context.Context, req plugin.DNSCacheExplainRequest) plugin.DNSCacheExplanation {
 	step := api.ExplainStep{ID: "cache", Stage: "dns_cache", Expression: "egress + resolver + canonical query", Status: "evaluated", Match: "unknown", Reason: "cache_lookup_after_upstream_routing"}
-	result := plugin.Explanation{Steps: []api.ExplainStep{step}}
-	request, ok := plugin.DiagnosticDNSRequest(ctx)
-	if !ok || request.Upstream == "" || request.Egress == "" {
+	result := plugin.DNSCacheExplanation{Steps: []api.ExplainStep{step}}
+	request := req.Query
+	if request.Upstream == "" || request.Egress == "" {
 		return result
 	}
 	k, cacheable := cacheKey(&plugin.DNSExchange{DNSRequest: request})
@@ -32,7 +32,7 @@ func (c *Cache) Explain(ctx context.Context, input api.ExplainRequest) plugin.Ex
 		entry   cachepolicy.Record[*plugin.DNSResponse]
 		at      time.Time
 	}
-	sample := plugin.SamplesForDiagnostics(ctx).Sample(struct {
+	sample := req.Samples.Sample(struct {
 		cache *Cache
 		key   key
 	}{c, k}, func() observation {

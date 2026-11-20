@@ -35,12 +35,12 @@ request = type=http-request, pattern=., requires-body=true, script-path=test.js
 		t.Run(encoding, func(t *testing.T) {
 			request := httptest.NewRequest("POST", "http://example.com/", bytes.NewReader(encodeBodyRewriteTest(t, []byte(`{"value":2}`), encoding)))
 			request.Header.Set("Content-Encoding", encoding)
-			controlledRequest := plugin.NewRequest(request, e.options.BodyMemory)
+			controlledRequest, forward := newTestHostRequest(request, e.options.BodyMemory)
 			t.Cleanup(func() { _ = controlledRequest.Body().Close() })
 			if _, err := e.processRequest(&plugin.Exchange{Request: controlledRequest}); err != nil {
 				t.Fatal(err)
 			}
-			request = forwardTestRequest(t, controlledRequest)
+			request = forward(t)
 			body, err := io.ReadAll(request.Body)
 			request.Body.Close()
 			if err != nil || string(body) != `{"seen":4}` || request.ContentLength != int64(len(body)) || request.Header.Get("Content-Encoding") != "" {
@@ -57,12 +57,12 @@ http-request . '^erase$' ''
 http-response . '^erase$' ''`, "")
 	for _, input := range []string{"", "erase"} {
 		r := httptest.NewRequest("POST", "http://example.com/", strings.NewReader(input))
-		controlledRequest := plugin.NewRequest(r, e.options.BodyMemory)
+		controlledRequest, forward := newTestHostRequest(r, e.options.BodyMemory)
 		t.Cleanup(func() { _ = controlledRequest.Body().Close() })
 		if err := e.rewriteRequestBody(&plugin.Exchange{Request: controlledRequest}); err != nil {
 			t.Fatal(err)
 		}
-		r = forwardTestRequest(t, controlledRequest)
+		r = forward(t)
 		body, _ := io.ReadAll(r.Body)
 		r.Body.Close()
 		want := ""
@@ -94,12 +94,12 @@ http-response . '^erase$' ''`, "")
 		} else {
 			r.Header.Set("Expect", "100-continue")
 		}
-		controlledRequest := plugin.NewRequest(r, e.options.BodyMemory)
+		controlledRequest, forward := newTestHostRequest(r, e.options.BodyMemory)
 		t.Cleanup(func() { _ = controlledRequest.Body().Close() })
 		if err := e.rewriteRequestBody(&plugin.Exchange{Request: controlledRequest}); err != nil || reader.readBytes != 0 {
 			t.Fatalf("%s body was consumed: %v", framing, err)
 		}
-		r = forwardTestRequest(t, controlledRequest)
+		r = forward(t)
 	}
 	e.options.MaxBodySize = 2
 	for _, length := range []int64{-1, 5} {

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -26,20 +25,35 @@ import (
 
 type DialContext func(context.Context, string, string) (net.Conn, error)
 
+func resolveBodyMemory(options Options, services plugin.RuntimeServices, previous *Host) *membuffer.Budget {
+	if options.BodyMemory != nil {
+		return options.BodyMemory
+	}
+	if services.BodyMemory != nil {
+		return services.BodyMemory
+	}
+	if previous != nil && previous.options.BodyMemory != nil {
+		return previous.options.BodyMemory
+	}
+	return NewBodyMemoryBudget()
+}
+
 // Load prepares plugin instances independently of the protocol host. The prior
 // host is read-only during preparation; unchanged instances retain their state.
-func Load(ctx context.Context, configuration *pluginhost.Configuration, options Options, services plugin.Services, previous *Host) (*Host, error) {
-	services.BodyMemory = options.bodyMemory()
-	prepared, err := configuration.LoadResources(ctx, services)
+func Load(ctx context.Context, configuration *pluginhost.Configuration, options Options, res plugin.ResourceServices, rt plugin.RuntimeServices, previous *Host) (*Host, error) {
+	options.BodyMemory = resolveBodyMemory(options, rt, previous)
+	rt.BodyMemory = options.BodyMemory
+	prepared, err := configuration.LoadResources(ctx, res)
 	if err != nil {
 		return nil, err
 	}
-	return Build(ctx, prepared, options, services, previous)
+	return Build(ctx, prepared, options, rt, previous)
 }
 
 // Build constructs the host from already-loaded resources. Static validation
 // precedes factories; the prior host remains read-only until publication.
-func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options Options, services plugin.Services, previous *Host) (*Host, error) {
+func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options Options, services plugin.RuntimeServices, previous *Host) (*Host, error) {
+	options.BodyMemory = resolveBodyMemory(options, services, previous)
 	var diagnosticPlan plugin.Plan
 	if options.Diagnostic != nil {
 		diagnosticPlan = options.Diagnostic.Plan
@@ -47,7 +61,7 @@ func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options 
 	if _, err := PreparePlan(options, diagnosticPlan, prepared.Plan()); err != nil {
 		return nil, err
 	}
-	services.BodyMemory = options.bodyMemory()
+	services.BodyMemory = options.BodyMemory
 	instances, err := prepared.BuildInstances(ctx, services, previous.Instances())
 	if err != nil {
 		return nil, err
@@ -57,7 +71,10 @@ func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options 
 	}
 	local := make([]Instance, 0, len(instances))
 	for _, instance := range instances {
-		local = append(local, Instance{ID: instance.ID, Type: instance.Type, Plugin: instance.Plugin, owner: instance.Instance, resources: instance.Resources, resourcesPending: true})
+		local = append(local, Instance{
+			ID: instance.ID, Type: instance.Type, Plugin: instance.Plugin, Plan: instance.Plan,
+			owner: instance.Instance, commit: instance.CommitFunc(), commitPending: true,
+		})
 	}
 	if options.Diagnostic != nil {
 		diagnostic := options.Diagnostic
@@ -67,7 +84,7 @@ func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options 
 			}
 			return nil, net.ErrClosed
 		}
-		local = append([]Instance{{ID: diagnostic.ID, Type: diagnostic.Type, Plugin: diagnostic.Plugin, owner: diagnostic}}, local...)
+		local = append([]Instance{{ID: diagnostic.ID, Type: diagnostic.Type, Plugin: diagnostic.Plugin, Plan: diagnostic.Plan, owner: diagnostic}}, local...)
 	}
 	host, err := New(options, local...)
 	if err != nil {
@@ -81,12 +98,13 @@ func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options 
 }
 
 type Instance struct {
-	ID, Type         string
-	Plugin           plugin.Plugin
-	plan             plugin.Plan
-	owner            *pluginhost.Instance
-	resources        any
-	resourcesPending bool
+	ID, Type      string
+	Plugin        plugin.Plugin
+	Plan          plugin.Plan
+	plan          plugin.Plan
+	owner         *pluginhost.Instance
+	commit        func(plugin.Plugin)
+	commitPending bool
 }
 
 // CommitResources publishes only metadata of an accepted preparation. The
@@ -97,9 +115,11 @@ func (h *Host) CommitResources() {
 	}
 	for i := range h.instances {
 		instance := &h.instances[i]
-		if instance.resourcesPending {
-			(pluginhost.PreparedInstance{Instance: instance.owner, Resources: instance.resources}).CommitResources()
-			instance.resources, instance.resourcesPending = nil, false
+		if instance.commitPending {
+			if instance.commit != nil {
+				instance.commit(instance.Plugin)
+			}
+			instance.commit, instance.commitPending = nil, false
 		}
 	}
 }
@@ -140,11 +160,10 @@ type Options struct {
 	UpstreamTLSConfig *tls.Config
 	Logger            *logrus.Entry
 	DrainTimeout      time.Duration
-	// HTTPClient is passed to workers only after activation.
-	HTTPClient *http.Client
 	// Metrics is the process-level gatherer receiving this host on Start.
 	Metrics *Metrics
 }
+
 type Host struct {
 	options          Options
 	instances        []Instance
@@ -156,6 +175,7 @@ type Host struct {
 	started          bool
 	closed           bool
 	workersStopped   bool
+	workerReleases   []func()
 	requests         sync.WaitGroup
 	connections      map[io.Closer]func(context.Context) error
 	forceContext     context.Context
@@ -226,9 +246,9 @@ func PreparePlan(options Options, plans ...plugin.Plan) (plugin.Plan, error) {
 	}
 	plan := plugin.MergePlans(plans...)
 	if options.DisableHTTP {
-		plan.Scopes = nil
+		plan.HTTP = nil
 	}
-	if len(plan.Scopes) > 0 && options.Authority == nil {
+	if len(plan.HTTP) > 0 && options.Authority == nil {
 		return plugin.Plan{}, errors.New("mitm: HTTPS scopes require a certificate authority")
 	}
 	return plan, nil
@@ -241,7 +261,10 @@ func New(options Options, instances ...Instance) (*Host, error) {
 		return nil, errors.New("mitm: buffer memory limit must be positive")
 	}
 	if options.BufferMemoryLimit == 0 {
-		options.BufferMemoryLimit = defaultBufferMemoryLimit
+		options.BufferMemoryLimit = DefaultBufferMemoryLimit
+	}
+	if options.BodyMemory == nil {
+		options.BodyMemory = membuffer.NewBudget(options.BufferMemoryLimit)
 	}
 	if options.Logger == nil {
 		options.Logger = logrus.NewEntry(logrus.StandardLogger())
@@ -252,20 +275,27 @@ func New(options Options, instances ...Instance) (*Host, error) {
 	}
 	h := &Host{options: options, instances: instances, connections: make(map[io.Closer]func(context.Context) error), closeDone: make(chan struct{}), dnsChain: dnsSerial.Add(1)}
 	if options.Diagnostic != nil {
-		h.diagnosticScopes = options.Diagnostic.Plan.Scopes
+		h.diagnosticScopes = options.Diagnostic.Plan.HTTP
 	}
 	plans := make([]plugin.Plan, len(h.instances))
+	firstResolver := ""
 	for i := range h.instances {
 		instance := &h.instances[i]
 		if instance.owner == nil {
-			instance.owner = pluginhost.Adopt(instance.ID, instance.Type, instance.Plugin)
+			instance.owner = pluginhost.Adopt(instance.ID, instance.Type, instance.Plugin, instance.Plan)
 		}
 		instance.plan = instance.owner.Plan
 		if options.DisableHTTP {
-			instance.plan.Scopes = nil
+			instance.plan.HTTP = nil
 		}
 		if _, ok := instance.Plugin.(plugin.DNSUpstreamCache); ok {
 			h.dnsCaches = append(h.dnsCaches, instance)
+		}
+		if _, ok := instance.Plugin.(plugin.DNSResolver); ok {
+			if firstResolver != "" {
+				return nil, fmt.Errorf("mitm: multiple DNSResolver plugins configured (%q and %q)", firstResolver, instance.ID)
+			}
+			firstResolver = instance.ID
 		}
 		plans[i] = instance.plan
 	}
@@ -320,7 +350,7 @@ const (
 // when several plugins match; exclusions remain scope-local.
 func (h *Host) Match(host string, port uint16) HTTPMode {
 	mode := HTTPBypass
-	for _, scope := range h.plan.Scopes {
+	for _, scope := range h.plan.HTTP {
 		if !scope.Match(host, port) {
 			continue
 		}
@@ -331,7 +361,11 @@ func (h *Host) Match(host string, port uint16) HTTPMode {
 	}
 	return mode
 }
+
 func (h *Host) Start(parent context.Context) error {
+	if parent == nil {
+		parent = context.Background()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -344,18 +378,21 @@ func (h *Host) Start(parent context.Context) error {
 		return err
 	}
 	h.memoryLimit = h.options.bodyMemory().UseLimit(h.options.BufferMemoryLimit)
-	for i, instance := range h.instances {
-		started, err := instance.owner.Activate(h.options.HTTPClient)
+	releases := make([]func(), 0, len(h.instances))
+	for _, instance := range h.instances {
+		started, release, err := instance.owner.Activate(parent)
 		if err != nil {
-			for _, activated := range h.instances[:i] {
-				activated.owner.Deactivate()
+			for _, release := range releases {
+				release()
 			}
 			h.memoryLimit.Close()
 			h.memoryLimit = nil
 			return err
 		}
+		releases = append(releases, release)
 		h.startedAt.WithLabelValues(instance.Type, instance.ID).Set(float64(started.UnixNano()) / 1e9)
 	}
+	h.workerReleases = releases
 	h.started = true
 	h.CommitResources()
 	h.options.Metrics.publish(h.metrics)
@@ -378,16 +415,19 @@ func (h *Host) stopWorkersLocked() {
 		return
 	}
 	h.workersStopped = true
-	for _, instance := range h.instances {
-		instance.owner.Deactivate()
+	releases := h.workerReleases
+	h.workerReleases = nil
+	for _, release := range releases {
+		release()
 	}
 }
+
 func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) plugin.Handler {
 	instances := h.instances
 	for i := len(instances) - 1; i >= 0; i-- {
 		instance := instances[i]
 		matches := false
-		for _, scope := range instance.plan.Scopes {
+		for _, scope := range instance.plan.HTTP {
 			if scope.Match(flow.Host, flow.Port) {
 				matches = true
 				break
@@ -404,9 +444,7 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) plugin.Handler {
 		terminal = httpPlugin.Wrap(flow, func(e *plugin.Exchange) (*plugin.Response, error) {
 			// A plugin's read budget ends when it hands the request downstream,
 			// before another plugin buffers it or the transport streams it.
-			if e.SetReadDeadline != nil {
-				_ = e.SetReadDeadline(time.Time{})
-			}
+			_ = e.Request.SetReadDeadline(time.Time{})
 			response, err := next(e)
 			if response != nil {
 				// Every response hook sees its business request, including local

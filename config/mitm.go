@@ -5,11 +5,11 @@ package config
 import (
 	"fmt"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 
 	"github.com/daeuniverse/dae/common/clientmatch"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
 
@@ -28,8 +28,6 @@ type PluginSpec struct {
 	Enabled bool                   `mapstructure:"enabled" default:"true"`
 	Config  *config_parser.Section `mapstructure:"_"`
 }
-
-var pluginIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
 
 func parseMITM(to *MITM, section *config_parser.Section) error {
 	*to = MITM{}
@@ -64,7 +62,7 @@ func parsePlugins(to *Plugins, section *config_parser.Section) error {
 		default:
 			return fmt.Errorf("plugins: expected a named plugin section or boolean")
 		}
-		if !pluginIdentifier.MatchString(value.Name) {
+		if !plugin.ValidID(value.Name) {
 			return fmt.Errorf("invalid plugin instance name %q", value.Name)
 		}
 		if names[value.Name] {
@@ -88,7 +86,7 @@ func parsePlugins(to *Plugins, section *config_parser.Section) error {
 					return fmt.Errorf("plugins.%s: empty plugin type", p.Name)
 				}
 				p.Type = param.Val
-				if !pluginIdentifier.MatchString(p.Type) {
+				if !plugin.ValidType(p.Type) {
 					return fmt.Errorf("plugins.%s: invalid plugin type", p.Name)
 				}
 			} else {

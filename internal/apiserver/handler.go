@@ -25,8 +25,7 @@ type Options struct {
 	Status            func() *contract.StatusSnapshot
 	Selectors         SelectorStore
 	Probes            ProbeStore
-	Scripts           ScriptStore
-	ScriptStorage     ScriptStoreMigrator
+	PluginActions     PluginActionStore
 	Operations        OperationStore
 	Devices           DeviceStore
 	DeviceStatus      func(netip.Addr, [6]byte) contract.DeviceStatus
@@ -135,8 +134,7 @@ func NewHandler(options Options) *Handler {
 	s.route(mux, "PUT /api/selectors/{group}", accessAdmin, s.serveSelector)
 	s.route(mux, "DELETE /api/selectors/{group}", accessAdmin, s.serveSelector)
 	s.route(mux, "POST /api/probes", accessAdmin, s.serveProbe)
-	s.route(mux, "POST /api/plugins/{instance}/scripts/run", accessAdmin, s.serveScript)
-	s.route(mux, "POST /api/plugins/{instance}/store/migrate", accessAdmin, s.serveScriptStoreMigration)
+	s.route(mux, "POST /api/plugins/{instance}/actions/{action...}", accessAdmin, s.servePluginAction)
 	s.registerOperationRoutes(mux)
 	s.route(mux, "GET /api/device", accessDevice, s.serveDevice)
 	s.route(mux, "GET /api/device/status", accessDevice, s.serveDeviceStatus)

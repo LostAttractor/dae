@@ -20,11 +20,11 @@ func testCache(t *testing.T, body string) *Cache {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory, err := Configure(plugin.Spec{Config: sections[0]})
+	configured, err := Configure(plugin.Spec{Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := factory(t.Context(), plugin.Services{})
+	p, err := configured.Build(t.Context(), plugin.RuntimeServices{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,14 +33,19 @@ func testCache(t *testing.T, body string) *Cache {
 func testRequest() *plugin.DNSExchange {
 	m := new(dns.Msg).SetQuestion("test.example.", dns.TypeA)
 	m.SetEdns0(1232, true)
-	return &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(m), Network: "udp", Upstream: "dns://192.0.2.53:53", Egress: "direct/0", Destination: netip.MustParseAddrPort("192.0.2.53:53")}
+	return plugin.NewDNSExchange(plugin.DNSRequest{
+		DNSPacket:   plugin.DNSMessage(m),
+		Network:     "udp",
+		Upstream:    "dns://192.0.2.53:53",
+		Egress:      "direct/0",
+		Destination: netip.MustParseAddrPort("192.0.2.53:53"),
+	}, plugin.DNSExchangeOptions{})
 }
 
 // throughCache runs one upstream query through c as the host's boundary does.
 func throughCache(c *Cache, transport plugin.DNSHandler) plugin.DNSHandler {
 	return func(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
-		r := request.Copy()
-		r.SelectCaches = func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} }
+		r := request.WithHostHooks(request.Chain, nil, func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} })
 		return r.ExchangeUpstream(ctx, plugin.DNSUpstream{Network: r.Network, Address: r.Destination, Endpoint: r.Upstream}, transport)
 	}
 }

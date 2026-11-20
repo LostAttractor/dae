@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/daeuniverse/dae/common/netutils"
+	"github.com/daeuniverse/dae/pkg/dnswire"
 	dnsmessage "github.com/miekg/dns"
 )
 
@@ -27,7 +27,7 @@ func ResolveHttp(ctx context.Context, client *http.Client, endpoint *url.URL, ms
 	if err != nil {
 		return fmt.Errorf("pack DNS packet: %w", err)
 	}
-	if err := netutils.CheckDnsMessageSize(len(data)); err != nil {
+	if err := dnswire.CheckMessageSize(len(data)); err != nil {
 		return err
 	}
 	requestURL := endpoint.Clone()
@@ -55,14 +55,14 @@ func ResolveHttp(ctx context.Context, client *http.Client, endpoint *url.URL, ms
 	if err != nil {
 		return err
 	}
-	if err := netutils.CheckDnsMessageSize(len(buf)); err != nil {
+	if err := dnswire.CheckMessageSize(len(buf)); err != nil {
 		return err
 	}
 	var response dnsmessage.Msg
-	if err = netutils.UnpackDnsMessage(buf, &response); err != nil {
+	if err = dnswire.UnpackMessage(buf, &response); err != nil {
 		return err
 	}
-	if err = netutils.ValidateDnsResponseAllowEmptyQuestion(query, &response, 0); err != nil {
+	if err = dnswire.ValidateResponseAllowEmptyQuestion(query, &response, 0); err != nil {
 		return err
 	}
 	if ageValue := resp.Header.Get("Age"); ageValue != "" {

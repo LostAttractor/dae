@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	surgeclient "github.com/daeuniverse/dae/plugins/surge/client"
 	"github.com/spf13/cobra"
 )
@@ -33,7 +34,7 @@ func newRootCommand() *cobra.Command {
 	inspect := []*cobra.Command{
 		cli.NewStatusCommand(),
 		cli.NewSelectorCommand(),
-		cli.NewMITMCommand(map[string]cli.MITMCommands{"surge": surgeclient.Commands}),
+		cli.NewPluginsCommand(map[string]plugincli.CommandBuilder{"surge": surgeclient.Commands}),
 		cli.NewClientCommand(),
 		cli.NewOperationCommand(),
 	}

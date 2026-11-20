@@ -48,10 +48,10 @@ func TestHTTPSlowBodyReleasesExecutionSlot(t *testing.T) {
 			go func() {
 				if phase == "http-request" {
 					r.Body = body
-					request := plugin.NewRequest(r, budget)
+					request, forward := newTestHostRequest(r, budget)
 					_, err := e.processRequest(&plugin.Exchange{Request: request})
 					if err == nil {
-						r = forwardTestRequest(t, request)
+						r = forward(t)
 					} else {
 						request.Body().Close()
 					}
@@ -59,7 +59,7 @@ func TestHTTPSlowBodyReleasesExecutionSlot(t *testing.T) {
 					done <- err
 				} else {
 					controlled := plugin.NewResponse(response, budget)
-					err := e.processResponse(controlled, nil)
+					err := testProcessResponse(e, controlled, nil)
 					if err == nil {
 						response = takeTestResponse(t, controlled)
 					} else {
@@ -131,9 +131,9 @@ func TestHTTPBodyCancellationInterruptsRead(t *testing.T) {
 	r.Body = body
 	done := make(chan error, 1)
 	go func() {
-		request := plugin.NewRequest(r, budget)
+		request, _ := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: budget, SetReadDeadline: server.SetReadDeadline})
 		defer request.Body().Close()
-		_, err := e.processRequest(&plugin.Exchange{Request: request, SetReadDeadline: server.SetReadDeadline})
+		_, err := e.processRequest(&plugin.Exchange{Request: request})
 		done <- err
 	}()
 	<-body.started

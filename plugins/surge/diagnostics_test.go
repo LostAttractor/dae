@@ -31,7 +31,7 @@ rewrite = type=http-request,pattern=^https://script\.test:8443/path,script-path=
 	if _, script := engine.matchScript("http-request", request); script == nil {
 		t.Fatal("runtime did not select the script via SNI")
 	}
-	result := engine.Explain(t.Context(), api.ExplainRequest{Flow: api.DiagnosticFlow{
+	result := engine.ExplainHTTP(t.Context(), plugin.HTTPExplainRequest{Flow: api.DiagnosticFlow{
 		Destination: api.DiagnosticTarget{Port: 8443}, SNI: new("script.test"),
 		HTTP: &api.DiagnosticHTTP{URL: request.URL.String(), Host: request.Host},
 	}})
@@ -57,12 +57,14 @@ func TestExplainDNSQuestionApplicabilityMatchesRuntime(t *testing.T) {
 			_, err := engine.WrapDNS(func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 				forwarded = true
 				return nil, nil
-			})(t.Context(), &plugin.DNSExchange{DNSRequest: plugin.DNSRequest{DNSPacket: plugin.DNSMessage(query)}})
+			})(t.Context(), plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSMessage(query)}, plugin.DNSExchangeOptions{}))
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx := plugin.WithDiagnosticDNSRequest(t.Context(), plugin.DNSRequest{DNSPacket: plugin.DNSMessage(query)})
-			result := engine.Explain(ctx, api.ExplainRequest{Kind: "dns", DNS: &api.DiagnosticDNS{Name: "example.test.", Type: dns.TypeToString[kind], Class: dns.ClassToString[class]}})
+			result := engine.ExplainDNS(t.Context(), plugin.DNSExplainRequest{
+				Query: plugin.DNSRequest{DNSPacket: plugin.DNSMessage(query)},
+				DNS:   &api.DiagnosticDNS{Name: "example.test.", Type: dns.TypeToString[kind], Class: dns.ClassToString[class]},
+			})
 			if result.Terminal == forwarded || !result.Complete {
 				t.Fatalf("class=%d type=%d runtime forwarded=%v explanation=%+v", class, kind, forwarded, result)
 			}
@@ -85,9 +87,9 @@ second = type=http-request, pattern=^https://example.com/new, script-path=second
 	}
 	// No runtime, transport or script source exists in this fixture.
 	engine := diagnosticTestEngine(module)
-	request := api.ExplainRequest{Flow: api.DiagnosticFlow{Destination: api.DiagnosticTarget{Port: 443}, HTTP: &api.DiagnosticHTTP{URL: "https://example.com/old", Headers: map[string][]string{"X-Original": {"kept"}}}}}
+	request := plugin.HTTPExplainRequest{Flow: api.DiagnosticFlow{Destination: api.DiagnosticTarget{Port: 443}, HTTP: &api.DiagnosticHTTP{URL: "https://example.com/old", Headers: map[string][]string{"X-Original": {"kept"}}}}}
 	before := map[string][]string{"X-Original": {"kept"}}
-	result := engine.Explain(t.Context(), request)
+	result := engine.ExplainHTTP(t.Context(), request)
 	if result.Complete || result.Terminal || result.HTTP.URL != "https://example.com/new" {
 		t.Fatalf("%+v", result)
 	}
@@ -103,7 +105,7 @@ second = type=http-request, pattern=^https://example.com/new, script-path=second
 		t.Fatal("script order or unknown boundary lost", result.Steps)
 	}
 	request.Flow.HTTP.URL = "https://example.com/local"
-	result = engine.Explain(t.Context(), request)
+	result = engine.ExplainHTTP(t.Context(), request)
 	if !result.Complete || !result.Terminal {
 		t.Fatal(result)
 	}
@@ -140,7 +142,7 @@ func TestExplainURLRuleOrderMatchesRuntimeAcrossModules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := engine.Explain(t.Context(), api.ExplainRequest{Flow: api.DiagnosticFlow{Destination: api.DiagnosticTarget{Port: 443}, HTTP: &api.DiagnosticHTTP{URL: "https://example.com/start"}}})
+		result := engine.ExplainHTTP(t.Context(), plugin.HTTPExplainRequest{Flow: api.DiagnosticFlow{Destination: api.DiagnosticTarget{Port: 443}, HTTP: &api.DiagnosticHTTP{URL: "https://example.com/start"}}})
 		if !result.Complete || result.Terminal != (response != nil) || result.HTTP.URL != request.URL.String() {
 			t.Fatalf("action=%s runtime URL=%s response=%v explanation=%+v", action, request.URL, response, result)
 		}
@@ -162,13 +164,15 @@ func TestExplainDNSAliasPreservesRuntimeQuery(t *testing.T) {
 	_, err = engine.WrapDNS(func(_ context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 		forwarded = request.MessageCopy()
 		return nil, nil
-	})(t.Context(), &plugin.DNSExchange{DNSRequest: request})
+	})(t.Context(), plugin.NewDNSExchange(request, plugin.DNSExchangeOptions{}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := plugin.WithDiagnosticDNSRequest(t.Context(), request)
-	result := engine.Explain(ctx, api.ExplainRequest{Kind: "dns", DNS: &api.DiagnosticDNS{Name: "stale.test.", Type: "A", Class: "CH"}})
-	if !result.Complete || result.Terminal || !reflect.DeepEqual(result.DNS, forwarded) {
-		t.Fatalf("diagnostic query=%s runtime=%s", result.DNS, forwarded)
+	result := engine.ExplainDNS(t.Context(), plugin.DNSExplainRequest{
+		Query: request,
+		DNS:   &api.DiagnosticDNS{Name: "stale.test.", Type: "A", Class: "CH"},
+	})
+	if !result.Complete || result.Terminal || result.NextQuery == nil || !reflect.DeepEqual(result.NextQuery.MessageCopy(), forwarded) {
+		t.Fatalf("diagnostic query=%+v runtime=%s", result.NextQuery, forwarded)
 	}
 }

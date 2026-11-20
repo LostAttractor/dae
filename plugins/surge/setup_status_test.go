@@ -18,6 +18,18 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+func prepareStatusTestEngine(ctx context.Context, conf Config, dir string, logger *log.Entry) (*Engine, error) {
+	prepared, err := prepareResources(ctx, "test", conf, plugin.ResourceServices{BaseDir: dir, HTTPClient: http.DefaultClient, Logger: logger})
+	if err != nil {
+		return nil, err
+	}
+	p, err := prepared.Build(ctx, plugin.RuntimeServices{BaseDir: dir, BodyMemory: testBodyMemory, Logger: logger})
+	if err != nil {
+		return nil, err
+	}
+	return p.(*Engine), nil
+}
+
 func TestLoadHostModuleWithoutCA(t *testing.T) {
 	dir := t.TempDir()
 	const source = `[General]
@@ -33,11 +45,11 @@ use-local-host-item-for-proxy = true
 		Modules:       []ModuleSource{{Link: "file://" + path}},
 		ScriptTimeout: time.Second, MemoryLimit: 16 << 20, MaxBodySize: 1 << 20, MaxConcurrentScripts: 1,
 	}
-	engine, err := prepare(t.Context(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, PrepareClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())}, "test")
+	engine, err := prepareStatusTestEngine(t.Context(), conf, dir, log.NewEntry(log.StandardLogger()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if engine.Status().Modules[0].HostMappings != 1 || len(engine.Plan().Destinations) != 1 || len(engine.Status().Modules[0].Warnings) != 0 {
+	if engine.Status().Modules[0].HostMappings != 1 || len(modulePlan(engine.options.HTTPPolicies, engine.options.Modules).Destinations) != 1 || len(engine.Status().Modules[0].Warnings) != 0 {
 		t.Fatalf("Host-only module failed to load or display mappings: %+v", engine.Status())
 	}
 	mitmPath := filepath.Join(dir, "mitm.sgmodule")
@@ -45,11 +57,11 @@ use-local-host-item-for-proxy = true
 		t.Fatal(err)
 	}
 	conf.Modules[0].Link = "file://" + mitmPath
-	engine, err = prepare(t.Context(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, PrepareClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())}, "test")
+	engine, err = prepareStatusTestEngine(t.Context(), conf, dir, log.NewEntry(log.StandardLogger()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "surge", Plugin: engine}); err == nil || !strings.Contains(err.Error(), "certificate authority") {
+	if _, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "surge", Plugin: engine, Plan: modulePlan(engine.options.HTTPPolicies, engine.options.Modules)}); err == nil || !strings.Contains(err.Error(), "certificate authority") {
 		t.Fatalf("MITM must still require a CA: %v", err)
 	}
 }
@@ -67,12 +79,13 @@ func TestLoadDNSHostWithoutCompatibilityWarning(t *testing.T) {
 		Modules:       []ModuleSource{{Name: "host-compatibility", Link: "file://" + path}},
 		ScriptTimeout: time.Second, MemoryLimit: 16 << 20, MaxBodySize: 1 << 20, MaxConcurrentScripts: 1,
 	}
-	engine, err := prepare(t.Context(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, PrepareClient: http.DefaultClient, Logger: log.NewEntry(logger)}, "test")
+	engine, err := prepareStatusTestEngine(t.Context(), conf, dir, log.NewEntry(logger))
 	if err != nil {
 		t.Fatal(err)
 	}
 	status := engine.Status().Modules[0]
-	if status.HostMappings != 1 || len(engine.Plan().Destinations) != 0 || len(engine.Plan().DNS) != 1 || len(status.Warnings) != 0 {
+	plan := modulePlan(engine.options.HTTPPolicies, engine.options.Modules)
+	if status.HostMappings != 1 || len(plan.Destinations) != 0 || len(plan.DNS) != 1 || len(status.Warnings) != 0 {
 		t.Fatalf("DNS Host plan: %+v", status)
 	}
 	if strings.Contains(output.String(), "level=warning") {
@@ -112,7 +125,7 @@ test=type=http-request,pattern=.,script-path=test.js,img-url=icon,wake-system=tr
 	for _, level := range []log.Level{log.InfoLevel, log.TraceLevel} {
 		output.Reset()
 		logger.SetLevel(level)
-		engine, err := prepare(context.Background(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, PrepareClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())}, "test")
+		engine, err := prepareStatusTestEngine(context.Background(), conf, dir, log.NewEntry(log.StandardLogger()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -139,7 +152,7 @@ test=type=http-request,pattern=.,script-path=test.js,img-url=icon,wake-system=tr
 		ModuleSource{Name: "broken", Link: "file:missing.sgmodule"},
 		ModuleSource{Name: "later", Link: "file:module.sgmodule"},
 	)
-	if _, err := prepare(context.Background(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, PrepareClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())}, "test"); err == nil {
+	if _, err := prepareStatusTestEngine(context.Background(), conf, dir, log.NewEntry(log.StandardLogger())); err == nil {
 		t.Fatal("missing module did not fail loading")
 	}
 	// Other modules may load or be canceled by the failure, but never fail.

@@ -11,7 +11,7 @@ import (
 	"github.com/jedib0t/go-pretty/v6/text"
 )
 
-func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
+func TestRenderPluginsRealisticSummaryAndMultibyteWrap(t *testing.T) {
 	withoutStatusColors(t)
 	snap := api.PluginStatus{
 		CompiledPlugins: []string{"bilijump", "surge", "youtube"},
@@ -39,7 +39,7 @@ func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
 		},
 	}
 
-	out := RenderMITM(snap, true)
+	out := RenderPlugins(snap, true)
 	if strings.Contains(out, "surge: enabled=true") {
 		t.Fatalf("redundant surge enabled=true appeared in summary:\n%s", out)
 	}
@@ -54,12 +54,12 @@ func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
 		"(11 zero counters hidden; -v for full)",
 	} {
 		if !strings.Contains(out, want) {
-			t.Fatalf("RenderMITM missing %q:\n%s", want, out)
+			t.Fatalf("RenderPlugins missing %q:\n%s", want, out)
 		}
 	}
 	for line := range strings.SplitSeq(out, "\n") {
 		if w := text.StringWidthWithoutEscSequences(line); w > 100 {
-			t.Fatalf("RenderMITM line exceeded 100 cols (%d): %q", w, line)
+			t.Fatalf("RenderPlugins line exceeded 100 cols (%d): %q", w, line)
 		}
 	}
 
@@ -74,7 +74,7 @@ func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
 			}`),
 		}},
 	}
-	cjkOut := RenderMITM(cjkSnap, true)
+	cjkOut := RenderPlugins(cjkSnap, true)
 	_, after, found := strings.Cut(cjkOut, "\n代理插件: ")
 	if !found {
 		t.Fatalf("missing CJK plugin summary:\n%s", cjkOut)
@@ -94,7 +94,7 @@ func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
 	}
 }
 
-func TestRenderMITMAdaptiveWidthAndColors(t *testing.T) {
+func TestRenderPluginsAdaptiveWidthAndColors(t *testing.T) {
 	withoutStatusColors(t)
 	withStatusTerminalWidth(t, 80)
 	colorsEnabled = true
@@ -113,22 +113,22 @@ func TestRenderMITMAdaptiveWidthAndColors(t *testing.T) {
 			},
 		},
 	}
-	out := RenderMITM(snap, true)
+	out := RenderPlugins(snap, true)
 	for line := range strings.SplitSeq(out, "\n") {
 		if w := text.StringWidthWithoutEscSequences(line); w > 80 {
-			t.Fatalf("RenderMITM exceeded 80 cols (%d): %q", w, line)
+			t.Fatalf("RenderPlugins exceeded 80 cols (%d): %q", w, line)
 		}
 	}
 	if !strings.Contains(out, colorize("active", text.FgGreen)) || !strings.Contains(out, colorize("denied 4", text.FgYellow)) {
-		t.Fatalf("RenderMITM missing semantic colors:\n%q", out)
+		t.Fatalf("RenderPlugins missing semantic colors:\n%q", out)
 	}
 	plain := text.StripEscape(out)
 	if !strings.Contains(plain, "model=alpha next") {
-		t.Fatalf("RenderMITM did not sanitize scalar string:\n%s", plain)
+		t.Fatalf("RenderPlugins did not sanitize scalar string:\n%s", plain)
 	}
 }
 
-func TestRenderMITMLargeIntegersAndOperationsSummary(t *testing.T) {
+func TestRenderPluginsLargeIntegersAndOperationsSummary(t *testing.T) {
 	withoutStatusColors(t)
 	withStatusTerminalWidth(t, 0)
 	snap := api.PluginStatus{
@@ -148,9 +148,9 @@ func TestRenderMITMLargeIntegersAndOperationsSummary(t *testing.T) {
 			},
 		},
 	}
-	out := RenderMITM(snap, true)
+	out := RenderPlugins(snap, true)
 	if strings.Contains(out, "e+07") {
-		t.Fatalf("RenderMITM printed scientific notation for large integer:\n%s", out)
+		t.Fatalf("RenderPlugins printed scientific notation for large integer:\n%s", out)
 	}
 	for _, want := range []string{
 		"memory_limit=67108864",
@@ -158,7 +158,7 @@ func TestRenderMITMLargeIntegersAndOperationsSummary(t *testing.T) {
 		"youtube-idle: no recorded operations",
 	} {
 		if !strings.Contains(out, want) {
-			t.Fatalf("RenderMITM missing %q:\n%s", want, out)
+			t.Fatalf("RenderPlugins missing %q:\n%s", want, out)
 		}
 	}
 }

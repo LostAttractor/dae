@@ -138,33 +138,32 @@ func explainAtoms(ctx context.Context, stage string, atoms []diagnosticAtom, sou
 	return steps, selected, terminal && !uncertain
 }
 
-// Explain uses the same predicate functions as RequestSelect/ResponseSelect.
+// ExplainDNS uses the same predicate functions as RequestSelect/ResponseSelect.
 // Reading an upstream's Raw URL never initializes its resolver or transport.
-func (s *Dns) Explain(ctx context.Context, input api.ExplainRequest, names []string) plugin.Explanation {
-	result := plugin.Explanation{Complete: true}
-	request, _ := plugin.DiagnosticDNSRequest(ctx)
-	question, ok := request.Question()
+func (s *Dns) ExplainDNS(ctx context.Context, req plugin.DNSExplainRequest, names []string) plugin.DNSExplanation {
+	result := plugin.DNSExplanation{Complete: true}
+	question, ok := req.Query.Question()
 	if !ok {
 		result.Complete = false
 		return result
 	}
-	q := input.DNS
+	q := req.DNS
 	if q == nil {
 		q = &api.DiagnosticDNS{}
 	} // Optional response assumptions, never the question.
 	qtype := question.Qtype
 
-	sip, sipErr := netip.ParseAddr(input.Context.SourceIP)
+	sip, sipErr := netip.ParseAddr(req.Context.SourceIP)
 	if sipErr != nil {
 		sip = netip.IPv4Unspecified()
 	}
-	dip, dipErr := netip.ParseAddr(input.Flow.Destination.IP)
+	dip, dipErr := netip.ParseAddr(req.Flow.Destination.IP)
 	if dipErr != nil {
 		dip = netip.IPv4Unspecified()
 	}
 	ifindex := uint32(0)
-	if input.Context.IfIndex != nil {
-		ifindex = *input.Context.IfIndex
+	if req.Context.IfIndex != nil {
+		ifindex = *req.Context.IfIndex
 	}
 	bitmap := s.reqMatcher.domainMatcher.MatchDomainBitmap(question.Name)
 	atoms := make([]diagnosticAtom, len(s.reqMatcher.matches))
@@ -174,11 +173,11 @@ func (s *Dns) Explain(ctx context.Context, input api.ExplainRequest, names []str
 		a := diagnosticAtom{hit: hit, not: match.Not, action: match.Upstream, expression: fmt.Sprintf("%v(%d)", match.Type, match.Value), actual: question.Name}
 		switch match.Type {
 		case consts.MatchType_SourceIpSet:
-			a.unknown, a.actual = sipErr != nil, input.Context.SourceIP
+			a.unknown, a.actual = sipErr != nil, req.Context.SourceIP
 		case consts.MatchType_IpSet:
-			a.unknown, a.actual = dipErr != nil, input.Flow.Destination.IP
+			a.unknown, a.actual = dipErr != nil, req.Flow.Destination.IP
 		case consts.MatchType_IfIndex:
-			a.unknown, a.actual = input.Context.IfIndex == nil, fmt.Sprint(ifindex)
+			a.unknown, a.actual = req.Context.IfIndex == nil, fmt.Sprint(ifindex)
 		case consts.MatchType_QType:
 			a.actual = dnsmessage.TypeToString[qtype]
 		}
@@ -203,9 +202,9 @@ func (s *Dns) Explain(ctx context.Context, input api.ExplainRequest, names []str
 	if complete && int(selected) < len(s.upstream) {
 		u := s.upstream[selected].Raw
 		result.Steps = append(result.Steps, api.ExplainStep{ID: "upstream", Stage: "dns_upstream", Expression: requestName(selected), Status: "selected", Match: "match", Reason: "configured_upstream", Targets: []string{u.Redacted()}, Action: u.Scheme})
-		result.Dials = s.upstream[selected].diagnosticDials(ctx)
-	} else if complete && input.Flow.Destination.IP != "" {
-		result.Dials = []plugin.DiagnosticDial{{Protocol: cmp.Or(input.Flow.Protocol, "udp"), Target: input.Flow.Destination}}
+		result.Dials = s.upstream[selected].diagnosticDials(req.Samples)
+	} else if complete && req.Flow.Destination.IP != "" {
+		result.Dials = []plugin.DiagnosticDial{{Protocol: cmp.Or(req.Flow.Protocol, "udp"), Target: req.Flow.Destination}}
 	}
 	responseFrom := DnsRequestOutboundIndex(selected)
 	if q.Upstream != "" {
@@ -247,10 +246,10 @@ func (s *Dns) Explain(ctx context.Context, input api.ExplainRequest, names []str
 	return result
 }
 
-func (u *UpstreamResolver) diagnosticDials(ctx context.Context) []plugin.DiagnosticDial {
+func (u *UpstreamResolver) diagnosticDials(samples *plugin.DiagnosticSamples) []plugin.DiagnosticDial {
 	scheme, hostname, port, path, _ := ParseRawUpstream(u.Raw)
 	endpoint := &Upstream{Scheme: scheme, Hostname: hostname, Port: port, Path: path, RawPath: u.Raw.RawPath, RawQuery: u.Raw.RawQuery}
-	addresses := plugin.SamplesForDiagnostics(ctx).Sample(u, func() []netip.Addr {
+	addresses := samples.Sample(u, func() []netip.Addr {
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		if u.upstream != nil {

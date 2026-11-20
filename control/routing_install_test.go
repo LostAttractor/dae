@@ -20,9 +20,9 @@ func TestRoutingInstallationDerivesSniffingFromProgram(t *testing.T) {
 		{name: "ordinary domain routing", routes: "domain(example.com) -> direct"},
 		{name: "IP DNAT", flow: "dip(192.0.2.1) -> dnat(198.51.100.1)"},
 		{name: "domain DNAT", flow: "domain(example.com) -> dnat(198.51.100.1)", want: true},
-		{name: "HTTP request capture", plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "192.0.2.1"}}}}}, want: true},
-		{name: "HTTP preserve route", plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com"}}, PreserveRoute: true}}}, want: true},
-		{name: "empty capture program", plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com", Exclude: true}}}}}},
+		{name: "HTTP request capture", plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "192.0.2.1"}}}}}, want: true},
+		{name: "HTTP preserve route", plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com"}}, PreserveRoute: true}}}, want: true},
+		{name: "empty capture program", plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com", Exclude: true}}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := outboundUsageConfig(t, "global {}\nrouting { fallback: direct }")

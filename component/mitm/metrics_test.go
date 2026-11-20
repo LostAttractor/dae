@@ -57,7 +57,7 @@ func assertPluginCounters(t *testing.T, metrics *Metrics, want map[string]float6
 func TestPluginMetricsPreparationReloadAndRemoval(t *testing.T) {
 	var metrics Metrics
 	var prepared []*metricsTestPlugin
-	definitions := map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, spec plugin.Spec, services plugin.Services) (plugin.Plugin, error) {
+	definitions := map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, spec plugin.Spec, services plugin.RuntimeServices) (plugin.Plugin, error) {
 		counter := prometheus.NewCounter(prometheus.CounterOpts{Name: "fixture_events_total", Help: "Fixture events."})
 		if err := services.Metrics.Register(counter); err != nil {
 			return nil, err
@@ -74,7 +74,7 @@ func TestPluginMetricsPreparationReloadAndRemoval(t *testing.T) {
 		for _, id := range ids {
 			specs = append(specs, plugin.Spec{ID: id, Type: "fixture"})
 		}
-		return loadTestPlugins(t.Context(), definitions, specs, Options{Metrics: &metrics}, plugin.Services{})
+		return loadTestPlugins(t.Context(), definitions, specs, Options{Metrics: &metrics}, plugin.ResourceServices{}, plugin.RuntimeServices{})
 	}
 	first, err := load("one", "removed")
 	if err != nil {
@@ -135,7 +135,7 @@ func TestPluginMetricsPreparationReloadAndRemoval(t *testing.T) {
 
 func TestPluginMetricDefinitionConflictRollsBack(t *testing.T) {
 	var first *metricsTestPlugin
-	definitions := map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, spec plugin.Spec, services plugin.Services) (plugin.Plugin, error) {
+	definitions := map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, spec plugin.Spec, services plugin.RuntimeServices) (plugin.Plugin, error) {
 		p := &metricsTestPlugin{counter: prometheus.NewCounter(prometheus.CounterOpts{Name: "fixture_events_total", Help: spec.ID})}
 		if err := services.Metrics.Register(p.counter); err != nil {
 			return nil, err
@@ -143,7 +143,7 @@ func TestPluginMetricDefinitionConflictRollsBack(t *testing.T) {
 		first = p
 		return p, nil
 	})}
-	host, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "one", Type: "fixture"}, {ID: "different-help", Type: "fixture"}}, Options{}, plugin.Services{})
+	host, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "one", Type: "fixture"}, {ID: "different-help", Type: "fixture"}}, Options{}, plugin.ResourceServices{}, plugin.RuntimeServices{})
 	if err == nil || host != nil || first == nil || !first.closed.Load() {
 		t.Fatalf("conflicting definitions were not rolled back: %v", err)
 	}
@@ -165,9 +165,9 @@ func (p *blockingMetricsPlugin) Collect(ch chan<- prometheus.Metric) {
 func TestPluginCloseJoinsInflightScrape(t *testing.T) {
 	var metrics Metrics
 	p := &blockingMetricsPlugin{started: make(chan struct{}), release: make(chan struct{}), desc: prometheus.NewDesc("fixture_blocking", "Blocking collector.", nil, nil)}
-	host, err := loadTestPlugins(t.Context(), map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, _ plugin.Spec, services plugin.Services) (plugin.Plugin, error) {
+	host, err := loadTestPlugins(t.Context(), map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, _ plugin.Spec, services plugin.RuntimeServices) (plugin.Plugin, error) {
 		return p, services.Metrics.Register(p)
-	})}, []plugin.Spec{{ID: "one", Type: "fixture"}}, Options{Metrics: &metrics}, plugin.Services{})
+	})}, []plugin.Spec{{ID: "one", Type: "fixture"}}, Options{Metrics: &metrics}, plugin.ResourceServices{}, plugin.RuntimeServices{})
 	if err != nil {
 		t.Fatal(err)
 	}

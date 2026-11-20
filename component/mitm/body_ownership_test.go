@@ -21,7 +21,7 @@ func TestRequestOwnershipEndsAfterUpstreamOrLocalResponse(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			budget := membuffer.NewBudget(1 << 20)
 			payload := strings.Repeat("final", 32768)
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 				return func(e *plugin.Exchange) (*plugin.Response, error) {
 					for _, text := range []string{"first", payload} {
 						view, err := membuffer.Copy([]byte(text), budget)
@@ -30,7 +30,7 @@ func TestRequestOwnershipEndsAfterUpstreamOrLocalResponse(t *testing.T) {
 						}
 						e.Request.Body().Replace(view)
 						view.Close()
-						snapshot, err := e.Request.Body().Snapshot(int64(len(payload)))
+						snapshot, err := e.Request.Body().Snapshot(e.Request.Head.Context(), int64(len(payload)))
 						snapshot.Close()
 						if err != nil {
 							return nil, err

@@ -3,6 +3,7 @@
 package plugin
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -34,14 +35,17 @@ func TestMessageObserve(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			budget := membuffer.NewBudget(tt.budget)
 			original := &countedBody{Reader: strings.NewReader("payload")}
-			r := NewRequest(&http.Request{Body: original, ContentLength: tt.length}, budget)
+			r, forward := NewHostRequest(&http.Request{Body: original, ContentLength: tt.length}, RequestOptions{Budget: budget})
 			var result string
 			calls := 0
-			stop := r.Body().Observe(tt.limit, func(data []byte) { result = string(data); calls++ })
+			stop, err := r.Body().Observe(tt.limit, func(data []byte) { result = string(data); calls++ })
+			if err != nil {
+				t.Fatal(err)
+			}
 			if original.reads != 0 {
 				t.Fatal("observer pre-read the body")
 			}
-			wire, err := r.Forward()
+			wire, err := forward()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -75,9 +79,12 @@ func TestMessageObserve(t *testing.T) {
 func TestMessageObservePreservesError(t *testing.T) {
 	budget := membuffer.NewBudget(4096)
 	original := &countedBody{Reader: &onceReadError{}}
-	r := NewRequest(&http.Request{Body: original, ContentLength: -1}, budget)
-	stop := r.Body().Observe(32, func([]byte) { t.Error("read error triggered the completion callback") })
-	wire, err := r.Forward()
+	r, forward := NewHostRequest(&http.Request{Body: original, ContentLength: -1}, RequestOptions{Budget: budget})
+	stop, err := r.Body().Observe(32, func([]byte) { t.Error("read error triggered the completion callback") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := forward()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,9 +100,12 @@ func TestMessageObserveConcurrentStopAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := membuffer.NewBudget(4096)
 		reader, writer := io.Pipe()
-		r := NewRequest(&http.Request{Body: reader, ContentLength: -1}, budget)
-		stop := r.Body().Observe(64, func([]byte) { t.Error("incomplete upload triggered the completion callback") })
-		wire, err := r.Forward()
+		r, forward := NewHostRequest(&http.Request{Body: reader, ContentLength: -1}, RequestOptions{Budget: budget})
+		stop, err := r.Body().Observe(64, func([]byte) { t.Error("incomplete upload triggered the completion callback") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := forward()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,11 +137,14 @@ func TestMessageObserveConcurrentStopAndClose(t *testing.T) {
 func TestMessageObserveStopSynchronizesCallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := membuffer.NewBudget(4096)
-		r := NewRequest(&http.Request{Body: io.NopCloser(strings.NewReader("x")), ContentLength: 1}, budget)
+		r, forward := NewHostRequest(&http.Request{Body: io.NopCloser(strings.NewReader("x")), ContentLength: 1}, RequestOptions{Budget: budget})
 		entered, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		value := ""
-		stop := r.Body().Observe(8, func(data []byte) { close(entered); <-release; value = string(data) })
-		wire, err := r.Forward()
+		stop, err := r.Body().Observe(8, func(data []byte) { close(entered); <-release; value = string(data) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := forward()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -177,12 +190,17 @@ func TestMessageObserveUpgrade(t *testing.T) {
 		Header: http.Header{"Connection": {"Upgrade"}, "Upgrade": {"test"}}, Body: source,
 	}, budget)
 	defer response.Close()
-	response.SetDelivery(DeliveryStreaming)
-	stop := response.Body().Observe(64, func([]byte) { t.Error("observer processed an upgraded connection") })
+	if err := response.SetDelivery(DeliveryStreaming); err != nil {
+		t.Fatal(err)
+	}
+	stop, err := response.Body().Observe(64, func([]byte) { t.Error("observer processed an upgraded connection") })
+	if err != nil {
+		t.Fatal(err)
+	}
 	if source.reads != 0 || source.closes != 0 {
 		t.Fatal("observer installation accessed the upgraded connection")
 	}
-	wire, delivery, err := response.TakeHTTP()
+	wire, delivery, err := TakeHTTPResponse(response)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,13 +239,18 @@ func TestMessageRepresentationOwnsDelivery(t *testing.T) {
 	budget := membuffer.NewBudget(4096)
 	original := &countedBody{Reader: strings.NewReader("original")}
 	r := NewResponse(&http.Response{StatusCode: 200, Body: original, ContentLength: 8, Header: http.Header{"Etag": {"original"}}}, budget)
-	r.SetDelivery(DeliveryStreaming)
-	stop := r.Body().Observe(64, func(data []byte) {
+	if err := r.SetDelivery(DeliveryStreaming); err != nil {
+		t.Fatal(err)
+	}
+	stop, err := r.Body().Observe(64, func(data []byte) {
 		if string(data) != "original" {
 			t.Error(string(data))
 		}
 	})
-	view, err := r.Body().Snapshot(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := r.Body().Snapshot(t.Context(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,12 +258,14 @@ func TestMessageRepresentationOwnsDelivery(t *testing.T) {
 	if r.Delivery() != DeliveryStreaming || r.Head.ContentLength != 8 || r.Head.Header.Get("ETag") != "original" {
 		t.Fatal("observation or snapshot changed the representation")
 	}
-	r.Body().Replace(view)
+	if err := r.Body().Replace(view); err != nil {
+		t.Fatal(err)
+	}
 	view.Close()
 	if r.Delivery() != DeliveryDefault || r.Head.Header.Get("ETag") != "" || original.closes != 1 {
 		t.Fatal("replacement did not atomically update delivery and ownership")
 	}
-	wire, delivery, err := r.TakeHTTP()
+	wire, delivery, err := TakeHTTPResponse(r)
 	if err != nil || delivery != DeliveryDefault {
 		t.Fatal(delivery, err)
 	}
@@ -250,8 +275,18 @@ func TestMessageRepresentationOwnsDelivery(t *testing.T) {
 	if err != nil || string(data) != "original" || budget.Status().Used != 0 || original.closes != 1 {
 		t.Fatal(string(data), err, budget.Status(), original.closes)
 	}
-	if _, _, err := r.TakeHTTP(); err == nil {
+	if _, _, err := TakeHTTPResponse(r); err == nil {
 		t.Fatal("final body cursor was acquired more than once")
+	}
+	// Post-seal edits return errors instead of panicking.
+	if err := r.SetDelivery(DeliveryStreaming); err == nil {
+		t.Fatal("SetDelivery after seal succeeded")
+	}
+	if _, err := r.Body().Observe(64, func([]byte) {}); err == nil {
+		t.Fatal("Observe after seal succeeded")
+	}
+	if err := r.Body().Replace(nil); err == nil {
+		t.Fatal("Replace(nil) succeeded")
 	}
 }
 
@@ -260,7 +295,9 @@ func TestMessageTransformInstallationIsTransactional(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			original := &countedBody{Reader: strings.NewReader("old")}
 			r := NewResponse(&http.Response{Header: http.Header{"Etag": {"original"}}, Body: original, ContentLength: 3}, membuffer.NewBudget(4096))
-			r.SetDelivery(DeliveryStreaming)
+			if err := r.SetDelivery(DeliveryStreaming); err != nil {
+				t.Fatal(err)
+			}
 			err := r.Body().Transform(func(input io.ReadCloser) (io.ReadCloser, error) {
 				switch action {
 				case "read":
@@ -303,15 +340,19 @@ func TestMessageTransformPublishesFinalTrailers(t *testing.T) {
 		raw.Trailer = http.Header{"Grpc-Status": {"0"}, "Etag": {"stale"}, "Content-Digest": {"stale"}}
 	}}
 	r := NewResponse(raw, membuffer.NewBudget(4096))
-	r.SetDelivery(DeliveryStreaming)
+	if err := r.SetDelivery(DeliveryStreaming); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.Body().Transform(func(source io.ReadCloser) (io.ReadCloser, error) { return source, nil }); err != nil {
 		t.Fatal(err)
 	}
 	if r.Head.ContentLength != -1 || r.Delivery() != DeliveryDefault {
 		t.Fatal("transform inherited the old representation metadata")
 	}
-	r.SetDelivery(DeliveryStreaming)
-	wire, mode, err := r.TakeHTTP()
+	if err := r.SetDelivery(DeliveryStreaming); err != nil {
+		t.Fatal(err)
+	}
+	wire, mode, err := TakeHTTPResponse(r)
 	if err != nil || mode != DeliveryStreaming {
 		t.Fatal(mode, err)
 	}
@@ -322,15 +363,25 @@ func TestMessageTransformPublishesFinalTrailers(t *testing.T) {
 	}
 }
 
-func TestMessageRejectsNativeBodyMutation(t *testing.T) {
-	request := NewRequest(&http.Request{}, membuffer.NewBudget(4096))
+func TestMessageRejectsNativeBodyMutationAndAllowsWithContext(t *testing.T) {
+	type ctxKey struct{}
+	req, forward := NewHostRequest(&http.Request{}, RequestOptions{Budget: membuffer.NewBudget(4096)})
+	req.WithContext(context.WithValue(req.Head.Context(), ctxKey{}, "ok"))
+	if req.Head.Context().Value(ctxKey{}) != "ok" {
+		t.Fatal("WithContext lost value")
+	}
+	if wire, err := forward(); err != nil || wire.Context().Value(ctxKey{}) != "ok" {
+		t.Fatalf("WithContext broke Forward: %v", err)
+	}
+
+	request, badForward := NewHostRequest(&http.Request{}, RequestOptions{Budget: membuffer.NewBudget(4096)})
 	request.Head.Body = http.NoBody
-	if _, err := request.Forward(); err == nil {
+	if _, err := badForward(); err == nil {
 		t.Fatal("Head.Body mutation was silently ignored")
 	}
 	response := NewResponse(&http.Response{Header: make(http.Header), Body: http.NoBody}, membuffer.NewBudget(4096))
 	response.Head = &http.Response{Header: make(http.Header), Body: http.NoBody}
-	if _, _, err := response.TakeHTTP(); err == nil {
+	if _, _, err := TakeHTTPResponse(response); err == nil {
 		t.Fatal("replacing the Head pointer was allowed")
 	}
 }

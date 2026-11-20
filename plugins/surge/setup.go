@@ -21,12 +21,15 @@ import (
 
 const maxConcurrentModuleLoads = 4
 
-var Plugin = plugin.Definition{Configure: Configure, Resources: prepareResources, Commands: Commands}
+var Plugin = plugin.Definition{Configure: Configure, Commands: Commands}
 
-func prepareModules(ctx context.Context, conf Config, services plugin.Services) (modules []*Module, err error) {
+func prepareModules(ctx context.Context, conf Config, services plugin.ResourceServices) (modules []*Module, err error) {
 	started := time.Now()
 	logger := services.Logger
-	client := services.PrepareClient
+	if logger == nil {
+		logger = log.NewEntry(log.StandardLogger())
+	}
+	client := services.HTTPClient
 	status := surgeapi.SurgeStatus{Enabled: true, Modules: make([]surgeapi.ModuleStatus, len(conf.Modules))}
 	for i, source := range conf.Modules {
 		name := source.Name
@@ -165,33 +168,33 @@ func applyModuleIsolation(module *Module, source ModuleSource) error {
 	return nil
 }
 
-func prepareResources(ctx context.Context, spec plugin.Spec, services plugin.Services) (plugin.Resources, error) {
-	conf, err := ParseConfig(spec.Config)
-	if err != nil {
-		return plugin.Resources{}, err
-	}
+func prepareResources(ctx context.Context, instanceID string, conf Config, services plugin.ResourceServices) (plugin.Prepared, error) {
 	modules, err := prepareModules(ctx, conf, services)
 	if err != nil {
-		return plugin.Resources{}, err
+		return plugin.Prepared{}, err
 	}
 	var key strings.Builder
 	for _, module := range modules {
 		key.WriteString(module.contentKey)
 	}
-	return plugin.Resources{Config: conf, Key: key.String(), Value: modules, Plan: new(modulePlan(conf.HTTPPolicies, modules))}, nil
+	plan := modulePlan(conf.HTTPPolicies, modules)
+	return plugin.Prepared{
+		Key:  key.String(),
+		Plan: plan,
+		Build: func(ctx context.Context, rt plugin.RuntimeServices) (plugin.Plugin, error) {
+			return buildEngine(ctx, instanceID, conf, modules, rt)
+		},
+		Commit: func(target plugin.Plugin) {
+			if engine, ok := target.(*Engine); ok {
+				engine.commitResources(modules)
+			}
+		},
+	}, nil
 }
 
-func prepare(ctx context.Context, conf Config, services plugin.Services, instanceID string) (*Engine, error) {
+func buildEngine(ctx context.Context, instanceID string, conf Config, modules []*Module, services plugin.RuntimeServices) (*Engine, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	modules, ok := services.Prepared.([]*Module)
-	if !ok {
-		var err error
-		modules, err = prepareModules(ctx, conf, services)
-		if err != nil {
-			return nil, err
-		}
 	}
 	var runtime *Runtime
 	needsRuntime := slices.ContainsFunc(modules, func(module *Module) bool {
@@ -200,10 +203,10 @@ func prepare(ctx context.Context, conf Config, services plugin.Services, instanc
 	if needsRuntime {
 		var storePath string
 		if conf.Store {
-			if services.BaseDir == "" || instanceID == "" || instanceID == "." || instanceID == ".." || filepath.Base(instanceID) != instanceID {
-				return nil, fmt.Errorf("surge: persistent store requires a base directory and a valid plugin instance ID")
+			if services.DataDir == "" {
+				return nil, fmt.Errorf("surge: persistent store requires a data directory")
 			}
-			storePath = filepath.Join(services.BaseDir, "plugins", instanceID, "surge-store.json")
+			storePath = filepath.Join(services.DataDir, "surge-store.json")
 		}
 		var err error
 		runtime, err = NewRuntime(ctx, RuntimeOptions{
@@ -222,34 +225,35 @@ func prepare(ctx context.Context, conf Config, services plugin.Services, instanc
 		}
 	}
 	engine, err := newEngine(ctx, EngineOptions{
-		Modules: modules, Runtime: runtime, Devices: services.Devices, IsolateLAN: conf.IsolateLAN,
+		InstanceID: instanceID,
+		Modules:    modules, Runtime: runtime, Devices: services.Devices, IsolateLAN: conf.IsolateLAN,
 		HTTPPolicies: conf.HTTPPolicies,
+		HTTPClient:   services.HTTPClient,
 		BodyMemory:   services.BodyMemory,
 		MaxBodySize:  conf.MaxBodySize, MaxConcurrentScripts: conf.MaxConcurrentScripts,
 		ScriptTimeout: conf.ScriptTimeout, Logger: services.Logger,
 	})
 	if err != nil {
-		err = errors.Join(err, runtime.Close())
+		return nil, errors.Join(err, runtime.Close())
 	}
-	return engine, err
+	if services.Metrics != nil {
+		if err := services.Metrics.Register(engine.metrics); err != nil {
+			return nil, errors.Join(fmt.Errorf("surge metrics: %w", err), engine.Close())
+		}
+	}
+	logModuleStatus(engine.Status(), services.Logger, instanceID)
+	return engine, nil
 }
 
-func Configure(spec plugin.Spec) (plugin.Factory, error) {
+func Configure(spec plugin.Spec) (plugin.Configured, error) {
 	conf, err := ParseConfig(spec.Config)
 	if err != nil {
-		return nil, err
+		return plugin.Configured{}, err
 	}
-	return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-		engine, err := prepare(ctx, conf, services, spec.ID)
-		if err != nil {
-			return nil, err
-		}
-		if services.Metrics != nil {
-			if err := services.Metrics.Register(engine.metrics); err != nil {
-				return nil, errors.Join(fmt.Errorf("surge metrics: %w", err), engine.Close())
-			}
-		}
-		logModuleStatus(engine.Status(), services.Logger, spec.ID)
-		return engine, nil
+	return plugin.Configured{
+		Config: conf,
+		Prepare: func(ctx context.Context, services plugin.ResourceServices) (plugin.Prepared, error) {
+			return prepareResources(ctx, spec.ID, conf, services)
+		},
 	}, nil
 }

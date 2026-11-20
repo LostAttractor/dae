@@ -241,7 +241,7 @@ func (c *ControlPlane) StatusSnapshot(version string) *api.StatusSnapshot {
 		Groups:                    c.groupStatuses(indexTrafficStats(traffic)),
 	}
 	snapshot.Uptime = time.Since(snapshot.StartedAt)
-	snapshot.PluginStatus = c.MITMStatus()
+	snapshot.PluginStatus = c.PluginStatus()
 	return snapshot
 }
 

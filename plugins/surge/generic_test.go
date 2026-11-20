@@ -12,8 +12,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
 func TestGenericDeclarations(t *testing.T) {
@@ -58,14 +59,14 @@ $httpClient.get("https://generic.test/", (error, response, body) => {
   $notification.post("manual", $script.type, previous || "first");
   const ignored = {}; ignored.self = ignored; $done(ignored); $done("also ignored");
 });`}, 1)
-		request := api.ScriptRunRequest{Script: "tool"}
-		if _, err := e.TriggerScript(t.Context(), request); !errors.Is(err, plugin.ErrScriptInactive) {
+		request := surgeapi.ScriptRunRequest{Script: "tool"}
+		if _, err := e.TriggerScript(t.Context(), request); !errors.Is(err, ErrScriptInactive) {
 			t.Fatalf("accepted before activation: %v", err)
 		}
 		if before := cronStatus(t, e, 0); before.State != "pending" || before.Type != "generic" {
 			t.Fatalf("pending status: %+v", before)
 		}
-		if plan := e.Plan(); !reflect.DeepEqual(plan, plugin.Plan{}) {
+		if plan := modulePlan(e.options.HTTPPolicies, e.options.Modules); !reflect.DeepEqual(plan, plugin.Plan{}) {
 			t.Fatalf("generic-only module requires interception: %+v", plan)
 		}
 		calls := 0
@@ -84,7 +85,7 @@ $httpClient.get("https://generic.test/", (error, response, body) => {
 		}
 		registry := surgeRegistry(t, e)
 		for run := uint64(1); run <= 2; run++ {
-			accepted, err := host.TriggerScript(t.Context(), "test", request)
+			accepted, err := triggerTestScript(t.Context(), host, "test", request)
 			if err != nil || accepted.Run != run || accepted.Module != "utilities" || accepted.Status.Type != "generic" || accepted.Status.State != "waiting" || !accepted.Status.NextRun.IsZero() {
 				t.Fatalf("acceptance: %+v %v", accepted, err)
 			}
@@ -104,10 +105,10 @@ $httpClient.get("https://generic.test/", (error, response, body) => {
 		if err := host.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := host.TriggerScript(t.Context(), "test", request); !errors.Is(err, plugin.ErrScriptInactive) {
+		if _, err := triggerTestScript(t.Context(), host, "test", request); !errors.Is(err, mitm.ErrActionUnavailable) {
 			t.Fatalf("host accepted after close: %v", err)
 		}
-		if _, err := e.TriggerScript(t.Context(), request); !errors.Is(err, plugin.ErrScriptInactive) {
+		if _, err := e.TriggerScript(t.Context(), request); !errors.Is(err, ErrScriptInactive) {
 			t.Fatalf("worker accepted after close: %v", err)
 		}
 		if status := cronStatus(t, e, 0); status.State != "stopped" || status.Runs != 2 {
@@ -137,7 +138,7 @@ timer=type=cron,cronexp="* * * * * *",timeout=10,script-path=timer.js`)
 			}
 		})}
 		host := startCronTestHost(t, e, client)
-		if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "manual"}); err != nil {
+		if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "manual"}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -148,7 +149,7 @@ timer=type=cron,cronexp="* * * * * *",timeout=10,script-path=timer.js`)
 			if status.Runs != 1 || status.State != state {
 				t.Fatalf("tasks bypassed shared slots: %+v", status)
 			}
-			if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: status.Name}); !errors.Is(err, plugin.ErrScriptBusy) {
+			if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: status.Name}); !errors.Is(err, ErrScriptBusy) {
 				t.Fatalf("overlapping trigger: %v", err)
 			}
 		}
@@ -159,11 +160,11 @@ timer=type=cron,cronexp="* * * * * *",timeout=10,script-path=timer.js`)
 				t.Fatalf("tasks did not share runtime/store: %+v", status)
 			}
 		}
-		if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "manual"}); err != nil {
+		if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "manual"}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "timer"}); err != nil {
+		if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "timer"}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -186,12 +187,12 @@ func TestGenericTimeoutAndRecovery(t *testing.T) {
 		m := cronModule(t, "[Script]\ntool=type=generic,timeout=0.1,script-path=tool.js")
 		e := cronTestEngine(t, m, map[string]string{"tool": `if ($persistentStore.read("done")) $done();`}, 1)
 		host := startCronTestHost(t, e, http.DefaultClient)
-		request := api.ScriptRunRequest{Script: "tool"}
+		request := surgeapi.ScriptRunRequest{Script: "tool"}
 		for _, waiting := range []bool{true, false} {
 			if waiting {
 				e.slots <- struct{}{}
 			}
-			if _, err := host.TriggerScript(t.Context(), "test", request); err != nil {
+			if _, err := triggerTestScript(t.Context(), host, "test", request); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()
@@ -207,7 +208,7 @@ func TestGenericTimeoutAndRecovery(t *testing.T) {
 		if !e.options.Runtime.data.write(t.Context(), testLocalScope, "done", "yes", false) {
 			t.Fatal("store write failed")
 		}
-		if _, err := host.TriggerScript(t.Context(), "test", request); err != nil {
+		if _, err := triggerTestScript(t.Context(), host, "test", request); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()

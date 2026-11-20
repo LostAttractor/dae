@@ -860,7 +860,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/plugins/{instance}/scripts/run": {
+    "/api/plugins/{instance}/actions/{action}": {
         parameters: {
             query?: never;
             header?: never;
@@ -870,30 +870,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Trigger an existing cron or generic task
-         * @description Requires administration. Returns 202 with an acceptance snapshot, status.scope, device-only status.mac and a per-scope task run number; execution uses daemon routing and continues after the HTTP response. Inspect plugin status for completion. Omitted mac always selects local execution without requiring LAN discovery, MITM or a CA. Explicit mac selects a currently MITM-enabled device only when the script isolates LAN clients; otherwise omit mac. Concurrent triggers for the same waiting/running scope or an explicitly selected disabled device return 409. Does not change its timer schedule. Unknown task/instance: 404; ambiguous name, invalid MAC or MAC selection on a non-isolated script: 400; inactive worker, unavailable device discovery, or canceled/timed-out admission: 503. Admission follows request and worker cancellation and has its own script-timeout budget, separate from accepted execution; discovery does not count as a run. Accepted tasks survive request cancellation. No inline scripts, source URLs, argument overrides or automatic retries.
+         * Invoke a plugin-defined administrative action
+         * @description Requires administration. Dispatches a plugin-defined action path (such as scripts/run or store/migrate) to the named live plugin instance. Request and response JSON schemas, status codes (for example 200 or 202), and action semantics are defined by each plugin's OpenAPI fragment. Unknown instance, unsupported action handler, or unknown action: 404; invalid JSON or arguments: 400; state conflict or busy resource: 409; inactive or unavailable runtime, or canceled/timed-out request: 503; internal error or published-but-unconfirmed persistence: 500.
          */
-        post: operations["triggerScript"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/plugins/{instance}/store/migrate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Move one device script storage partition
-         * @description Requires administration and a live plugin storage runtime. Synchronously moves all persistentStore keys from one device MAC to another in this instance, preserving keys and values and removing the source partition. No merging or overwriting: even an empty destination partition conflicts. Stop old-MAC traffic and background eligibility first. Device authorization, isolation, local storage, notifications and task counters are unchanged. A later execution for the old MAC can create a new partition. Source and destination need not be online or MITM-enabled. In-memory mode moves only current runtime data. The fixed five-second context bounds cancellable lock waits, not filesystem I/O. Busy protection covers this daemon and overlapping reload generations; stop script writers in other processes sharing the file. No automatic retries: timeout or connection loss does not prove the data was unchanged. A published-but-durability-unconfirmed error means the move already took effect.
-         */
-        post: operations["migrateScriptStore"];
+        post: operations["invokePluginAction"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1891,66 +1871,6 @@ export interface components {
              */
             status: "matched" | "missing" | "ambiguous";
         };
-        ScriptRunRequest: {
-            /** @description MITM-enabled target device MAC for a script with LAN isolation enabled. Omission always selects local execution. Scripts with LAN isolation disabled reject MAC selection; omit mac. */
-            mac?: string;
-            /** @description Required when the script name is not unique within the instance. */
-            module?: string;
-            script: string;
-        };
-        ScriptRunResponse: {
-            instance: string;
-            module: string;
-            run: number;
-            status: components["schemas"]["ScriptTaskStatus"];
-        };
-        ScriptStoreMigrateRequest: {
-            /** @description Source device: a nonzero unicast six-byte MAC, distinct from to_mac. */
-            from_mac: string;
-            /** @description Destination device: a nonzero unicast six-byte MAC with no existing storage partition. */
-            to_mac: string;
-        };
-        ScriptStoreMigrateResponse: {
-            /** @description Canonical source MAC. */
-            from_mac: string;
-            instance: string;
-            keys_moved: number;
-            /** @description Canonical destination MAC. */
-            to_mac: string;
-        };
-        /** @description One effective execution-scope row for a plugin-managed script definition. Surge always includes a local row and adds device rows only for scripts with LAN isolation enabled; unknown is not an executable target. Times and counters describe this scope's latest scheduled or manual attempt, including execution-slot waits. Only cron has a schedule and timezone; generic is ready when idle and active. Runtime success does not imply application-level success; errors are credential-free categories. Counters and history reset on reload. */
-        ScriptTaskStatus: {
-            cronexp?: string;
-            failures: number;
-            /** Format: int64 */
-            last_duration_ms: number;
-            /** @description Stable failure or skip category, such as timeout, canceled, error, http_client_unavailable, device_disabled or device_query_failed. No raw script exceptions or response bodies. */
-            last_error?: string;
-            /** Format: date-time */
-            last_finished_at?: string;
-            /** @enum {string} */
-            last_result?: "success" | "failed" | "skipped";
-            /** Format: date-time */
-            last_started_at?: string;
-            /** @enum {string} */
-            last_trigger?: "cron" | "http-api";
-            /** @description Host-confirmed target device MAC; present only when scope is device. */
-            mac?: string;
-            name: string;
-            /** Format: date-time */
-            next_run?: string;
-            runs: number;
-            /** @description Effective execution scope, not original request origin. Surge reports local or device explicitly; shared LAN execution is local. */
-            scope: string;
-            /** @description Schedule ticks merged during pending discovery or while this task was waiting/running, plus admitted tasks skipped because device eligibility was revoked or device discovery failed. */
-            skipped: number;
-            /** @enum {string} */
-            state: "unavailable" | "pending" | "ready" | "scheduled" | "waiting" | "running" | "unscheduled" | "stopped";
-            timeout_seconds: number;
-            timezone?: string;
-            /** @enum {string} */
-            type: "cron" | "generic";
-        };
         SelectionStatus: {
             degraded: boolean;
             /**
@@ -2513,71 +2433,50 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
-    triggerScript: {
+    invokePluginAction: {
         parameters: {
             query?: never;
             header: {
                 "X-Dae-API": "1";
             };
             path: {
+                /** @description Slash-separated plugin action name (for example scripts/run or store/migrate). */
+                action: string;
                 instance: string;
             };
             cookie?: never;
         };
-        requestBody: {
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["ScriptRunRequest"];
+                "application/json": unknown;
             };
         };
         responses: {
-            /** @description Script execution accepted */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScriptRunResponse"];
-                };
-            };
-            default: components["responses"]["Error"];
-        };
-    };
-    migrateScriptStore: {
-        parameters: {
-            query?: never;
-            header: {
-                "X-Dae-API": "1";
-            };
-            path: {
-                instance: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ScriptStoreMigrateRequest"];
-            };
-        };
-        responses: {
-            /** @description Partition moved; no stored values are returned */
+            /** @description Action completed synchronously */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ScriptStoreMigrateResponse"];
+                    "application/json": unknown;
                 };
             };
-            /** @description Invalid JSON or MACs, including equal MACs */
-            400: components["responses"]["Error"];
-            /** @description Instance or source partition not found */
-            404: components["responses"]["Error"];
-            /** @description Destination partition exists or a source/destination script is executing */
-            409: components["responses"]["Error"];
-            /** @description Migration failed, or was published but durability is unconfirmed; do not automatically retry */
-            500: components["responses"]["Error"];
-            /** @description Storage capability/runtime unavailable, retired instance or canceled/timed-out lock wait */
-            503: components["responses"]["Error"];
+            /** @description Action accepted for asynchronous execution */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Action completed with no response body */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             default: components["responses"]["Error"];
         };
     };

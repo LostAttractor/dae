@@ -8,19 +8,27 @@ import (
 	"fmt"
 
 	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/spf13/cobra"
 )
 
-func Commands(fetch cli.MITMSource, trigger cli.ScriptTrigger, migrate cli.ScriptStoreMigrator) []*cobra.Command {
-	return []*cobra.Command{NewSurgeStatusCommand(fetch), NewSurgeListCommand(fetch), NewSurgeRunCommand(fetch, trigger), NewSurgeStoreCommand(fetch, migrate)}
+var _ plugincli.CommandBuilder = Commands
+
+func Commands(services plugincli.Services) []*cobra.Command {
+	return []*cobra.Command{
+		NewSurgeStatusCommand(services.Status),
+		NewSurgeListCommand(services.Status),
+		NewSurgeRunCommand(services.Status, services.Action),
+		NewSurgeStoreCommand(services.Status, services.Action),
+	}
 }
 
-func NewSurgeStatusCommand(fetch cli.MITMSource) *cobra.Command {
+func NewSurgeStatusCommand(fetch plugincli.StatusSource) *cobra.Command {
 	var verbose bool
-	command := cli.NewReportCommand(fetch, func(cmd *cobra.Command, instances api.PluginStatus, theme clitable.Theme) error {
-		report, err := Surge(instances.Plugins)
+	command := plugincli.NewStatusCommand(fetch, func(cmd *cobra.Command, _ api.PluginStatus, instances []plugincli.DecodedInstance[surgeapi.SurgeStatus], theme clitable.Theme) error {
+		report, err := combineSurgeReports(instances)
 		if err != nil {
 			return err
 		}

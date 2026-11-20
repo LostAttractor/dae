@@ -47,6 +47,7 @@ type diagnosticState struct {
 	verifiedName      bool
 	routeEpoch        uint64
 	membershipAssumed bool
+	samples           *plugin.DiagnosticSamples
 }
 
 func diagnosticNetwork(request api.ExplainRequest, destination netip.Addr) (common.NetworkType, error) {
@@ -65,7 +66,8 @@ func diagnosticNetwork(request api.ExplainRequest, destination netip.Addr) (comm
 
 func (c *ControlPlane) diagnosticState(request api.ExplainRequest, input routingInput, matcher *RoutingMatcher) (*diagnosticState, error) {
 	s := &diagnosticState{matcher: matcher, names: make(map[uint8]string),
-		domains: make(map[netip.Addr]diagnosticDomain), evidence: []api.DomainEvidence{}, registered: make(map[string]bool), paired: make(map[string]map[netip.Addr]DomainVerification), clientSets: make(map[string]bool)}
+		domains: make(map[netip.Addr]diagnosticDomain), evidence: []api.DomainEvidence{}, registered: make(map[string]bool), paired: make(map[string]map[netip.Addr]DomainVerification), clientSets: make(map[string]bool),
+		samples: plugin.NewDiagnosticSamples()}
 	s.registeredCount, s.registryIPv4 = make(map[string]int), input.dst.Addr().Is4()
 	network, err := diagnosticNetwork(request, input.dst.Addr())
 	if err != nil {
@@ -425,7 +427,6 @@ func (s *diagnosticState) applyResolvedBinding(host string, chosen netip.Addr, c
 // Explain evaluates a pinned control-plane generation. Every comparison uses
 // the same copied rule tables, memberships, domain evidence and health samples.
 func (c *ControlPlane) Explain(ctx context.Context, request api.ExplainRequest, inherited bool) (*api.ExplainResponse, error) {
-	ctx = plugin.WithDiagnosticSamples(ctx)
 	if err := prepareDiagnosticRequest(&request); err != nil {
 		return nil, err
 	}
@@ -800,10 +801,37 @@ func (c *ControlPlane) explainPlugins(ctx context.Context, request api.ExplainRe
 		result.Decision.Missing = append(result.Decision.Missing, "hostname")
 		return false
 	}
-	output := host.Explain(ctx, request, dns)
+	if !dns {
+		output := host.ExplainHTTP(ctx, plugin.HTTPExplainRequest{Flow: request.Flow, Context: request.Context, Samples: state.samples})
+		result.Steps = append(result.Steps, output.Steps...)
+		if !output.Complete {
+			result.Decision.Complete = false
+			result.Decision.Outbound = ""
+			result.Notes = append(result.Notes, "A plugin requires runtime execution or additional context; subsequent routing is undetermined.")
+		}
+		if output.HTTP != nil && request.Flow.HTTP != nil && output.HTTP.URL != request.Flow.HTTP.URL {
+			result.Decision.Complete, result.Decision.Outbound = false, ""
+			result.Decision.Targets = []string{output.HTTP.URL}
+			result.Decision.Missing = append(result.Decision.Missing, "rewritten_target_address")
+		}
+		if output.Terminal {
+			result.Decision.Complete = output.Complete
+			result.Decision.Outbound = ""
+			result.Decision.Targets = nil
+			result.Decision.Verdict = "local_response"
+		}
+		return output.Terminal
+	}
+	output := host.ExplainDNS(ctx, plugin.DNSExplainRequest{
+		Query:   diagnosticDNSRequest(ctx),
+		Flow:    request.Flow,
+		DNS:     request.DNS,
+		Context: request.Context,
+		Samples: state.samples,
+	})
 	cacheHit := false
-	if dns && !output.Terminal && output.DNSQuery != nil {
-		query := *output.DNSQuery
+	if !output.Terminal && output.NextQuery != nil {
+		query := *output.NextQuery
 		candidates := output.Dials
 		if len(candidates) == 0 && query.Destination.IsValid() {
 			candidates = []plugin.DiagnosticDial{{Protocol: query.Network, Target: api.DiagnosticTarget{IP: query.Destination.Addr().String(), Port: int(query.Destination.Port())}}}
@@ -813,7 +841,11 @@ func (c *ControlPlane) explainPlugins(ctx context.Context, request api.ExplainRe
 			query, checkCache = c.diagnosticDNSUpstream(ctx, state, query, candidates)
 		}
 		if checkCache {
-			cache := host.ExplainDNSUpstream(ctx, request, query)
+			cache := host.ExplainDNSCache(ctx, plugin.DNSCacheExplainRequest{
+				Query:   query,
+				Context: request.Context,
+				Samples: state.samples,
+			})
 			output.Steps = append(output.Steps, cache.Steps...)
 			output.Complete = output.Complete && cache.Complete
 			cacheHit = output.Complete && cache.CacheHit
@@ -827,11 +859,6 @@ func (c *ControlPlane) explainPlugins(ctx context.Context, request api.ExplainRe
 		result.Decision.Complete = false
 		result.Decision.Outbound = ""
 		result.Notes = append(result.Notes, "A plugin requires runtime execution or additional context; subsequent routing is undetermined.")
-	}
-	if output.HTTP != nil && request.Flow.HTTP != nil && output.HTTP.URL != request.Flow.HTTP.URL {
-		result.Decision.Complete, result.Decision.Outbound = false, ""
-		result.Decision.Targets = []string{output.HTTP.URL}
-		result.Decision.Missing = append(result.Decision.Missing, "rewritten_target_address")
 	}
 	if output.Terminal {
 		result.Decision.Complete = output.Complete

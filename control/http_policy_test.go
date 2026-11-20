@@ -18,7 +18,6 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/internal/pluginctx"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
@@ -53,7 +52,7 @@ func TestHTTPPolicyOverridesRetainedOutbound(t *testing.T) {
 	client, closeClient := mitm.NewRoutedHTTPClient(planner.plan)
 	defer closeClient()
 	for _, policy := range []string{"", "DIRECT", "proxy", "DIRECT", "missing", "REJECT"} {
-		ctx := pluginctx.WithHTTPPolicy(t.Context(), policy)
+		ctx := plugin.WithHTTPPolicy(t.Context(), policy)
 		option, err := planner.originalRoute(ctx)
 		if policy == "missing" {
 			if err == nil {
@@ -98,7 +97,7 @@ func TestHTTPPolicyKeepsDestinationPredicates(t *testing.T) {
 	prepared := prepareFlowRulesForTest(t, "sip(192.0.2.10) && dip(192.0.2.20) && dport(80) -> dnat(198.51.100.9)", "dip(198.51.100.9) -> proxy(mark:91)")
 	plane.routingMatcher, _ = routingMatcherForTest(t, prepared)
 	plane.soMarkFromDae = 91
-	ctx := pluginctx.WithHTTPPolicy(t.Context(), "DIRECT")
+	ctx := plugin.WithHTTPPolicy(t.Context(), "DIRECT")
 	for _, test := range []struct {
 		source, destination, want string
 		mark                      uint32
@@ -123,7 +122,7 @@ func TestHTTPPolicyDoesNotFallBackFromUnavailableGroup(t *testing.T) {
 		[]*dialer.Dialer{d}, []*dialer.Annotation{{}}, dialer.DialerSelectionPolicy{})
 	t.Cleanup(func() { _ = group.Close() })
 	plane.outbounds[2] = group
-	ctx := pluginctx.WithHTTPPolicy(t.Context(), "unavailable")
+	ctx := plugin.WithHTTPPolicy(t.Context(), "unavailable")
 	option, err := plane.selectHTTPAddress(ctx, "tcp", param.Src, *param.routingResult, param.Domain, param.Dest)
 	if !errors.Is(err, outbound.ErrNoAliveDialer) || option != nil {
 		t.Fatalf("unavailable policy fell back to another outbound: %+v, %v", option, err)

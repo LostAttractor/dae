@@ -85,7 +85,7 @@ func integrationClient(t *testing.T, engine *integrationFixture, roots *x509.Cer
 		host = hosts[0]
 	} else {
 		var err error
-		host, err = mitm.New(engine.hostOptions, mitm.Instance{ID: "surge", Type: "surge", Plugin: engine.Engine})
+		host, err = mitm.New(engine.hostOptions, mitm.Instance{ID: "surge", Type: "surge", Plugin: engine.Engine, Plan: modulePlan(engine.options.HTTPPolicies, engine.options.Modules)})
 		if err != nil {
 			t.Fatal(err)
 		}

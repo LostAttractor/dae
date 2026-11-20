@@ -20,9 +20,9 @@ import (
 func TestStatusSeparatesHTTPFromLifecycle(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("http_disabled=%t", disabled), func(t *testing.T) {
-			plan := plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.test")}}, DNS: []plugin.DNSScope{{Names: []string{"example.test"}}}}
+			plan := plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.test")}}, DNS: []plugin.DNSScope{{Names: []string{"example.test"}}}}
 			host, err := New(Options{DisableHTTP: disabled, Authority: &localca.Authority{}},
-				Instance{ID: "http", Type: "mixed", Plugin: &testPlugin{plan: plan}},
+				Instance{ID: "http", Type: "mixed", Plugin: &testPlugin{plan: plan}, Plan: plan},
 				Instance{ID: "worker", Type: "worker", Plugin: &testPlugin{}})
 			if err != nil {
 				t.Fatal(err)
@@ -83,16 +83,17 @@ func (p *reportingPlugin) Report() any { return p.detail }
 func TestLoadIndependentFactoriesAndReports(t *testing.T) {
 	section := &config_parser.Section{Name: "example"}
 	client := &http.Client{}
+	budget := NewBodyMemoryBudget()
 	for _, label := range []string{"first", "second"} {
 		definitions := map[string]plugin.Definition{
-			"example": testDefinition(func(_ context.Context, spec plugin.Spec, services plugin.Services) (plugin.Plugin, error) {
-				if spec.Config != section || services.BaseDir != "/fixture" || services.PrepareClient != client || services.Logger.Data["plugin_instance"] != "instance" {
+			"example": testDefinition(func(_ context.Context, spec plugin.Spec, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				if spec.Config != section || services.BaseDir != "/fixture" || services.HTTPClient != client || services.Logger.Data["plugin_instance"] != "instance" {
 					t.Fatal("setup did not receive instance-local services")
 				}
 				return &reportingPlugin{Secret: "private-credential", detail: map[string]string{"label": label}}, nil
 			}),
 		}
-		host, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "instance", Type: "example", Config: section}}, Options{}, plugin.Services{BaseDir: "/fixture", PrepareClient: client})
+		host, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "instance", Type: "example", Config: section}}, Options{BodyMemory: budget}, plugin.ResourceServices{}, plugin.RuntimeServices{BaseDir: "/fixture", HTTPClient: client})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +112,7 @@ func TestLoadIndependentFactoriesAndReports(t *testing.T) {
 			if len(status.Plugins) != 1 || status.Plugins[0].State != state || string(status.Plugins[0].Details) != `{"label":"`+label+`"}` {
 				t.Fatalf("incorrect instance status: %+v", status)
 			}
-			if memory := status.BufferMemory; memory != api.BufferMemoryStatus(bodyMemory.Status()) {
+			if memory := status.BufferMemory; memory != api.BufferMemoryStatus(budget.Status()) {
 				t.Fatalf("lost process buffer budget: %+v", memory)
 			}
 			wire, err := json.Marshal(status)

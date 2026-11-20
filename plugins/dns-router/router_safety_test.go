@@ -24,7 +24,12 @@ import (
 func safetyRequest(qtype uint16) *plugin.DNSExchange {
 	m := new(dns.Msg).SetQuestion("test.example.", qtype)
 	wire, _ := m.Pack()
-	return &plugin.DNSExchange{DNSPacket: plugin.DNSWire(wire), Network: "udp", Source: netip.MustParseAddrPort("192.0.2.1:2345"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53"), RouteUpstream: routeDirect}
+	return plugin.NewDNSExchange(plugin.DNSRequest{
+		DNSPacket:           plugin.DNSWire(wire),
+		Network:             "udp",
+		Source:              netip.MustParseAddrPort("192.0.2.1:2345"),
+		OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53"),
+	}, plugin.DNSExchangeOptions{RouteUpstream: routeDirect})
 }
 
 // routeDirect is the host's upstream routing hook for a single direct egress.
@@ -265,11 +270,11 @@ func TestPreflightStaticRoutingAndDeferredResources(t *testing.T) {
 			}
 			if !test.valid {
 				started := false
-				definitions := map[string]plugin.Definition{"router": Plugin, "first": {Configure: func(plugin.Spec) (plugin.Factory, error) {
-					return func(context.Context, plugin.Services) (plugin.Plugin, error) {
+				definitions := map[string]plugin.Definition{"router": Plugin, "first": {Configure: func(plugin.Spec) (plugin.Configured, error) {
+					return plugin.Configured{Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
 						started = true
 						return nil, nil
-					}, nil
+					}}, nil
 				}}}
 				_, err := pluginhost.Configure(definitions, []plugin.Spec{{ID: "first", Type: "first"}, spec})
 				if err == nil || started {

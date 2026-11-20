@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-
-	"github.com/daeuniverse/dae/component/plugin"
 )
 
 func TestRuntimeStoreMigrationAcrossSymlinkFirstWrite(t *testing.T) {
@@ -47,7 +45,7 @@ func TestRuntimeStoreMigrationAcrossSymlinkFirstWrite(t *testing.T) {
 			if current != old {
 				t.Error("first write changed the store registry identity")
 			}
-			if moved, err := current.migrate(t.Context(), from, to); moved != 0 || !errors.Is(err, plugin.ErrScriptStoreBusy) {
+			if moved, err := current.migrate(t.Context(), from, to); moved != 0 || !errors.Is(err, ErrScriptStoreBusy) {
 				t.Fatalf("old generation execution did not block migration: moved=%d err=%v", moved, err)
 			}
 			if !old.write(t.Context(), testMACScope(from), "cookie", "after", false) {

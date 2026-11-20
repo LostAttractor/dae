@@ -23,11 +23,16 @@ func metricRouter(t *testing.T, config string) (*Router, *prometheus.Registry) {
 		t.Fatal(err)
 	}
 	registry := prometheus.NewPedanticRegistry()
-	factory, err := Configure(plugin.Spec{Config: sections[0]})
+	configured, err := Configure(plugin.Spec{Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := factory(t.Context(), plugin.Services{BaseDir: t.TempDir(), Metrics: registry})
+	dir := t.TempDir()
+	prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{BaseDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := prepared.Build(t.Context(), plugin.RuntimeServices{BaseDir: dir, Metrics: registry})
 	if err != nil {
 		t.Fatal(err)
 	}

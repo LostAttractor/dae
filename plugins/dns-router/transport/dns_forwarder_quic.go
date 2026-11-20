@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/common/netutils"
+	"github.com/daeuniverse/dae/pkg/dnswire"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	dns "github.com/daeuniverse/dae/plugins/dns-router/policy"
 	"github.com/daeuniverse/quic-go"
@@ -109,7 +109,7 @@ func packDoqQuery(msg *dnsmessage.Msg) (*dnsmessage.Msg, []byte, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("pack DNS packet: %w", err)
 	}
-	if err := netutils.CheckDnsMessageSize(len(unpaddedPayload)); err != nil {
+	if err := dnswire.CheckMessageSize(len(unpaddedPayload)); err != nil {
 		return nil, nil, err
 	}
 
@@ -153,7 +153,7 @@ func packDoqQuery(msg *dnsmessage.Msg) (*dnsmessage.Msg, []byte, error) {
 			return nil, nil, fmt.Errorf("pack padded DNS packet: %w", err)
 		}
 	}
-	if err := netutils.CheckDnsMessageSize(len(payload)); err != nil {
+	if err := dnswire.CheckMessageSize(len(payload)); err != nil {
 		return nil, nil, err
 	}
 	frame := make([]byte, 2+len(payload))
@@ -193,7 +193,7 @@ func resolvePreparedDoQ(stream doqStream, msg, query *dnsmessage.Msg, frame []by
 		return fmt.Errorf("read DoQ response: %w", err)
 	}
 	var response dnsmessage.Msg
-	if err := netutils.UnpackDnsMessage(responsePayload, &response); err != nil {
+	if err := dnswire.UnpackMessage(responsePayload, &response); err != nil {
 		return newDoqProtocolError(fmt.Errorf("unpack DoQ response: %w", err))
 	}
 	if err := validateDoqOptions(&response); err != nil {
@@ -202,7 +202,7 @@ func resolvePreparedDoQ(stream doqStream, msg, query *dnsmessage.Msg, frame []by
 	if hasDnsTransactionSignature(&response) {
 		return errors.New("DoQ forwarder cannot verify transaction signatures")
 	}
-	if err := netutils.ValidateDnsResponseAllowEmptyQuestion(query, &response, 0); err != nil {
+	if err := dnswire.ValidateResponseAllowEmptyQuestion(query, &response, 0); err != nil {
 		return newDoqProtocolError(err)
 	}
 

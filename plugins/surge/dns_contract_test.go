@@ -78,7 +78,7 @@ func TestDNSScriptMultiplePlainServersWithoutResolver(t *testing.T) {
 	started := make(chan struct{})
 	response, err := resolveHostServers(t.Context(), request, []string{"192.0.2.53", "192.0.2.54"}, func(ctx context.Context, query *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 		calls.Add(1)
-		if !query.Independent() || !query.ServerAssigned || query.Source != request.Source || query.Egress != request.Egress || query.Chain != request.Chain {
+		if !query.IsIndependent() || !query.ServerAssigned || query.Source != request.Source || query.Egress != request.Egress || query.Chain != request.Chain {
 			t.Error("DNS routing identity/lifetime lost")
 		}
 		if query.Destination.Addr().String() == "192.0.2.53" {

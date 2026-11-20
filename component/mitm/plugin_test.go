@@ -50,6 +50,13 @@ func response(body string) *http.Response {
 }
 func testHost(t testing.TB, options Options, instances ...Instance) *Host {
 	t.Helper()
+	for i := range instances {
+		if instances[i].owner == nil && instances[i].Plan.IsZero() {
+			if p, ok := instances[i].Plugin.(interface{ Plan() plugin.Plan }); ok {
+				instances[i].Plan = p.Plan()
+			}
+		}
+	}
 	h, err := New(options, instances...)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +74,7 @@ func TestPluginChainOrderAndScope(t *testing.T) {
 		if name == "excluded" {
 			scope = []string{"-api.example.com", "*"}
 		}
-		p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope(scope...)}}}, wrap: func(flow plugin.Flow, next plugin.Handler) plugin.Handler {
+		p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope(scope...)}}}, wrap: func(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			wraps++
 			if flow.Host != "api.example.com" {
 				t.Errorf("mutated connection identity: %+v", flow)
@@ -80,7 +87,7 @@ func TestPluginChainOrderAndScope(t *testing.T) {
 				return r, err
 			}
 		}}
-		instances = append(instances, Instance{ID: name, Type: "test", Plugin: p})
+		instances = append(instances, Instance{ID: name, Type: "test", Plugin: p, Plan: p.plan})
 	}
 	h := testHost(t, Options{Authority: &localca.Authority{}}, instances...)
 	chain := h.chain(plugin.Flow{Host: "api.example.com", Port: 443}, func(e *plugin.Exchange) (*plugin.Response, error) {
@@ -105,10 +112,10 @@ func TestPluginChainOrderAndScope(t *testing.T) {
 }
 
 func TestPluginLocalResponse(t *testing.T) {
-	p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("*")}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
+	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("*")}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
 		return func(e *plugin.Exchange) (*plugin.Response, error) { return e.NewResponse(response("local")), nil }
 	}}
-	h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{ID: "local", Plugin: p})
+	h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{ID: "local", Plugin: p, Plan: p.plan})
 	chain := h.chain(plugin.Flow{Host: "example.com", Port: 443}, func(*plugin.Exchange) (*plugin.Response, error) {
 		t.Error("local response reached upstream")
 		return nil, errors.New("unexpected upstream")
@@ -117,7 +124,7 @@ func TestPluginLocalResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _, err := r.TakeHTTP()
+	raw, _, err := plugin.TakeHTTPResponse(r)
 	if err != nil {
 		r.Close()
 		t.Fatal(err)
@@ -134,9 +141,9 @@ func TestPluginLocalResponse(t *testing.T) {
 
 func TestPluginHandoffResetsReadDeadlineAndBindsResponse(t *testing.T) {
 	var deadline time.Time
-	outer := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+	outer := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 		return func(e *plugin.Exchange) (*plugin.Response, error) {
-			_ = e.SetReadDeadline(time.Now().Add(time.Second))
+			_ = e.Request.SetReadDeadline(time.Now().Add(time.Second))
 			r, err := next(e)
 			if err == nil && r.Head.Request != e.Request.Head {
 				t.Error("downstream response has no associated exchange request")
@@ -152,15 +159,15 @@ func TestPluginHandoffResetsReadDeadlineAndBindsResponse(t *testing.T) {
 			return e.NewResponse(response("local")), nil
 		}
 	}}
-	h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{Plugin: outer}, Instance{Plugin: inner})
+	h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{Plugin: outer, Plan: outer.plan}, Instance{Plugin: inner, Plan: inner.plan})
 	chain := h.chain(plugin.Flow{Host: "example.com", Port: 443}, func(*plugin.Exchange) (*plugin.Response, error) {
 		t.Fatal("local response reached upstream")
 		return nil, nil
 	})
-	r, err := chain(&plugin.Exchange{
-		Request:         plugin.NewRequest(httptest.NewRequest("GET", "https://example.com/", nil), nil),
+	req, _ := plugin.NewHostRequest(httptest.NewRequest("GET", "https://example.com/", nil), plugin.RequestOptions{
 		SetReadDeadline: func(value time.Time) error { deadline = value; return nil },
 	})
+	r, err := chain(&plugin.Exchange{Request: req})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,12 +177,10 @@ func TestPluginHandoffResetsReadDeadlineAndBindsResponse(t *testing.T) {
 type workerPlugin struct {
 	testPlugin
 	started, stopped chan struct{}
-	client           *http.Client
 	closed           bool
 }
 
-func (p *workerPlugin) Run(ctx context.Context, client *http.Client) error {
-	p.client = client
+func (p *workerPlugin) Run(ctx context.Context) error {
 	close(p.started)
 	<-ctx.Done()
 	close(p.stopped)
@@ -183,9 +188,8 @@ func (p *workerPlugin) Run(ctx context.Context, client *http.Client) error {
 }
 func (p *workerPlugin) Close() error { p.closed = true; return nil }
 func TestPluginLifecycle(t *testing.T) {
-	client := &http.Client{}
 	p := &workerPlugin{started: make(chan struct{}), stopped: make(chan struct{})}
-	h := testHost(t, Options{HTTPClient: client}, Instance{ID: "worker", Plugin: p})
+	h := testHost(t, Options{}, Instance{ID: "worker", Plugin: p})
 	select {
 	case <-p.started:
 		t.Fatal("worker started in preparation")
@@ -198,9 +202,6 @@ func TestPluginLifecycle(t *testing.T) {
 	case <-p.started:
 	case <-time.After(time.Second):
 		t.Fatal("worker did not start")
-	}
-	if p.client != client {
-		t.Fatal("worker did not receive the runtime HTTP client")
 	}
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
@@ -225,12 +226,12 @@ func TestLoadRollsBackPreparedPlugins(t *testing.T) {
 	p := &workerPlugin{started: make(chan struct{}), stopped: make(chan struct{})}
 	name := "rollback_test"
 	definitions := map[string]plugin.Definition{
-		name: testDefinition(func(context.Context, plugin.Spec, plugin.Services) (plugin.Plugin, error) { return p, nil }),
-		"failing": testDefinition(func(context.Context, plugin.Spec, plugin.Services) (plugin.Plugin, error) {
+		name: testDefinition(func(context.Context, plugin.Spec, plugin.RuntimeServices) (plugin.Plugin, error) { return p, nil }),
+		"failing": testDefinition(func(context.Context, plugin.Spec, plugin.RuntimeServices) (plugin.Plugin, error) {
 			return nil, errors.New("resource preparation failed")
 		}),
 	}
-	_, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "first", Type: name}, {ID: "second", Type: "failing"}}, Options{}, plugin.Services{})
+	_, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "first", Type: name}, {ID: "second", Type: "failing"}}, Options{}, plugin.ResourceServices{}, plugin.RuntimeServices{})
 	if err == nil || !p.closed {
 		t.Fatalf("failed preparation leaked resources: err=%v closed=%v", err, p.closed)
 	}
@@ -242,7 +243,7 @@ func TestLoadRollsBackPreparedPlugins(t *testing.T) {
 }
 
 func TestHostRequiresCAForHTTPScopes(t *testing.T) {
-	_, err := New(Options{}, Instance{ID: "tls", Plugin: &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("*")}}}}})
+	_, err := New(Options{}, Instance{ID: "tls", Plugin: &testPlugin{}, Plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("*")}}}})
 	if err == nil {
 		t.Fatal("accepted HTTPS scope without a CA")
 	}
@@ -266,10 +267,10 @@ func TestRequestAuthority(t *testing.T) {
 		{"2001:db8::1", "[2001:db8::2]", 421},
 	} {
 		t.Run(test.host+"/"+test.authority, func(t *testing.T) {
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope(test.host)}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope(test.host)}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
 				return func(e *plugin.Exchange) (*plugin.Response, error) { return e.NewResponse(response("local")), nil }
 			}}
-			h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{ID: "test", Plugin: p})
+			h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{ID: "test", Plugin: p, Plan: p.plan})
 			handler, closeTransport := h.Handler("http", test.host, 80, nil)
 			defer closeTransport()
 			w := httptest.NewRecorder()

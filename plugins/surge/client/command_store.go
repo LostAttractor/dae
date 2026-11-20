@@ -8,13 +8,14 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/terminaltext"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/spf13/cobra"
 )
 
-func NewSurgeStoreCommand(fetch cli.MITMSource, migrate cli.ScriptStoreMigrator) *cobra.Command {
+func NewSurgeStoreCommand(fetch plugincli.StatusSource, action plugincli.ActionInvoker) *cobra.Command {
 	group := &cobra.Command{Use: "store", Short: "Manage device script storage in the daemon.", SilenceUsage: true}
 	var raw bool
 	command := &cobra.Command{
@@ -40,10 +41,10 @@ A timeout or connection failure does not prove the move was not published; do no
 			if [6]byte(from) == [6]byte(to) {
 				return fmt.Errorf("OLD_MAC and NEW_MAC are identical (%s): store migration requires two distinct nonzero unicast Ethernet MACs", from.String())
 			}
-			if fetch == nil || migrate == nil {
+			if fetch == nil || action == nil {
 				return fmt.Errorf("script storage migration is unavailable")
 			}
-			response, err := cli.WithProgress(cmd, "Migrating script storage...", func() (*api.ScriptStoreMigrateResponse, error) {
+			response, err := cli.WithProgress(cmd, "Migrating script storage...", func() (*surgeapi.ScriptStoreMigrateResponse, error) {
 				instances, err := fetch(cmd.Context())
 				if err != nil {
 					return nil, err
@@ -59,15 +60,19 @@ A timeout or connection failure does not prove the move was not published; do no
 					slices.Sort(ids)
 					return nil, fmt.Errorf("store migration requires exactly one Surge instance; found %d (%s); specify --instance", len(instances.Plugins), strings.Join(ids, ", "))
 				}
-				return migrate(cmd.Context(), instances.Plugins[0].ID, api.ScriptStoreMigrateRequest{
+				var result surgeapi.ScriptStoreMigrateResponse
+				if err := action(cmd.Context(), instances.Plugins[0].ID, "store/migrate", surgeapi.ScriptStoreMigrateRequest{
 					FromMAC: from.String(), ToMAC: to.String(),
-				})
+				}, &result); err != nil {
+					return nil, err
+				}
+				return &result, nil
 			})
 			if err != nil {
 				return err
 			}
 			if raw {
-				return cli.WriteJSON(cmd.OutOrStdout(), response)
+				return plugincli.WriteJSON(cmd.OutOrStdout(), response)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Moved %d keys in %s from %s to %s.\n", response.KeysMoved,
 				terminaltext.Line(response.Instance), terminaltext.Line(response.FromMAC), terminaltext.Line(response.ToMAC))

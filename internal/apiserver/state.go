@@ -3,9 +3,11 @@ package apiserver
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 
 	contract "github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/component/plugin"
 )
 
 // SelectorStore owns live selections and their persistent overrides.
@@ -18,12 +20,8 @@ type ProbeStore interface {
 	Probe(contract.ProbeRequest, string) (contract.ProbeResponse, error)
 }
 
-type ScriptStore interface {
-	TriggerScript(context.Context, string, contract.ScriptRunRequest) (contract.ScriptRunResponse, error)
-}
-
-type ScriptStoreMigrator interface {
-	MigrateScriptStore(context.Context, string, contract.ScriptStoreMigrateRequest) (contract.ScriptStoreMigrateResponse, error)
+type PluginActionStore interface {
+	InvokeAction(ctx context.Context, instance, action string, body json.RawMessage) (plugin.ActionResult, error)
 }
 
 // DeviceStore owns membership, MITM overrides, and atomic persistence.

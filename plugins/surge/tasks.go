@@ -12,16 +12,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/macaddr"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/robfig/cron/v3"
 	log "github.com/sirupsen/logrus"
 )
 
 var _ plugin.Worker = (*Engine)(nil)
-var _ plugin.ScriptTrigger = (*Engine)(nil)
 
 func parseCronSchedule(expression string) (cron.Schedule, error) {
 	fields := strings.Fields(expression)
@@ -57,14 +56,14 @@ type taskRunner struct {
 type scriptTask struct {
 	module     *Module
 	script     *Script
-	status     api.ScriptTaskStatus
+	status     surgeapi.ScriptTaskStatus
 	isolateLAN bool
 	targets    map[ScriptScope]*scriptTargetTask
 }
 
 type scriptTargetTask struct {
 	busy   bool
-	status api.ScriptTaskStatus
+	status surgeapi.ScriptTaskStatus
 }
 
 type taskRun struct {
@@ -109,7 +108,7 @@ func newTaskRunner(e *Engine) (*taskRunner, error) {
 			if runner == nil {
 				runner = &taskRunner{}
 			}
-			status := api.ScriptTaskStatus{Name: script.Name, Type: script.Type,
+			status := surgeapi.ScriptTaskStatus{Name: script.Name, Type: script.Type,
 				TimeoutSeconds: e.scriptTimeout(script).Seconds(), State: "pending"}
 			if script.Type == "cron" {
 				status.CronExp, status.Timezone = script.CronExp, time.Local.String()
@@ -255,7 +254,8 @@ func (c *taskRunner) idleState(job *scriptTask) string {
 	return "scheduled"
 }
 
-func (e *Engine) Run(ctx context.Context, client *http.Client) error {
+func (e *Engine) Run(ctx context.Context) error {
+	client := e.options.HTTPClient
 	c := e.tasks
 	if c == nil {
 		return nil
@@ -479,10 +479,10 @@ func (e *Engine) checkTaskDevice(ctx context.Context, scope ScriptScope) error {
 		return err
 	}
 	if check.result.err != nil || c.deviceApplied > check.result.id && c.lanQueryFailed {
-		return plugin.ErrScriptDeviceUnavailable
+		return ErrScriptDeviceUnavailable
 	}
 	if !check.result.devices[scope.MAC] || c.deviceApplied > check.result.id && !c.enabled[scope.MAC] {
-		return plugin.ErrScriptDeviceDisabled
+		return ErrScriptDeviceDisabled
 	}
 	return nil
 }
@@ -525,9 +525,9 @@ func (e *Engine) finishTask(run *taskRun, executed bool, err error) {
 	if err != nil {
 		result, reason = "failed", traceErrorReason(err)
 	}
-	if errors.Is(err, plugin.ErrScriptDeviceDisabled) {
+	if errors.Is(err, ErrScriptDeviceDisabled) {
 		result, reason = "skipped", "device_disabled"
-	} else if errors.Is(err, plugin.ErrScriptDeviceUnavailable) {
+	} else if errors.Is(err, ErrScriptDeviceUnavailable) {
 		result, reason = "skipped", "device_query_failed"
 	}
 	c := e.tasks
@@ -568,19 +568,19 @@ func (e *Engine) finishTask(run *taskRun, executed bool, err error) {
 }
 
 // The caller holds mu; resolve script definitions independently of device row counts.
-func (c *taskRunner) find(request api.ScriptRunRequest) (*scriptTask, error) {
+func (c *taskRunner) find(request surgeapi.ScriptRunRequest) (*scriptTask, error) {
 	var found *scriptTask
 	for _, job := range c.jobs {
 		if job.script.Name != request.Script || request.Module != "" && job.module.Name != request.Module {
 			continue
 		}
 		if found != nil {
-			return nil, plugin.ErrScriptAmbiguous
+			return nil, ErrScriptAmbiguous
 		}
 		found = job
 	}
 	if found == nil {
-		return nil, plugin.ErrScriptNotFound
+		return nil, ErrScriptNotFound
 	}
 	return found, nil
 }
@@ -597,32 +597,32 @@ func (e *Engine) startTask(job *scriptTask, scope ScriptScope, now time.Time, tr
 	e.tasks.signal()
 }
 
-func (e *Engine) TriggerScript(ctx context.Context, request api.ScriptRunRequest) (api.ScriptRunResponse, error) {
+func (e *Engine) TriggerScript(ctx context.Context, request surgeapi.ScriptRunRequest) (surgeapi.ScriptRunResponse, error) {
 	c := e.tasks
 	if c == nil {
-		return api.ScriptRunResponse{}, plugin.ErrScriptNotFound
+		return surgeapi.ScriptRunResponse{}, ErrScriptNotFound
 	}
 	scope := ScriptScope{Kind: ScriptScopeLocal}
 	if request.MAC != "" {
 		mac, err := macaddr.ParseClient(request.MAC)
 		if err != nil {
-			return api.ScriptRunResponse{}, plugin.ErrScriptDeviceInvalid
+			return surgeapi.ScriptRunResponse{}, ErrScriptDeviceInvalid
 		}
 		scope = ScriptScope{Kind: ScriptScopeDevice, MAC: mac}
 	}
 	c.mu.Lock()
 	if !c.active || c.ctx.Err() != nil {
 		c.mu.Unlock()
-		return api.ScriptRunResponse{}, plugin.ErrScriptInactive
+		return surgeapi.ScriptRunResponse{}, ErrScriptInactive
 	}
 	job, err := c.find(request)
 	if err != nil {
 		c.mu.Unlock()
-		return api.ScriptRunResponse{}, err
+		return surgeapi.ScriptRunResponse{}, err
 	}
 	if scope.Kind == ScriptScopeDevice && !job.isolateLAN {
 		c.mu.Unlock()
-		return api.ScriptRunResponse{}, plugin.ErrScriptDeviceUnsupported
+		return surgeapi.ScriptRunResponse{}, ErrScriptDeviceUnsupported
 	}
 	workerCtx := c.ctx
 	var deviceQueryID uint64
@@ -637,7 +637,7 @@ func (e *Engine) TriggerScript(ctx context.Context, request api.ScriptRunRequest
 	stop := context.AfterFunc(workerCtx, cancel)
 	defer stop()
 	if err := ctx.Err(); err != nil {
-		return api.ScriptRunResponse{}, err
+		return surgeapi.ScriptRunResponse{}, err
 	}
 	var devices taskDeviceResult
 	if scope.Kind == ScriptScopeDevice {
@@ -646,26 +646,26 @@ func (e *Engine) TriggerScript(ctx context.Context, request api.ScriptRunRequest
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ctx.Err() != nil {
-		return api.ScriptRunResponse{}, ctx.Err()
+		return surgeapi.ScriptRunResponse{}, ctx.Err()
 	}
 	if !c.active || c.ctx != workerCtx || workerCtx.Err() != nil {
-		return api.ScriptRunResponse{}, plugin.ErrScriptInactive
+		return surgeapi.ScriptRunResponse{}, ErrScriptInactive
 	}
 	if scope.Kind == ScriptScopeDevice {
 		e.applyTaskDevices(devices)
 		if c.lanQueryFailed {
-			return api.ScriptRunResponse{}, plugin.ErrScriptDeviceUnavailable
+			return surgeapi.ScriptRunResponse{}, ErrScriptDeviceUnavailable
 		}
 		if !c.enabled[scope.MAC] {
-			return api.ScriptRunResponse{}, plugin.ErrScriptDeviceDisabled
+			return surgeapi.ScriptRunResponse{}, ErrScriptDeviceDisabled
 		}
 	}
 	target := job.targets[scope]
 	if target.busy {
-		return api.ScriptRunResponse{}, plugin.ErrScriptBusy
+		return surgeapi.ScriptRunResponse{}, ErrScriptBusy
 	}
 	e.startTask(job, scope, time.Now(), "http-api")
 	status := target.status
 	status.NextRun = job.status.NextRun
-	return api.ScriptRunResponse{Module: job.module.Name, Run: status.Runs, Status: status}, nil
+	return surgeapi.ScriptRunResponse{Instance: e.options.InstanceID, Module: job.module.Name, Run: status.Runs, Status: status}, nil
 }

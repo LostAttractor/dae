@@ -18,7 +18,7 @@ import (
 	"github.com/daeuniverse/dae/internal/apiserver"
 )
 
-var metricsHandler = newRuntimeMetricsHandler(func() (control.RegistryUsage, bool) { return control.RegistryUsage{}, false })
+var metricsHandler = newRuntimeMetricsHandler(func() (control.RegistryUsage, bool) { return control.RegistryUsage{}, false }, nil)
 
 func freeLocalPort(t *testing.T) uint16 {
 	t.Helper()
@@ -77,7 +77,7 @@ func TestMetricsServerContinuesAfterExternalCounterFailure(t *testing.T) {
 func TestMetricsReportsCurrentDNSRegistryUsage(t *testing.T) {
 	usage := control.RegistryUsage{UserUsed: 3, MemoryUsed: 300, MemoryLimit: 800, IncompleteBuckets: 1, OmittedPairs: 4}
 	available := false
-	handler := newRuntimeMetricsHandler(func() (control.RegistryUsage, bool) { return usage, available })
+	handler := newRuntimeMetricsHandler(func() (control.RegistryUsage, bool) { return usage, available }, nil)
 	scrape := func() string {
 		t.Helper()
 		response := httptest.NewRecorder()

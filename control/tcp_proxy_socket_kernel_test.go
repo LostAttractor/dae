@@ -132,7 +132,7 @@ func TestTCPProxyTupleKeepsAcceptedSocket(t *testing.T) {
 						}
 					}
 					prepared := prepareFlowRulesForTest(t, "", "")
-					prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
+					prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
 					builder, _ := routingMatcherForTest(t, prepared)
 					builder.bpf = state
 					if err := builder.BuildKernspace(); err != nil {

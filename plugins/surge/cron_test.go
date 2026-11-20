@@ -17,11 +17,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/membuffer"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -60,7 +60,7 @@ func cronModule(t *testing.T, text string) *Module {
 	return m
 }
 
-func cronStatus(t *testing.T, e *Engine, index int) api.ScriptTaskStatus {
+func cronStatus(t *testing.T, e *Engine, index int) surgeapi.ScriptTaskStatus {
 	t.Helper()
 	status := e.Status()
 	if len(status.Modules) != 1 || len(status.Modules[0].Tasks) <= index {
@@ -71,7 +71,9 @@ func cronStatus(t *testing.T, e *Engine, index int) api.ScriptTaskStatus {
 
 func startCronTestHost(t *testing.T, e *Engine, client *http.Client) *mitm.Host {
 	t.Helper()
-	h, err := mitm.New(mitm.Options{HTTPClient: client}, mitm.Instance{ID: "test", Type: "surge", Plugin: e})
+	e.options.InstanceID = "test"
+	e.options.HTTPClient = client
+	h, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +83,22 @@ func startCronTestHost(t *testing.T, e *Engine, client *http.Client) *mitm.Host 
 	t.Cleanup(func() { _ = h.Close() })
 	synctest.Wait()
 	return h
+}
+
+func triggerTestScript(ctx context.Context, host *mitm.Host, instance string, req surgeapi.ScriptRunRequest) (*surgeapi.ScriptRunResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	result, err := host.InvokeAction(ctx, instance, "scripts/run", body)
+	if err != nil {
+		return nil, err
+	}
+	response, ok := result.Body.(surgeapi.ScriptRunResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected scripts/run body %T", result.Body)
+	}
+	return &response, nil
 }
 
 func TestCronExpressionsAndParameters(t *testing.T) {
@@ -174,7 +192,7 @@ const ignored = {}; ignored.self = ignored; $done(ignored); $done({body:"ignored
 		if err != nil || before.State != "pending" || !before.NextRun.IsZero() || count != nil {
 			t.Fatalf("cron ran before activation: %+v, count=%v, error=%v", before, count, err)
 		}
-		if plan := e.Plan(); !reflect.DeepEqual(plan, plugin.Plan{}) {
+		if plan := modulePlan(e.options.HTTPPolicies, e.options.Modules); !reflect.DeepEqual(plan, plugin.Plan{}) {
 			t.Fatalf("cron-only module changed interception/routing: %+v", plan)
 		}
 		host := startCronTestHost(t, e, http.DefaultClient)
@@ -302,7 +320,8 @@ job=type=cron,cronexp="*/10 * * * * *",timeout=0.1,script-path=job.js`)
 func TestCronRequiresBackgroundClientAndHandlesImpossibleDates(t *testing.T) {
 	m := cronModule(t, "[Script]\nx=type=cron,cronexp=0 0 31 2 *,script-path=x.js")
 	e := cronTestEngine(t, m, map[string]string{"x": "$done();"}, 1)
-	if err := e.Run(t.Context(), nil); err == nil || cronStatus(t, e, 0).LastError != "http_client_unavailable" {
+	e.options.HTTPClient = nil
+	if err := e.Run(t.Context()); err == nil || cronStatus(t, e, 0).LastError != "http_client_unavailable" {
 		t.Fatalf("missing routed client silently used default transport: %v", err)
 	}
 	runtimeFakeClockTest(t, func(t *testing.T) {
@@ -311,7 +330,7 @@ func TestCronRequiresBackgroundClientAndHandlesImpossibleDates(t *testing.T) {
 		if status := cronStatus(t, e, 0); status.State != "unscheduled" || !status.NextRun.IsZero() {
 			t.Fatalf("impossible schedule has a next run: %+v", status)
 		}
-		if err := e.Run(t.Context(), http.DefaultClient); err == nil {
+		if err := e.Run(t.Context()); err == nil {
 			t.Fatal("started a second scheduler")
 		}
 		_ = host.Close()
@@ -322,8 +341,9 @@ func TestTasksDoNotChangeExistingHTTPPlan(t *testing.T) {
 	base := "[MITM]\nhostname=target.example:8443\n[Host]\n192.0.2.1=198.51.100.1\n"
 	plain := cronTestEngine(t, cronModule(t, base), nil, 1)
 	withTasks := cronTestEngine(t, cronModule(t, base+"[Script]\nx=type=cron,cronexp=5 9 * * *,script-path=x.js\ny=type=generic,script-path=x.js"), map[string]string{"x": "$done();", "y": "$done();"}, 1)
-	if !reflect.DeepEqual(plain.Plan(), withTasks.Plan()) {
-		t.Fatalf("tasks changed the HTTP or destination routing plan: %+v -> %+v", plain.Plan(), withTasks.Plan())
+	plainPlan, withTasksPlan := modulePlan(plain.options.HTTPPolicies, plain.options.Modules), modulePlan(withTasks.options.HTTPPolicies, withTasks.options.Modules)
+	if !reflect.DeepEqual(plainPlan, withTasksPlan) {
+		t.Fatalf("tasks changed the HTTP or destination routing plan: %+v -> %+v", plainPlan, withTasksPlan)
 	}
 }
 
@@ -389,7 +409,9 @@ if (typeof $request !== "undefined") {
 					t.Fatalf("capture did not populate persistent store: %v", err)
 				}
 				runtimeFakeClockTest(t, func(t *testing.T) {
-					host, err := mitm.New(mitm.Options{Authority: &localca.Authority{}, HTTPClient: client}, mitm.Instance{ID: "task", Type: "surge", Plugin: e})
+					e.options.InstanceID = "task"
+					e.options.HTTPClient = client
+					host, err := mitm.New(mitm.Options{Authority: &localca.Authority{}}, mitm.Instance{ID: "task", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -399,7 +421,7 @@ if (typeof $request !== "undefined") {
 					}
 					synctest.Wait()
 					if mode == "manual" {
-						if _, err := host.TriggerScript(t.Context(), "task", api.ScriptRunRequest{Script: m.TaskScripts[0].Name}); err != nil {
+						if _, err := triggerTestScript(t.Context(), host, "task", surgeapi.ScriptRunRequest{Script: m.TaskScripts[0].Name}); err != nil {
 							t.Fatal(err)
 						}
 					} else {
@@ -419,9 +441,10 @@ if (typeof $request !== "undefined") {
 func TestCronCanceledBeforeActivation(t *testing.T) {
 	m := cronModule(t, "[Script]\nx=type=cron,cronexp=* * * * * *,script-path=x.js")
 	e := cronTestEngine(t, m, map[string]string{"x": "$done();"}, 1)
+	e.options.HTTPClient = http.DefaultClient
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := e.Run(ctx, http.DefaultClient); !errors.Is(err, context.Canceled) {
+	if err := e.Run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if status := cronStatus(t, e, 0); status.State != "stopped" || status.Runs != 0 {

@@ -28,7 +28,7 @@ func TestMITMSlowHTTPExchange(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/scoped=%t/%s", protocol, scoped, slow), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						authority, roots := http3TestAuthority(t)
-						p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: true}}},
+						p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: true}}},
 							wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler { return next }}
 						host := testHost(t, Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, Instance{Plugin: p})
 						upstream := func(context.Context, string, string) (net.Conn, error) {

@@ -137,7 +137,7 @@ DOMAIN,tracker.example,REJECT
 	assertScopeModules(t, engine, "app.bilibili.com", 80, "allowed")
 	assertScopeModules(t, engine, "api.cloudflare.com", 443)
 	assertScopeModules(t, engine, "tracker.example", 443)
-	rules := engine.Plan().Routes
+	rules := modulePlan(engine.options.HTTPPolicies, engine.options.Modules).Routes
 	if len(rules) != 2 || rules[0].Outbound.Name != "direct" || rules[0].AndFunctions[0].Params[0].Val != "api.cloudflare.com" || rules[1].Outbound.Name != "block" || rules[1].AndFunctions[0].Params[0].Val != "tracker.example" {
 		t.Fatalf("HTTP scope filtering removed or changed module routing rules: %+v", rules)
 	}

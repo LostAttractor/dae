@@ -54,12 +54,12 @@ func TestRegexBudgetAcrossHTTPDirections(t *testing.T) {
 	e := testProxyEngine(t, "[Header Rewrite]\nhttp-request . header-add X-Request yes\nhttp-response . header-add X-Response yes", "")
 	e.slots = make(chan struct{}, 1)
 	r := httptest.NewRequestWithContext(t.Context(), "GET", "https://example.test/", nil)
-	controlledRequest := plugin.NewRequest(r, e.options.BodyMemory)
+	controlledRequest, forward := newTestHostRequest(r, e.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledRequest.Body().Close() })
 	if _, err := e.processRequest(&plugin.Exchange{Request: controlledRequest}); err != nil {
 		t.Fatal(err)
 	}
-	r = forwardTestRequest(t, controlledRequest)
+	r = forward(t)
 	b := r.Context().Value(regexBudgetKey{}).(*regexBudget)
 	if b.operations != 1 {
 		t.Fatal("request did not consume shared budget", b.operations)
@@ -71,7 +71,7 @@ func TestRegexBudgetAcrossHTTPDirections(t *testing.T) {
 	response := &http.Response{Request: r, StatusCode: 200, Header: make(http.Header), Body: http.NoBody}
 	controlledResponse := plugin.NewResponse(response, e.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledResponse.Close() })
-	if err := e.processResponse(controlledResponse, nil); !errors.Is(err, errRegexBudget) || response.Header.Get("X-Response") != "" {
+	if err := testProcessResponse(e, controlledResponse, nil); !errors.Is(err, errRegexBudget) || response.Header.Get("X-Response") != "" {
 		t.Fatalf("response reset request budget: %v %v", err, response.Header)
 	}
 	if len(e.slots) != 0 || r.Context().Value(executionSlotKey{}) != nil {
@@ -106,7 +106,7 @@ func TestRegexAggregateCPUIsBounded(t *testing.T) {
 		t.Fatalf("unbounded HTTP rule work: %v (%v)", err, time.Since(start))
 	}
 	start = time.Now()
-	result := e.Explain(t.Context(), api.ExplainRequest{Flow: api.DiagnosticFlow{Destination: api.DiagnosticTarget{Port: 443}, HTTP: &api.DiagnosticHTTP{URL: url}}})
+	result := e.ExplainHTTP(t.Context(), plugin.HTTPExplainRequest{Flow: api.DiagnosticFlow{Destination: api.DiagnosticTarget{Port: 443}, HTTP: &api.DiagnosticHTTP{URL: url}}})
 	if result.Complete || time.Since(start) > 2*time.Second {
 		t.Fatalf("unbounded diagnostic work: complete=%v (%v)", result.Complete, time.Since(start))
 	}

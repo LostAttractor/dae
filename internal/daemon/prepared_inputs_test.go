@@ -43,14 +43,16 @@ func TestReplacementPreparationAppliesLogLevel(t *testing.T) {
 	}
 	stop := errors.New("stop before kernel checks")
 	definitions := map[string]plugin.Definition{"fixture": {
-		Configure: func(plugin.Spec) (plugin.Factory, error) {
-			return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-				return nil, errors.New("unexpected plugin construction")
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Preflight: func(context.Context) error {
+					log.Debug("fixture debug message")
+					return stop
+				},
+				Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+					return nil, errors.New("unexpected plugin construction")
+				},
 			}, nil
-		},
-		Preflight: func(context.Context, plugin.Spec) error {
-			log.Debug("fixture debug message")
-			return stop
 		},
 	}}
 	if _, err := prepareReplacementInputs(t.Context(), path, preflightRequest{}, definitions); !errors.Is(err, stop) {
@@ -94,26 +96,29 @@ routing { fallback: direct }`, server.URL, server.URL)
 		t.Fatal(err)
 	}
 	definitions := map[string]plugin.Definition{"fixture": {
-		Configure: func(plugin.Spec) (plugin.Factory, error) {
-			return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-				t.Fatal("input preparation constructed a live plugin")
-				return nil, nil
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Prepare: func(ctx context.Context, services plugin.ResourceServices) (plugin.Prepared, error) {
+					source, err := resource.Parse(server.URL+"/module", "")
+					if err != nil {
+						return plugin.Prepared{}, err
+					}
+					value, _, err := (resource.Cache{Namespace: "fixture"}).Load(ctx, services.HTTPClient,
+						resource.LoadOptions{Key: source.Location, MaxBytes: 1024}, func(read resource.ReadFunc) (string, error) {
+							result, err := read(source, resource.ReadOptions{MaxBytes: 1024})
+							return string(result.Data), err
+						})
+					if err == nil && value != "static module" {
+						err = errors.New("unexpected module")
+					}
+					return plugin.Prepared{
+						Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+							t.Fatal("input preparation constructed a live plugin")
+							return nil, nil
+						},
+					}, err
+				},
 			}, nil
-		},
-		Resources: func(ctx context.Context, _ plugin.Spec, services plugin.Services) (plugin.Resources, error) {
-			source, err := resource.Parse(server.URL+"/module", "")
-			if err != nil {
-				return plugin.Resources{}, err
-			}
-			value, _, err := (resource.Cache{Namespace: "fixture"}).Load(ctx, services.PrepareClient,
-				resource.LoadOptions{Key: source.Location, MaxBytes: 1024}, func(read resource.ReadFunc) (string, error) {
-					result, err := read(source, resource.ReadOptions{MaxBytes: 1024})
-					return string(result.Data), err
-				})
-			if err == nil && value != "static module" {
-				err = errors.New("unexpected module")
-			}
-			return plugin.Resources{Plan: new(plugin.Plan)}, err
 		},
 	}}
 	prepare := func(ctx context.Context) *controlInputs {
@@ -133,7 +138,7 @@ routing { fallback: direct }`, server.URL, server.URL)
 		}
 		plane, err := control.NewUserspaceControlPlane(ctx, control.UserspaceResources{}, inputs.rules, inputs.nodes, conf, nil,
 			func(client *http.Client) (control.PreparedMITM, error) {
-				return loadMITM(ctx, conf, nil, client, nil, plugins, nil, []string{dir}, nil)
+				return loadMITM(ctx, conf, nil, client, nil, plugins, nil, []string{dir}, nil, nil)
 			})
 		if err != nil {
 			t.Fatal(err)

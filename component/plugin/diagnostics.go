@@ -10,26 +10,70 @@ import (
 	dns "github.com/miekg/dns"
 )
 
-// Explainer is an optional pure capability. Implementations must not perform
-// network I/O, invoke scripts, update metrics, refresh LRU entries or acquire
-// connection leases. Inputs carry data only, never execution services.
-type Explainer interface {
-	Explain(context.Context, api.ExplainRequest) Explanation
+// HTTPExplainer is an optional pure capability explaining HTTP middleware
+// behavior without performing network I/O, invoking scripts, or mutating state.
+type HTTPExplainer interface {
+	ExplainHTTP(ctx context.Context, req HTTPExplainRequest) HTTPExplanation
 }
 
-type Explanation struct {
+// DNSExplainer is an optional pure capability explaining DNS middleware
+// behavior without performing network I/O, invoking scripts, or mutating state.
+type DNSExplainer interface {
+	ExplainDNS(ctx context.Context, req DNSExplainRequest) DNSExplanation
+}
+
+// DNSCacheExplainer is an optional pure capability explaining raw upstream DNS
+// cache lookup without mutating LRU state or counters.
+type DNSCacheExplainer interface {
+	ExplainDNSCache(ctx context.Context, req DNSCacheExplainRequest) DNSCacheExplanation
+}
+
+type HTTPExplainRequest struct {
+	Flow    api.DiagnosticFlow
+	Context api.DiagnosticContext
+	Samples *DiagnosticSamples
+}
+
+type HTTPExplanation struct {
 	Steps    []api.ExplainStep
 	Complete bool
 	Terminal bool
-	// Declarative transformations carry private copies, including all DNS flags
-	// and EDNS options. A terminal DNS message may instead contain a local reply.
+	// HTTP carries a private copy of declarative HTTP transformations.
 	HTTP *api.DiagnosticHTTP
-	DNS  *dns.Msg
+}
+
+type DNSExplainRequest struct {
+	Query   DNSRequest
+	Flow    api.DiagnosticFlow
+	DNS     *api.DiagnosticDNS
+	Context api.DiagnosticContext
+	Samples *DiagnosticSamples
+}
+
+type DNSExplanation struct {
+	Steps    []api.ExplainStep
+	Complete bool
+	Terminal bool
+	// Response carries a local terminal DNS reply (private copy) when Terminal is true,
+	// or a declarative query rewrite when Terminal is false.
+	Response *dns.Msg
+	// NextQuery optionally overrides the query reaching subsequent DNS middleware
+	// and the raw upstream boundary.
+	NextQuery *DNSRequest
 	// Dials are possible first transport attempts owned by this middleware.
 	// Multiple entries remain candidates, never an invented race winner.
 	Dials []DiagnosticDial
-	// DNSQuery is the query reaching the raw upstream boundary after middleware.
-	DNSQuery *DNSRequest
+}
+
+type DNSCacheExplainRequest struct {
+	Query   DNSRequest
+	Context api.DiagnosticContext
+	Samples *DiagnosticSamples
+}
+
+type DNSCacheExplanation struct {
+	Steps    []api.ExplainStep
+	Complete bool
 	// CacheHit describes a raw upstream answer, not a final policy response.
 	CacheHit bool
 }
@@ -40,22 +84,6 @@ type DiagnosticDial struct {
 	Target   api.DiagnosticTarget
 }
 
-type diagnosticDNSKey struct{}
-
-// WithDiagnosticDNSRequest carries the canonical query and any known routing identity.
-// Leave Upstream empty until the actual endpoint and routing policy are known.
-func WithDiagnosticDNSRequest(ctx context.Context, request DNSRequest) context.Context {
-	return context.WithValue(ctx, diagnosticDNSKey{}, request)
-}
-
-// DiagnosticDNSRequest returns query data even when routing identity is incomplete.
-func DiagnosticDNSRequest(ctx context.Context) (DNSRequest, bool) {
-	request, ok := ctx.Value(diagnosticDNSKey{}).(DNSRequest)
-	return request, ok
-}
-
-type diagnosticSamplesKey struct{}
-
 // DiagnosticSamples pins non-mutating observations for one explanation and its
 // comparisons. Keys must be comparable and include the plugin instance.
 type DiagnosticSamples struct {
@@ -63,23 +91,22 @@ type DiagnosticSamples struct {
 	values map[any]any
 }
 
-func WithDiagnosticSamples(ctx context.Context) context.Context {
-	return context.WithValue(ctx, diagnosticSamplesKey{}, &DiagnosticSamples{values: make(map[any]any)})
+// NewDiagnosticSamples creates a sample cache for one diagnostic session.
+func NewDiagnosticSamples() *DiagnosticSamples {
+	return &DiagnosticSamples{values: make(map[any]any)}
 }
 
-func SamplesForDiagnostics(ctx context.Context) *DiagnosticSamples {
-	samples, _ := ctx.Value(diagnosticSamplesKey{}).(*DiagnosticSamples)
-	return samples
-}
-
-// Returned values must be treated as immutable. A standalone plugin call
-// without a session still samples exactly once for that call.
+// Sample reads and memoizes one immutable observation by key. A nil receiver
+// still calls read once for standalone invocations.
 func (s *DiagnosticSamples) Sample[T any](key any, read func() T) T {
 	if s == nil {
 		return read()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.values == nil {
+		s.values = make(map[any]any)
+	}
 	if value, ok := s.values[key]; ok {
 		return value.(T)
 	}

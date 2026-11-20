@@ -55,7 +55,7 @@ func TestOperationNotifyReadyFailure(t *testing.T) {
 		options: Options{Startup: startup}, operations: newOperations(),
 		conf: mitmConfigForTest(t, `plugins { fixture {} }`),
 		definitions: map[string]plugin.Definition{"fixture": {
-			Configure: func(plugin.Spec) (plugin.Factory, error) {
+			Configure: func(plugin.Spec) (plugin.Configured, error) {
 				if err := socket.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 					t.Fatal(err)
 				}
@@ -68,7 +68,7 @@ func TestOperationNotifyReadyFailure(t *testing.T) {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
-				return nil, errors.New("fixture preparation failed")
+				return plugin.Configured{}, errors.New("fixture preparation failed")
 			},
 		}},
 	}

@@ -49,7 +49,9 @@ func TestUpstreamQueryRecordsOneOutcomePerCache(t *testing.T) {
 				}
 				caches, recorders = append(caches, cache), append(recorders, cache)
 			}
-			query := (&DNSExchange{SelectCaches: func(DNSPacket) []DNSUpstreamCache { return caches }}).UpstreamQuery()
+			query := NewDNSExchange(DNSRequest{}, DNSExchangeOptions{
+				SelectCaches: func(DNSPacket) []DNSUpstreamCache { return caches },
+			}).UpstreamQuery()
 			delivered := new(DNSResponse) // A network answer unless a cache replays one.
 			for range test.lookups {
 				prepared, err := query.Prepare(t.Context(), DNSUpstream{Network: "udp", Address: netip.MustParseAddrPort("192.0.2.53:53")})

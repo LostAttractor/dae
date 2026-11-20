@@ -10,6 +10,13 @@ import (
 )
 
 func TestOpenAPIMatchesWireTypes(t *testing.T) {
-	schemas := testutil.LoadSchemas(t, "../../../docs/api/openapi.json", "openapi.json")
-	schemas.Check(t, reflect.TypeFor[SurgeStatus]())
+	schemas := testutil.LoadSchemas(t, "openapi.json")
+	schemas.Check(t,
+		reflect.TypeFor[SurgeStatus](),
+		reflect.TypeFor[ScriptTaskStatus](),
+		reflect.TypeFor[ScriptRunRequest](),
+		reflect.TypeFor[ScriptRunResponse](),
+		reflect.TypeFor[ScriptStoreMigrateRequest](),
+		reflect.TypeFor[ScriptStoreMigrateResponse](),
+	)
 }

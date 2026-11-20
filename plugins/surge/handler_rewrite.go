@@ -64,8 +64,8 @@ func scriptMatchURLs(target *url.URL, host, sni string) []string {
 }
 
 func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Response, err error) {
-	r, client, setReadDeadline := exchange.Request.Head, exchange.Client, exchange.SetReadDeadline
-	finish, err := e.beginHTTPProcessing(r, "http-request")
+	r, client := exchange.Request.Head, exchange.Client
+	finish, err := e.beginHTTPProcessing(exchange.Request, "http-request")
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +107,7 @@ func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Res
 	canReplaceBody := len(r.TransferEncoding) == 0 && !strings.EqualFold(r.Header.Get("Expect"), "100-continue")
 	var raw *membuffer.View
 	if s.RequiresBody {
-		raw, err = e.snapshotHTTPBody(r.Context(), exchange.Request.Body(), e.scriptBodyLimit(s), setReadDeadline)
+		raw, err = e.snapshotHTTPBody(r.Context(), exchange.Request.Body(), e.scriptBodyLimit(s))
 		if errors.Is(err, membuffer.ErrBudgetExhausted) {
 			execution.outcome, execution.reason = "skipped", traceErrorReason(err)
 			e.logRequest(r, fmt.Sprintf("Surge script %q skipped; forwarding original request", s.Name), err)
@@ -184,9 +184,9 @@ func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Res
 	return nil, nil
 }
 
-func (e *Engine) processResponse(response *plugin.Response, client *http.Client) (err error) {
-	r := response.Head
-	finish, err := e.beginHTTPProcessing(r.Request, "http-response")
+func (e *Engine) processResponse(exchange *plugin.Exchange, response *plugin.Response) (err error) {
+	r, client := response.Head, exchange.Client
+	finish, err := e.beginHTTPProcessing(exchange.Request, "http-response")
 	if err != nil {
 		return err
 	}
@@ -217,7 +217,7 @@ func (e *Engine) processResponse(response *plugin.Response, client *http.Client)
 	editBody := s.RequiresBody && responseBodyReplaceable(r.Request.Method, r.StatusCode)
 	var raw *membuffer.View
 	if editBody {
-		raw, err = e.snapshotHTTPBody(r.Request.Context(), response.Body(), e.scriptBodyLimit(s), nil)
+		raw, err = e.snapshotHTTPBody(r.Request.Context(), response.Body(), e.scriptBodyLimit(s))
 		if errors.Is(err, membuffer.ErrTooLarge) || errors.Is(err, membuffer.ErrBudgetExhausted) {
 			execution.outcome, execution.reason = "skipped", traceErrorReason(err)
 			e.logRequest(r.Request, fmt.Sprintf("Surge script %q skipped; forwarding original response", s.Name), err)

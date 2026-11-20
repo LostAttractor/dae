@@ -129,7 +129,8 @@ func TestHTTP3MITMPluginsAndTrailers(t *testing.T) {
 		_, _ = w.Write([]byte("upstream"))
 		w.Header().Set("Grpc-Status", "0")
 	}))
-	p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(flow plugin.Flow, next plugin.Handler) plugin.Handler {
+	bodyMemory := NewBodyMemoryBudget()
+	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 		if !flow.Source.IsValid() || !flow.Destination.IsValid() {
 			t.Errorf("missing original flow addresses: %+v", flow)
 		}
@@ -142,7 +143,7 @@ func TestHTTP3MITMPluginsAndTrailers(t *testing.T) {
 			if e.Request.Head.URL.Path == "/local" {
 				return e.NewResponse(response("local")), nil
 			}
-			if err := e.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			if err := e.Request.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 				t.Errorf("HTTP/3 body read deadline unsupported: %v", err)
 			}
 			view, err := membuffer.Copy([]byte("modified request"), bodyMemory)
@@ -156,7 +157,7 @@ func TestHTTP3MITMPluginsAndTrailers(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			snapshot, err := r.Body().Snapshot(1 << 20)
+			snapshot, err := r.Body().Snapshot(e.Request.Head.Context(), 1<<20)
 			if err != nil {
 				_ = r.Close()
 				return nil, err
@@ -172,7 +173,7 @@ func TestHTTP3MITMPluginsAndTrailers(t *testing.T) {
 			return r, nil
 		}
 	}}
-	host := testHost(t, Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, Instance{Plugin: p})
+	host := testHost(t, Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}, BodyMemory: bodyMemory}, Instance{Plugin: p})
 	client, served, tcpDials := http3TestClient(t, host, roots, "example.com", upstream)
 	var requests sync.WaitGroup
 	for range 4 {
@@ -246,7 +247,7 @@ func TestHTTP3MITMTLSIdentity(t *testing.T) {
 	for _, name := range []string{"example.com", "127.0.0.1"} {
 		t.Run(name, func(t *testing.T) {
 			authority, roots := http3TestAuthority(t)
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope(name)}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope(name)}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
 				return func(e *plugin.Exchange) (*plugin.Response, error) { return e.NewResponse(response("local")), nil }
 			}}
 			host := testHost(t, Options{Authority: authority}, Instance{Plugin: p})
@@ -417,7 +418,7 @@ func TestHTTP3UpstreamPreservesPacketDialerSemantics(t *testing.T) {
 func TestHTTP3MITMMultipleConnectionsOnOneAssociation(t *testing.T) {
 	authority, roots := http3TestAuthority(t)
 	var wraps atomic.Int32
-	p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
+	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
 		local := wraps.Add(1)
 		return func(e *plugin.Exchange) (*plugin.Response, error) {
 			connection, _ := plugin.IDs(e.Request.Head.Context())

@@ -15,7 +15,7 @@ import (
 func TestCertificateSelectionIsLocal(t *testing.T) {
 	for _, preserve := range []bool{true, false} {
 		authority, roots := http3TestAuthority(t)
-		p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: preserve}}}}
+		p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: preserve}}}}
 		h := testHost(t, Options{Authority: authority}, Instance{Plugin: p})
 		left, right := net.Pipe()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

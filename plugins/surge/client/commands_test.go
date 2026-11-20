@@ -17,12 +17,13 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/internal/testutil"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/spf13/cobra"
 )
 
-func TestMITMCommandsUseAPIAndScopeReports(t *testing.T) {
+func TestPluginCommandsUseAPIAndScopeReports(t *testing.T) {
 	t.Setenv("DAE_API_ENDPOINT", "http://127.0.0.1:1")
 	t.Setenv("DAE_API_KEY", "report-secret")
 	instances := []api.PluginInstanceStatus{
@@ -74,7 +75,7 @@ func TestMITMCommandsUseAPIAndScopeReports(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			before := queries.Load()
-			command := cli.NewMITMCommand(map[string]cli.MITMCommands{"surge": Commands})
+			command := cli.NewPluginsCommand(map[string]plugincli.CommandBuilder{"surge": Commands})
 			var output bytes.Buffer
 			command.SetOut(&output)
 			command.SetErr(&output)
@@ -117,12 +118,12 @@ func TestSurgeRunSelectsDefinitionsNotScopeRows(t *testing.T) {
 		modules   []surgeapi.ModuleStatus
 		ambiguous bool
 	}{
-		{name: "local and device rows", mac: mac, modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "local"}, {Name: "job", Scope: "device", MAC: mac}}}}},
-		{name: "one device never auto selected", modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "local"}, {Name: "job", Scope: "device", MAC: mac}}}}},
-		{name: "multiple devices", mac: mac, modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}, {Name: "job", Scope: "device", MAC: "02:00:00:00:00:51"}}}}},
-		{name: "omitted MAC remains local with multiple devices", modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}, {Name: "job", Scope: "device", MAC: "02:00:00:00:00:51"}}}}},
-		{name: "no devices still selects definition", modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "local", State: "ready"}}}}},
-		{name: "different modules remain ambiguous", ambiguous: true, modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}}}, {Name: "other", Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}}}}},
+		{name: "local and device rows", mac: mac, modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "local"}, {Name: "job", Scope: "device", MAC: mac}}}}},
+		{name: "one device never auto selected", modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "local"}, {Name: "job", Scope: "device", MAC: mac}}}}},
+		{name: "multiple devices", mac: mac, modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}, {Name: "job", Scope: "device", MAC: "02:00:00:00:00:51"}}}}},
+		{name: "omitted MAC remains local with multiple devices", modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}, {Name: "job", Scope: "device", MAC: "02:00:00:00:00:51"}}}}},
+		{name: "no devices still selects definition", modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "local", State: "ready"}}}}},
+		{name: "different modules remain ambiguous", ambiguous: true, modules: []surgeapi.ModuleStatus{{Name: "tools", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}}}, {Name: "other", Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "device", MAC: mac}}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			details, err := json.Marshal(surgeapi.SurgeStatus{Enabled: true, Modules: test.modules})
@@ -133,16 +134,18 @@ func TestSurgeRunSelectsDefinitionsNotScopeRows(t *testing.T) {
 				return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "personal", Type: "surge", Details: details}}}, nil
 			}
 			calls := 0
-			command := NewSurgeRunCommand(fetch, func(_ context.Context, instance string, request api.ScriptRunRequest) (*api.ScriptRunResponse, error) {
+			command := NewSurgeRunCommand(fetch, func(_ context.Context, instance, action string, req, resp any) error {
 				calls++
-				if instance != "personal" || request.Module != "tools" || request.Script != "job" || request.MAC != test.mac {
-					t.Fatalf("selection changed: instance=%s request=%+v", instance, request)
+				request := req.(surgeapi.ScriptRunRequest)
+				if action != "scripts/run" || instance != "personal" || request.Module != "tools" || request.Script != "job" || request.MAC != test.mac {
+					t.Fatalf("selection changed: action=%s instance=%s request=%+v", action, instance, request)
 				}
 				scope := "local"
 				if request.MAC != "" {
 					scope = "device"
 				}
-				return &api.ScriptRunResponse{Instance: instance, Module: request.Module, Status: api.ScriptTaskStatus{Name: request.Script, Type: "generic", Scope: scope, MAC: request.MAC}}, nil
+				*resp.(*surgeapi.ScriptRunResponse) = surgeapi.ScriptRunResponse{Instance: instance, Module: request.Module, Status: surgeapi.ScriptTaskStatus{Name: request.Script, Type: "generic", Scope: scope, MAC: request.MAC}}
+				return nil
 			})
 			var output bytes.Buffer
 			command.SetOut(&output)
@@ -174,7 +177,7 @@ func TestReportCommandsPreserveCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	fetch := func(ctx context.Context) (api.PluginStatus, error) { return api.PluginStatus{}, ctx.Err() }
-	for _, command := range []*cobra.Command{cli.NewMITMStatusCommand(fetch, nil), NewSurgeStatusCommand(fetch), NewSurgeListCommand(fetch)} {
+	for _, command := range []*cobra.Command{cli.NewPluginStatusCommand(fetch, nil), NewSurgeStatusCommand(fetch), NewSurgeListCommand(fetch)} {
 		command.SetContext(ctx)
 		command.SetArgs(nil)
 		command.SetOut(&bytes.Buffer{})
@@ -238,6 +241,35 @@ func TestSurgeNotificationVerbosity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("aggregate plugins status -v forwards verbose to surge", func(t *testing.T) {
+		queries := 0
+		fetch := func(ctx context.Context) (api.PluginStatus, error) {
+			queries++
+			return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "personal", Type: "surge", Details: details}}}, ctx.Err()
+		}
+		flag := NewSurgeStatusCommand(fetch).Flags().Lookup("verbose")
+		if flag == nil || flag.Shorthand != "v" {
+			t.Fatalf("expected explicit -v/--verbose flag on surge status, got %+v", flag)
+		}
+		command := cli.NewPluginsCommandWithServices(
+			map[string]plugincli.CommandBuilder{"surge": Commands},
+			plugincli.Services{Status: fetch},
+		)
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs([]string{"status", "-v"})
+		if err := command.ExecuteContext(t.Context()); err != nil || queries != 1 {
+			t.Fatalf("queries=%d err=%v output=%s", queries, err, &output)
+		}
+		if !strings.Contains(output.String(), "quiet-notification") || !strings.Contains(output.String(), "notification-5") || !strings.Contains(output.String(), "notification-0") {
+			t.Fatalf("aggregate plugins status -v did not forward verbose to surge: %s", &output)
+		}
+		if strings.Contains(output.String(), "3 older notifications hidden") {
+			t.Fatalf("aggregate plugins status -v hid older notifications: %s", &output)
+		}
+	})
 }
 
 func TestSurgeColorFlags(t *testing.T) {
@@ -245,7 +277,7 @@ func TestSurgeColorFlags(t *testing.T) {
 		Enabled: true,
 		Modules: []surgeapi.ModuleStatus{{
 			Name: "tools", State: "loaded", Warnings: []string{"cached"},
-			Tasks: []api.ScriptTaskStatus{{Name: "job", Scope: "local", Type: "generic", State: "ready", LastResult: "success", Runs: 1}},
+			Tasks: []surgeapi.ScriptTaskStatus{{Name: "job", Scope: "local", Type: "generic", State: "ready", LastResult: "success", Runs: 1}},
 		}},
 	}
 	details, err := json.Marshal(report)

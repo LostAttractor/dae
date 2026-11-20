@@ -254,16 +254,22 @@ config-parser-check: check-go-version
 check-boundaries: check-go-version
 	@dependencies=$$(CGO_ENABLED=0 go list -deps ./control) && \
 		printf '%s\n' "$$dependencies" | \
-		awk '/^github.com\/daeuniverse\/dae\/(internal\/(apiserver|daemon|webui)|(api\/)?client)(\/|$$)/ { print "Forbidden control dependency: " $$0; bad=1 } END { exit bad }'
+		awk '/^github.com\/daeuniverse\/dae\/(internal\/(apiserver|daemon|webui)|(api\/)?client)(\/|$$)/ && !/^github.com\/daeuniverse\/dae\/client\/(plugincli|progress)$$/ { print "Forbidden control dependency: " $$0; bad=1 } END { exit bad }'
 	@dependencies=$$(CGO_ENABLED=0 go list -deps ./internal/apiserver) && \
 		printf '%s\n' "$$dependencies" | \
-		awk '/^github.com\/daeuniverse\/dae\/(control|(api\/)?client|plugins|internal\/(daemon|webui))(\/|$$)/ { print "Forbidden API server dependency: " $$0; bad=1 } END { exit bad }'
+		awk '/^github.com\/daeuniverse\/dae\/(control|(api\/)?client|plugins|internal\/(daemon|webui))(\/|$$)/ && !/^github.com\/daeuniverse\/dae\/client\/(plugincli|progress)$$/ { print "Forbidden API server dependency: " $$0; bad=1 } END { exit bad }'
 	@dependencies=$$(CGO_ENABLED=0 go list -deps ./pkg/outbound/...) && \
 		printf '%s\n' "$$dependencies" | \
 		awk '/^github.com\/daeuniverse\/dae\// && !/^github.com\/daeuniverse\/dae\/pkg\/(outbound|proxylink|membuffer)(\/|$$)/ { print "Forbidden outbound dependency: " $$0; bad=1 } END { exit bad }'
 	@dependencies=$$(CGO_ENABLED=0 go list -deps ./component/plugin/... ./component/pluginhost/... ./component/mitm ./control) && \
 		printf '%s\n' "$$dependencies" | \
 		awk '/^github.com\/daeuniverse\/dae\/plugins\// { print "Forbidden host dependency: " $$0; bad=1 } END { exit bad }'
+	@dependencies=$$(CGO_ENABLED=0 go list -deps ./component/plugin/...) && \
+		printf '%s\n' "$$dependencies" | \
+		awk '/^github.com\/daeuniverse\/dae\// && !/^github.com\/daeuniverse\/dae\/(api|client\/(plugincli|progress)|component\/plugin(\/.*)?|pkg\/(config_parser(\/.*)?|dnswire|membuffer|clitable|terminaltext)|common\/fileio)$$/ { print "Forbidden plugin contract dependency: " $$0; bad=1 } END { exit bad }'
+	@dependencies=$$(go list -test -deps -tags=$(GO_BUILD_TAGS) ./plugins/...) && \
+		printf '%s\n' "$$dependencies" | \
+		awk '/^github.com\/daeuniverse\/dae\/internal\/(daemon|compiledplugins|pluginctx)(\/|$$)/ { print "Forbidden plugin internal dependency: " $$0; bad=1 } END { exit bad }'
 
 ebpf-lint:
 	./scripts/checkpatch.pl --no-tree --strict --no-summary --show-types --color=always $(wildcard control/kern/*.c control/kern/*.h kern/*.h) --ignore COMMIT_COMMENT_SYMBOL,NOT_UNIFIED_DIFF,COMMIT_LOG_LONG_LINE,LONG_LINE_COMMENT,VOLATILE,ASSIGN_IN_IF,PREFER_DEFINED_ATTRIBUTE_MACRO,CAMELCASE,LEADING_SPACE,OPEN_ENDED_LINE,SPACING,BLOCK_COMMENT_STYLE

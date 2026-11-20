@@ -15,9 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/persist"
-	"github.com/daeuniverse/dae/component/plugin"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
 func TestRuntimeStoreMigrate(t *testing.T) {
@@ -92,13 +91,13 @@ func TestRuntimeStoreMigrateRejectsWithoutChanges(t *testing.T) {
 		target   map[string]string
 		want     error
 	}{
-		{"same", from, from, nil, plugin.ErrScriptStoreInvalid},
-		{"zero", from, [6]byte{}, nil, plugin.ErrScriptStoreInvalid},
-		{"multicast", [6]byte{1, 0, 0, 0, 0, 1}, to, nil, plugin.ErrScriptStoreInvalid},
-		{"broadcast", from, [6]byte{255, 255, 255, 255, 255, 255}, nil, plugin.ErrScriptStoreInvalid},
-		{"missing", [6]byte{2, 0, 0, 0, 0, 3}, to, nil, plugin.ErrScriptStoreNotFound},
-		{"occupied", from, to, map[string]string{"cookie": "target"}, plugin.ErrScriptStoreConflict},
-		{"empty-target", from, to, map[string]string{}, plugin.ErrScriptStoreConflict},
+		{"same", from, from, nil, ErrScriptStoreInvalid},
+		{"zero", from, [6]byte{}, nil, ErrScriptStoreInvalid},
+		{"multicast", [6]byte{1, 0, 0, 0, 0, 1}, to, nil, ErrScriptStoreInvalid},
+		{"broadcast", from, [6]byte{255, 255, 255, 255, 255, 255}, nil, ErrScriptStoreInvalid},
+		{"missing", [6]byte{2, 0, 0, 0, 0, 3}, to, nil, ErrScriptStoreNotFound},
+		{"occupied", from, to, map[string]string{"cookie": "target"}, ErrScriptStoreConflict},
+		{"empty-target", from, to, map[string]string{}, ErrScriptStoreConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "store.json")
@@ -217,7 +216,7 @@ func TestRuntimeStoreMigrateRefreshAndConcurrency(t *testing.T) {
 		switch {
 		case err == nil:
 			successes++
-		case errors.Is(err, plugin.ErrScriptStoreNotFound):
+		case errors.Is(err, ErrScriptStoreNotFound):
 			missing++
 		default:
 			t.Fatal(err)
@@ -243,17 +242,17 @@ func TestEngineMigrateScriptStore(t *testing.T) {
 	if !r.data.write(t.Context(), testDeviceScope, "key", "value", false) {
 		t.Fatal("seed")
 	}
-	request := api.ScriptStoreMigrateRequest{FromMAC: "02-00-00-00-00-01", ToMAC: "02-00-00-00-00-AA"}
+	request := surgeapi.ScriptStoreMigrateRequest{FromMAC: "02-00-00-00-00-01", ToMAC: "02-00-00-00-00-AA"}
 	response, err := e.MigrateScriptStore(t.Context(), request)
 	if err != nil || response.KeysMoved != 1 || response.FromMAC != testDeviceName || response.ToMAC != "02:00:00:00:00:aa" {
 		t.Fatalf("migrate response: %+v %v", response, err)
 	}
-	if _, err := (&Engine{}).MigrateScriptStore(t.Context(), request); !errors.Is(err, plugin.ErrScriptStoreUnavailable) {
+	if _, err := (&Engine{}).MigrateScriptStore(t.Context(), request); !errors.Is(err, ErrScriptStoreUnavailable) {
 		t.Fatalf("nil Runtime: %v", err)
 	}
 	for _, raw := range []string{"", "local", "unknown", "00:00:00:00:00:00", "01:00:00:00:00:01", "02:00:00:00:00:00:00:01", net.HardwareAddr(testDeviceMAC[:]).String()} {
 		request.ToMAC = raw
-		if _, err := e.MigrateScriptStore(t.Context(), request); !errors.Is(err, plugin.ErrScriptStoreInvalid) {
+		if _, err := e.MigrateScriptStore(t.Context(), request); !errors.Is(err, ErrScriptStoreInvalid) {
 			t.Fatalf("invalid target %q: %v", raw, err)
 		}
 	}

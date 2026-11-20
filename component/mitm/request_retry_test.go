@@ -144,10 +144,10 @@ func TestHTTP2RequestRetry(t *testing.T) {
 					dialTarget := peer
 					var proxy *httptest.Server
 					if mode != "direct" {
-						p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+						p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 							return func(e *plugin.Exchange) (*plugin.Response, error) {
 								if method == "POST" && (mode == "snapshot" || mode == "rewrite") {
-									view, err := e.Request.Body().Snapshot(1 << 16)
+									view, err := e.Request.Body().Snapshot(e.Request.Head.Context(), 1<<16)
 									if err != nil {
 										return nil, err
 									}

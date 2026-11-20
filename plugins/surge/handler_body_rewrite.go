@@ -20,7 +20,7 @@ func (e *Engine) rewriteResponseBody(response *plugin.Response) error {
 	if r.Request == nil || r.Request.URL == nil || !responseBodyReplaceable(r.Request.Method, r.StatusCode) {
 		return nil
 	}
-	body, err := e.rewriteBody("http-response", r.Request, response.Body(), r.Header, r.ContentLength, nil)
+	body, err := e.rewriteBody("http-response", r.Request, response.Body(), r.Header, r.ContentLength)
 	defer body.Close()
 	if body != nil {
 		return response.Body().Replace(body)
@@ -30,7 +30,7 @@ func (e *Engine) rewriteResponseBody(response *plugin.Response) error {
 
 func (e *Engine) rewriteRequestBody(exchange *plugin.Exchange) error {
 	r := exchange.Request.Head
-	body, err := e.rewriteBody("http-request", r, exchange.Request.Body(), r.Header, r.ContentLength, exchange.SetReadDeadline)
+	body, err := e.rewriteBody("http-request", r, exchange.Request.Body(), r.Header, r.ContentLength)
 	defer body.Close()
 	if body != nil {
 		return exchange.Request.Body().Replace(body)
@@ -40,7 +40,7 @@ func (e *Engine) rewriteRequestBody(exchange *plugin.Exchange) error {
 
 // Rewrites share one body snapshot and budget. Failed expressions keep the
 // preceding value; response overflow replays the original, request overflow fails.
-func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.Body, header http.Header, length int64, setReadDeadline func(time.Time) error) (*membuffer.View, error) {
+func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.Body, header http.Header, length int64) (*membuffer.View, error) {
 	type matchedBodyRewrite struct {
 		rule   BodyRewrite
 		module string
@@ -76,7 +76,7 @@ func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.
 		e.traceRequest(request, "body_rewrite_skip", "reason", "body_limit")
 		return nil, nil
 	}
-	raw, err := e.snapshotHTTPBody(request.Context(), source, limit, setReadDeadline)
+	raw, err := e.snapshotHTTPBody(request.Context(), source, limit)
 	if err != nil {
 		replay := errors.Is(err, membuffer.ErrBudgetExhausted) || !isRequest && errors.Is(err, membuffer.ErrTooLarge)
 		if request.Context().Err() != nil {

@@ -20,8 +20,10 @@ import (
 )
 
 type EngineOptions struct {
+	InstanceID   string
 	Modules      []*Module
 	HTTPPolicies []string
+	HTTPClient   *http.Client
 
 	// BodyMemory is supplied by the host, shared across instances and reloads.
 	BodyMemory           *membuffer.Budget
@@ -108,7 +110,7 @@ func newEngine(ctx context.Context, o EngineOptions) (_ *Engine, err error) {
 		}
 	}
 	e.resourceStatus = new(atomic.Pointer[resourceStatus])
-	e.AcceptResources(e.options.Modules)
+	e.commitResources(e.options.Modules)
 	e.tasks, err = newTaskRunner(e)
 	if err != nil {
 		return nil, err
@@ -166,12 +168,6 @@ func (e *Engine) forConnection(host string, port uint16) *Engine {
 	return &scoped
 }
 
-// Plan exports one complete compatibility engine as one host plugin. Modules
-// remain inside this engine, preserving their per-direction first-script rule.
-func (e *Engine) Plan() plugin.Plan {
-	return modulePlan(e.options.HTTPPolicies, e.options.Modules)
-}
-
 func modulePlan(httpPolicies []string, modules []*Module) plugin.Plan {
 	plan := plugin.Plan{RequiredOutbounds: httpPolicies}
 	for _, module := range modules {
@@ -182,7 +178,7 @@ func modulePlan(httpPolicies []string, modules []*Module) plugin.Plan {
 			scope := *module.scope
 			// Scripts may issue requests or replace URLs; rewrites and Map Local
 			// may finish the request without any upstream connection at all.
-			plan.Scopes = append(plan.Scopes, plugin.HTTPScope{
+			plan.HTTP = append(plan.HTTP, plugin.HTTPScope{
 				Scope: scope, PreserveRoute: len(module.Scripts) == 0 && len(module.URLRewrites) == 0 && len(module.MapLocals) == 0,
 			})
 		}
@@ -193,16 +189,16 @@ func modulePlan(httpPolicies []string, modules []*Module) plugin.Plan {
 				policy = "direct"
 			}
 			for _, clause := range rule.RoutingClauses() {
-				r := &config_parser.RoutingRule{Outbound: config_parser.Function{Name: policy}}
+				fns := make([]*config_parser.Function, 0, len(clause))
 				for _, predicate := range clause {
 					key, value := predicate.DomainParameter()
-					r.AndFunctions = append(r.AndFunctions, &config_parser.Function{Name: "domain", Not: predicate.Not, Params: []*config_parser.Param{{Key: key, Val: value}}})
+					fns = append(fns, &config_parser.Function{Name: "domain", Not: predicate.Not, Params: []*config_parser.Param{{Key: key, Val: value}}})
 				}
+				r := plugin.FunctionRule(policy, fns...)
+				r.Sources = []config_parser.RuleSource{{File: module.source, Expression: module.Name + ": " + r.String(false, false, true)}}
 				if rule.PreMatching {
-					r.Sources = []config_parser.RuleSource{{File: module.source, Expression: module.Name + ": " + r.String(false, false, true)}}
 					plan.EarlyRoutes = append(plan.EarlyRoutes, r)
 				} else {
-					r.Sources = []config_parser.RuleSource{{File: module.source, Expression: module.Name + ": " + r.String(false, false, true)}}
 					plan.Routes = append(plan.Routes, r)
 				}
 			}
@@ -226,7 +222,7 @@ func (e *Engine) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 				})
 				return scope
 			}
-			*r = *r.WithContext(context.WithValue(ctx, scriptScopeKey{}, identify))
+			exchange.Request.WithContext(context.WithValue(ctx, scriptScopeKey{}, identify))
 		}
 		e.traceRequest(r, "request_begin", "protocol", r.Proto)
 		response, err = e.processRequest(exchange)
@@ -242,7 +238,7 @@ func (e *Engine) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			response, err = next(exchange)
 			if err == nil {
 				e.traceRequest(r, "upstream_response", "status", response.Head.StatusCode)
-				err = e.processResponse(response, exchange.Client)
+				err = e.processResponse(exchange, response)
 				if err != nil {
 					e.logRequest(r, "Surge response rewrite failed", err)
 				}

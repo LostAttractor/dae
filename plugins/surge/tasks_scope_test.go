@@ -11,8 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/component/plugin"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
 func TestTaskScriptIsolationOverrides(t *testing.T) {
@@ -82,10 +81,10 @@ manual=type=generic,script-path=manual.js`)
 		devices.err = errors.New("LAN unavailable")
 		e.options.Devices = devices
 		host := startCronTestHost(t, e, http.DefaultClient)
-		if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "manual", MAC: testDeviceName}); !errors.Is(err, plugin.ErrScriptDeviceUnsupported) {
+		if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "manual", MAC: testDeviceName}); !errors.Is(err, ErrScriptDeviceUnsupported) {
 			t.Fatalf("shared script accepted explicit device: %v", err)
 		}
-		accepted, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "manual"})
+		accepted, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "manual"})
 		if err != nil || accepted.Status.Scope != "local" || accepted.Status.MAC != "" {
 			t.Fatalf("shared manual target: %+v %v", accepted, err)
 		}
@@ -122,11 +121,11 @@ func TestLocalTasksSurviveUnavailableLAN(t *testing.T) {
 				}
 				host := startCronTestHost(t, e, http.DefaultClient)
 				if unavailable {
-					if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName}); !errors.Is(err, plugin.ErrScriptDeviceUnavailable) {
+					if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName}); !errors.Is(err, ErrScriptDeviceUnavailable) {
 						t.Fatalf("missing discovery error: %v", err)
 					}
 				}
-				if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job"}); err != nil {
+				if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job"}); err != nil {
 					t.Fatalf("LAN outage blocked local manual run: %v", err)
 				}
 				synctest.Wait()

@@ -15,7 +15,6 @@ import (
 
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/internal/pluginctx"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -50,7 +49,7 @@ func TestUpstreamFailureDiagnostics(t *testing.T) {
 			})
 			handler := h.handlerForFlow("https", plugin.Flow{Host: "example.com", Port: 443}, transport, http.DefaultClient)
 			r := httptest.NewRequest("POST", "https://example.com/private?token=secret", nil)
-			ctx, cancel := context.WithCancel(pluginctx.WithIDs(r.Context(), "connection-1", ""))
+			ctx, cancel := context.WithCancel(plugin.WithIDs(r.Context(), "connection-1", ""))
 			defer cancel()
 			if tc.canceled {
 				cancel()
@@ -89,7 +88,7 @@ func TestUpstreamFailureDiagnostics(t *testing.T) {
 }
 
 func TestLocalPluginErrorIsNotAnUpstreamFailure(t *testing.T) {
-	p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, _ plugin.Handler) plugin.Handler {
+	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, _ plugin.Handler) plugin.Handler {
 		return func(*plugin.Exchange) (*plugin.Response, error) {
 			return nil, &plugin.HTTPError{Status: 413, Err: errors.New("plugin rejected body")}
 		}

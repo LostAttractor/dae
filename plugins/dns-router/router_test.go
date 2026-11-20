@@ -22,11 +22,16 @@ func testRouter(t *testing.T, body string) *Router {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory, err := Configure(plugin.Spec{Config: sections[0]})
+	configured, err := Configure(plugin.Spec{Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := factory(t.Context(), plugin.Services{BaseDir: t.TempDir()})
+	dir := t.TempDir()
+	prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{BaseDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := prepared.Build(t.Context(), plugin.RuntimeServices{BaseDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +47,7 @@ func TestAsisPreservesDownstreamError(t *testing.T) {
 	want := errors.New("downstream exchange failed")
 	_, err := r.WrapDNS(func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 		return &plugin.DNSResponse{DNSPacket: plugin.DNSWire(wire)}, want
-	})(t.Context(), &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(m), Source: netip.MustParseAddrPort("192.0.2.1:1234"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53")})
+	})(t.Context(), plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSMessage(m), Source: netip.MustParseAddrPort("192.0.2.1:1234"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53")}, plugin.DNSExchangeOptions{}))
 	if !errors.Is(err, want) {
 		t.Fatalf("downstream error lost: %v", err)
 	}
@@ -58,7 +63,7 @@ response { upstream(first) -> second fallback:accept } }
 `)
 			m := new(dns.Msg).SetQuestion("test.example.", dns.TypeAAAA)
 			wire, _ := m.Pack()
-			request := &plugin.DNSExchange{DNSPacket: plugin.DNSWire(wire), Network: "udp", Source: netip.MustParseAddrPort("192.0.2.1:1234"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53")}
+			request := plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSWire(wire), Network: "udp", Source: netip.MustParseAddrPort("192.0.2.1:1234"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53")}, plugin.DNSExchangeOptions{})
 			var mu sync.Mutex
 			var calls []string
 			request.DialContext = func(_ context.Context, network, target, hostname string) (net.Conn, error) {
@@ -119,7 +124,7 @@ response { upstream(first) -> second fallback:accept } }
 func TestExplicitServerAndAsisPreserveWire(t *testing.T) {
 	r := testRouter(t, "routing { request { fallback:reject } }")
 	m := new(dns.Msg).SetQuestion("explicit.example.", dns.TypeA)
-	request := &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(m), ServerAssigned: true}
+	request := plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSMessage(m), ServerAssigned: true}, plugin.DNSExchangeOptions{})
 	called := false
 	_, err := r.WrapDNS(func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 		called = true

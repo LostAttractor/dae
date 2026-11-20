@@ -72,7 +72,7 @@ func TestTCPUnexpectedExitPolicy(t *testing.T) {
 					}
 					prepared := prepareFlowRulesForTest(t, "", test.rules)
 					if test.capture {
-						prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
+						prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: dst.Addr().String(), Ports: []uint16{dst.Port()}}}, PreserveRoute: true}}})
 					}
 					builder, _ := routingMatcherForTest(t, prepared)
 					builder.bpf = state

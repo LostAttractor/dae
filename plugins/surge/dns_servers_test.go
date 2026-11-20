@@ -44,45 +44,51 @@ func TestHostServerRaceIsIndependentOfResolverPlugin(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					factory, err := dnsrouter.Configure(plugin.Spec{Config: sections[0]})
+					configured, err := dnsrouter.Configure(plugin.Spec{Config: sections[0]})
 					if err != nil {
 						t.Fatal(err)
 					}
-					instance, err := factory(t.Context(), plugin.Services{})
+					prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					instance, err := prepared.Build(t.Context(), plugin.RuntimeServices{})
 					if err != nil {
 						t.Fatal(err)
 					}
 					router := instance.(*dnsrouter.Router)
 					t.Cleanup(func() { _ = router.Close() })
-					request.Resolve = router.ResolveDNS
-					request.DialContext = func(ctx context.Context, _, target, _ string) (net.Conn, error) {
-						client, server := net.Pipe()
-						go func() {
-							defer server.Close()
-							stop := context.AfterFunc(ctx, func() { _ = server.Close() })
-							defer stop()
-							wire := make([]byte, 65535)
-							n, err := server.Read(wire)
-							if err != nil {
-								return
-							}
-							query := new(dns.Msg)
-							if err := query.Unpack(wire[:n]); err != nil {
-								t.Error(err)
-								return
-							}
-							response, err := answer(ctx, query, target)
-							if err == nil {
-								wire, err := response.Wire()
+					request = plugin.NewDNSExchange(request.DNSRequest, plugin.DNSExchangeOptions{
+						Resolve: router.ResolveDNS,
+						DialContext: func(ctx context.Context, _, target, _ string) (net.Conn, error) {
+							client, server := net.Pipe()
+							go func() {
+								defer server.Close()
+								stop := context.AfterFunc(ctx, func() { _ = server.Close() })
+								defer stop()
+								wire := make([]byte, 65535)
+								n, err := server.Read(wire)
 								if err != nil {
+									return
+								}
+								query := new(dns.Msg)
+								if err := query.Unpack(wire[:n]); err != nil {
 									t.Error(err)
 									return
 								}
-								_, _ = server.Write(wire)
-							}
-						}()
-						return client, nil
-					}
+								response, err := answer(ctx, query, target)
+								if err == nil {
+									wire, err := response.Wire()
+									if err != nil {
+										t.Error(err)
+										return
+									}
+									_, _ = server.Write(wire)
+								}
+							}()
+							return client, nil
+						},
+					})
 				}
 				response, err := resolveHostServers(t.Context(), request, []string{"192.0.2.53", "2001:db8::54"}, func(ctx context.Context, query *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 					return answer(ctx, query.MessageCopy(), query.Destination.String())

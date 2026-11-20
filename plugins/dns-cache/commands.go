@@ -3,14 +3,12 @@
 package dnscache
 
 import (
-	"encoding/json/v2"
 	"fmt"
 	"math/bits"
 	"strings"
 
 	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/client/cli"
-	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/table"
@@ -18,7 +16,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type cacheReport struct {
+// Report is the JSON-serializable status snapshot returned by (*Cache).Report.
+type Report struct {
 	Entries     int    `json:"entries"`
 	Limit       int    `json:"limit"`
 	Bytes       int    `json:"bytes"`
@@ -28,16 +27,13 @@ type cacheReport struct {
 }
 
 // Commands provides the dns-cache status subcommand for `dae plugins dns-cache`.
-func Commands(services plugin.CommandServices) []*cobra.Command {
-	if services.Status == nil {
-		return nil
-	}
+func Commands(services plugincli.Services) []*cobra.Command {
 	return []*cobra.Command{newStatusCommand(services.Status)}
 }
 
-func newStatusCommand(fetch cli.MITMSource) *cobra.Command {
-	command := cli.NewReportCommand(fetch, func(cmd *cobra.Command, snapshot api.PluginStatus, theme clitable.Theme) error {
-		rendered, err := renderCacheStatus(snapshot.Plugins, theme)
+func newStatusCommand(fetch plugincli.StatusSource) *cobra.Command {
+	command := plugincli.NewStatusCommand[Report](fetch, func(cmd *cobra.Command, _ api.PluginStatus, instances []plugincli.DecodedInstance[Report], theme clitable.Theme) error {
+		rendered, err := renderCacheStatus(instances, theme)
 		if err != nil {
 			return err
 		}
@@ -51,10 +47,10 @@ func newStatusCommand(fetch cli.MITMSource) *cobra.Command {
 	return command
 }
 
-func renderCacheStatus(instances []api.PluginInstanceStatus, theme clitable.Theme) (string, error) {
-	var caches []api.PluginInstanceStatus
+func renderCacheStatus(instances []plugincli.DecodedInstance[Report], theme clitable.Theme) (string, error) {
+	var caches []plugincli.DecodedInstance[Report]
 	for _, inst := range instances {
-		if inst.Type == "dns-cache" || inst.Type == "" {
+		if inst.Status.Type == "dns-cache" || inst.Status.Type == "" {
 			caches = append(caches, inst)
 		}
 	}
@@ -63,8 +59,8 @@ func renderCacheStatus(instances []api.PluginInstanceStatus, theme clitable.Them
 	}
 
 	singleInst := ""
-	if len(caches) == 1 && caches[0].ID != "" {
-		singleInst = terminaltext.Line(caches[0].ID)
+	if len(caches) == 1 && caches[0].Status.ID != "" {
+		singleInst = terminaltext.Line(caches[0].Status.ID)
 	}
 
 	var cols []clitable.Column
@@ -79,10 +75,10 @@ func renderCacheStatus(instances []api.PluginInstanceStatus, theme clitable.Them
 	)
 
 	rows := make([]table.Row, 0, len(caches))
-	for _, inst := range caches {
+	for _, entry := range caches {
+		inst := entry.Status
 		stateText := terminaltext.Line(inst.State)
-		hasDetails := cli.HasDetails(inst.Details)
-		if !inst.Enabled && !hasDetails {
+		if !inst.Enabled && !entry.HasDetails {
 			if stateText == "" {
 				stateText = "disabled"
 			}
@@ -94,13 +90,10 @@ func renderCacheStatus(instances []api.PluginInstanceStatus, theme clitable.Them
 			rows = append(rows, row)
 			continue
 		}
-		if !hasDetails {
+		if !entry.HasDetails {
 			return "", fmt.Errorf("plugins.%s: DNS cache status unavailable; plugin details require administrator access", inst.ID)
 		}
-		var rep cacheReport
-		if err := json.Unmarshal(inst.Details, &rep); err != nil {
-			return "", fmt.Errorf("plugins.%s: invalid DNS cache status: %w", inst.ID, err)
-		}
+		rep := entry.Report
 		if stateText == "" {
 			stateText = "active"
 		}

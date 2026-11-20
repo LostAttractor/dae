@@ -19,7 +19,6 @@ import (
 	"github.com/daeuniverse/dae/common/fileio"
 	"github.com/daeuniverse/dae/common/macaddr"
 	"github.com/daeuniverse/dae/common/persist"
-	"github.com/daeuniverse/dae/component/plugin"
 )
 
 type runtimeStore struct {
@@ -254,7 +253,7 @@ func (s *runtimeStore) commit(ctx context.Context, next map[string]map[string]st
 
 func (s *runtimeStore) migrate(ctx context.Context, from, to [6]byte) (int, error) {
 	if !macaddr.ValidClient(from) || !macaddr.ValidClient(to) || from == to {
-		return 0, plugin.ErrScriptStoreInvalid
+		return 0, ErrScriptStoreInvalid
 	}
 	if s.path != "" {
 		lock, err := lockRuntimeStore(ctx, s.path)
@@ -274,7 +273,7 @@ func (s *runtimeStore) migrate(ctx context.Context, from, to [6]byte) (int, erro
 	busy := s.active[from] != 0 || s.active[to] != 0
 	s.activeMu.Unlock()
 	if busy {
-		return 0, plugin.ErrScriptStoreBusy
+		return 0, ErrScriptStoreBusy
 	}
 	if s.path != "" {
 		if err := s.refresh(); err != nil {
@@ -284,10 +283,10 @@ func (s *runtimeStore) migrate(ctx context.Context, from, to [6]byte) (int, erro
 	oldKey, newKey := net.HardwareAddr(from[:]).String(), net.HardwareAddr(to[:]).String()
 	entries, ok := s.values[oldKey]
 	if !ok {
-		return 0, plugin.ErrScriptStoreNotFound
+		return 0, ErrScriptStoreNotFound
 	}
 	if _, exists := s.values[newKey]; exists {
-		return 0, plugin.ErrScriptStoreConflict
+		return 0, ErrScriptStoreConflict
 	}
 	next := maps.Clone(s.values)
 	next[newKey] = entries

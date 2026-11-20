@@ -12,18 +12,27 @@ import (
 
 type resourceStatusPlugin struct{ value int }
 
-func (*resourceStatusPlugin) Plan() plugin.Plan           { return plugin.Plan{} }
-func (p *resourceStatusPlugin) AcceptResources(value any) { p.value = value.(int) }
+func (*resourceStatusPlugin) Plan() plugin.Plan { return plugin.Plan{} }
 
 func TestReusedPluginPublishesOnlyAcceptedResourceStatus(t *testing.T) {
 	p := new(resourceStatusPlugin)
 	value := 1
 	definition := plugin.Definition{
-		Configure: func(plugin.Spec) (plugin.Factory, error) {
-			return func(context.Context, plugin.Services) (plugin.Plugin, error) { return p, nil }, nil
-		},
-		Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-			return plugin.Resources{Key: "same-content", Value: value, Plan: new(plugin.Plan)}, nil
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+					captured := value
+					return plugin.Prepared{
+						Key: "same-content",
+						Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+							return p, nil
+						},
+						Commit: func(target plugin.Plugin) {
+							target.(*resourceStatusPlugin).value = captured
+						},
+					}, nil
+				},
+			}, nil
 		},
 	}
 	configuration, err := pluginhost.Configure(map[string]plugin.Definition{"fixture": definition}, []plugin.Spec{{ID: "fixture", Type: "fixture"}})
@@ -32,7 +41,7 @@ func TestReusedPluginPublishesOnlyAcceptedResourceStatus(t *testing.T) {
 	}
 	load := func(previous *Host) *Host {
 		t.Helper()
-		h, err := Load(t.Context(), configuration, Options{}, plugin.Services{}, previous)
+		h, err := Load(t.Context(), configuration, Options{}, plugin.ResourceServices{}, plugin.RuntimeServices{}, previous)
 		if err != nil {
 			t.Fatal(err)
 		}

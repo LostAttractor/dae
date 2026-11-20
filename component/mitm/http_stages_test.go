@@ -21,9 +21,9 @@ func TestHTTPStageMetricsAndFirstEvents(t *testing.T) {
 			t.Run(level.String()+"/"+map[bool]string{false: "success", true: "error"}[fail], func(t *testing.T) {
 				logger, hook, _ := observationLogger()
 				logger.Logger.SetLevel(level)
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
-						view, err := e.Request.Body().Snapshot(64)
+						view, err := e.Request.Body().Snapshot(e.Request.Head.Context(), 64)
 						if err != nil {
 							return nil, err
 						}
@@ -32,13 +32,13 @@ func TestHTTPStageMetricsAndFirstEvents(t *testing.T) {
 						if err != nil {
 							return nil, err
 						}
-						view, err = r.Body().Snapshot(64)
+						view, err = r.Body().Snapshot(e.Request.Head.Context(), 64)
 						if err != nil {
 							_ = r.Close()
 							return nil, err
 						}
 						view.Close()
-						r.SetDelivery(plugin.DeliveryStreaming)
+						_ = r.SetDelivery(plugin.DeliveryStreaming)
 						return r, nil
 					}
 				}}
@@ -105,7 +105,7 @@ func BenchmarkHTTPHandler(b *testing.B) {
 			logger := log.New()
 			logger.SetLevel(level)
 			logger.SetOutput(io.Discard)
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler { return next }}
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler { return next }}
 			h := testHost(b, Options{Authority: &localca.Authority{}, Logger: log.NewEntry(logger)}, Instance{ID: "test", Plugin: p})
 			handler := h.handlerForFlow("http", plugin.Flow{Host: "example.com", Port: 80}, roundTripFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil

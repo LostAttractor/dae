@@ -6,22 +6,21 @@ import (
 	"context"
 	"net"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/macaddr"
-	"github.com/daeuniverse/dae/component/plugin"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
-func (e *Engine) MigrateScriptStore(ctx context.Context, request api.ScriptStoreMigrateRequest) (api.ScriptStoreMigrateResponse, error) {
+func (e *Engine) MigrateScriptStore(ctx context.Context, request surgeapi.ScriptStoreMigrateRequest) (surgeapi.ScriptStoreMigrateResponse, error) {
 	from, fromErr := macaddr.ParseClient(request.FromMAC)
 	to, toErr := macaddr.ParseClient(request.ToMAC)
 	if fromErr != nil || toErr != nil || from == to {
-		return api.ScriptStoreMigrateResponse{}, plugin.ErrScriptStoreInvalid
+		return surgeapi.ScriptStoreMigrateResponse{}, ErrScriptStoreInvalid
 	}
 	if e.options.Runtime == nil {
-		return api.ScriptStoreMigrateResponse{}, plugin.ErrScriptStoreUnavailable
+		return surgeapi.ScriptStoreMigrateResponse{}, ErrScriptStoreUnavailable
 	}
 	moved, err := e.options.Runtime.data.migrate(ctx, from, to)
-	return api.ScriptStoreMigrateResponse{
-		FromMAC: net.HardwareAddr(from[:]).String(), ToMAC: net.HardwareAddr(to[:]).String(), KeysMoved: moved,
+	return surgeapi.ScriptStoreMigrateResponse{
+		Instance: e.options.InstanceID, FromMAC: net.HardwareAddr(from[:]).String(), ToMAC: net.HardwareAddr(to[:]).String(), KeysMoved: moved,
 	}, err
 }

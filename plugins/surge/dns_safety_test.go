@@ -23,7 +23,7 @@ import (
 
 func TestSurgeHostMultiplePlainServersWithoutResolver(t *testing.T) {
 	e := moduleScopeEngine(t, moduleScopeModule(t, "dns", "", "[Host]\nexample.com=server:192.0.2.53,192.0.2.54", nil))
-	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "surge", Plugin: e})
+	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,10 @@ func TestSurgeHostPolicyFollowsFirstMatchingInstance(t *testing.T) {
 		secondModule := moduleScopeModule(t, "second", "", "[Host]\nexample.com=192.0.2.2\nother.example=192.0.2.3", nil)
 		secondModule.UseHostsForProxy = !enabled
 		first, second := moduleScopeEngine(t, firstModule), moduleScopeEngine(t, secondModule)
-		host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "first", Plugin: first}, mitm.Instance{ID: "second", Plugin: second})
+		host, err := mitm.New(mitm.Options{DisableHTTP: true},
+			mitm.Instance{ID: "first", Plugin: first, Plan: modulePlan(first.options.HTTPPolicies, first.options.Modules)},
+			mitm.Instance{ID: "second", Plugin: second, Plan: modulePlan(second.options.HTTPPolicies, second.options.Modules)},
+		)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -65,7 +65,7 @@ func TestDNSForkRetainsIdentityAndIsolatesQuery(t *testing.T) {
 		message := probe.MessageCopy()
 		message.Question[0].Qtype = dns.TypeAAAA
 		probe.DNSPacket = DNSMessage(message)
-		if original.Independent() || !probe.Independent() || original.Source != probe.Source || original.Destination != probe.Destination || original.Egress != probe.Egress || original.Chain != probe.Chain || original.MessageCopy().Question[0].Qtype != dns.TypeA {
+		if original.IsIndependent() || !probe.IsIndependent() || original.Source != probe.Source || original.Destination != probe.Destination || original.Egress != probe.Egress || original.Chain != probe.Chain || original.MessageCopy().Question[0].Qtype != dns.TypeA {
 			t.Fatal("fork lost identity, changed its parent or retained its transport lifetime")
 		}
 		for _, copy := range []*DNSExchange{original, original.Copy(), probe} {

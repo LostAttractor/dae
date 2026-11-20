@@ -73,11 +73,10 @@ func scriptHTTP(ctx context.Context, client *http.Client, spec string, maxBody i
 	}
 	requestClient := *client
 	if options.Policy != "" {
-		transport, ok := client.Transport.(plugin.PolicyTransport)
-		if !ok {
+		if _, ok := client.Transport.(plugin.PolicyTransport); !ok {
 			return "", membuffer.Reservation{}, errors.New("HTTP client does not support policy selection")
 		}
-		requestClient.Transport = scriptPolicyTransport{transport, options.Policy}
+		requestClient.Transport = plugin.PolicyRoundTripper(client.Transport, options.Policy)
 	}
 	if !options.AutoCookie {
 		requestClient.Jar = nil
@@ -171,13 +170,4 @@ func scriptHTTPResponse(ctx context.Context, req *http.Request, resp *http.Respo
 		return "", membuffer.Reservation{}, err
 	}
 	return event, memory, nil
-}
-
-type scriptPolicyTransport struct {
-	plugin.PolicyTransport
-	policy string
-}
-
-func (t scriptPolicyTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	return t.RoundTripPolicy(request, t.policy)
 }

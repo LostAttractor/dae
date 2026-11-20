@@ -127,7 +127,13 @@ func openStorageDir(parent *os.Root, name string, create bool) (*os.Root, error)
 	return next, nil
 }
 
-func (s *fileStorage) Get(key string) ([]byte, error) {
+func (s *fileStorage) Get(ctx context.Context, key string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	root, err := s.open(key, false)
 	if err != nil {
 		return nil, err
@@ -158,14 +164,20 @@ func (s *fileStorage) Get(key string) ([]byte, error) {
 	if info.Size() > maxStorageValueSize {
 		return nil, errStorageTooLarge
 	}
-	value, err := fileio.ReadBounded(context.Background(), f, maxStorageValueSize)
+	value, err := fileio.ReadBounded(ctx, f, maxStorageValueSize)
 	if errors.Is(err, fileio.ErrTooLarge) {
 		return nil, errStorageTooLarge
 	}
 	return value, err
 }
 
-func (s *fileStorage) Put(key string, value []byte) error {
+func (s *fileStorage) Put(ctx context.Context, key string, value []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(value) > maxStorageValueSize {
 		return errStorageTooLarge
 	}
@@ -179,13 +191,19 @@ func (s *fileStorage) Put(key string, value []byte) error {
 		return err
 	}
 	defer dir.Close()
-	if err := persist.ReplaceFile(context.Background(), dir, key, value); err != nil {
+	if err := persist.ReplaceFile(ctx, dir, key, value); err != nil {
 		return err
 	}
 	return persist.AfterPublish(dir.Sync())
 }
 
-func (s *fileStorage) Delete(key string) error {
+func (s *fileStorage) Delete(ctx context.Context, key string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	root, err := s.open(key, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

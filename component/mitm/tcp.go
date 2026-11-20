@@ -19,7 +19,6 @@ import (
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/internal/http2"
-	"github.com/daeuniverse/dae/internal/pluginctx"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	logrus "github.com/sirupsen/logrus"
 )
@@ -56,7 +55,7 @@ func (a *Admission) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlan
 			break
 		}
 	}
-	ctx, cancel := context.WithCancel(pluginctx.WithIDs(context.Background(), strconv.FormatUint(serial.Add(1), 10), ""))
+	ctx, cancel := context.WithCancel(plugin.WithIDs(context.Background(), strconv.FormatUint(serial.Add(1), 10), ""))
 	defer cancel()
 	connection, _ := plugin.IDs(ctx)
 	logger := h.options.Logger.WithFields(logrus.Fields{

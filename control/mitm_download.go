@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/mitm"
-	"github.com/daeuniverse/dae/internal/pluginctx"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/happyeyeballs"
 	"iter"
 )
@@ -76,7 +76,7 @@ type workerTransport struct {
 }
 
 func (t *workerTransport) RoundTripPolicy(request *http.Request, policy string) (*http.Response, error) {
-	return t.RoundTrip(request.WithContext(pluginctx.WithHTTPPolicy(request.Context(), policy)))
+	return t.RoundTrip(request.WithContext(plugin.WithHTTPPolicy(request.Context(), policy)))
 }
 
 // admitWorkerPlane shares the retirement lock; callers must release workerRoundTrips when done.

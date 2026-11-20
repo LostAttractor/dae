@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/component/mitm"
-	"github.com/daeuniverse/dae/internal/pluginctx"
+	"github.com/daeuniverse/dae/component/plugin"
 )
 
 func TestRuntimeHTTPPolicyAcrossRedirects(t *testing.T) {
@@ -25,7 +25,7 @@ func TestRuntimeHTTPPolicyAcrossRedirects(t *testing.T) {
 	defer server.Close()
 	var policies []string
 	client, closeClient := mitm.NewRoutedHTTPClient(func(r *http.Request) (mitm.UpstreamPlan, error) {
-		policy := pluginctx.HTTPPolicy(r.Context())
+		policy := plugin.HTTPPolicy(r.Context())
 		policies = append(policies, policy)
 		return mitm.UpstreamPlan{Key: r.URL.Host + "/" + policy, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())

@@ -3,6 +3,7 @@
 package plugin
 
 import (
+	"context"
 	"errors"
 	"io"
 	"maps"
@@ -10,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/daeuniverse/dae/internal/pluginctx"
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
@@ -35,13 +36,34 @@ type Response struct {
 	delivery Delivery
 }
 
-func NewRequest(raw *http.Request, budget *membuffer.Budget) *Request {
+// RequestOptions configures host-owned budget, read deadline, and timing hooks
+// when constructing a managed HTTP Request.
+type RequestOptions struct {
+	Budget          *membuffer.Budget
+	SetReadDeadline func(time.Time) error
+	OnSnapshot      func(time.Duration)
+}
+
+// NewHostRequest constructs a managed Request and returns a host-only forward
+// function that seals the request and extracts the wire *http.Request.
+func NewHostRequest(raw *http.Request, opts RequestOptions) (*Request, func() (*http.Request, error)) {
 	head := new(http.Request)
 	*head = *raw
 	head.Body, head.GetBody = nil, nil
 	r := &Request{Head: head, head: head}
-	r.body = Body{reader: ownBody(raw.Body), budget: budget, request: r,
-		observeSnapshot: pluginctx.SnapshotObserver(raw.Context())}
+	r.body = Body{
+		reader:          ownBody(raw.Body),
+		budget:          opts.Budget,
+		request:         r,
+		setReadDeadline: opts.SetReadDeadline,
+		observeSnapshot: opts.OnSnapshot,
+	}
+	return r, r.forward
+}
+
+// NewRequest constructs a managed Request for tests or standalone callers.
+func NewRequest(raw *http.Request, budget *membuffer.Budget) *Request {
+	r, _ := NewHostRequest(raw, RequestOptions{Budget: budget})
 	return r
 }
 
@@ -58,16 +80,37 @@ func (r *Response) Body() *Body        { return &r.body }
 func (r *Response) Close() error       { return r.body.Close() }
 func (r *Response) Delivery() Delivery { return r.delivery }
 
-func (r *Response) SetDelivery(delivery Delivery) {
+// WithContext updates the request's context in place while preserving Head
+// identity and body ownership invariants.
+func (r *Request) WithContext(ctx context.Context) {
+	if r == nil || r.Head == nil || ctx == nil {
+		return
+	}
+	updated := r.Head.WithContext(ctx)
+	*r.Head = *updated
+	r.Head.Body, r.Head.GetBody = nil, nil
+}
+
+// SetReadDeadline bounds reads from the intercepted request body when supported
+// by the host. Returns nil when unsupported (e.g., tests).
+func (r *Request) SetReadDeadline(t time.Time) error {
+	if r == nil || r.body.setReadDeadline == nil {
+		return nil
+	}
+	return r.body.setReadDeadline(t)
+}
+
+func (r *Response) SetDelivery(delivery Delivery) error {
 	r.body.mu.Lock()
 	defer r.body.mu.Unlock()
 	if err := r.body.editable(); err != nil {
-		panic(err)
+		return err
 	}
 	if delivery != DeliveryDefault && delivery != DeliveryStreaming {
-		panic("plugin: invalid response delivery")
+		return errors.New("plugin: invalid response delivery")
 	}
 	r.delivery = delivery
+	return nil
 }
 
 func (e *Exchange) NewResponse(raw *http.Response) *Response {
@@ -77,7 +120,7 @@ func (e *Exchange) NewResponse(raw *http.Response) *Response {
 	return r
 }
 
-func (r *Request) Forward() (*http.Request, error) {
+func (r *Request) forward() (*http.Request, error) {
 	r.body.mu.Lock()
 	defer r.body.mu.Unlock()
 	if err := r.body.editable(); err != nil {
@@ -90,7 +133,12 @@ func (r *Request) Forward() (*http.Request, error) {
 	return wire, nil
 }
 
-func (r *Response) TakeHTTP() (*http.Response, Delivery, error) {
+// TakeHTTPResponse seals r and returns the normalized wire *http.Response and
+// delivery mode for host transmission.
+func TakeHTTPResponse(r *Response) (*http.Response, Delivery, error) {
+	if r == nil {
+		return nil, DeliveryDefault, errors.New("plugin: nil response")
+	}
 	r.body.mu.Lock()
 	defer r.body.mu.Unlock()
 	if err := r.body.editable(); err != nil {

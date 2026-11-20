@@ -17,6 +17,7 @@ import (
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/common/stats"
+	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/settings"
 	"github.com/daeuniverse/dae/config"
@@ -42,6 +43,7 @@ type application struct {
 	workerClient            *http.Client
 	geoDirs                 []string
 	localAPI, managementAPI *apiserver.Server
+	pluginMetrics           mitm.Metrics
 	metrics                 http.Handler
 	progress                func(string)
 	resources               resource.RefreshStore
@@ -147,7 +149,7 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 	previous := a.plane.MITMHost()
 	var prepared control.PreparedMITM
 	load := func(client *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(loadCtx, next, certificates.Authority(), client, a.workerClient, plugins, previous, a.geoDirs, a.datapath)
+		return loadMITM(loadCtx, next, certificates.Authority(), client, a.workerClient, plugins, previous, a.geoDirs, a.datapath, &a.pluginMetrics)
 	}
 	takePrepared := func(*http.Client) (control.PreparedMITM, error) {
 		host := prepared

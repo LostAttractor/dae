@@ -80,7 +80,7 @@ func TestHTTP1PendingUploadEarlyResponse(t *testing.T) {
 				if outcome == "plan-failure" {
 					plan = func(*http.Request) (UpstreamPlan, error) { return UpstreamPlan{}, errors.New("no route") }
 				}
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com", Ports: []uint16{80}}}}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com", Ports: []uint16{80}}}}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
 						if outcome == "local" {
 							return e.NewResponse(&http.Response{StatusCode: 403, Header: make(http.Header), Body: http.NoBody}), nil
@@ -290,14 +290,17 @@ func TestHTTP1ExpectContinueLocalEcho(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := &testPlugin{
-			plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com", Ports: []uint16{80}}}}}},
+			plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.com", Ports: []uint16{80}}}}}},
 			wrap: func(_ plugin.Flow, _ plugin.Handler) plugin.Handler {
 				return func(e *plugin.Exchange) (*plugin.Response, error) {
-					upload, err := e.Request.Forward()
-					if err != nil {
+					var echo io.ReadCloser
+					if err := e.Request.Body().Transform(func(source io.ReadCloser) (io.ReadCloser, error) {
+						echo = source
+						return http.NoBody, nil
+					}); err != nil {
 						return nil, err
 					}
-					return e.NewResponse(&http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: upload.Body, ContentLength: -1}), nil
+					return e.NewResponse(&http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: echo, ContentLength: -1}), nil
 				}
 			},
 		}
@@ -577,11 +580,11 @@ func TestHTTPUpgradeHalfClose(t *testing.T) {
 						backend.Start()
 					}
 					defer backend.Close()
-					p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+					p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 						return func(e *plugin.Exchange) (*plugin.Response, error) {
 							response, err := next(e)
 							if err == nil && observe {
-								response.Body().Observe(64, func([]byte) { t.Error("observer processed an upgraded connection") })
+								_, _ = response.Body().Observe(64, func([]byte) { t.Error("observer processed an upgraded connection") })
 							}
 							return response, err
 						}

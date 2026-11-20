@@ -13,6 +13,16 @@ import (
 )
 
 type diagnosticDNSRouteKey struct{}
+type diagnosticDNSQueryKey struct{}
+
+func withDiagnosticDNSRequest(ctx context.Context, req plugin.DNSRequest) context.Context {
+	return context.WithValue(ctx, diagnosticDNSQueryKey{}, req)
+}
+
+func diagnosticDNSRequest(ctx context.Context) plugin.DNSRequest {
+	req, _ := ctx.Value(diagnosticDNSQueryKey{}).(plugin.DNSRequest)
+	return req
+}
 
 func (c *ControlPlane) diagnosticDNSContext(ctx context.Context, request api.ExplainRequest, input routingInput, evaluation routingEvaluation, missing map[string]bool, state *diagnosticState) context.Context {
 	if request.DNS == nil || evaluation.captureFlags&(captureDestination|captureHTTPRequest) != 0 || state.membershipAssumed {
@@ -23,13 +33,13 @@ func (c *ControlPlane) diagnosticDNSContext(ctx context.Context, request api.Exp
 			return ctx
 		}
 	}
-	query, _ := plugin.DiagnosticDNSRequest(ctx)
+	query := diagnosticDNSRequest(ctx)
 	dnsRequest := plugin.DNSRequest{DNSPacket: query.DNSPacket, Network: request.Flow.Protocol, Source: input.src, SourceMAC: input.mac, SourceOrigin: query.SourceOrigin, OriginalDestination: input.dst, Destination: input.dst, Interface: input.ifindex}
 	identity := routingResult{Pname: input.processName, Ifindex: input.ifindex, ProfileId: input.profileID,
 		Physinif: input.physinif, Dscp: input.dscp, Mac: input.mac, SourceOrigin: uint8(query.SourceOrigin), CaptureFlags: evaluation.captureFlags}
 	(routeDecision{outbound: evaluation.outbound, mark: evaluation.mark, must: evaluation.must}).apply(&identity)
 	ctx = context.WithValue(ctx, diagnosticDNSRouteKey{}, identity)
-	return plugin.WithDiagnosticDNSRequest(ctx, dnsRequest)
+	return withDiagnosticDNSRequest(ctx, dnsRequest)
 }
 
 // Route every transport candidate and select its node with the same evaluator
@@ -119,5 +129,5 @@ func diagnosticDNSQuestion(ctx context.Context, request api.ExplainRequest) cont
 	case "lan":
 		origin = plugin.SourceLAN
 	}
-	return plugin.WithDiagnosticDNSRequest(ctx, plugin.DNSRequest{DNSPacket: plugin.DNSMessage(message), SourceOrigin: origin})
+	return withDiagnosticDNSRequest(ctx, plugin.DNSRequest{DNSPacket: plugin.DNSMessage(message), SourceOrigin: origin})
 }

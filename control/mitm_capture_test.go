@@ -12,7 +12,7 @@ import (
 
 func TestMITMCaptureKeepsUnrelatedDirectInKernel(t *testing.T) {
 	prepared := preparedRules{}
-	prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{
+	prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{
 		{Host: "api.bilibili.com", Ports: []uint16{443, 80, 443}},
 		{Host: "service.example", Ports: []uint16{8443}},
 		{Host: "192.0.2.10", Ports: []uint16{8443}},
@@ -76,7 +76,7 @@ func TestMITMEmptyAndExcludedScopesDoNotCapture(t *testing.T) {
 		{{Host: "*.example", Ports: []uint16{0}}},
 	} {
 		prepared := preparedRules{}
-		prepared.enableMITMPlan(plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: scope}}})
+		prepared.enableMITMPlan(plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope}}})
 		_, builder := routingMatcherForTest(t, prepared)
 		for _, rule := range builder.rules {
 			if ((rule.Flags >> 3) & 3) != 0 {

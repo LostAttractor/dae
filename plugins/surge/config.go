@@ -27,15 +27,15 @@ type ModuleSource struct {
 
 // Config configures modules for HTTP processing, routing and IP rewrites. Sizes are bytes.
 type Config struct {
-	Modules              []ModuleSource `mapstructure:"_"`
-	Store                bool           `mapstructure:"store"`
-	IsolateLAN           bool           `mapstructure:"isolate_lan"`
-	NodePath             string         `mapstructure:"node_path"`
-	ScriptTimeout        time.Duration  `mapstructure:"script_timeout"`
-	MemoryLimit          int64          `mapstructure:"memory_limit"`
-	MaxBodySize          int64          `mapstructure:"max_body_size"`
-	MaxConcurrentScripts int            `mapstructure:"max_concurrent_scripts"`
-	HTTPPolicies         []string       `mapstructure:"http_policies"`
+	Modules              []ModuleSource `plugin:"-"`
+	Store                bool           `plugin:"store"`
+	IsolateLAN           bool           `plugin:"isolate_lan"`
+	NodePath             string         `plugin:"node_path"`
+	ScriptTimeout        time.Duration  `plugin:"script_timeout"`
+	MemoryLimit          int64          `plugin:"memory_limit"`
+	MaxBodySize          int64          `plugin:"max_body_size"`
+	MaxConcurrentScripts int            `plugin:"max_concurrent_scripts"`
+	HTTPPolicies         []string       `plugin:"http_policies"`
 }
 
 const (
@@ -58,23 +58,22 @@ func ParseConfig(section *config_parser.Section) (Config, error) {
 		MaxBodySize:          defaultMaxBodySize,
 		MaxConcurrentScripts: defaultMaxConcurrentScripts,
 	}
-	settings := &config_parser.Section{Name: section.Name}
-	for _, item := range section.Items {
-		if p, ok := item.Value.(*config_parser.Param); ok && p.Key == "node_path" && compiledJSRuntime != "nodejs" {
-			return c, fmt.Errorf("unknown setting %q", p.Key)
-		}
-		if child, ok := item.Value.(*config_parser.Section); ok && child.Name == "module" {
-			if err := parseModuleSources(&c.Modules, child); err != nil {
-				return c, err
-			}
-		} else if p, ok := item.Value.(*config_parser.Param); ok && p.Key == "module" {
-			return c, fmt.Errorf("module requires a section")
-		} else {
-			settings.Items = append(settings.Items, item)
-		}
+	fields := map[string]any{
+		"module": plugin.RepeatSection(func(child *config_parser.Section) error {
+			return parseModuleSources(&c.Modules, child)
+		}),
+		"store":                  &c.Store,
+		"isolate_lan":            &c.IsolateLAN,
+		"script_timeout":         &c.ScriptTimeout,
+		"memory_limit":           &c.MemoryLimit,
+		"max_body_size":          &c.MaxBodySize,
+		"max_concurrent_scripts": &c.MaxConcurrentScripts,
+		"http_policies":          &c.HTTPPolicies,
 	}
-	err := plugin.DecodeSettings(settings, &c)
-	if err != nil {
+	if compiledJSRuntime == "nodejs" {
+		fields["node_path"] = &c.NodePath
+	}
+	if err := plugin.DecodeSettingsFields(section, fields); err != nil {
 		return c, err
 	}
 	for i, name := range c.HTTPPolicies {
@@ -133,41 +132,46 @@ func parseModuleSources(modules *[]ModuleSource, section *config_parser.Section)
 
 func parseExpandedModuleSource(section *config_parser.Section) (ModuleSource, error) {
 	source := ModuleSource{Name: section.Name}
-	settings := &config_parser.Section{Name: section.Name}
 	var linkSet bool
-	for _, item := range section.Items {
-		if script, ok := item.Value.(*config_parser.Section); ok && script.Name == "script" {
-			var name string
-			var isolate bool
-			if err := plugin.DecodeSettingsFields(script, map[string]any{"name": &name, "isolate_lan": &isolate}); err != nil {
-				return ModuleSource{}, fmt.Errorf("module %q script: %w", section.Name, err)
+	if err := plugin.DecodeSettingsFields(section, map[string]any{
+		"link": func(param *config_parser.Param) error {
+			if param.AndFunctions != nil {
+				return fmt.Errorf("invalid value for setting %q", "link")
 			}
-			if strings.TrimSpace(name) == "" || len(script.Items) != 2 {
-				return ModuleSource{}, fmt.Errorf("module %q: script requires name and isolate_lan", section.Name)
+			linkSet = true
+			source.Link = param.Val
+			return nil
+		},
+		"isolate_lan": func(param *config_parser.Param) error {
+			if param.AndFunctions != nil || !config_parser.FuzzyDecode(&source.IsolateLAN, param.Val) {
+				return fmt.Errorf("invalid value for setting %q", "isolate_lan")
 			}
-			if _, exists := source.ScriptIsolation[name]; exists {
-				return ModuleSource{}, fmt.Errorf("module %q: duplicate script override %q", section.Name, name)
-			}
-			if source.ScriptIsolation == nil {
-				source.ScriptIsolation = make(map[string]bool)
-			}
-			source.ScriptIsolation[name] = isolate
-			continue
-		}
-		if param, ok := item.Value.(*config_parser.Param); ok {
-			linkSet = linkSet || param.Key == "link"
-			source.IsolateLANSet = source.IsolateLANSet || param.Key == "isolate_lan"
-		}
-		settings.Items = append(settings.Items, item)
-	}
-	if err := plugin.DecodeSettingsFields(settings, map[string]any{
-		"link":        &source.Link,
-		"isolate_lan": &source.IsolateLAN,
+			source.IsolateLANSet = true
+			return nil
+		},
 		"arguments": func(section *config_parser.Section) error {
 			var err error
 			source.Arguments, err = parseModuleArguments(section)
 			return err
 		},
+		"script": plugin.RepeatSection(func(script *config_parser.Section) error {
+			var name string
+			var isolate bool
+			if err := plugin.DecodeSettingsFields(script, map[string]any{"name": &name, "isolate_lan": &isolate}); err != nil {
+				return err
+			}
+			if strings.TrimSpace(name) == "" || len(script.Items) != 2 {
+				return fmt.Errorf("script requires name and isolate_lan")
+			}
+			if _, exists := source.ScriptIsolation[name]; exists {
+				return fmt.Errorf("duplicate script override %q", name)
+			}
+			if source.ScriptIsolation == nil {
+				source.ScriptIsolation = make(map[string]bool)
+			}
+			source.ScriptIsolation[name] = isolate
+			return nil
+		}),
 	}); err != nil {
 		return ModuleSource{}, fmt.Errorf("module %q: %w", section.Name, err)
 	}

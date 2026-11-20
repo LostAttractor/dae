@@ -7,13 +7,11 @@ package dnscache
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/plugin"
 	cachepolicy "github.com/daeuniverse/dae/pkg/dnscache"
 	dns "github.com/miekg/dns"
@@ -21,16 +19,13 @@ import (
 
 var Plugin = plugin.Definition{
 	Configure: Configure,
-	Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-		return plugin.Resources{Plan: new(dnsPlan())}, nil
-	},
-	Commands: Commands,
+	Commands:  Commands,
 }
 
 type settings struct {
-	Size        int
-	MemoryLimit int
-	FixedTTL    []string
+	Size        int      `plugin:"size" default:"32768"`
+	MemoryLimit int      `plugin:"memory_limit" default:"67108864"`
+	FixedTTL    []string `plugin:"fixed_domain_ttl"`
 }
 
 type key struct {
@@ -43,28 +38,29 @@ type Cache struct {
 	bypasses atomic.Uint64
 }
 
-func Configure(spec plugin.Spec) (plugin.Factory, error) {
+func Configure(spec plugin.Spec) (plugin.Configured, error) {
 	conf, fixed, err := parseSettings(spec)
 	if err != nil {
-		return nil, err
+		return plugin.Configured{}, err
 	}
-	return func(_ context.Context, services plugin.Services) (plugin.Plugin, error) {
-		c := &Cache{store: cachepolicy.NewStore[key, *plugin.DNSResponse](conf.Size, conf.MemoryLimit), fixed: fixed}
-		if services.Metrics != nil {
-			if err := services.Metrics.Register(c); err != nil {
-				return nil, fmt.Errorf("cache metrics: %w", err)
+	return plugin.Configured{
+		Config: conf,
+		Plan:   dnsPlan(),
+		Build: func(_ context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+			c := &Cache{store: cachepolicy.NewStore[key, *plugin.DNSResponse](conf.Size, conf.MemoryLimit), fixed: fixed}
+			if services.Metrics != nil {
+				if err := services.Metrics.Register(c); err != nil {
+					return nil, fmt.Errorf("cache metrics: %w", err)
+				}
 			}
-		}
-		return c, nil
+			return c, nil
+		},
 	}, nil
 }
 
 func parseSettings(spec plugin.Spec) (settings, map[string]uint32, error) {
-	conf := settings{Size: 32768, MemoryLimit: 67108864}
-	if err := plugin.DecodeSettingsFields(spec.Config, map[string]any{
-		"size": &conf.Size, "memory_limit": &conf.MemoryLimit,
-		"fixed_domain_ttl": &conf.FixedTTL,
-	}); err != nil {
+	var conf settings
+	if err := plugin.DecodeSettings(spec.Config, &conf); err != nil {
 		return conf, nil, err
 	}
 	if conf.Size < 1 || conf.MemoryLimit < 65536 {
@@ -72,7 +68,7 @@ func parseSettings(spec plugin.Spec) (settings, map[string]uint32, error) {
 	}
 	fixed := make(map[string]uint32)
 	for _, item := range conf.FixedTTL {
-		name, value, ok := strings.Cut(string(item), ":")
+		name, value, ok := strings.Cut(item, ":")
 		ttl, err := strconv.ParseUint(strings.TrimSpace(value), 0, 31)
 		if !ok || err != nil {
 			return conf, nil, fmt.Errorf("invalid value in fixed_domain_ttl; expected domain:ttl")
@@ -82,8 +78,7 @@ func parseSettings(spec plugin.Spec) (settings, map[string]uint32, error) {
 	return conf, fixed, nil
 }
 
-func dnsPlan() plugin.Plan       { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
-func (*Cache) Plan() plugin.Plan { return dnsPlan() }
+func dnsPlan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 
 func cacheKey(request *plugin.DNSExchange) (key, bool) {
 	query, ok := queryKey(request)
@@ -159,7 +154,7 @@ func (c *Cache) StoreDNSUpstream(request *plugin.DNSExchange, response *plugin.D
 	// Wire is authoritative. Never repair an opaque/malformed packet by
 	// unpacking loosely and then discarding the original bytes.
 	m := response.MessageCopy()
-	if !clientCacheEDNS(m) || netutils.ValidateDnsResponse(query, m, query.Id) != nil {
+	if !clientCacheEDNS(m) || request.ValidateResponse(response, false) != nil {
 		return response
 	}
 	ttl, fixed := c.fixed[dns.CanonicalName(query.Question[0].Name)]
@@ -194,7 +189,7 @@ func (c *Cache) StoreDNSUpstream(request *plugin.DNSExchange, response *plugin.D
 	return response
 }
 
-func (c *Cache) Run(ctx context.Context, _ *http.Client) error {
+func (c *Cache) Run(ctx context.Context) error {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -209,5 +204,12 @@ func (c *Cache) Run(ctx context.Context, _ *http.Client) error {
 
 func (c *Cache) Report() any {
 	s := c.store.Snapshot()
-	return map[string]any{"entries": s.Entries, "limit": s.Limit, "bytes": s.Bytes, "memory_limit": s.MemoryLimit, "hits": s.Hits, "misses": s.Misses}
+	return Report{
+		Entries:     s.Entries,
+		Limit:       s.Limit,
+		Bytes:       s.Bytes,
+		MemoryLimit: s.MemoryLimit,
+		Hits:        s.Hits,
+		Misses:      s.Misses,
+	}
 }

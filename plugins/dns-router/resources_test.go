@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/pluginhost"
 	"github.com/daeuniverse/dae/pkg/config_parser"
@@ -18,6 +17,24 @@ import (
 	dns "github.com/miekg/dns"
 	"google.golang.org/protobuf/proto"
 )
+
+type stubInterfaceMonitor struct{}
+
+func (*stubInterfaceMonitor) NewScope() plugin.InterfaceScope { return &stubInterfaceScope{} }
+
+type stubInterfaceScope struct{}
+
+func (*stubInterfaceScope) NameByIndex(int) string                      { return "" }
+func (*stubInterfaceScope) MatchingLinks([]string) []plugin.NetworkLink { return nil }
+func (*stubInterfaceScope) RegisterSync(string, func(plugin.NetworkLink) error, func(plugin.NetworkLink), func(plugin.NetworkLink)) error {
+	return nil
+}
+func (*stubInterfaceScope) RegisterWithPatternSync(string, func(plugin.NetworkLink) error, func(plugin.NetworkLink), func(plugin.NetworkLink)) error {
+	return nil
+}
+func (*stubInterfaceScope) SetChangeCallback(func()) {}
+func (*stubInterfaceScope) SetResetCallback(func())  {}
+func (*stubInterfaceScope) Close() error             { return nil }
 
 func TestReloadRefreshesGeodata(t *testing.T) {
 	dir := t.TempDir()
@@ -31,12 +48,9 @@ func TestReloadRefreshesGeodata(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	source, err := network.NewInterfaceManager()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer source.Close()
-	services := plugin.Services{BaseDir: dir, Interfaces: source}
+	source := &stubInterfaceMonitor{}
+	resServices := plugin.ResourceServices{BaseDir: dir}
+	rtServices := plugin.RuntimeServices{BaseDir: dir, Interfaces: source}
 	load := func(previous []*pluginhost.Instance) pluginhost.PreparedInstance {
 		sections, err := config_parser.Parse("router { routing { request { qname(geosite:audit) -> reject fallback:asis } } }")
 		if err != nil {
@@ -46,26 +60,26 @@ func TestReloadRefreshesGeodata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := conf.LoadResources(t.Context(), services)
+		prepared, err := conf.LoadResources(t.Context(), resServices)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(prepared.Plan(), plugin.Plan{DNS: []plugin.DNSScope{{}}}) {
 			t.Fatalf("unexpected static router plan: %+v", prepared.Plan())
 		}
-		instances, err := prepared.BuildInstances(t.Context(), services, previous)
+		instances, err := prepared.BuildInstances(t.Context(), rtServices, previous)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { instances[0].Release() })
-		if !reflect.DeepEqual(prepared.Plan(), instances[0].Plugin.Plan()) {
+		if !reflect.DeepEqual(prepared.Plan(), instances[0].Plan) {
 			t.Fatal("static router plan differs from live plan")
 		}
 		return instances[0]
 	}
 	rejects := func(instance pluginhost.PreparedInstance, domain string) bool {
 		called := false
-		query := &plugin.DNSExchange{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion(domain, dns.TypeA)), Source: netip.MustParseAddrPort("192.0.2.2:10000"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53"), Destination: netip.MustParseAddrPort("192.0.2.53:53"), Network: "udp"}
+		query := plugin.NewDNSExchange(plugin.DNSRequest{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion(domain, dns.TypeA)), Source: netip.MustParseAddrPort("192.0.2.2:10000"), OriginalDestination: netip.MustParseAddrPort("192.0.2.53:53"), Destination: netip.MustParseAddrPort("192.0.2.53:53"), Network: "udp"}, plugin.DNSExchangeOptions{})
 		_, err := instance.Plugin.(plugin.DNSPlugin).WrapDNS(func(_ context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 			called = true
 			return &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetReply(request.MessageCopy()))}, nil

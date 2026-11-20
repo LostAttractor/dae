@@ -74,10 +74,10 @@ func TestPreflightDefersRuntimeUntilModulesKnown(t *testing.T) {
 func TestPrepareCanceledRuntime(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	engine, err := prepare(ctx, Config{
+	engine, err := buildEngine(ctx, "test", Config{
 		MemoryLimit: 64 << 20, MaxBodySize: 1 << 20,
 		MaxConcurrentScripts: 1, ScriptTimeout: DefaultScriptTimeout,
-	}, plugin.Services{Prepared: []*Module{}, BodyMemory: testBodyMemory}, "test")
+	}, []*Module{}, plugin.RuntimeServices{BodyMemory: testBodyMemory})
 	if engine != nil {
 		_ = engine.Close()
 	}

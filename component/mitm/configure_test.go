@@ -16,27 +16,29 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
-func testDefinition(prepare func(context.Context, plugin.Spec, plugin.Services) (plugin.Plugin, error)) plugin.Definition {
-	return plugin.Definition{Resources: emptyPlanResources, Configure: func(spec plugin.Spec) (plugin.Factory, error) {
-		return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-			return prepare(ctx, spec, services)
+func testDefinition(prepare func(context.Context, plugin.Spec, plugin.RuntimeServices) (plugin.Plugin, error)) plugin.Definition {
+	return plugin.Definition{Configure: func(spec plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				return prepare(ctx, spec, services)
+			},
 		}, nil
 	}}
 }
 
-func loadTestPlugins(ctx context.Context, definitions map[string]plugin.Definition, specs []plugin.Spec, options Options, services plugin.Services) (*Host, error) {
+func loadTestPlugins(ctx context.Context, definitions map[string]plugin.Definition, specs []plugin.Spec, options Options, res plugin.ResourceServices, rt plugin.RuntimeServices) (*Host, error) {
 	configured, err := pluginhost.Configure(definitions, specs)
 	if err != nil {
 		return nil, err
 	}
-	return Load(ctx, configured, options, services, nil)
+	return Load(ctx, configured, options, res, rt, nil)
 }
 
 func TestConfigureChecksAllTypesBeforeParsing(t *testing.T) {
 	called := false
-	definitions := map[string]plugin.Definition{"known": {Configure: func(plugin.Spec) (plugin.Factory, error) {
+	definitions := map[string]plugin.Definition{"known": {Configure: func(plugin.Spec) (plugin.Configured, error) {
 		called = true
-		return nil, nil
+		return plugin.Configured{}, nil
 	}}, "incomplete": {}}
 	_, err := pluginhost.Configure(definitions, []plugin.Spec{{ID: "first", Type: "known"}, {ID: "missing", Type: "unavailable"}, {ID: "nil_configure", Type: "incomplete"}})
 	if err == nil || called || !strings.Contains(err.Error(), "plugins.missing") || !strings.Contains(err.Error(), "plugins.nil_configure") {
@@ -47,10 +49,10 @@ func TestConfigureChecksAllTypesBeforeParsing(t *testing.T) {
 func TestConfigureAggregatesErrorsWithoutPreparing(t *testing.T) {
 	invalid := errors.New("invalid configuration")
 	var order []string
-	definitions := map[string]plugin.Definition{"checked": {Configure: func(spec plugin.Spec) (plugin.Factory, error) {
+	definitions := map[string]plugin.Definition{"checked": {Configure: func(spec plugin.Spec) (plugin.Configured, error) {
 		order = append(order, spec.ID)
-		return nil, invalid
-	}}, "valid": testDefinition(func(context.Context, plugin.Spec, plugin.Services) (plugin.Plugin, error) {
+		return plugin.Configured{}, invalid
+	}}, "valid": testDefinition(func(context.Context, plugin.Spec, plugin.RuntimeServices) (plugin.Plugin, error) {
 		t.Fatal("preflight prepared resources")
 		return nil, nil
 	})}
@@ -62,18 +64,20 @@ func TestConfigureAggregatesErrorsWithoutPreparing(t *testing.T) {
 
 func TestConfigureParsesOnceAndDefersResources(t *testing.T) {
 	parsed, prepared := 0, 0
-	definitions := map[string]plugin.Definition{"fixture": {Resources: emptyPlanResources, Configure: func(plugin.Spec) (plugin.Factory, error) {
+	definitions := map[string]plugin.Definition{"fixture": {Configure: func(plugin.Spec) (plugin.Configured, error) {
 		parsed++
-		return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-			prepared++
-			return &testPlugin{}, nil
+		return plugin.Configured{
+			Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+				prepared++
+				return &testPlugin{}, nil
+			},
 		}, nil
 	}}}
 	configured, err := pluginhost.Configure(definitions, []plugin.Spec{{ID: "one", Type: "fixture"}})
 	if err != nil || parsed != 1 || prepared != 0 {
 		t.Fatalf("configure: parsed=%d prepared=%d error=%v", parsed, prepared, err)
 	}
-	host, err := Load(t.Context(), configured, Options{}, plugin.Services{}, nil)
+	host, err := Load(t.Context(), configured, Options{}, plugin.ResourceServices{}, plugin.RuntimeServices{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +89,7 @@ func TestConfigureParsesOnceAndDefersResources(t *testing.T) {
 
 func TestHostInjectsSharedBodyBudgetAcrossReload(t *testing.T) {
 	budget := membuffer.NewBudget(8192)
-	definitions := map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, _ plugin.Spec, services plugin.Services) (plugin.Plugin, error) {
+	definitions := map[string]plugin.Definition{"fixture": testDefinition(func(_ context.Context, _ plugin.Spec, services plugin.RuntimeServices) (plugin.Plugin, error) {
 		if services.BodyMemory != budget {
 			t.Fatal("factory did not receive the host's body budget")
 		}
@@ -93,7 +97,7 @@ func TestHostInjectsSharedBodyBudgetAcrossReload(t *testing.T) {
 	})}
 	load := func(limit int64) *Host {
 		t.Helper()
-		h, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "one", Type: "fixture"}}, Options{BodyMemory: budget, BufferMemoryLimit: limit}, plugin.Services{})
+		h, err := loadTestPlugins(t.Context(), definitions, []plugin.Spec{{ID: "one", Type: "fixture"}}, Options{BodyMemory: budget, BufferMemoryLimit: limit}, plugin.ResourceServices{}, plugin.RuntimeServices{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,38 +126,36 @@ func TestHostInjectsSharedBodyBudgetAcrossReload(t *testing.T) {
 	}
 }
 
-func emptyPlanResources(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-	return plugin.Resources{Plan: new(plugin.Plan)}, nil
-}
-
 func TestStaticHostPlanMatchesBuiltHost(t *testing.T) {
 	plan := plugin.Plan{
 		RequiredOutbounds: []string{"direct"},
 		DNS:               []plugin.DNSScope{{}},
-		Scopes:            []plugin.HTTPScope{{Scope: testScope("example.test"), PreserveRoute: true}},
+		HTTP:              []plugin.HTTPScope{{Scope: testScope("example.test"), PreserveRoute: true}},
 		EarlyRoutes:       []*config_parser.RoutingRule{{Outbound: config_parser.Function{Name: "block"}}},
 		Routes:            []*config_parser.RoutingRule{{Outbound: config_parser.Function{Name: "direct"}}},
 	}
 	factories := 0
-	definition := testDefinition(func(context.Context, plugin.Spec, plugin.Services) (plugin.Plugin, error) {
-		factories++
-		return &testPlugin{plan: plan}, nil
-	})
-	definition.Resources = func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-		return plugin.Resources{Plan: &plan}, nil
-	}
+	definition := plugin.Definition{Configure: func(plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Plan: plan,
+			Build: func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+				factories++
+				return &testPlugin{plan: plan}, nil
+			},
+		}, nil
+	}}
 	configuration, err := pluginhost.Configure(map[string]plugin.Definition{"fixture": definition}, []plugin.Spec{{ID: "one", Type: "fixture"}, {ID: "two", Type: "fixture"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := configuration.LoadResources(t.Context(), plugin.Services{})
+	prepared, err := configuration.LoadResources(t.Context(), plugin.ResourceServices{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Build(t.Context(), prepared, Options{}, plugin.Services{}, nil); err == nil || factories != 0 {
+	if _, err := Build(t.Context(), prepared, Options{}, plugin.RuntimeServices{}, nil); err == nil || factories != 0 {
 		t.Fatal("missing authority was not rejected before factories")
 	}
-	if _, err := Build(t.Context(), prepared, Options{DisableHTTP: true, BufferMemoryLimit: -1}, plugin.Services{}, nil); err == nil || factories != 0 {
+	if _, err := Build(t.Context(), prepared, Options{DisableHTTP: true, BufferMemoryLimit: -1}, plugin.RuntimeServices{}, nil); err == nil || factories != 0 {
 		t.Fatal("invalid buffer limit was not rejected before factories")
 	}
 	for _, disabled := range []bool{false, true} {
@@ -162,10 +164,10 @@ func TestStaticHostPlanMatchesBuiltHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(static.DNS) != 2 || len(static.EarlyRoutes) != 2 || len(static.Routes) != 2 || len(static.RequiredOutbounds) != 2 || (len(static.Scopes) == 0) != disabled {
+		if len(static.DNS) != 2 || len(static.EarlyRoutes) != 2 || len(static.Routes) != 2 || len(static.RequiredOutbounds) != 2 || (len(static.HTTP) == 0) != disabled {
 			t.Fatalf("static aggregation/filter changed non-HTTP effects: %+v", static)
 		}
-		host, err := Build(t.Context(), prepared, options, plugin.Services{}, nil)
+		host, err := Build(t.Context(), prepared, options, plugin.RuntimeServices{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +176,7 @@ func TestStaticHostPlanMatchesBuiltHost(t *testing.T) {
 			t.Fatalf("built host plan differs from static plan: %+v != %+v", host.Plan(), static)
 		}
 	}
-	if len(prepared.Plan().Scopes) != 2 || len(plan.Scopes) != 1 {
+	if len(prepared.Plan().HTTP) != 2 || len(plan.HTTP) != 1 {
 		t.Fatal("HTTP filtering mutated prepared declarations")
 	}
 }

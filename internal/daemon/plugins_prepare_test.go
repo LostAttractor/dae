@@ -21,19 +21,22 @@ func TestPluginPreparationDoesNotConstructInstances(t *testing.T) {
 	defer cancel()
 	builds := 0
 	definition := plugin.Definition{
-		Resources: func(ctx context.Context, _ plugin.Spec, services plugin.Services) (plugin.Resources, error) {
-			if services.PrepareClient == nil || ctx.Err() != nil {
-				t.Fatal("resources lost their preparation services")
-			}
-			return plugin.Resources{Plan: new(plugin.Plan)}, nil
-		},
-		Configure: func(plugin.Spec) (plugin.Factory, error) {
-			return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-				builds++
-				if ctx != t.Context() || ctx.Err() != nil || services.PrepareClient != nil {
-					t.Fatal("factory retained the resource context or download client")
-				}
-				return new(deferredTestPlugin), nil
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Prepare: func(ctx context.Context, services plugin.ResourceServices) (plugin.Prepared, error) {
+					if services.HTTPClient == nil || ctx.Err() != nil {
+						t.Fatal("resources lost their preparation services")
+					}
+					return plugin.Prepared{
+						Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+							builds++
+							if ctx != t.Context() || ctx.Err() != nil || services.HTTPClient != nil {
+								t.Fatal("factory retained the resource context or download client")
+							}
+							return new(deferredTestPlugin), nil
+						},
+					}, nil
+				},
 			}, nil
 		},
 	}
@@ -42,7 +45,7 @@ func TestPluginPreparationDoesNotConstructInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := loadMITM(loadCtx, conf, nil, http.DefaultClient, nil, configuration, nil, nil, nil)
+	prepared, err := loadMITM(loadCtx, conf, nil, http.DefaultClient, nil, configuration, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

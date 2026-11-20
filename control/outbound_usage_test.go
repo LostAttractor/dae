@@ -340,7 +340,8 @@ routing { dport(80) -> base(skip_while_noalive)
 `)
 	routes := planRulesForTest(t, "dport(81) -> plugin_only\ndport(82) -> plugin_sync(skip_while_noalive: false)\ndport(83) -> base")
 	load := func(*http.Client) (PreparedMITM, error) {
-		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Plugin: &controlTestPlugin{plan: plugin.Plan{Routes: routes}}})
+		plan := plugin.Plan{Routes: routes}
+		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Plugin: &controlTestPlugin{plan: plan}, Plan: plan})
 		if err != nil {
 			return PreparedMITM{}, err
 		}
@@ -374,7 +375,8 @@ group {
 routing { fallback: direct }
 `)
 	load := func(*http.Client) (PreparedMITM, error) {
-		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Plugin: &controlTestPlugin{plan: plugin.Plan{RequiredOutbounds: []string{"script_only"}}}})
+		plan := plugin.Plan{RequiredOutbounds: []string{"script_only"}}
+		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Plugin: &controlTestPlugin{plan: plan}, Plan: plan})
 		if err != nil {
 			return PreparedMITM{}, err
 		}
@@ -389,7 +391,7 @@ routing { fallback: direct }
 		t.Fatal("required policy skipped initial connectivity checks")
 	}
 	plan := plane.MITMHost().Plan()
-	if len(plan.Scopes)+len(plan.DNS)+len(plan.EarlyRoutes)+len(plan.Routes)+len(plan.Destinations) != 0 {
+	if len(plan.HTTP)+len(plan.DNS)+len(plan.EarlyRoutes)+len(plan.Routes)+len(plan.Destinations) != 0 {
 		t.Fatal("HTTP policy dependency expanded ingress capture or routing")
 	}
 	changed := plane.mitmPlan

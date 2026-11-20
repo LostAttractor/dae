@@ -12,12 +12,12 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/internal/pluginctx"
 	logrus "github.com/sirupsen/logrus"
 )
 
@@ -47,9 +47,14 @@ func (h *Host) HandlerForFlow(scheme string, flow plugin.Flow, plan UpstreamPlan
 // auxiliary requests are independently routed using their own URLs.
 func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.RoundTripper, client *http.Client) http.Handler {
 	host := flow.Host
+	var forwards sync.Map // *plugin.Request -> func() (*http.Request, error)
 	chainFor := h.chainsForFlow(flow, func(incoming plugin.Flow) plugin.Handler {
 		return func(e *plugin.Exchange) (*plugin.Response, error) {
-			wire, err := e.Request.Forward()
+			fn, ok := forwards.LoadAndDelete(e.Request)
+			if !ok {
+				return nil, errors.New("mitm: request ownership already transferred")
+			}
+			wire, err := fn.(func() (*http.Request, error))()
 			if err != nil {
 				return nil, err
 			}
@@ -74,8 +79,7 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		stop := context.AfterFunc(h.forceContext, cancel)
 		defer func() { stop(); cancel() }()
 		connection, _ := plugin.IDs(ctx)
-		ctx = pluginctx.WithSnapshotObserver(ctx, h.httpStages.snapshot)
-		r = r.WithContext(pluginctx.WithIDs(ctx, connection, strconv.FormatUint(serial.Add(1), 10)))
+		r = r.WithContext(plugin.WithIDs(ctx, connection, strconv.FormatUint(serial.Add(1), 10)))
 		observation := h.observeRequest(w, r, scheme, flow)
 		if observation != nil {
 			w = observation.writer
@@ -141,9 +145,10 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		}
 		r.URL.Scheme, r.URL.Host = scheme, r.Host
 		r.RequestURI = ""
-		exchange := &plugin.Exchange{Client: client, SetReadDeadline: setReadDeadline}
+		exchange := &plugin.Exchange{Client: client}
 		defer func() {
 			if exchange.Request != nil {
+				forwards.Delete(exchange.Request)
 				_ = exchange.Request.Body().Close()
 			}
 		}()
@@ -155,7 +160,14 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			Director: func(*http.Request) {},
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				forwardRequestTrailers(req, source)
-				exchange.Request = plugin.NewRequest(req, h.options.bodyMemory())
+				managedReq, forward := plugin.NewHostRequest(req, plugin.RequestOptions{
+					Budget:          h.options.bodyMemory(),
+					SetReadDeadline: setReadDeadline,
+					OnSnapshot:      h.httpStages.snapshot,
+				})
+				exchange.Request = managedReq
+				forwards.Store(managedReq, forward)
+				defer forwards.Delete(managedReq)
 				response, err := chain(exchange)
 				h.httpStages.responseReady.Observe(time.Since(started).Seconds())
 				if observation != nil {
@@ -172,7 +184,7 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 					return nil, errors.New("mitm: handler returned no response")
 				}
 				response.Head.Request = exchange.Request.Head
-				wire, mode, err := response.TakeHTTP()
+				wire, mode, err := plugin.TakeHTTPResponse(response)
 				if err != nil {
 					_ = response.Close()
 					return nil, err
@@ -230,7 +242,7 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 					}).WithError(resource.RedactError(err)).Trace("MITM request failed")
 				}
 				status := http.StatusBadGateway
-				if failure, ok := errors.AsType[*plugin.HTTPError](err); ok {
+				if failure, ok := errors.AsType[*plugin.HTTPError](err); ok && failure.Status >= 400 && failure.Status <= 599 {
 					status = failure.Status
 				}
 				http.Error(w, "MITM upstream processing failed", status)

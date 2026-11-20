@@ -124,10 +124,10 @@ func TestHTTP3RequestRetry(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				authority, roots := http3TestAuthority(t)
 				peer, attempts := retryTestHTTP3Peer(t, authority.TLSConfig("example.com"), code, "grpc-request")
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
 						if mode != "passthrough" {
-							view, err := e.Request.Body().Snapshot(64)
+							view, err := e.Request.Body().Snapshot(e.Request.Head.Context(), 64)
 							if err != nil {
 								return nil, err
 							}

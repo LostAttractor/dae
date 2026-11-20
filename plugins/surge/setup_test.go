@@ -73,10 +73,15 @@ test = type=http-request,pattern=^https://target\.test/script,script-path=../scr
 	}
 	for _, cached := range []bool{false, true} {
 		offline.Store(cached)
-		engine, err := prepare(context.Background(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, ResourceCacheDir: filepath.Join(dir, "resources"), PrepareClient: client, Logger: log.NewEntry(log.StandardLogger())}, "test")
+		prepared, err := prepareResources(context.Background(), "test", conf, plugin.ResourceServices{BaseDir: dir, ResourceCacheDir: filepath.Join(dir, "resources"), HTTPClient: client, Logger: log.NewEntry(log.StandardLogger())})
 		if err != nil {
 			t.Fatal(err)
 		}
+		rawEngine, err := prepared.Build(context.Background(), plugin.RuntimeServices{BodyMemory: testBodyMemory, BaseDir: dir, DataDir: filepath.Join(dir, "plugins", "test"), Logger: log.NewEntry(log.StandardLogger())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := rawEngine.(*Engine)
 		handler, closeTransport := proxyTestHost(t, engine).Handler("https", "target.test", 443, testUpstream(func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("downloaded resources should produce local responses")
 		}))
@@ -100,7 +105,7 @@ test = type=http-request,pattern=^https://target\.test/script,script-path=../scr
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := prepare(ctx, conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: dir, PrepareClient: client, Logger: log.NewEntry(log.StandardLogger())}, "test"); !errors.Is(err, context.Canceled) {
+	if _, err := prepareResources(ctx, "test", conf, plugin.ResourceServices{BaseDir: dir, HTTPClient: client, Logger: log.NewEntry(log.StandardLogger())}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled startup used cache: %v", err)
 	}
 }
@@ -172,10 +177,15 @@ $done({response:{status:201,body:"from-module-script:"+$persistentStore.read("se
 			if test.absolute {
 				conf.Modules = []ModuleSource{{Link: "file://" + modulePath}}
 			}
-			engine, err := prepare(context.Background(), conf, plugin.Services{BodyMemory: testBodyMemory, BaseDir: envDir, PrepareClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger()), Devices: newTestDevices(testDeviceMAC)}, "test")
+			prepared, err := prepareResources(context.Background(), "test", conf, plugin.ResourceServices{BaseDir: envDir, HTTPClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())})
 			if err != nil {
 				t.Fatal(err)
 			}
+			rawEngine, err := prepared.Build(context.Background(), plugin.RuntimeServices{BodyMemory: testBodyMemory, BaseDir: envDir, DataDir: filepath.Join(envDir, "plugins", "test"), Logger: log.NewEntry(log.StandardLogger()), Devices: newTestDevices(testDeviceMAC)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := rawEngine.(*Engine)
 			if proxyTestHost(t, engine).Match("example.test", 443) == mitm.HTTPBypass {
 				t.Fatal("module MITM hostname was not loaded")
 			}

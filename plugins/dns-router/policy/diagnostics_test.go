@@ -29,9 +29,12 @@ func TestExplainUsesProductionPredicatesAndPreservesUnknowns(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"test.example.", "outside.test."} {
-		input := api.ExplainRequest{Kind: "dns", Context: api.DiagnosticContext{SourceIP: "192.0.2.4"}, DNS: &api.DiagnosticDNS{Name: name, Type: "A"}}
-		ctx := plugin.WithDiagnosticDNSRequest(t.Context(), plugin.DNSRequest{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion(name, dns.TypeA))})
-		result := policy.Explain(ctx, input, nil)
+		req := plugin.DNSExplainRequest{
+			Query:   plugin.DNSRequest{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion(name, dns.TypeA))},
+			Context: api.DiagnosticContext{SourceIP: "192.0.2.4"},
+			DNS:     &api.DiagnosticDNS{Name: name, Type: "A"},
+		}
+		result := policy.ExplainDNS(t.Context(), req, nil)
 		selected, err := policy.RequestSelect(name, 1, 0, netip.IPv4Unspecified(), netip.MustParseAddr("192.0.2.4"))
 		if err != nil || !result.Complete {
 			t.Fatal(result, err)
@@ -49,8 +52,10 @@ func TestExplainUsesProductionPredicatesAndPreservesUnknowns(t *testing.T) {
 			t.Fatal("missing selected rule")
 		}
 	}
-	ctx := plugin.WithDiagnosticDNSRequest(t.Context(), plugin.DNSRequest{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion("outside.test.", dns.TypeA))})
-	result := policy.Explain(ctx, api.ExplainRequest{DNS: &api.DiagnosticDNS{Name: "outside.test.", Type: "A"}}, nil)
+	result := policy.ExplainDNS(t.Context(), plugin.DNSExplainRequest{
+		Query: plugin.DNSRequest{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion("outside.test.", dns.TypeA))},
+		DNS:   &api.DiagnosticDNS{Name: "outside.test.", Type: "A"},
+	}, nil)
 	if result.Complete {
 		t.Fatal("missing source IP selected fallback")
 	}

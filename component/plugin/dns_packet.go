@@ -7,7 +7,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/daeuniverse/dae/common/netutils"
+	"github.com/daeuniverse/dae/pkg/dnswire"
 	dns "github.com/miekg/dns"
 )
 
@@ -27,7 +27,7 @@ func DNSWire(wire []byte) DNSPacket {
 		p.wire = []byte{}
 	}
 	message := new(dns.Msg)
-	if netutils.UnpackDnsMessage(p.wire, message) == nil {
+	if dnswire.UnpackMessage(p.wire, message) == nil {
 		p.message = message
 	}
 	return p
@@ -99,9 +99,9 @@ func (p DNSPacket) ValidateResponse(response DNSPacket, allowEmptyQuestion bool)
 		// The transport helper fills absent questions on negative replies.
 		// Give it a scalar copy so immutable packet storage stays untouched.
 		message := *response.message
-		return netutils.ValidateDnsResponseAllowEmptyQuestion(p.message, &message, p.message.Id)
+		return dnswire.ValidateResponseAllowEmptyQuestion(p.message, &message, p.message.Id)
 	}
-	return netutils.ValidateDnsResponse(p.message, response.message, p.message.Id)
+	return dnswire.ValidateResponse(p.message, response.message, p.message.Id)
 }
 
 // IsWire distinguishes exact received bytes from a locally constructed message.

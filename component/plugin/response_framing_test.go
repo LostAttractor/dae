@@ -56,7 +56,7 @@ func TestResponseTakeHTTPDiscardsForbiddenBody(t *testing.T) {
 			}
 			response := NewResponse(raw, nil)
 			defer response.Close()
-			wire, _, err := response.TakeHTTP()
+			wire, _, err := TakeHTTPResponse(response)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +83,7 @@ func TestResponseTakeHTTPDiscardsForbiddenBody(t *testing.T) {
 			if source.closes != 1 {
 				t.Fatal("source closed more than once", source.closes)
 			}
-			if _, _, err := response.TakeHTTP(); err == nil {
+			if _, _, err := TakeHTTPResponse(response); err == nil {
 				t.Fatal("body ownership transferred more than once")
 			}
 		})
@@ -99,7 +99,7 @@ func TestResponseTakeHTTPKeepsTransported304Length(t *testing.T) {
 				t.Fatal(err)
 			}
 			length := raw.ContentLength
-			response, _, err := NewResponse(raw, nil).TakeHTTP()
+			response, _, err := TakeHTTPResponse(NewResponse(raw, nil))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,7 +118,7 @@ func TestResponseTakeHTTPDoesNotSynthesize304Length(t *testing.T) {
 				Request:    httptest.NewRequest(method, "https://example.com/", nil),
 				StatusCode: http.StatusNotModified, Header: make(http.Header), Body: http.NoBody, ContentLength: 7,
 			}, nil)
-			wire, _, err := response.TakeHTTP()
+			wire, _, err := TakeHTTPResponse(response)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,7 +137,7 @@ func TestResponseTakeHTTPReleasesForbiddenBodyBudget(t *testing.T) {
 			exchange := &Exchange{Request: NewRequest(httptest.NewRequest(http.MethodGet, "https://example.com/", nil), budget)}
 			response := exchange.NewResponse(&http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("payload")), ContentLength: 7})
 			defer response.Close()
-			view, err := response.Body().Snapshot(64)
+			view, err := response.Body().Snapshot(t.Context(), 64)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,7 +147,7 @@ func TestResponseTakeHTTPReleasesForbiddenBodyBudget(t *testing.T) {
 			}
 			// Normalize the final status, not just the one supplied to NewResponse.
 			response.Head.StatusCode = status
-			wire, _, err := response.TakeHTTP()
+			wire, _, err := TakeHTTPResponse(response)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,7 +180,7 @@ func TestResponseTakeHTTPBodylessReverseProxy(t *testing.T) {
 						Body: io.NopCloser(strings.NewReader("payload")), ContentLength: 7,
 						Trailer: http.Header{"X-Final": {"unused"}},
 					})
-					wire, _, err := response.TakeHTTP()
+					wire, _, err := TakeHTTPResponse(response)
 					return wire, err
 				}),
 			}

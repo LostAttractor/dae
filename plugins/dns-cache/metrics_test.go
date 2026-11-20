@@ -43,11 +43,11 @@ func TestCacheMetricsTrackAuthoritativeState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory, err := Configure(plugin.Spec{Config: sections[0]})
+	configured, err := Configure(plugin.Spec{Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := factory(t.Context(), plugin.Services{Metrics: registry})
+	p, err := configured.Build(t.Context(), plugin.RuntimeServices{Metrics: registry})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +83,9 @@ func TestCacheMetricsTrackAuthoritativeState(t *testing.T) {
 			t.Errorf("%s %s = %v, want %v", test.name, test.label, got, test.want)
 		}
 	}
-	status := c.Report().(map[string]any)
-	if status["hits"] != uint64(1) || status["misses"] != uint64(2) {
-		t.Fatalf("status diverged: %v", status)
+	status := c.Report().(Report)
+	if status.Hits != 1 || status.Misses != 2 {
+		t.Fatalf("status diverged: %+v", status)
 	}
 }
 

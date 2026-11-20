@@ -5,13 +5,14 @@ package plugin
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
-	"time"
 
-	"github.com/daeuniverse/dae/component/network"
-	"github.com/daeuniverse/dae/component/routing"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	"github.com/prometheus/client_golang/prometheus"
@@ -45,21 +46,38 @@ type Flow struct {
 type Exchange struct {
 	Request *Request
 	Client  *http.Client
-	// SetReadDeadline bounds reads from the intercepted request body. The host
-	// resets the deadline when calling next. Nil means unsupported (e.g. tests).
-	SetReadDeadline func(time.Time) error
 }
 
 type Handler func(*Exchange) (*Response, error)
+
+// DestinationRewrite changes the destination before flow controls and routing,
+// keeping the original port unless Port is nonzero. Applies to direct and proxy.
+// Filter uses ordinary routing predicates; To contains at least one target IP.
+type DestinationRewrite struct {
+	Filter  []*config_parser.Function
+	To      []netip.Addr
+	Port    uint16
+	Sources []config_parser.RuleSource
+}
+
+// DestinationRewrites is ordered: the first matching predicate wins.
+// The rewritten target is routed without recursively evaluating destination rules.
+type DestinationRewrites []DestinationRewrite
 
 // Plan is immutable after preparation; the host takes ownership without copying it.
 type Plan struct {
 	// RequiredOutbounds keeps auxiliary-request policies loaded without adding routing or capture rules.
 	RequiredOutbounds   []string
 	DNS                 []DNSScope
-	Scopes              []HTTPScope
-	Destinations        routing.DestinationRewrites
+	HTTP                []HTTPScope
+	Destinations        DestinationRewrites
 	EarlyRoutes, Routes []*config_parser.RoutingRule
+}
+
+// IsZero reports whether p declares no host effects.
+func (p Plan) IsZero() bool {
+	return len(p.RequiredOutbounds) == 0 && len(p.DNS) == 0 && len(p.HTTP) == 0 &&
+		len(p.Destinations) == 0 && len(p.EarlyRoutes) == 0 && len(p.Routes) == 0
 }
 
 // MergePlans preserves declaration order without modifying its read-only inputs.
@@ -68,7 +86,7 @@ func MergePlans(plans ...Plan) Plan {
 	for _, plan := range plans {
 		merged.RequiredOutbounds = append(merged.RequiredOutbounds, plan.RequiredOutbounds...)
 		merged.DNS = append(merged.DNS, plan.DNS...)
-		merged.Scopes = append(merged.Scopes, plan.Scopes...)
+		merged.HTTP = append(merged.HTTP, plan.HTTP...)
 		merged.Destinations = append(merged.Destinations, plan.Destinations...)
 		merged.EarlyRoutes = append(merged.EarlyRoutes, plan.EarlyRoutes...)
 		merged.Routes = append(merged.Routes, plan.Routes...)
@@ -84,25 +102,108 @@ type HTTPScope struct {
 	PreserveRoute bool
 }
 
-type Plugin interface {
-	Plan() Plan
-}
+// Plugin is a live runtime plugin instance. Capabilities (HTTPPlugin, DNSPlugin,
+// DNSUpstreamCache, DNSObserver, DNSResolver, DNSAddressPolicy, Worker, Reporter,
+// ActionHandler, HTTPExplainer, DNSExplainer, DNSCacheExplainer, io.Closer) are
+// discovered by interface assertion.
+type Plugin any
 
 // HTTPPlugin is optional. DNS-only and routing-only plugins need no HTTP handler.
 type HTTPPlugin interface {
-	Plugin
 	Wrap(Flow, Handler) Handler
 }
 
 // Worker runs once after activation; errors are logged. It must honor ctx
 // cancellation and join its goroutines before returning.
 type Worker interface {
-	Run(context.Context, *http.Client) error
+	Run(ctx context.Context) error
 }
 
 type Spec struct {
 	ID, Type string
 	Config   *config_parser.Section
+}
+
+// Definition is the compile-time entry point exported as `var Plugin plugin.Definition`.
+// Commands is optional and must not initialize runtime resources or perform I/O.
+type Definition struct {
+	// Configure parses and validates Spec.Config without I/O, workers or
+	// mutations to Spec.Config.
+	Configure func(Spec) (Configured, error)
+	// Commands optionally registers CLI subcommands mounted under `dae plugins <type>`.
+	Commands plugincli.CommandBuilder
+}
+
+// Configured holds validated, immutable plugin configuration (no I/O or live handles).
+// A Configured value must select exactly one mode:
+//   - Static mode: Build != nil and Prepare == nil (Plan declares all static effects).
+//   - Resource mode: Prepare != nil, Build == nil, and Plan.IsZero() (Prepared declares Plan and Build).
+type Configured struct {
+	// Config holds the parsed, defaulted configuration used for reload-reuse comparison.
+	Config any
+	// Equal optionally compares Config against a previous generation's Config.
+	// When nil, the host compares Config with reflect.DeepEqual.
+	Equal func(other any) bool
+	// Preflight optionally checks local runtime dependencies after all configuration
+	// is valid, before kernel setup or resource loading.
+	Preflight func(ctx context.Context) error
+	// Plan declares static host effects in static mode (must be zero in resource mode).
+	Plan Plan
+	// Build constructs a live instance in static mode (must be nil in resource mode).
+	Build func(ctx context.Context, services RuntimeServices) (Plugin, error)
+	// Prepare loads and validates external inputs in resource mode (must be nil in static mode).
+	Prepare func(ctx context.Context, services ResourceServices) (Prepared, error)
+}
+
+// Prepared holds validated, immutable external inputs (no workers, open handles,
+// or retained preparation contexts).
+type Prepared struct {
+	// Key identifies all validated external inputs affecting the instance or Plan.
+	Key string
+	// Plan declares all static effects before Build runs.
+	Plan Plan
+	// Build constructs a live instance from the prepared inputs captured by this closure.
+	Build func(ctx context.Context, services RuntimeServices) (Plugin, error)
+	// Commit optionally publishes candidate-local metadata to target after the
+	// candidate is accepted, including when Key is unchanged and target is reused.
+	// It must be safe alongside requests/reports and perform no I/O.
+	Commit func(target Plugin)
+}
+
+// ResourceServices is supplied during Configured.Prepare only.
+// Callers must not retain HTTPClient or the preparation context after Prepare returns.
+type ResourceServices struct {
+	BaseDir          string
+	ResourceCacheDir string
+	Logger           *logrus.Entry
+	HTTPClient       *http.Client
+}
+
+// NetworkLink is a host-independent summary of a network interface.
+type NetworkLink struct {
+	Index        int
+	Name         string
+	MasterIndex  int
+	Flags        net.Flags
+	HardwareAddr net.HardwareAddr
+}
+
+// InterfaceMonitor is a borrowed host event source. Plugins own NewScope results
+// and close those scopes, never the monitor itself.
+type InterfaceMonitor interface {
+	NewScope() InterfaceScope
+}
+
+// InterfaceScope owns one plugin instance's interface subscriptions.
+// Closing it unregisters callbacks and joins in-flight deliveries.
+type InterfaceScope interface {
+	NameByIndex(index int) string
+	MatchingLinks(patterns []string) []NetworkLink
+	RegisterSync(name string, initial func(NetworkLink) error, added, removed func(NetworkLink)) error
+	RegisterWithPatternSync(pattern string, initial func(NetworkLink) error, added, removed func(NetworkLink)) error
+	SetChangeCallback(func())
+	SetResetCallback(func())
+	Close() error
 }
 
 // SharedStates leases reload-independent state within one base directory, plugin
@@ -121,6 +222,34 @@ type SharedStates interface {
 	Acquire(context.Context, string, func() (io.Closer, error)) (io.Closer, func() error, error)
 }
 
+// AcquireSharedState acquires a typed reload-independent state from states.
+// When states is nil (e.g., standalone tests), it builds a private instance and
+// returns its Close method as the release function.
+func AcquireSharedState[T io.Closer](ctx context.Context, states SharedStates, key string, build func() (T, error)) (T, func() error, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, nil, err
+	}
+	if states == nil {
+		value, err := build()
+		if err != nil {
+			return zero, nil, err
+		}
+		return value, value.Close, nil
+	}
+	raw, release, err := states.Acquire(ctx, key, func() (io.Closer, error) {
+		return build()
+	})
+	if err != nil {
+		return zero, nil, err
+	}
+	typed, ok := raw.(T)
+	if !ok {
+		return zero, nil, errors.Join(fmt.Errorf("plugin: shared state %q has type %T, want %T", key, raw, zero), release())
+	}
+	return typed, release, nil
+}
+
 // DeviceService provides host-verified identities and MITM-enabled devices across reloads.
 // Identify returns a zero MAC for unverified direct clients; MITMEnabled returns a detached, deduplicated snapshot.
 type DeviceService interface {
@@ -128,61 +257,24 @@ type DeviceService interface {
 	MITMEnabled(context.Context) ([][6]byte, error)
 }
 
-// Services is provided by the host to factories. Logger is non-nil and includes
-// the instance ID; PrepareClient is for preparation only, never background work.
-type Services struct {
-	// Interfaces is a borrowed host event source. Plugins own NewScope results
-	// and close those scopes, never the source. Nil supports standalone factories.
-	Interfaces *network.InterfaceManager
-	// Devices is host-owned; without it, LAN identities and background device targets cannot be verified.
-	Devices DeviceService
-	// Prepared contains the immutable value returned by Definition.Resources.
-	Prepared any
-	// ResourceCacheDir is empty when global resource caching is disabled.
-	ResourceCacheDir string
-	BaseDir          string
-	Logger           *logrus.Entry
-	PrepareClient    *http.Client
-	// BodyMemory is the host-owned process budget, shared across reloads.
-	BodyMemory *membuffer.Budget
-	// Storage persists opaque values in this type/instance's namespace. The host
-	// supplies it when BaseDir is nonempty; direct factory callers may leave it nil.
-	// Preparation must only read: failed/replaced preparations can be closed
-	// without activation. Reload-sensitive state should be read after activation.
-	Storage Storage
-	// SharedStates is host-owned and scoped to this base directory/type/instance.
-	// Nil supports standalone factories; leases belong to the plugin, not the host.
+// RuntimeServices is provided by the host when constructing a live plugin instance.
+// Logger is non-nil and includes plugin_instance. HTTPClient is the daemon's
+// long-lived routed client for background Worker runs.
+type RuntimeServices struct {
+	BaseDir string
+	// DataDir is a host-validated per-instance directory under BaseDir for
+	// plugins managing custom disk files outside the 8 MiB Storage limit.
+	// Empty when BaseDir is empty. Not created eagerly by the host.
+	DataDir      string
+	Logger       *logrus.Entry
+	HTTPClient   *http.Client
+	BodyMemory   *membuffer.Budget
+	Storage      Storage
 	SharedStates SharedStates
-	// Metrics registers instance-owned collectors during preparation. The host adds
-	// dae_plugin_ and the plugin_type/plugin_instance labels. Collect must be
-	// concurrency-safe, perform no I/O and finish promptly. Nil is allowed for
-	// direct factory callers. Counters reset when the instance is reconstructed.
-	Metrics prometheus.Registerer
+	Interfaces   InterfaceMonitor
+	Devices      DeviceService
+	Metrics      prometheus.Registerer
 }
-
-// Factory constructs an instance without starting plugin workers. On error it
-// must release its partial state; on success the host takes ownership.
-type Factory func(context.Context, Services) (Plugin, error)
-
-// Resources identifies a complete, validated set of external inputs. Key must
-// include every input affecting the instance; Value is passed to its factory.
-// It owns no workers, connections or other resources requiring cleanup.
-type Resources struct {
-	// Config optionally supplies the parsed, defaulted configuration used for
-	// equality. When nil, the host compares Spec.Config conservatively.
-	Config any
-	Key    string
-	Value  any
-	// Plan declares all effects before Factory runs. Nil is a missing declaration;
-	// plugins without effects must return an explicit empty plan.
-	Plan *Plan
-}
-
-// ResourceObserver accepts refreshed metadata after its candidate is published,
-// including when Key is unchanged and the instance is reused. It must be safe
-// alongside requests and reports, and must not fail, perform I/O or replace the
-// instance's runtime inputs. Abandoned preparations never invoke it.
-type ResourceObserver interface{ AcceptResources(any) }
 
 // Reporter returns a JSON-serializable status snapshot, excluding configuration
 // credentials. Explicit script output may be included as documented by the plugin.

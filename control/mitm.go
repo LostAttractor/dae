@@ -31,14 +31,19 @@ func pluginConfigurationStatus(plugins config.Plugins) []api.PluginInstanceStatu
 	return instances
 }
 
-// MITMStatus queries plugins without holding mitmMu, so a status poll never
+// PluginStatus queries plugins without holding mitmMu, so a status poll never
 // queues reloads, and the flows behind them, behind plugin reports. Updates
 // replace the configured slices instead of modifying them.
-func (c *planeHTTP) MITMStatus() api.PluginStatus {
+func (c *ControlPlane) PluginStatus() api.PluginStatus {
 	c.mitmMu.RLock()
 	host, configured := c.mitmHost, c.pluginStatus
 	c.mitmMu.RUnlock()
-	snapshot := api.PluginStatus{BufferMemory: mitm.BodyBufferStatus()}
+	memory := api.BufferMemoryStatus{Limit: mitm.DefaultBufferMemoryLimit}
+	if c.core != nil && c.core.bpf != nil && c.core.bpf.Runtime != nil {
+		status := c.core.bpf.Runtime.BodyMemory().Status()
+		memory = api.BufferMemoryStatus{Limit: status.Limit, Used: status.Used, Peak: status.Peak, Denied: status.Denied}
+	}
+	snapshot := api.PluginStatus{BufferMemory: memory}
 	if host != nil {
 		snapshot = host.Status()
 	}

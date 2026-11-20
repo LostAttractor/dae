@@ -14,7 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/daeuniverse/dae/internal/pluginctx"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/quic-go"
 )
@@ -103,7 +103,7 @@ func NewRoutedHTTPClient(plan UpstreamPlanner) (*http.Client, func()) {
 }
 
 func (p *plannedTransport) RoundTripPolicy(request *http.Request, policy string) (*http.Response, error) {
-	return p.RoundTrip(request.WithContext(pluginctx.WithHTTPPolicy(request.Context(), policy)))
+	return p.RoundTrip(request.WithContext(plugin.WithHTTPPolicy(request.Context(), policy)))
 }
 
 func (p *plannedTransport) RoundTrip(request *http.Request) (*http.Response, error) {

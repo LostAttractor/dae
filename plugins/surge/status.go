@@ -15,13 +15,9 @@ import (
 
 type resourceStatus struct{ modules []surgeapi.ModuleStatus }
 
-// AcceptResources changes observation metadata only. Runtime modules remain
+// commitResources updates observation metadata only. Runtime modules remain
 // immutable and retain their script state, caches, metrics and task identities.
-func (e *Engine) AcceptResources(value any) {
-	modules, ok := value.([]*Module)
-	if !ok {
-		return
-	}
+func (e *Engine) commitResources(modules []*Module) {
 	status := &resourceStatus{modules: make([]surgeapi.ModuleStatus, 0, len(modules))}
 	for _, module := range modules {
 		status.modules = append(status.modules, module.Status())

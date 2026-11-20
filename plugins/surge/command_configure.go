@@ -14,14 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/common/resource"
-	"github.com/daeuniverse/dae/component/plugin"
 	surgeclient "github.com/daeuniverse/dae/plugins/surge/client"
 	"github.com/daeuniverse/dae/plugins/surge/internal/jq"
 	"github.com/spf13/cobra"
 )
 
-func Commands(services plugin.CommandServices) []*cobra.Command {
+func Commands(services plugincli.Services) []*cobra.Command {
 	var name string
 	configure := &cobra.Command{
 		Use: "configure <source>", Short: "Choose module arguments and storage isolation, then print a configuration fragment.",
@@ -94,7 +94,7 @@ Relative file: paths use DAE_LOCATION_CACHE or /var/lib/dae. No cache files are 
 	worker := &cobra.Command{Use: "__jq-worker", Hidden: true, Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error { return jq.Run(cmd.InOrStdin(), cmd.OutOrStdout()) },
 	}
-	return append(surgeclient.Commands(services.Status, services.TriggerScript, services.MigrateScriptStore), configure, worker)
+	return append(surgeclient.Commands(services), configure, worker)
 }
 
 func promptModuleArguments(scanner *bufio.Scanner, output io.Writer, metadata Metadata) (map[string]string, error) {

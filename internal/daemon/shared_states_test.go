@@ -31,18 +31,22 @@ func TestLoadMITMSharesRuntimeStatesAcrossGenerations(t *testing.T) {
 	runtime := control.NewRuntime()
 	t.Cleanup(func() { _ = runtime.Close() })
 	conf := mitmConfigForTest(t, `mitm { enabled: false } plugins { fixture { type: fixture } }`)
-	definition := plugin.Definition{Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-		return plugin.Resources{Plan: new(plugin.Plan)}, nil
-	}, Configure: func(plugin.Spec) (plugin.Factory, error) {
-		return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-			if services.SharedStates == nil {
-				t.Fatal("daemon did not supply runtime shared states")
-			}
-			state, release, err := services.SharedStates.Acquire(ctx, "state", func() (io.Closer, error) { return new(sharedStateFixture), nil })
-			if err != nil {
-				return nil, err
-			}
-			return &sharedStatePlugin{state, release}, nil
+	definition := plugin.Definition{Configure: func(plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Prepare: func(context.Context, plugin.ResourceServices) (plugin.Prepared, error) {
+				return plugin.Prepared{
+					Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+						if services.SharedStates == nil {
+							t.Fatal("daemon did not supply runtime shared states")
+						}
+						state, release, err := services.SharedStates.Acquire(ctx, "state", func() (io.Closer, error) { return new(sharedStateFixture), nil })
+						if err != nil {
+							return nil, err
+						}
+						return &sharedStatePlugin{state, release}, nil
+					},
+				}, nil
+			},
 		}, nil
 	}}
 	configured, err := configurePlugins(conf, map[string]plugin.Definition{"fixture": definition})
@@ -52,7 +56,7 @@ func TestLoadMITMSharesRuntimeStatesAcrossGenerations(t *testing.T) {
 	load := func() *mitm.Host {
 		t.Helper()
 		// No previous host forces distinct plugin instances, as a changed config does.
-		prepared, err := loadMITM(t.Context(), conf, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, runtime)
+		prepared, err := loadMITM(t.Context(), conf, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, runtime, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

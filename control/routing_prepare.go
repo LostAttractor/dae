@@ -78,11 +78,11 @@ func prepareRoutingRules(ctx context.Context, routingConfig *config.Routing, ext
 func (p *preparedRules) enableMITMPlan(plan plugin.Plan) {
 	p.earlyRoutes = plan.EarlyRoutes
 	p.lateRoutes = plan.Routes
-	if len(plan.Scopes) != 0 {
+	if len(plan.HTTP) != 0 {
 		if p.capture == nil {
 			p.capture = &routingCapture{}
 		}
-		for _, scope := range plan.Scopes {
+		for _, scope := range plan.HTTP {
 			if scope.PreserveRoute {
 				p.capture.http = append(p.capture.http, scope.Scope)
 			} else {

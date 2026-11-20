@@ -109,7 +109,7 @@ func TestHTTPCodecStreaming(t *testing.T) {
 					}
 				})
 				var calls atomic.Int32
-				p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+				p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 					return func(e *plugin.Exchange) (*plugin.Response, error) {
 						r, err := next(e)
 						if err != nil {
@@ -139,7 +139,7 @@ func TestHTTPCodecStreaming(t *testing.T) {
 							_ = r.Close()
 							return nil, err
 						}
-						r.SetDelivery(plugin.DeliveryStreaming)
+						_ = r.SetDelivery(plugin.DeliveryStreaming)
 						return r, nil
 					}
 				}}
@@ -243,7 +243,9 @@ func TestHTTPCodecTransformInstallation(t *testing.T) {
 				"Content-Encoding": {encoding}, "Content-Length": {strconv.Itoa(len(original))}, "Etag": {`"original"`}, "Grpc-Encoding": {"gzip"},
 			}}, budget)
 			defer r.Close()
-			r.SetDelivery(plugin.DeliveryStreaming)
+			if err := r.SetDelivery(plugin.DeliveryStreaming); err != nil {
+				t.Fatal(err)
+			}
 			head := r.Head
 			before := *head
 			before.Header = head.Header.Clone()
@@ -273,7 +275,9 @@ func TestHTTPCodecTransformInstallation(t *testing.T) {
 				if r.Delivery() != plugin.DeliveryDefault || r.Head.ContentLength != -1 || r.Head.Header.Get("Content-Encoding") != "" || r.Head.Header.Get("Etag") != "" || r.Head.Header.Get("Content-Length") != "" || r.Head.Header.Get("Grpc-Encoding") != "gzip" {
 					t.Fatalf("transform metadata: head=%+v delivery=%v", r.Head, r.Delivery())
 				}
-				r.SetDelivery(plugin.DeliveryStreaming)
+				if err := r.SetDelivery(plugin.DeliveryStreaming); err != nil {
+					t.Fatal(err)
+				}
 				wantBody, wantDelivery = []byte("replacement"), plugin.DeliveryDefault
 				view, err := membuffer.Copy(wantBody, budget)
 				if err != nil {
@@ -285,7 +289,7 @@ func TestHTTPCodecTransformInstallation(t *testing.T) {
 					t.Fatalf("replacement retained transform: reads=%d closes=%d calls=%d delivery=%v length=%d", source.reads, source.closes, calls, r.Delivery(), r.Head.ContentLength)
 				}
 			}
-			wire, delivery, err := r.TakeHTTP()
+			wire, delivery, err := plugin.TakeHTTPResponse(r)
 			if err != nil {
 				t.Fatal(err)
 			}

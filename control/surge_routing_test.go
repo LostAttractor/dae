@@ -3,19 +3,23 @@
 package control
 
 import (
+	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	"github.com/daeuniverse/dae/pkg/membuffer"
 	"github.com/daeuniverse/dae/plugins/surge"
 )
 
-func moduleRuleEngine(t *testing.T) *surge.Engine {
+func moduleRulePlan(t *testing.T) plugin.Plan {
 	t.Helper()
-	module, err := surge.Parse(`[Rule]
+	dir := t.TempDir()
+	modulePath := filepath.Join(dir, "rules.sgmodule")
+	content := `[Rule]
 DOMAIN,api.cloudflare.com,DIRECT
 DOMAIN,api.biliapi.com,REJECT,pre-matching,extended-matching
 DOMAIN,app.biliapi.com,REJECT,pre-matching,extended-matching
@@ -27,24 +31,27 @@ DOMAIN-WILDCARD,api-*.wild.example,DIRECT
 DOMAIN-KEYWORD,api.,REJECT
 [MITM]
 hostname = grpc.biliapi.net, api.cloudflare.com
-`, nil)
+`
+	if err := os.WriteFile(modulePath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sections, err := config_parser.Parse("surge { module { 'file:rules.sgmodule' } }")
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := surge.NewEngine(surge.EngineOptions{
-		BodyMemory: membuffer.NewBudget(256 << 20),
-		Modules:    []*surge.Module{module}, Runtime: &surge.Runtime{},
-		MaxBodySize: 1 << 20, MaxConcurrentScripts: 1, ScriptTimeout: time.Second,
-	})
+	configured, err := surge.Plugin.Configure(plugin.Spec{ID: "surge", Type: "surge", Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return engine
+	prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{BaseDir: dir, HTTPClient: http.DefaultClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared.Plan
 }
 
-func moduleRuleMatcher(t *testing.T, engine *surge.Engine, userRules []*config_parser.RoutingRule) *RoutingMatcher {
+func moduleRuleMatcher(t *testing.T, plan plugin.Plan, userRules []*config_parser.RoutingRule) *RoutingMatcher {
 	t.Helper()
-	plan := engine.Plan()
 	rules := slices.Concat(plan.EarlyRoutes, userRules, plan.Routes)
 	builder, err := compileTestRouting(preparedRules{routing: testRoutingConfig(rules, &config_parser.Function{Name: "proxy"})}, map[string]uint8{
 		"direct": uint8(consts.OutboundDirect), "block": uint8(consts.OutboundBlock), "proxy": uint8(consts.OutboundUserDefinedMin),
@@ -60,8 +67,8 @@ func moduleRuleMatcher(t *testing.T, engine *surge.Engine, userRules []*config_p
 }
 
 func TestSurgeModuleRulesNativeRouting(t *testing.T) {
-	engine := moduleRuleEngine(t)
-	matcher := moduleRuleMatcher(t, engine, nil)
+	plan := moduleRulePlan(t)
+	matcher := moduleRuleMatcher(t, plan, nil)
 	for _, test := range []struct {
 		host  string
 		proto consts.L4ProtoType
@@ -96,13 +103,13 @@ func TestSurgeModuleRulesNativeRouting(t *testing.T) {
 }
 
 func TestSurgeModuleDirectCannotOverrideExplicitUserPolicy(t *testing.T) {
-	engine := moduleRuleEngine(t)
+	plan := moduleRulePlan(t)
 	for _, test := range []struct {
 		policy string
 		want   consts.OutboundIndex
 	}{{"block", consts.OutboundBlock}, {"proxy", consts.OutboundUserDefinedMin}} {
 		rule := &config_parser.RoutingRule{AndFunctions: []*config_parser.Function{{Name: "domain", Params: []*config_parser.Param{{Key: "full", Val: "api.cloudflare.com"}}}}, Outbound: config_parser.Function{Name: test.policy}}
-		matcher := moduleRuleMatcher(t, engine, []*config_parser.RoutingRule{rule})
+		matcher := moduleRuleMatcher(t, plan, []*config_parser.RoutingRule{rule})
 		got, _, _ := matchRoute(t, matcher, "api.cloudflare.com", consts.L4ProtoType_TCP)
 		if got != test.want {
 			t.Fatalf("module DIRECT overrode user %s with %v", test.policy, got)
@@ -113,7 +120,7 @@ func TestSurgeModuleDirectCannotOverrideExplicitUserPolicy(t *testing.T) {
 
 func TestSurgeModulePreRejectPrecedesUserDirect(t *testing.T) {
 	rule := &config_parser.RoutingRule{AndFunctions: []*config_parser.Function{{Name: "domain", Params: []*config_parser.Param{{Key: "full", Val: "api.biliapi.com"}}}}, Outbound: config_parser.Function{Name: "direct"}}
-	matcher := moduleRuleMatcher(t, moduleRuleEngine(t), []*config_parser.RoutingRule{rule})
+	matcher := moduleRuleMatcher(t, moduleRulePlan(t), []*config_parser.RoutingRule{rule})
 	got, _, _ := matchRoute(t, matcher, "api.biliapi.com", consts.L4ProtoType_TCP)
 	if got != consts.OutboundBlock {
 		t.Fatalf("pre-matching reject lost priority: %v", got)

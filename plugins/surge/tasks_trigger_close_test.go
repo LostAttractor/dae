@@ -14,10 +14,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/mitm"
-	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/internal/apiserver"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
 type triggerCloseDevices struct {
@@ -66,10 +65,10 @@ func TestScriptAPIAdmissionCancellationReleasesGeneration(t *testing.T) {
 				e.options.Devices = devices
 				host := startCronTestHost(t, e, http.DefaultClient)
 				server := new(apiserver.Server)
-				server.SetHandler(apiserver.NewHandler(apiserver.Options{Scripts: host}))
+				server.SetHandler(apiserver.NewHandler(apiserver.Options{PluginActions: host}))
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				r := httptest.NewRequest("POST", "http://localhost/api/plugins/test/scripts/run", strings.NewReader(`{"script":"job","mac":"`+testDeviceName+`"}`))
+				r := httptest.NewRequest("POST", "http://localhost/api/plugins/test/actions/scripts/run", strings.NewReader(`{"script":"job","mac":"`+testDeviceName+`"}`))
 				r = r.WithContext(context.WithValue(ctx, http.LocalAddrContextKey, &net.UnixAddr{Name: "api.sock", Net: "unix"}))
 				r.Header.Set("Content-Type", "application/json")
 				r.Header.Set("X-Dae-API", "1")
@@ -132,7 +131,7 @@ func TestTaskTriggerRechecksAdmission(t *testing.T) {
 				e.slots <- struct{}{}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				request := api.ScriptRunRequest{Script: "job", MAC: testDeviceName}
+				request := surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName}
 				triggered := make(chan error, 1)
 				go func() { _, err := e.TriggerScript(ctx, request); triggered <- err }()
 				<-entered
@@ -148,12 +147,12 @@ func TestTaskTriggerRechecksAdmission(t *testing.T) {
 					e.tasks.ctx = context.WithValue(previous, struct{}{}, "successor")
 					e.tasks.mu.Unlock()
 					defer func() { e.tasks.mu.Lock(); e.tasks.ctx = previous; e.tasks.mu.Unlock() }()
-					want = plugin.ErrScriptInactive
+					want = ErrScriptInactive
 				case "busy":
-					if _, err := host.TriggerScript(t.Context(), "test", request); err != nil {
+					if _, err := triggerTestScript(t.Context(), host, "test", request); err != nil {
 						t.Fatal(err)
 					}
-					want, runs = plugin.ErrScriptBusy, 1
+					want, runs = ErrScriptBusy, 1
 				}
 				synctest.Wait()
 				close(release)
@@ -189,7 +188,7 @@ func TestTaskTriggerAdmissionBudgetIsSeparate(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		started := time.Now()
-		response, err := host.TriggerScript(ctx, "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName})
+		response, err := triggerTestScript(ctx, host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName})
 		cancel()
 		if err != nil || response.Run != 1 || response.Status.LastStartedAt.Sub(started) != 750*time.Millisecond {
 			t.Fatalf("admission counted discovery as execution: %+v %v", response, err)
@@ -208,7 +207,9 @@ func TestHostCloseJoinsDeviceTrigger(t *testing.T) {
 	e := cronTestEngine(t, module, map[string]string{"job": `$done();`}, 1)
 	devices := &triggerCloseDevices{testDeviceService: newTestDevices(), ready: make(chan struct{}), entered: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
 	e.options.Devices = devices
-	host, err := mitm.New(mitm.Options{HTTPClient: http.DefaultClient}, mitm.Instance{ID: "test", Type: "surge", Plugin: e})
+	e.options.InstanceID = "test"
+	e.options.HTTPClient = http.DefaultClient
+	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "test", Type: "surge", Plugin: e, Plan: modulePlan(e.options.HTTPPolicies, e.options.Modules)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestHostCloseJoinsDeviceTrigger(t *testing.T) {
 	<-devices.ready
 	triggered := make(chan error, 1)
 	go func() {
-		_, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName})
+		_, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName})
 		triggered <- err
 	}()
 	<-devices.entered

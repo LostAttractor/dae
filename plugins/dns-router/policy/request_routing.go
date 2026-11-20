@@ -12,11 +12,10 @@ import (
 	"sync/atomic"
 
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/component/network"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/trie"
-	"github.com/vishvananda/netlink"
 )
 
 type interfaceReg struct {
@@ -27,14 +26,14 @@ type interfaceReg struct {
 type RequestMatcherBuilder struct {
 	matcherBuilder[DnsRequestOutboundIndex, atomic.Uint32]
 	interfaceRegs []interfaceReg
-	ifmgr         *network.InterfaceScope
+	ifmgr         plugin.InterfaceScope
 }
 
 func NewRequestMatcherBuilder(
 	rules []*config_parser.RoutingRule,
 	upstreamName2Id map[string]uint8,
 	fallback *config_parser.Function,
-	ifmgr *network.InterfaceScope,
+	ifmgr plugin.InterfaceScope,
 ) (b *RequestMatcherBuilder, err error) {
 	b = &RequestMatcherBuilder{upstreamName2Id: upstreamName2Id, ifmgr: ifmgr}
 	b.resolve = b.upstreamToId
@@ -104,12 +103,12 @@ func (b *RequestMatcherBuilder) Build() (*RequestMatcher, error) {
 	if b.ifmgr != nil {
 		for _, reg := range b.interfaceRegs {
 			matchSet := &m.matches[reg.ruleIndex]
-			initIndex := func(link netlink.Link) error {
-				matchSet.Ifindex.Store(uint32(link.Attrs().Index))
+			initIndex := func(link plugin.NetworkLink) error {
+				matchSet.Ifindex.Store(uint32(link.Index))
 				return nil
 			}
-			updateIndex := func(link netlink.Link) { matchSet.Ifindex.Store(uint32(link.Attrs().Index)) }
-			resetIndex := func(netlink.Link) { matchSet.Ifindex.Store(0) }
+			updateIndex := func(link plugin.NetworkLink) { matchSet.Ifindex.Store(uint32(link.Index)) }
+			resetIndex := func(plugin.NetworkLink) { matchSet.Ifindex.Store(0) }
 			if err := b.ifmgr.RegisterSync(reg.interfaceName, initIndex, updateIndex, resetIndex); err != nil {
 				return nil, fmt.Errorf("initialize request interface %q: %w", reg.interfaceName, err)
 			}

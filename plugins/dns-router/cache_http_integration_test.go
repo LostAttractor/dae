@@ -65,17 +65,17 @@ func TestHTTPAgeCannotReviveCacheEntries(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				factory, err := cache.Configure(plugin.Spec{Config: sections[0]})
+				configured, err := cache.Configure(plugin.Spec{Config: sections[0]})
 				if err != nil {
 					t.Fatal(err)
 				}
-				p, err := factory(t.Context(), plugin.Services{})
+				p, err := configured.Build(t.Context(), plugin.RuntimeServices{})
 				if err != nil {
 					t.Fatal(err)
 				}
 				c := p.(*cache.Cache)
 				upstream := &policy.Upstream{Scheme: scheme, Hostname: "example.com", Port: address.Port(), Path: "/dns-query", Ip46: &netutils.Ip46{Ip4: address.Addr()}}
-				request := safetyRequest(dns.TypeA)
+				request := safetyRequest(dns.TypeA).WithHostHooks(0, nil, func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} })
 				request.Destination = address
 				request.DialContext = func(ctx context.Context, network, target, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, network, target)
@@ -83,7 +83,6 @@ func TestHTTPAgeCannotReviveCacheEntries(t *testing.T) {
 				request.ListenPacket = func(ctx context.Context, _, _ string) (net.PacketConn, error) {
 					return (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
 				}
-				request.SelectCaches = func(plugin.DNSPacket) []plugin.DNSUpstreamCache { return []plugin.DNSUpstreamCache{c} }
 				handler := func(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 					return exchangeForTest(ctx, request, upstream)
 				}

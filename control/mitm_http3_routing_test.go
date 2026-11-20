@@ -26,7 +26,7 @@ import (
 type http3RoutingPlugin struct{ target string }
 
 func (http3RoutingPlugin) Plan() plugin.Plan {
-	return plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "original.example", Ports: []uint16{443}}}}}}
+	return plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "original.example", Ports: []uint16{443}}}}}}
 }
 
 func (p http3RoutingPlugin) Wrap(_ plugin.Flow, next plugin.Handler) plugin.Handler {
@@ -73,7 +73,8 @@ func TestHTTP3RequestsRouteAfterRewriteAndBeforePoolLookup(t *testing.T) {
 		t.Error("unexpected unplanned dial")
 		return nil, net.ErrClosed
 	})
-	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, mitm.Instance{Plugin: http3RoutingPlugin{target: rewritten}})
+	h3Plugin := http3RoutingPlugin{target: rewritten}
+	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, mitm.Instance{Plugin: h3Plugin, Plan: h3Plugin.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}

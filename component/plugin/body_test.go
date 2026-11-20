@@ -36,7 +36,9 @@ func TestBodyRejectsReplacingPartialOrUpgradedResponse(t *testing.T) {
 				header := http.Header{"Content-Range": {"bytes 0-6/5000"}, "Content-Length": {"7"}, "Etag": {`"original"`}}
 				r := NewResponse(&http.Response{StatusCode: status, Header: header.Clone(), Body: original, ContentLength: 7}, budget)
 				defer r.Close()
-				r.SetDelivery(DeliveryStreaming)
+				if err := r.SetDelivery(DeliveryStreaming); err != nil {
+					t.Fatal(err)
+				}
 				var err error
 				if transform {
 					err = r.Body().Transform(func(io.ReadCloser) (io.ReadCloser, error) {
@@ -54,7 +56,7 @@ func TestBodyRejectsReplacingPartialOrUpgradedResponse(t *testing.T) {
 				if err == nil {
 					t.Fatal("body was replaced")
 				}
-				wire, delivery, err := r.TakeHTTP()
+				wire, delivery, err := TakeHTTPResponse(r)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -157,8 +159,10 @@ func TestReplaceBodyMetadataAndTrailers(t *testing.T) {
 			t.Fatal(err)
 		}
 		managed := NewResponse(response, view.Budget())
-		managed.Body().Replace(view)
-		response, _, err = managed.TakeHTTP()
+		if err := managed.Body().Replace(view); err != nil {
+			t.Fatal(err)
+		}
+		response, _, err = TakeHTTPResponse(managed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,9 +193,11 @@ func TestReplaceBodyMetadataAndTrailers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	managed := NewRequest(request, view.Budget())
-	managed.Body().Replace(view)
-	request, err = managed.Forward()
+	managed, forward := NewHostRequest(request, RequestOptions{Budget: view.Budget()})
+	if err := managed.Body().Replace(view); err != nil {
+		t.Fatal(err)
+	}
+	request, err = forward()
 	if err != nil {
 		t.Fatal(err)
 	}

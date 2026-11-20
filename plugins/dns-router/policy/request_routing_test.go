@@ -12,9 +12,35 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/component/network"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
+
+type stubInterfaceScope struct {
+	links map[string]plugin.NetworkLink
+}
+
+func (s *stubInterfaceScope) NameByIndex(index int) string {
+	for _, link := range s.links {
+		if link.Index == index {
+			return link.Name
+		}
+	}
+	return ""
+}
+func (s *stubInterfaceScope) MatchingLinks([]string) []plugin.NetworkLink { return nil }
+func (s *stubInterfaceScope) RegisterSync(name string, initial func(plugin.NetworkLink) error, _, _ func(plugin.NetworkLink)) error {
+	if link, ok := s.links[name]; ok && initial != nil {
+		return initial(link)
+	}
+	return nil
+}
+func (s *stubInterfaceScope) RegisterWithPatternSync(string, func(plugin.NetworkLink) error, func(plugin.NetworkLink), func(plugin.NetworkLink)) error {
+	return nil
+}
+func (s *stubInterfaceScope) SetChangeCallback(func()) {}
+func (s *stubInterfaceScope) SetResetCallback(func())  {}
+func (s *stubInterfaceScope) Close() error             { return nil }
 
 func buildIPRequestMatcher(t *testing.T, functionName, value string) *RequestMatcher {
 	t.Helper()
@@ -112,12 +138,9 @@ func TestRequestMatcherResolvesInterfaceName(t *testing.T) {
 	}
 	iface := interfaces[0]
 
-	interfaceSource, err := network.NewInterfaceManager()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = interfaceSource.Close() })
-	ifmgr := interfaceSource.NewScope()
+	ifmgr := &stubInterfaceScope{links: map[string]plugin.NetworkLink{
+		iface.Name: {Index: iface.Index, Name: iface.Name, Flags: iface.Flags, HardwareAddr: iface.HardwareAddr},
+	}}
 	t.Cleanup(func() { _ = ifmgr.Close() })
 	builder, err := NewRequestMatcherBuilder(
 		[]*config_parser.RoutingRule{{

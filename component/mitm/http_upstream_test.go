@@ -21,7 +21,7 @@ func TestFrontedRequestPreservesPluginView(t *testing.T) {
 	for _, clearHost := range []bool{false, true} {
 		t.Run(fmt.Sprintf("clear_host=%t", clearHost), func(t *testing.T) {
 			const businessURL = "https://business.example/path?key=value"
-			p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("business.example")}}}}
+			p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("business.example")}}}}
 			p.wrap = func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 				return func(e *plugin.Exchange) (*plugin.Response, error) {
 					if clearHost {

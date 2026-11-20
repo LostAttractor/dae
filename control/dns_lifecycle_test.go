@@ -356,15 +356,21 @@ func testDNSTCPTransferIsolation(t *testing.T, occupied int) {
 			perName := dnsTestMiddleware(func(next plugin.DNSHandler) plugin.DNSHandler {
 				return func(ctx context.Context, r *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 					q, _ := r.Question()
-					r.RouteUpstream, r.Egress = nil, q.Name
-					answer, err := next(ctx, r)
+					req := r.DNSRequest
+					req.Egress = q.Name
+					unbound := plugin.NewDNSExchange(req, plugin.DNSExchangeOptions{
+						DialContext:  r.DialContext,
+						ListenPacket: r.ListenPacket,
+						Client:       r.Client,
+					})
+					answer, err := next(ctx, unbound)
 					if err == nil && q.Name == "filtered.example." {
 						answer = &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetRcode(r.MessageCopy(), dns.RcodeRefused))}
 					}
 					return answer, err
 				}
 			})
-			host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "egress", Plugin: perName})
+			host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "egress", Plugin: perName, Plan: perName.Plan()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -530,7 +536,7 @@ func TestDNSIndependentExchangeCannotStartTransfer(t *testing.T) {
 			return &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetReply(r.MessageCopy()))}, nil
 		}
 	})
-	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "probe", Plugin: probe})
+	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "probe", Plugin: probe, Plan: probe.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +568,7 @@ func TestDNSUDPDeviceRouteAdmissionAndCancellation(t *testing.T) {
 				<-ctx.Done()
 				return &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetReply(r.MessageCopy()))}, nil
 			}}
-			host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "local", Plugin: p})
+			host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "local", Plugin: p, Plan: p.Plan()})
 			if err != nil {
 				t.Fatal(err)
 			}

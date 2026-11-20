@@ -5,9 +5,9 @@ package client
 import (
 	"fmt"
 
-	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/daeuniverse/dae/pkg/terminaltext"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
@@ -17,7 +17,7 @@ import (
 type SurgeScriptTask struct {
 	Instance string `json:"instance"`
 	Module   string `json:"module"`
-	api.ScriptTaskStatus
+	surgeapi.ScriptTaskStatus
 }
 
 func RenderSurgeScriptTasks(tasks []SurgeScriptTask) string {

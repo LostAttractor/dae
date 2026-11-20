@@ -8,6 +8,7 @@ import (
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	dns "github.com/miekg/dns"
 )
 
 func TestRouterExplainFamilyPreferenceUsesQtypeName(t *testing.T) {
@@ -22,17 +23,24 @@ func TestRouterExplainFamilyPreferenceUsesQtypeName(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		factory, err := Configure(plugin.Spec{ID: "dns-router", Type: "dns-router", Config: cfg[0]})
+		configured, err := Configure(plugin.Spec{ID: "dns-router", Type: "dns-router", Config: cfg[0]})
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := factory(t.Context(), plugin.Services{})
+		prepared, err := configured.Prepare(t.Context(), plugin.ResourceServices{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := prepared.Build(t.Context(), plugin.RuntimeServices{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		r := p.(*Router)
 		defer r.Close()
-		exp := r.Explain(t.Context(), api.ExplainRequest{Kind: "dns", DNS: &api.DiagnosticDNS{Name: "example.com", Type: "A"}})
+		exp := r.ExplainDNS(t.Context(), plugin.DNSExplainRequest{
+			Query: plugin.DNSRequest{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetQuestion("example.com.", dns.TypeA))},
+			DNS:   &api.DiagnosticDNS{Name: "example.com", Type: "A"},
+		})
 		found := false
 		for _, step := range exp.Steps {
 			if step.ID == "family_preference" && step.Expression == tc.want {

@@ -96,10 +96,13 @@ func TestLocalSelectionAndExampleDefault(t *testing.T) {
 }
 
 func TestMalformedConfig(t *testing.T) {
-	for _, input := range []string{"surge", ":example.com/p", "surge:", "ca:example.com/p", "status:example.com/p", "help:example.com/p", "bad/name:example.com/p"} {
+	for _, input := range []string{"surge", ":example.com/p", "surge:", "status:example.com/p", "help:example.com/p", "Bad:example.com/p", "bad/name:example.com/p"} {
 		if _, err := generate([]byte(input)); err == nil || !strings.Contains(err.Error(), "line 1:") {
 			t.Fatalf("expected line-numbered syntax error for %q, got %v", input, err)
 		}
+	}
+	if _, err := generate([]byte("ca:example.com/p")); err != nil {
+		t.Fatalf("obsolete ca reservation should be removed: %v", err)
 	}
 }
 

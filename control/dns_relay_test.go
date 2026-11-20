@@ -111,7 +111,7 @@ func TestDNSDeliveryAndMustAfterDNAT(t *testing.T) {
 				registry.memoryLimit = registry.memoryUsed
 			}
 			p := new(relayTestPlugin)
-			host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "observe", Plugin: p})
+			host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "observe", Plugin: p, Plan: p.Plan()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -539,5 +539,80 @@ func TestDNSDialPreservesIngressAndReroutesAssignedServer(t *testing.T) {
 	option, err := c.dnsUpstreamOption(context.Background(), "udp", request.Destination.String(), "", request, identity)
 	if err != nil || option.Mark != 37 || option.Outbound.Name != "direct" {
 		t.Fatalf("kernel DNS decision lost: %+v %v", option, err)
+	}
+}
+
+type relayResolverPlugin struct{}
+
+func (*relayResolverPlugin) ResolveDNS(_ context.Context, req *plugin.DNSExchange, _ []string) (*plugin.DNSResponse, error) {
+	return &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetReply(req.MessageCopy()))}, nil
+}
+
+type relayHookInspectorPlugin struct {
+	mwHasResolver, obsHasResolver bool
+	mwChain, obsChain             uint64
+	obsOrigDst                    netip.AddrPort
+	obsQuestion                   string
+}
+
+func (*relayHookInspectorPlugin) Plan() plugin.Plan {
+	return plugin.Plan{DNS: []plugin.DNSScope{{}}}
+}
+
+func (p *relayHookInspectorPlugin) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
+	return func(ctx context.Context, r *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+		p.mwHasResolver = r.HasResolver()
+		p.mwChain = r.Chain
+		return next(ctx, r)
+	}
+}
+
+func (p *relayHookInspectorPlugin) ObserveDNS(_ context.Context, r *plugin.DNSExchange, _ *plugin.DNSResponse) {
+	p.obsHasResolver = r.HasResolver()
+	p.obsChain = r.Chain
+	p.obsOrigDst = r.OriginalDestination
+	if q, ok := r.Question(); ok {
+		p.obsQuestion = q.Name
+	}
+}
+
+func TestProcessDNSObserverReceivesResolverAndOriginalMetadata(t *testing.T) {
+	matcher, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "dip(192.0.2.53) -> dnat('198.51.100.53:1053')", ""))
+	inspector := new(relayHookInspectorPlugin)
+	host, err := mitm.New(mitm.Options{DisableHTTP: true},
+		mitm.Instance{ID: "resolver", Plugin: &relayResolverPlugin{}},
+		mitm.Instance{ID: "inspector", Plugin: inspector, Plan: inspector.Plan()},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	c := &ControlPlane{routingMatcher: matcher, mitmHost: host, outbounds: dnsTestOutbounds(t)}
+	query := dnsTestRequest(t, "observe.example.", 7)
+	origDst := netip.MustParseAddrPort("192.0.2.53:53")
+	request, bypass, err := c.dnsRequest(dnsTestWire(t, query), "udp", netip.MustParseAddrPort("192.0.2.1:1234"), origDst, routingResult{CaptureFlags: captureDestination})
+	if err != nil || bypass {
+		t.Fatalf("dnsRequest: bypass=%v err=%v", bypass, err)
+	}
+	reply := new(dns.Msg).SetReply(request.MessageCopy())
+	reply.Answer = []dns.RR{testARecord("observe.example.", "203.0.113.9")}
+	wire, _ := reply.Pack()
+	err = c.processDNS(t.Context(), request, routingResult{CaptureFlags: captureDestination}, bypass, func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+		return &plugin.DNSResponse{DNSPacket: plugin.DNSWire(wire)}, nil
+	}, func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inspector.mwHasResolver || !inspector.obsHasResolver {
+		t.Fatalf("HasResolver middleware=%v observer=%v, want both true", inspector.mwHasResolver, inspector.obsHasResolver)
+	}
+	if inspector.mwChain == 0 || inspector.mwChain != inspector.obsChain {
+		t.Fatalf("Chain middleware=%d observer=%d, want equal nonzero chains", inspector.mwChain, inspector.obsChain)
+	}
+	if inspector.obsOrigDst != origDst || inspector.obsQuestion != "observe.example." {
+		t.Fatalf("observer lost metadata: origDst=%v question=%q", inspector.obsOrigDst, inspector.obsQuestion)
+	}
+	if request.HasResolver() || request.Chain != 0 {
+		t.Fatalf("processDNS mutated caller request: hasResolver=%v chain=%d", request.HasResolver(), request.Chain)
 	}
 }

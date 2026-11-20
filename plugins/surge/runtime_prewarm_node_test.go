@@ -27,7 +27,7 @@ func TestPreparePrewarmsNodeWithoutScriptSideEffects(t *testing.T) {
 	modules := []*Module{{TaskScripts: []Script{
 		{Name: "manual", Type: "generic", Source: `$persistentStore.write("executed", "side-effect"); $done()`},
 	}}}
-	e, err := prepare(t.Context(), prewarmTestConfig("node"), plugin.Services{Prepared: modules, BodyMemory: testBodyMemory}, "test")
+	e, err := buildEngine(t.Context(), "test", prewarmTestConfig("node"), modules, plugin.RuntimeServices{BodyMemory: testBodyMemory})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestPrepareRejectsNodeWarmFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	modules := []*Module{{TaskScripts: []Script{{Name: "manual", Type: "generic"}}}}
-	e, err := prepare(t.Context(), prewarmTestConfig(path), plugin.Services{Prepared: modules, BodyMemory: testBodyMemory}, "test")
+	e, err := buildEngine(t.Context(), "test", prewarmTestConfig(path), modules, plugin.RuntimeServices{BodyMemory: testBodyMemory})
 	if err == nil {
 		_ = e.Close()
 		t.Fatal("preparation accepted a failed Node runtime")
@@ -83,18 +83,18 @@ func TestStaticResourcesDoNotStartNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	services := plugin.Services{BaseDir: base, PrepareClient: http.DefaultClient, BodyMemory: testBodyMemory}
-	prepared, err := configuration.LoadResources(t.Context(), services)
+	resources := plugin.ResourceServices{BaseDir: base, HTTPClient: http.DefaultClient}
+	prepared, err := configuration.LoadResources(t.Context(), resources)
 	if err != nil || prepared == nil {
 		t.Fatalf("static resources required a working Node runtime: %v", err)
 	}
-	if len(prepared.Plan().Scopes) != 1 {
+	if len(prepared.Plan().HTTP) != 1 {
 		t.Fatal("static resources omitted the HTTP script scope")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("resource loading started Node: %v", err)
 	}
-	if instances, err := prepared.BuildInstances(t.Context(), services, nil); err == nil || len(instances) != 0 {
+	if instances, err := prepared.BuildInstances(t.Context(), plugin.RuntimeServices{BaseDir: base, BodyMemory: testBodyMemory}, nil); err == nil || len(instances) != 0 {
 		t.Fatal("instance construction accepted the failing Node runtime")
 	}
 	if _, err := os.Stat(marker); err != nil {

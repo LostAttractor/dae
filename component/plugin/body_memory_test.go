@@ -70,9 +70,11 @@ func TestBodyViewRequestAndResponseLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := NewRequest(&http.Request{}, budget)
-	request.Body().Replace(view)
-	req, err := request.Forward()
+	request, forward := NewHostRequest(&http.Request{}, RequestOptions{Budget: budget})
+	if err := request.Body().Replace(view); err != nil {
+		t.Fatal(err)
+	}
+	req, err := forward()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +93,9 @@ func TestBodyViewRequestAndResponseLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := NewResponse(&http.Response{}, budget)
-	resp.Body().Replace(view)
+	if err := resp.Body().Replace(view); err != nil {
+		t.Fatal(err)
+	}
 	view.Close()
 	if budget.Status().Used == 0 {
 		t.Fatal("unaccounted output awaiting delivery")

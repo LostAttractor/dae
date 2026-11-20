@@ -11,8 +11,8 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/internal/compiledplugins"
 	"github.com/spf13/cobra"
@@ -87,7 +87,7 @@ func init() {
 func Execute() error {
 	definitions := compiledplugins.Definitions()
 	var connection cli.Connection
-	services := plugin.CommandServices{BaseDir: common.CacheDirectory(), Status: connection.MITM, TriggerScript: connection.TriggerScript, MigrateScriptStore: connection.MigrateScriptStore}
+	services := plugincli.Services{BaseDir: common.CacheDirectory(), Status: connection.Plugins, Action: connection.InvokePluginAction}
 	ca := newCACommand()
 	plugins := newPluginsCommand(definitions, services)
 	connection.Bind(plugins.PersistentFlags())

@@ -12,12 +12,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/internal/testutil"
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 )
 
-func deviceTaskStatus(t *testing.T, e *Engine, mac [6]byte) api.ScriptTaskStatus {
+func deviceTaskStatus(t *testing.T, e *Engine, mac [6]byte) surgeapi.ScriptTaskStatus {
 	t.Helper()
 	for _, status := range e.Status().Modules[0].Tasks {
 		if status.MAC == net.HardwareAddr(mac[:]).String() {
@@ -25,7 +24,7 @@ func deviceTaskStatus(t *testing.T, e *Engine, mac [6]byte) api.ScriptTaskStatus
 		}
 	}
 	t.Fatalf("missing task for device %v", mac)
-	return api.ScriptTaskStatus{}
+	return surgeapi.ScriptTaskStatus{}
 }
 
 func TestRemovedBusyTargetCompletion(t *testing.T) {
@@ -39,7 +38,7 @@ func TestRemovedBusyTargetCompletion(t *testing.T) {
 				e.options.Devices = devices
 				host := startCronTestHost(t, e, http.DefaultClient)
 				trigger := func(mac [6]byte) error {
-					_, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: net.HardwareAddr(mac[:]).String()})
+					_, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: net.HardwareAddr(mac[:]).String()})
 					return err
 				}
 				if err := trigger(a); err != nil {
@@ -57,14 +56,14 @@ func TestRemovedBusyTargetCompletion(t *testing.T) {
 				switch outcome {
 				case "reenabled":
 					devices.set(a, b)
-					if err := trigger(a); !errors.Is(err, plugin.ErrScriptBusy) {
+					if err := trigger(a); !errors.Is(err, ErrScriptBusy) {
 						t.Fatalf("reenabled active target: %v", err)
 					}
 				case "discovery-failed":
 					devices.mu.Lock()
 					devices.err = errors.New("discovery unavailable")
 					devices.mu.Unlock()
-					if err := trigger(b); !errors.Is(err, plugin.ErrScriptDeviceUnavailable) {
+					if err := trigger(b); !errors.Is(err, ErrScriptDeviceUnavailable) {
 						t.Fatalf("discovery failure: %v", err)
 					}
 				}
@@ -104,7 +103,7 @@ func TestManualTaskDeviceSelectionAndQueuedDisable(t *testing.T) {
 		e.options.Devices = devices
 		host := startCronTestHost(t, e, http.DefaultClient)
 		trigger := func(mac string) error {
-			_, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: mac})
+			_, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: mac})
 			return err
 		}
 		if status := cronStatus(t, e, 0); status.State != "ready" || status.Scope != "local" || status.MAC != "" || status.Runs != 0 {
@@ -114,7 +113,7 @@ func TestManualTaskDeviceSelectionAndQueuedDisable(t *testing.T) {
 			t.Fatalf("local execution without LAN devices: %v", err)
 		}
 		synctest.Wait()
-		if err := trigger("bad"); !errors.Is(err, plugin.ErrScriptDeviceInvalid) {
+		if err := trigger("bad"); !errors.Is(err, ErrScriptDeviceInvalid) {
 			t.Fatalf("invalid MAC: %v", err)
 		}
 		a, b := testDeviceMAC, [6]byte{2, 0, 0, 0, 0, 2}
@@ -131,7 +130,7 @@ func TestManualTaskDeviceSelectionAndQueuedDisable(t *testing.T) {
 		if err := trigger(testDeviceName); err != nil {
 			t.Fatal(err)
 		}
-		if err := trigger(testDeviceName); !errors.Is(err, plugin.ErrScriptBusy) {
+		if err := trigger(testDeviceName); !errors.Is(err, ErrScriptBusy) {
 			t.Fatalf("same device overlap accepted: %v", err)
 		}
 		if err := trigger(bName); err != nil {
@@ -153,7 +152,7 @@ func TestManualTaskDeviceSelectionAndQueuedDisable(t *testing.T) {
 		if got, err := e.options.Runtime.data.read(t.Context(), testMACScope(b), "task"); err != nil || got != "ran" {
 			t.Fatalf("enabled device did not execute: %v %v", got, err)
 		}
-		if err := trigger(testDeviceName); !errors.Is(err, plugin.ErrScriptDeviceDisabled) {
+		if err := trigger(testDeviceName); !errors.Is(err, ErrScriptDeviceDisabled) {
 			t.Fatalf("explicit disabled device accepted: %v", err)
 		}
 		if err := trigger(""); err != nil {
@@ -199,7 +198,7 @@ func TestTaskRevalidationClassifiesOwnCancellation(t *testing.T) {
 				host := startCronTestHost(t, e, http.DefaultClient)
 				registry := surgeRegistry(t, e)
 				e.slots <- struct{}{}
-				if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
+				if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
@@ -233,7 +232,7 @@ func TestTaskRevalidationClassifiesOwnCancellation(t *testing.T) {
 				}
 				if reason != "canceled" {
 					for _, mac := range []string{net.HardwareAddr(b[:]).String(), testDeviceName} {
-						if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: mac}); err != nil {
+						if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: mac}); err != nil {
 							t.Fatalf("recovery trigger: %v", err)
 						}
 						synctest.Wait()
@@ -248,7 +247,7 @@ func TestTaskRevalidationClassifiesOwnCancellation(t *testing.T) {
 }
 
 func TestTaskCompletionResultsMatchOpenAPI(t *testing.T) {
-	results := testutil.LoadSchemas(t, "../../docs/api/openapi.json")["ScriptTaskStatus"].Properties["last_result"].Enum
+	results := testutil.LoadSchemas(t, "api/openapi.json")["ScriptTaskStatus"].Properties["last_result"].Enum
 	for _, result := range []string{"success", "failed", "skipped"} {
 		t.Run(result, func(t *testing.T) {
 			runtimeFakeClockTest(t, func(t *testing.T) {
@@ -262,7 +261,7 @@ func TestTaskCompletionResultsMatchOpenAPI(t *testing.T) {
 				e.options.Devices = devices
 				host := startCronTestHost(t, e, http.DefaultClient)
 				e.slots <- struct{}{}
-				if _, err := host.TriggerScript(t.Context(), "test", api.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
+				if _, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: "job", MAC: testDeviceName}); err != nil {
 					t.Fatal(err)
 				}
 				if result == "skipped" {

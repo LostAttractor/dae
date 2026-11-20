@@ -31,7 +31,7 @@ func loadTestMITM(ctx context.Context, conf *config.Config, client, background *
 	if err != nil {
 		return nil, err
 	}
-	prepared, err := loadMITM(ctx, conf, certificates.Authority(), client, background, plugins, nil, nil, nil)
+	prepared, err := loadMITM(ctx, conf, certificates.Authority(), client, background, plugins, nil, nil, nil, nil)
 	if err == nil {
 		err = prepared.Build(ctx)
 	}
@@ -53,9 +53,9 @@ func mitmConfigForTest(t *testing.T, body string) *config.Config {
 
 func TestDisabledPluginStatusAcceptsWithoutHost(t *testing.T) {
 	t.Setenv("DAE_LOCATION_CACHE", t.TempDir())
-	definitions := map[string]plugin.Definition{"fixture": {Configure: func(plugin.Spec) (plugin.Factory, error) {
+	definitions := map[string]plugin.Definition{"fixture": {Configure: func(plugin.Spec) (plugin.Configured, error) {
 		t.Fatal("disabled plugin was configured")
-		return nil, nil
+		return plugin.Configured{}, nil
 	}}}
 	conf := mitmConfigForTest(t, "plugins { fixture: false unavailable: false }")
 	conf.Global.ResourceCache = false
@@ -68,7 +68,7 @@ func TestDisabledPluginStatusAcceptsWithoutHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := loadMITM(t.Context(), &next, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, nil)
+		prepared, err := loadMITM(t.Context(), &next, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, nil, nil)
 		if err != nil || prepared.Host != nil {
 			t.Fatalf("disabled instances created a host: %+v, %v", prepared, err)
 		}
@@ -78,7 +78,7 @@ func TestDisabledPluginStatusAcceptsWithoutHost(t *testing.T) {
 		if err != nil || result == "" || app.plane.MITMHost() != nil {
 			t.Fatalf("disabled-only accept failed: %s, %v", result, err)
 		}
-		status := app.plane.MITMStatus()
+		status := app.plane.PluginStatus()
 		if !reflect.DeepEqual(status.CompiledPlugins, []string{"fixture"}) || len(status.Plugins) != len(plugins) {
 			t.Fatalf("accepted configuration not published: %+v", status)
 		}
@@ -93,7 +93,7 @@ func TestDisabledPluginStatusAcceptsWithoutHost(t *testing.T) {
 		if _, err := app.apply(t.Context(), &bad, false, false, false); err == nil {
 			t.Fatal("enabled uncompiled type was accepted")
 		}
-		if after := app.plane.MITMStatus(); !reflect.DeepEqual(after, status) {
+		if after := app.plane.PluginStatus(); !reflect.DeepEqual(after, status) {
 			t.Fatalf("failed reload published configuration: %+v -> %+v", status, after)
 		}
 	}
@@ -186,15 +186,25 @@ plugins {
  second {type:surge module {'file:second.sgmodule'}}
  }`)
 	definition := surge.Plugin
-	definition.Configure = func(spec plugin.Spec) (plugin.Factory, error) {
-		factory, err := surge.Plugin.Configure(spec)
+	definition.Configure = func(spec plugin.Spec) (plugin.Configured, error) {
+		configured, err := surge.Plugin.Configure(spec)
 		if err != nil {
-			return nil, err
+			return plugin.Configured{}, err
 		}
-		return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-			services.Devices = storeTestDevices{}
-			return factory(ctx, services)
-		}, nil
+		prepare := configured.Prepare
+		configured.Prepare = func(ctx context.Context, res plugin.ResourceServices) (plugin.Prepared, error) {
+			prepared, err := prepare(ctx, res)
+			if err != nil {
+				return plugin.Prepared{}, err
+			}
+			build := prepared.Build
+			prepared.Build = func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				services.Devices = storeTestDevices{}
+				return build(ctx, services)
+			}
+			return prepared, nil
+		}
+		return configured, nil
 	}
 	host, err := loadTestMITM(t.Context(), conf, http.DefaultClient, http.DefaultClient, map[string]plugin.Definition{"surge": definition})
 	if err != nil {

@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package api defines the Surge plugin report carried in a host instance report.
+// Package api defines the Surge plugin reports and action payloads.
 package api
 
-import (
-	"time"
-
-	"github.com/daeuniverse/dae/api"
-)
+import "time"
 
 // SurgeStatus describes the modules and cached runtime state of one initialized
 // engine. It does not probe traffic or execute scripts; a loaded module may not
@@ -71,19 +67,19 @@ type SurgeNotification struct {
 }
 
 type ModuleStatus struct {
-	Instance       string                 `json:"instance,omitempty"`
-	Name           string                 `json:"name"`
-	Source         string                 `json:"source"`
-	State          string                 `json:"state"`
-	Scripts        int                    `json:"scripts"`
-	Hostnames      int                    `json:"hostnames"`
-	HostMappings   int                    `json:"host_mappings"`
-	URLRewrites    int                    `json:"url_rewrites"`
-	HeaderRewrites int                    `json:"header_rewrites"`
-	BodyRewrites   int                    `json:"body_rewrites"`
-	MapLocals      int                    `json:"map_locals"`
-	Rules          int                    `json:"rules"`
-	Warnings       []string               `json:"warnings"`
-	Error          string                 `json:"error,omitempty"`
-	Tasks          []api.ScriptTaskStatus `json:"tasks,omitempty"`
+	Instance       string             `json:"instance,omitempty"`
+	Name           string             `json:"name"`
+	Source         string             `json:"source"`
+	State          string             `json:"state"`
+	Scripts        int                `json:"scripts"`
+	Hostnames      int                `json:"hostnames"`
+	HostMappings   int                `json:"host_mappings"`
+	URLRewrites    int                `json:"url_rewrites"`
+	HeaderRewrites int                `json:"header_rewrites"`
+	BodyRewrites   int                `json:"body_rewrites"`
+	MapLocals      int                `json:"map_locals"`
+	Rules          int                `json:"rules"`
+	Warnings       []string           `json:"warnings"`
+	Error          string             `json:"error,omitempty"`
+	Tasks          []ScriptTaskStatus `json:"tasks,omitempty"`
 }

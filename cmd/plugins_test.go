@@ -7,21 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/daeuniverse/dae/api"
 	"strings"
 	"testing"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/client/cli"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/plugins/surge"
 	"github.com/spf13/cobra"
 )
 
-func TestMITMPluginCommandsUseDaemonReportsWithoutSetup(t *testing.T) {
+func TestPluginsCommandsUseDaemonReportsWithoutSetup(t *testing.T) {
 	var queried bool
-	services := plugin.CommandServices{Status: func(ctx context.Context) (api.PluginStatus, error) {
+	services := plugincli.Services{Status: func(ctx context.Context) (api.PluginStatus, error) {
 		queried = true
-		return api.PluginStatus{Plugins: []plugin.InstanceStatus{
+		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{
 			{ID: "personal", Type: "custom", State: "active", Details: json.RawMessage(`{"running":1}`)},
 			{ID: "work", Type: "custom", State: "active", Details: json.RawMessage(`{"running":2}`)},
 			{ID: "other", Type: "demo", State: "active"},
@@ -31,11 +32,11 @@ func TestMITMPluginCommandsUseDaemonReportsWithoutSetup(t *testing.T) {
 		"surge": surge.Plugin,
 		"demo":  {},
 		"custom": {
-			Configure: func(plugin.Spec) (plugin.Factory, error) {
+			Configure: func(plugin.Spec) (plugin.Configured, error) {
 				t.Fatal("CLI initialized a runtime plugin")
-				return nil, nil
+				return plugin.Configured{}, nil
 			},
-			Commands: func(s plugin.CommandServices) []*cobra.Command {
+			Commands: func(s plugincli.Services) []*cobra.Command {
 				return []*cobra.Command{{Use: "inspect", RunE: func(cmd *cobra.Command, _ []string) error {
 					status, err := s.Status(cmd.Context())
 					if err != nil {
@@ -103,10 +104,10 @@ func TestMITMPluginCommandsUseDaemonReportsWithoutSetup(t *testing.T) {
 	}
 }
 
-func TestMITMStatusAggregationAndErrors(t *testing.T) {
+func TestPluginsStatusAggregationAndErrors(t *testing.T) {
 	for _, args := range [][]string{{"status", "--json"}, {"demo", "status", "--json"}, {"status", "--instance", "missing"}} {
-		command := newPluginsCommand(map[string]plugin.Definition{"demo": {}}, plugin.CommandServices{Status: func(context.Context) (api.PluginStatus, error) {
-			return api.PluginStatus{Plugins: []plugin.InstanceStatus{{ID: "demo", Type: "demo", State: "active", Details: json.RawMessage(`{"running":1}`)}}}, nil
+		command := newPluginsCommand(map[string]plugin.Definition{"demo": {}}, plugincli.Services{Status: func(context.Context) (api.PluginStatus, error) {
+			return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "demo", Type: "demo", State: "active", Details: json.RawMessage(`{"running":1}`)}}}, nil
 		}})
 		var output bytes.Buffer
 		command.SetOut(&output)
@@ -125,14 +126,14 @@ func TestMITMStatusAggregationAndErrors(t *testing.T) {
 		}
 	}
 	sentinel := errors.New("daemon unavailable")
-	command := cli.NewMITMStatusCommand(func(context.Context) (api.PluginStatus, error) { return api.PluginStatus{}, sentinel }, nil)
+	command := cli.NewPluginStatusCommand(func(context.Context) (api.PluginStatus, error) { return api.PluginStatus{}, sentinel }, nil)
 	if err := command.Execute(); !errors.Is(err, sentinel) {
 		t.Fatalf("lost status failure: %v", err)
 	}
 }
 
-func TestMITMVerboseStatusUsesOneSnapshotAndPluginCommands(t *testing.T) {
-	statuses := []plugin.InstanceStatus{
+func TestPluginsVerboseStatusUsesOneSnapshotAndPluginCommands(t *testing.T) {
+	statuses := []api.PluginInstanceStatus{
 		{ID: "personal", Type: "custom", State: "active"},
 		{ID: "work", Type: "custom", State: "active"},
 		{ID: "modules", Type: "surge", State: "active", Details: json.RawMessage(`{"enabled":true,"modules":[{"name":"bilihelper","state":"loaded","warnings":["unsupported rule"]}],"notifications":[{"module":"bilihelper","script":"job","title":"notice-4"},{"module":"bilihelper","script":"job","title":"notice-3"},{"module":"bilihelper","script":"job","title":"notice-2"},{"module":"bilihelper","script":"job","title":"oldest-notice"}]}`)},
@@ -160,15 +161,15 @@ func TestMITMVerboseStatusUsesOneSnapshotAndPluginCommands(t *testing.T) {
 			ctx := context.WithValue(t.Context(), contextKey{}, "snapshot")
 			definitions := map[string]plugin.Definition{
 				"surge": surge.Plugin,
-				"raw": {Commands: func(plugin.CommandServices) []*cobra.Command {
+				"raw": {Commands: func(plugincli.Services) []*cobra.Command {
 					return []*cobra.Command{{Use: "inspect", Run: func(*cobra.Command, []string) { t.Fatal("ran a non-status command") }}}
 				}},
 				"custom": {
-					Configure: func(plugin.Spec) (plugin.Factory, error) {
+					Configure: func(plugin.Spec) (plugin.Configured, error) {
 						t.Fatal("status initialized a runtime plugin")
-						return nil, nil
+						return plugin.Configured{}, nil
 					},
-					Commands: func(services plugin.CommandServices) []*cobra.Command {
+					Commands: func(services plugincli.Services) []*cobra.Command {
 						prepared := false
 						return []*cobra.Command{{Use: "status", Args: cobra.NoArgs,
 							PreRun: func(*cobra.Command, []string) { prepared = true },
@@ -197,7 +198,7 @@ func TestMITMVerboseStatusUsesOneSnapshotAndPluginCommands(t *testing.T) {
 					},
 				},
 			}
-			command := newPluginsCommand(definitions, plugin.CommandServices{BaseDir: "/unused/cache", Status: func(ctx context.Context) (api.PluginStatus, error) {
+			command := newPluginsCommand(definitions, plugincli.Services{BaseDir: "/unused/cache", Status: func(ctx context.Context) (api.PluginStatus, error) {
 				queries++
 				return api.PluginStatus{Plugins: statuses}, nil
 			}})
@@ -231,9 +232,9 @@ func TestMITMVerboseStatusUsesOneSnapshotAndPluginCommands(t *testing.T) {
 	}
 }
 
-func TestMITMVerboseStatusKeepsReportsAfterRendererFailure(t *testing.T) {
-	command := newPluginsCommand(map[string]plugin.Definition{"surge": surge.Plugin}, plugin.CommandServices{Status: func(context.Context) (api.PluginStatus, error) {
-		return api.PluginStatus{Plugins: []plugin.InstanceStatus{
+func TestPluginsVerboseStatusKeepsReportsAfterRendererFailure(t *testing.T) {
+	command := newPluginsCommand(map[string]plugin.Definition{"surge": surge.Plugin}, plugincli.Services{Status: func(context.Context) (api.PluginStatus, error) {
+		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{
 			{ID: "broken", Type: "surge", Details: json.RawMessage(`{"enabled":"invalid"}`)},
 			{ID: "healthy", Type: "surge", Details: json.RawMessage(`{"enabled":true,"modules":[{"name":"kept-module"}]}`)},
 			{ID: "later", Type: "zeta", Details: json.RawMessage(`{"nested":{"message":"still shown"}}`)},
@@ -243,7 +244,7 @@ func TestMITMVerboseStatusKeepsReportsAfterRendererFailure(t *testing.T) {
 	command.SetOut(&output)
 	command.SetErr(&output)
 	command.SetArgs([]string{"status", "-v"})
-	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "plugins.broken: invalid Surge status") {
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "decode surge (broken) report") {
 		t.Fatalf("lost renderer failure: %v", err)
 	}
 	for _, want := range []string{`"enabled": "invalid"`, "kept-module", "still shown"} {

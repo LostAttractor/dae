@@ -96,7 +96,7 @@ func TestMITMQUICUsesSelectedOutboundAndOriginalTarget(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		snapshot, err := response.Body().Snapshot(1 << 20)
+		snapshot, err := response.Body().Snapshot(e.Request.Head.Context(), 1<<20)
 		if err != nil {
 			response.Close()
 			return nil, err
@@ -111,7 +111,7 @@ func TestMITMQUICUsesSelectedOutboundAndOriginalTarget(t *testing.T) {
 		response.Body().Replace(view)
 		return response, nil
 	}
-	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, mitm.Instance{ID: "test", Type: "test", Plugin: extension})
+	host, err := mitm.New(mitm.Options{Authority: authority, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, mitm.Instance{ID: "test", Type: "test", Plugin: extension, Plan: extension.Plan()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -211,7 +211,7 @@ func newControlPlane(ctx, initCtx context.Context, datapath *control.Runtime, co
 		return nil, errors.Join(err, c.Close())
 	}
 	log.WithField("duration", time.Since(assemblyStarted)).Debug("Assembled control plane")
-	logStartupMITMStatus(c.MITMStatus().Plugins)
+	logStartupPluginStatus(c.PluginStatus().Plugins)
 	return c, nil
 }
 

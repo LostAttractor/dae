@@ -19,7 +19,9 @@ import (
 )
 
 func TestCacheFollowsReloadedResolver(t *testing.T) {
-	services := plugin.Services{BaseDir: t.TempDir()}
+	dir := t.TempDir()
+	resServices := plugin.ResourceServices{BaseDir: dir}
+	rtServices := plugin.RuntimeServices{BaseDir: dir, BodyMemory: mitm.NewBodyMemoryBudget()}
 	load := func(previous *mitm.Host, ip string) (*mitm.Host, *pluginhost.Configuration) {
 		t.Helper()
 		address := exchangeServer(t, "udp", func(query *dns.Msg) *dns.Msg {
@@ -42,7 +44,7 @@ func TestCacheFollowsReloadedResolver(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		host, err := mitm.Load(t.Context(), configuration, mitm.Options{DisableHTTP: true}, services, previous)
+		host, err := mitm.Load(t.Context(), configuration, mitm.Options{DisableHTTP: true}, resServices, rtServices, previous)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +84,7 @@ func TestCacheFollowsReloadedResolver(t *testing.T) {
 	old, configuration := load(nil, "192.0.2.1")
 	lookup(old, "192.0.2.1", false)
 	lookup(old, "192.0.2.1", true)
-	unchanged, err := mitm.Load(t.Context(), configuration, mitm.Options{DisableHTTP: true}, services, old)
+	unchanged, err := mitm.Load(t.Context(), configuration, mitm.Options{DisableHTTP: true}, resServices, rtServices, old)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,12 +100,14 @@ func TestCacheFollowsReloadedResolver(t *testing.T) {
 	lookup(next, "192.0.2.2", false)
 	lookup(next, "192.0.2.2", true)
 	lookup(old, "192.0.2.1", true) // A draining host keeps its resolver's answers.
-	ctx := plugin.WithDiagnosticDNSRequest(t.Context(), query.DNSRequest)
-	explanation := next.Explain(ctx, api.ExplainRequest{DNS: &api.DiagnosticDNS{Name: "test.example.", Type: "A", Class: "IN"}}, true)
-	if !explanation.Complete || explanation.Terminal || explanation.DNS != nil || len(explanation.Dials) != 1 || explanation.DNSQuery == nil {
+	explanation := next.ExplainDNS(t.Context(), plugin.DNSExplainRequest{
+		Query: query.DNSRequest,
+		DNS:   &api.DiagnosticDNS{Name: "test.example.", Type: "A", Class: "IN"},
+	})
+	if !explanation.Complete || explanation.Terminal || explanation.Response != nil || len(explanation.Dials) != 1 || explanation.NextQuery == nil {
 		t.Fatalf("cache stage interfered with upstream selection: %+v", explanation)
 	}
-	if result := next.ExplainDNSUpstream(ctx, api.ExplainRequest{}, *explanation.DNSQuery); result.Complete || result.CacheHit {
+	if result := next.ExplainDNSCache(t.Context(), plugin.DNSCacheExplainRequest{Query: *explanation.NextQuery}); result.Complete || result.CacheHit {
 		t.Fatalf("unprepared cache produced a definitive diagnostic result: %+v", result)
 	}
 }

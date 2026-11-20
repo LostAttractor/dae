@@ -4,13 +4,11 @@ package daemon
 
 import (
 	"context"
-	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/daeuniverse/dae/component/mitm"
-	"github.com/daeuniverse/dae/component/plugin"
 )
 
 func TestShutdownWatchdog(t *testing.T) {
@@ -50,8 +48,7 @@ type shutdownTestPlugin struct {
 	closed      bool
 }
 
-func (*shutdownTestPlugin) Plan() plugin.Plan { return plugin.Plan{} }
-func (p *shutdownTestPlugin) Run(ctx context.Context, _ *http.Client) error {
+func (p *shutdownTestPlugin) Run(ctx context.Context) error {
 	<-ctx.Done()
 	if p.blockWorker {
 		<-p.release // Simulate cleanup that ignores cancellation.

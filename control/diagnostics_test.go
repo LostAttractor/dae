@@ -358,17 +358,16 @@ func TestDiagnosticsSharedFragmentOccurrences(t *testing.T) {
 
 type diagnosticResolver struct{}
 
-func (diagnosticResolver) Plan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 func (diagnosticResolver) WrapDNS(plugin.DNSHandler) plugin.DNSHandler {
 	panic("diagnostics entered DNS execution")
 }
-func (diagnosticResolver) Explain(context.Context, api.ExplainRequest) plugin.Explanation {
-	return plugin.Explanation{Complete: true, Dials: []plugin.DiagnosticDial{{Protocol: "tcp", Target: api.DiagnosticTarget{IP: "203.0.113.53", Domain: "resolver.example", Port: 853}}}}
+func (diagnosticResolver) ExplainDNS(context.Context, plugin.DNSExplainRequest) plugin.DNSExplanation {
+	return plugin.DNSExplanation{Complete: true, Dials: []plugin.DiagnosticDial{{Protocol: "tcp", Target: api.DiagnosticTarget{IP: "203.0.113.53", Domain: "resolver.example", Port: 853}}}}
 }
 
 func TestDiagnosticsDNSRoutesChosenUpstreamWithOriginalIdentity(t *testing.T) {
 	c := diagnosticPlane(t, "sip(192.0.2.10) && dip(203.0.113.53) && dport(853) -> direct(mark:91)", "")
-	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "resolver", Type: "fixture", Plugin: diagnosticResolver{}})
+	host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "resolver", Type: "fixture", Plugin: diagnosticResolver{}, Plan: plugin.Plan{DNS: []plugin.DNSScope{{}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,20 +392,18 @@ func TestDiagnosticsDNSRoutesChosenUpstreamWithOriginalIdentity(t *testing.T) {
 // Both plain-DNS transports of one resolver address share an upstream identity.
 type diagnosticTransports struct{}
 
-func (diagnosticTransports) Plan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 func (diagnosticTransports) WrapDNS(plugin.DNSHandler) plugin.DNSHandler {
 	panic("diagnostics entered DNS execution")
 }
-func (diagnosticTransports) Explain(context.Context, api.ExplainRequest) plugin.Explanation {
+func (diagnosticTransports) ExplainDNS(context.Context, plugin.DNSExplainRequest) plugin.DNSExplanation {
 	dial := func(protocol string) plugin.DiagnosticDial {
 		return plugin.DiagnosticDial{Protocol: protocol, Endpoint: "dns://resolver.example:53", Target: api.DiagnosticTarget{IP: "203.0.113.53", Domain: "resolver.example", Port: 53}}
 	}
-	return plugin.Explanation{Complete: true, Dials: []plugin.DiagnosticDial{dial("udp"), dial("tcp")}}
+	return plugin.DNSExplanation{Complete: true, Dials: []plugin.DiagnosticDial{dial("udp"), dial("tcp")}}
 }
 
 type diagnosticCache struct{ cached plugin.DNSUpstreamKey }
 
-func (diagnosticCache) Plan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 func (diagnosticCache) LookupDNSUpstream(*plugin.DNSExchange) *plugin.DNSResponse {
 	panic("diagnostics entered DNS execution")
 }
@@ -416,9 +413,88 @@ func (diagnosticCache) RecordDNSUpstream(*plugin.DNSExchange, bool) {
 func (diagnosticCache) StoreDNSUpstream(*plugin.DNSExchange, *plugin.DNSResponse) *plugin.DNSResponse {
 	panic("diagnostics entered DNS execution")
 }
-func (c diagnosticCache) Explain(ctx context.Context, _ api.ExplainRequest) plugin.Explanation {
-	request, _ := plugin.DiagnosticDNSRequest(ctx)
-	return plugin.Explanation{Complete: request.Egress != "", CacheHit: request.UpstreamKey() == c.cached}
+func (c diagnosticCache) ExplainDNSCache(_ context.Context, req plugin.DNSCacheExplainRequest) plugin.DNSCacheExplanation {
+	return plugin.DNSCacheExplanation{Complete: req.Query.Egress != "", CacheHit: req.Query.UpstreamKey() == c.cached}
+}
+
+type capturingDiagnosticDNS struct {
+	gotContext api.DiagnosticContext
+	called     bool
+}
+
+func (*capturingDiagnosticDNS) WrapDNS(plugin.DNSHandler) plugin.DNSHandler {
+	panic("diagnostics entered DNS execution")
+}
+func (d *capturingDiagnosticDNS) ExplainDNS(_ context.Context, req plugin.DNSExplainRequest) plugin.DNSExplanation {
+	d.called = true
+	d.gotContext = req.Context
+	return plugin.DNSExplanation{Complete: true}
+}
+
+type capturingDiagnosticCache struct {
+	gotContext api.DiagnosticContext
+	called     bool
+}
+
+func (*capturingDiagnosticCache) LookupDNSUpstream(*plugin.DNSExchange) *plugin.DNSResponse {
+	panic("diagnostics entered DNS execution")
+}
+func (*capturingDiagnosticCache) RecordDNSUpstream(*plugin.DNSExchange, bool) {
+	panic("diagnostics changed cache counters")
+}
+func (*capturingDiagnosticCache) StoreDNSUpstream(*plugin.DNSExchange, *plugin.DNSResponse) *plugin.DNSResponse {
+	panic("diagnostics entered DNS execution")
+}
+func (c *capturingDiagnosticCache) ExplainDNSCache(_ context.Context, req plugin.DNSCacheExplainRequest) plugin.DNSCacheExplanation {
+	c.called = true
+	c.gotContext = req.Context
+	return plugin.DNSCacheExplanation{Complete: true}
+}
+
+func TestDiagnosticsDNSCacheReceivesContext(t *testing.T) {
+	for _, withDest := range []bool{false, true} {
+		t.Run(map[bool]string{false: "policy_only", true: "with_destination"}[withDest], func(t *testing.T) {
+			c := diagnosticPlane(t, "dport(53) -> direct", "")
+			dnsMiddleware := new(capturingDiagnosticDNS)
+			dnsCache := new(capturingDiagnosticCache)
+			dnsPlan := plugin.Plan{DNS: []plugin.DNSScope{{}}}
+			host, err := mitm.New(mitm.Options{},
+				mitm.Instance{ID: "cache", Type: "fixture", Plugin: dnsCache, Plan: dnsPlan},
+				mitm.Instance{ID: "middleware", Type: "fixture", Plugin: dnsMiddleware, Plan: dnsPlan},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = host.Close() })
+			c.mitmHost = host
+
+			req := diagnosticRequest()
+			req.Kind = "dns"
+			req.Flow.Protocol = "udp"
+			req.Flow.Destination.Port = 53
+			if !withDest {
+				req.Flow.Destination.IP = ""
+			}
+			req.Context.Origin = "local"
+			req.Context.MAC = ""
+			req.Context.ProcessName = new("dig")
+			req.Context.Policy = "default"
+			req.DNS = &api.DiagnosticDNS{Name: "target.example", Type: "A"}
+
+			if _, err := c.Explain(t.Context(), req, false); err != nil {
+				t.Fatal(err)
+			}
+			if !dnsMiddleware.called || !dnsCache.called {
+				t.Fatalf("explainers called: middleware=%v cache=%v, want both true", dnsMiddleware.called, dnsCache.called)
+			}
+			if !reflect.DeepEqual(dnsCache.gotContext, dnsMiddleware.gotContext) {
+				t.Fatalf("DNSCacheExplainer context = %+v, want %+v", dnsCache.gotContext, dnsMiddleware.gotContext)
+			}
+			if dnsCache.gotContext.Origin != "local" || dnsCache.gotContext.ProcessName == nil || *dnsCache.gotContext.ProcessName != "dig" || dnsCache.gotContext.Policy != "default" || dnsCache.gotContext.IfIndex == nil || *dnsCache.gotContext.IfIndex != 0 {
+				t.Fatalf("DNSCacheExplainer dropped context fields: %+v", dnsCache.gotContext)
+			}
+		})
+	}
 }
 
 // A random group's answers stand for the group, so its cache entry is known
@@ -432,7 +508,8 @@ func TestDiagnosticsDNSCacheOfRandomGroup(t *testing.T) {
 		// The fixture's nodes serve TCP only; its UDP transport is blocked.
 		c.outbounds, c.noConnectivityOutbound = plane.outbounds, consts.OutboundBlock
 		cached := plugin.DNSUpstreamKey{Egress: c.dnsEgress(group, group.Dialers[0], false, 0), Endpoint: "dns://resolver.example:53"}
-		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "cache", Type: "fixture", Plugin: diagnosticCache{cached}}, mitm.Instance{ID: "resolver", Type: "fixture", Plugin: diagnosticTransports{}})
+		dnsPlan := plugin.Plan{DNS: []plugin.DNSScope{{}}}
+		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "cache", Type: "fixture", Plugin: diagnosticCache{cached}, Plan: dnsPlan}, mitm.Instance{ID: "resolver", Type: "fixture", Plugin: diagnosticTransports{}, Plan: dnsPlan})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -466,7 +543,8 @@ func TestDiagnosticsDNSCacheCoversTransportsSharingAnEgress(t *testing.T) {
 		c := diagnosticPlane(t, test.rules, "")
 		c.outbounds = []*outbound.DialerGroup{downloadTestGroup(t, "direct", unused), downloadTestGroup(t, "block", unused), proxy}
 		cached := plugin.DNSUpstreamKey{Egress: test.egress, Endpoint: "dns://resolver.example:53"}
-		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "cache", Type: "fixture", Plugin: diagnosticCache{cached}}, mitm.Instance{ID: "resolver", Type: "fixture", Plugin: diagnosticTransports{}})
+		dnsPlan := plugin.Plan{DNS: []plugin.DNSScope{{}}}
+		host, err := mitm.New(mitm.Options{}, mitm.Instance{ID: "cache", Type: "fixture", Plugin: diagnosticCache{cached}, Plan: dnsPlan}, mitm.Instance{ID: "resolver", Type: "fixture", Plugin: diagnosticTransports{}, Plan: dnsPlan})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -915,8 +993,7 @@ func TestDiagnosticsMarksInjectedRulesAndKeepsMultiKeyDomainSingleStep(t *testin
 }
 
 func TestDiagnosticsMergesPluginRulesAndExplainsCachedKernelDomain(t *testing.T) {
-	engine := moduleRuleEngine(t)
-	mitmPrepared, err := PrepareMITMPlan(t.Context(), engine.Plan(), nil)
+	mitmPrepared, err := PrepareMITMPlan(t.Context(), moduleRulePlan(t), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

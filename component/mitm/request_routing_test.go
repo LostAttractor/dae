@@ -13,7 +13,7 @@ func TestRequestRoutingScopeContract(t *testing.T) {
 	scope := testScope("-private.example", "*.example")
 	for _, preserve := range []bool{false, true} {
 		h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{ID: "test", Plugin: &testPlugin{
-			plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: scope, PreserveRoute: preserve}}},
+			plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope, PreserveRoute: preserve}}},
 		}})
 		want := HTTPRequest
 		if preserve {
@@ -30,7 +30,7 @@ func TestOverlappingHTTPScopes(t *testing.T) {
 	pure := plugin.HTTPScope{Scope: testScope("*.example"), PreserveRoute: true}
 	request := plugin.HTTPScope{Scope: testScope("-private.example", "*.example")}
 	for _, scopes := range [][]plugin.HTTPScope{{pure, request}, {request, pure}} {
-		h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{Plugin: &testPlugin{plan: plugin.Plan{Scopes: scopes}}})
+		h := testHost(t, Options{Authority: &localca.Authority{}}, Instance{Plugin: &testPlugin{plan: plugin.Plan{HTTP: scopes}}})
 		if h.Match("api.example", 443) != HTTPRequest {
 			t.Fatal("pure inspection overrode a request-transforming scope")
 		}

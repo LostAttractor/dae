@@ -59,7 +59,7 @@ func TestDomainFrontingRejectsInvalidUpstreamTLS(t *testing.T) {
 					} else {
 						udp = http3TestUpstream(t, cfg, handler)
 					}
-					p := &testPlugin{plan: plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: testScope("business.example")}}}}
+					p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("business.example")}}}}
 					p.wrap = func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
 						return func(e *plugin.Exchange) (*plugin.Response, error) {
 							if rewrite {

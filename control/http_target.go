@@ -15,7 +15,7 @@ import (
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
-	"github.com/daeuniverse/dae/internal/pluginctx"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/happyeyeballs"
 )
 
@@ -118,7 +118,7 @@ func (c *ControlPlane) httpRouteCandidates(ctx context.Context, network string, 
 }
 
 func (c *ControlPlane) selectHTTPAddress(ctx context.Context, network string, source netip.AddrPort, identity routingResult, domain string, address netip.AddrPort) (*DialOption, error) {
-	policy := pluginctx.HTTPPolicy(ctx)
+	policy := plugin.HTTPPolicy(ctx)
 	if policy == "" {
 		return c.selectRoutedAddress(ctx, network, source, identity, domain, address)
 	}

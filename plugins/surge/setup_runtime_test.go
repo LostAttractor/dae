@@ -25,11 +25,11 @@ func TestPrepareWithoutScriptsNeedsNoRuntime(t *testing.T) {
 		"dns-host": {DNSHosts: []HostEntry{{}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e, err := prepare(t.Context(), Config{
+			e, err := buildEngine(t.Context(), "test", Config{
 				Store: true, NodePath: filepath.Join(t.TempDir(), "absent-node"),
 				MemoryLimit: defaultMemoryLimit, MaxBodySize: defaultMaxBodySize,
 				MaxConcurrentScripts: defaultMaxConcurrentScripts, ScriptTimeout: DefaultScriptTimeout,
-			}, plugin.Services{Prepared: []*Module{module}, BodyMemory: testBodyMemory}, "test")
+			}, []*Module{module}, plugin.RuntimeServices{BodyMemory: testBodyMemory})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,34 +76,46 @@ DOMAIN,route.example.test,DIRECT
 	}
 	factories := 0
 	definition := Plugin
-	definition.Configure = func(spec plugin.Spec) (plugin.Factory, error) {
-		factory, err := Configure(spec)
-		return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-			factories++
-			return factory(ctx, services)
-		}, err
+	definition.Configure = func(spec plugin.Spec) (plugin.Configured, error) {
+		configured, err := Configure(spec)
+		if err != nil {
+			return plugin.Configured{}, err
+		}
+		prepare := configured.Prepare
+		configured.Prepare = func(ctx context.Context, services plugin.ResourceServices) (plugin.Prepared, error) {
+			prepared, err := prepare(ctx, services)
+			if err != nil {
+				return plugin.Prepared{}, err
+			}
+			build := prepared.Build
+			prepared.Build = func(ctx context.Context, rt plugin.RuntimeServices) (plugin.Plugin, error) {
+				factories++
+				return build(ctx, rt)
+			}
+			return prepared, nil
+		}
+		return configured, nil
 	}
 	configuration, err := pluginhost.Configure(map[string]plugin.Definition{"surge": definition}, []plugin.Spec{{ID: "test", Type: "surge", Config: sections[0]}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	services := plugin.Services{BaseDir: base, PrepareClient: http.DefaultClient}
+	resources := plugin.ResourceServices{BaseDir: base, HTTPClient: http.DefaultClient}
 	loadCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	prepared, err := configuration.LoadResources(loadCtx, services)
+	prepared, err := configuration.LoadResources(loadCtx, resources)
 	if err != nil {
 		t.Fatal(err)
 	}
 	plan := prepared.Plan()
-	if factories != 0 || len(plan.RequiredOutbounds) != 2 || len(plan.DNS) != 1 || len(plan.Destinations) != 1 || len(plan.EarlyRoutes) != 1 || len(plan.Routes) != 1 || len(plan.Scopes) != 2 || plan.Scopes[0].PreserveRoute || !plan.Scopes[1].PreserveRoute {
+	if factories != 0 || len(plan.RequiredOutbounds) != 2 || len(plan.DNS) != 1 || len(plan.Destinations) != 1 || len(plan.EarlyRoutes) != 1 || len(plan.Routes) != 1 || len(plan.HTTP) != 2 || plan.HTTP[0].PreserveRoute || !plan.HTTP[1].PreserveRoute {
 		t.Fatalf("incomplete pre-factory plan: factories=%d plan=%+v", factories, plan)
 	}
-	if plan.Scopes[0].Match("private.example.test", 443) || !plan.Scopes[0].Match("public.example.test", 8443) {
+	if plan.HTTP[0].Match("private.example.test", 443) || !plan.HTTP[0].Match("public.example.test", 8443) {
 		t.Fatal("static scope lost hostname exclusions or port matching")
 	}
 	cancel()
-	services.BodyMemory = testBodyMemory
-	instances, err := prepared.BuildInstances(t.Context(), services, nil)
+	instances, err := prepared.BuildInstances(t.Context(), plugin.RuntimeServices{BaseDir: base, BodyMemory: testBodyMemory}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,8 +125,9 @@ DOMAIN,route.example.test,DIRECT
 		}
 	})
 	engine := instances[0].Plugin.(*Engine)
-	if factories != 1 || !reflect.DeepEqual(plan, engine.Plan()) {
-		t.Fatalf("static plan differs from live engine: %+v != %+v", plan, engine.Plan())
+	livePlan := modulePlan(engine.options.HTTPPolicies, engine.options.Modules)
+	if factories != 1 || !reflect.DeepEqual(plan, livePlan) {
+		t.Fatalf("static plan differs from live engine: %+v != %+v", plan, livePlan)
 	}
 	if err := instances[0].Release(); err != nil {
 		t.Fatal(err)
@@ -136,18 +149,30 @@ func TestResourceScopeErrorPrecedesFactory(t *testing.T) {
 		t.Fatal(err)
 	}
 	definition := Plugin
-	definition.Configure = func(spec plugin.Spec) (plugin.Factory, error) {
-		_, err := Configure(spec)
-		return func(context.Context, plugin.Services) (plugin.Plugin, error) {
-			t.Fatal("invalid module scope reached Factory")
-			return nil, nil
-		}, err
+	definition.Configure = func(spec plugin.Spec) (plugin.Configured, error) {
+		configured, err := Configure(spec)
+		if err != nil {
+			return plugin.Configured{}, err
+		}
+		prepare := configured.Prepare
+		configured.Prepare = func(ctx context.Context, services plugin.ResourceServices) (plugin.Prepared, error) {
+			prepared, err := prepare(ctx, services)
+			if err != nil {
+				return plugin.Prepared{}, err
+			}
+			prepared.Build = func(context.Context, plugin.RuntimeServices) (plugin.Plugin, error) {
+				t.Fatal("invalid module scope reached Build")
+				return nil, nil
+			}
+			return prepared, nil
+		}
+		return configured, nil
 	}
 	configuration, err := pluginhost.Configure(map[string]plugin.Definition{"surge": definition}, []plugin.Spec{{ID: "invalid", Type: "surge", Config: sections[0]}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	instances, err := configuration.Prepare(t.Context(), plugin.Services{BaseDir: base, PrepareClient: http.DefaultClient}, nil)
+	instances, err := configuration.Prepare(t.Context(), plugin.ResourceServices{BaseDir: base, HTTPClient: http.DefaultClient}, plugin.RuntimeServices{BaseDir: base}, nil)
 	if instances != nil || err == nil || !strings.Contains(err.Error(), "plugins.invalid resources") {
 		t.Fatalf("invalid scope was not rejected during resource loading: %v, %v", instances, err)
 	}
@@ -170,13 +195,17 @@ func TestStaticResourcesReleaseJQValidationPool(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resources, err := prepareResources(t.Context(), plugin.Spec{Config: sections[0]}, plugin.Services{BaseDir: base, PrepareClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())})
+			conf, err := ParseConfig(sections[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			modules, err := prepareModules(t.Context(), conf, plugin.ResourceServices{BaseDir: base, HTTPClient: http.DefaultClient, Logger: log.NewEntry(log.StandardLogger())})
 			if (err != nil) != strings.Contains(hostname, ":") {
 				t.Fatalf("unexpected scope validation result: %v", err)
 			}
 			if err == nil {
-				modules := resources.Value.([]*Module)
-				if resources.Plan == nil || len(resources.Plan.Scopes) != 1 || len(modules[0].BodyRewrites) != 1 || modules[0].BodyRewrites[0].jq != nil {
+				plan := modulePlan(conf.HTTPPolicies, modules)
+				if len(plan.HTTP) != 1 || len(modules[0].BodyRewrites) != 1 || modules[0].BodyRewrites[0].jq != nil {
 					t.Fatal("static resources retained a live jq pool or lost the rewrite")
 				}
 			}
