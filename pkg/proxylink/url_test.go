@@ -2,7 +2,34 @@
 
 package proxylink
 
-import "testing"
+import (
+	"net/url"
+	"testing"
+)
+
+func TestAllowInsecure(t *testing.T) {
+	for _, key := range []string{"allowInsecure", "allow_insecure", "allowinsecure", "skipVerify"} {
+		if !AllowInsecure(url.Values{key: {"1"}}) {
+			t.Errorf("ignored %s", key)
+		}
+	}
+	for query, want := range map[string]bool{
+		"":                                 false,
+		"allowInsecure=invalid":            false,
+		"allowInsecure=0&allowInsecure=1":  false,
+		"allowInsecure=0&skipVerify=TRUE":  true,
+		"skipVerify=false&allowinsecure=1": true,
+		"insecure=true":                    false,
+	} {
+		values, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := AllowInsecure(values); got != want {
+			t.Errorf("AllowInsecure(%q) = %t, want %t", query, got, want)
+		}
+	}
+}
 
 func TestPortUnionURL(t *testing.T) {
 	for _, test := range []struct{ link, host string }{

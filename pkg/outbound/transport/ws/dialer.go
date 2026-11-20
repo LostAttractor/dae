@@ -2,6 +2,7 @@ package ws
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -18,6 +19,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
 	transportTls "github.com/daeuniverse/dae/pkg/outbound/transport/tls"
+	"github.com/daeuniverse/dae/pkg/proxylink"
 )
 
 func init() {
@@ -56,31 +58,15 @@ func NewWs(link string) (dialer.Builder, *dialer.Property, error) {
 	query := u.Query()
 
 	t := &WsConfig{
-		Scheme:   u.Scheme,
-		Host:     u.Host,
-		Hostname: query.Get("host"),
-		Path:     u.Path,
-		Alpn:     query.Get("alpn"),
-		Sni:      query.Get("sni"),
+		Scheme:        u.Scheme,
+		Host:          u.Host,
+		Hostname:      cmp.Or(query.Get("host"), u.Hostname()),
+		Path:          u.Path,
+		Alpn:          query.Get("alpn"),
+		Sni:           query.Get("sni"),
+		AllowInsecure: u.Scheme == "wss" && proxylink.AllowInsecure(query),
 	}
-
-	if t.Hostname == "" {
-		t.Hostname = u.Hostname()
-	}
-	t.PassthroughUdp, _ = strconv.ParseBool(u.Query().Get("passthroughUdp"))
-
-	if u.Scheme == "wss" {
-		t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("allowInsecure"))
-		if !t.AllowInsecure {
-			t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("allow_insecure"))
-		}
-		if !t.AllowInsecure {
-			t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("allowinsecure"))
-		}
-		if !t.AllowInsecure {
-			t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("skipVerify"))
-		}
-	}
+	t.PassthroughUdp, _ = strconv.ParseBool(query.Get("passthroughUdp"))
 
 	return t, &dialer.Property{
 		Name:     u.Fragment,

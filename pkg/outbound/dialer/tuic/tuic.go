@@ -1,6 +1,7 @@
 package tuic
 
 import (
+	"cmp"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
+	"github.com/daeuniverse/dae/pkg/proxylink"
 )
 
 func init() {
@@ -70,68 +72,50 @@ func (s *Tuic) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (netp
 	})
 }
 
-func ParseTuicURL(u string) (data *Tuic, err error) {
-	//trojan://password@server:port#escape(remarks)
-	t, err := url.Parse(u)
+func ParseTuicURL(link string) (*Tuic, error) {
+	t, err := url.Parse(link)
 	if err != nil {
-		err = fmt.Errorf("invalid trojan format")
-		return
+		return nil, fmt.Errorf("invalid tuic format")
 	}
+	query := t.Query()
 	var alpn []string
-	if t.Query().Has("alpn") {
-		alpn = strings.Split(t.Query().Get("alpn"), ",")
+	if query.Has("alpn") {
+		alpn = strings.Split(query.Get("alpn"), ",")
 		for i := range alpn {
 			alpn[i] = strings.TrimSpace(alpn[i])
 		}
 	}
-	allowInsecure, _ := strconv.ParseBool(t.Query().Get("allowInsecure"))
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allow_insecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allowinsecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("skipVerify"))
-	}
-	sni := t.Query().Get("peer")
-	if sni == "" {
-		sni = t.Query().Get("sni")
-	}
-	if sni == "" {
-		sni = t.Hostname()
-	}
+
+	sni := cmp.Or(query.Get("peer"), query.Get("sni"), t.Hostname())
 	// sing-box names the option zero_rtt_handshake.
-	reduceRtt, _ := strconv.ParseBool(t.Query().Get("reduce_rtt"))
+	reduceRtt, _ := strconv.ParseBool(query.Get("reduce_rtt"))
 	if !reduceRtt {
-		reduceRtt, _ = strconv.ParseBool(t.Query().Get("zero_rtt_handshake"))
+		reduceRtt, _ = strconv.ParseBool(query.Get("zero_rtt_handshake"))
 	}
-	disableSni, _ := strconv.ParseBool(t.Query().Get("disable_sni"))
+	disableSni, _ := strconv.ParseBool(query.Get("disable_sni"))
 	if disableSni {
 		sni = ""
-		allowInsecure = true
 	}
 	port, err := strconv.Atoi(t.Port())
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
 	password, _ := t.User.Password()
-	data = &Tuic{
+	return &Tuic{
 		Name:              t.Fragment,
 		Server:            t.Hostname(),
 		Port:              port,
 		User:              t.User.Username(),
 		Password:          password,
 		Sni:               sni,
-		AllowInsecure:     allowInsecure,
+		AllowInsecure:     disableSni || proxylink.AllowInsecure(query),
 		DisableSni:        disableSni,
-		CongestionControl: t.Query().Get("congestion_control"),
+		CongestionControl: query.Get("congestion_control"),
 		Alpn:              alpn,
-		UdpRelayMode:      strings.ToLower(t.Query().Get("udp_relay_mode")),
+		UdpRelayMode:      strings.ToLower(query.Get("udp_relay_mode")),
 		ReduceRtt:         reduceRtt,
 		Protocol:          "tuic",
-	}
-	return data, nil
+	}, nil
 }
 
 func (t *Tuic) ExportToURL() string {
@@ -147,19 +131,13 @@ func (t *Tuic) ExportToURL() string {
 	}
 	common.SetValue(&q, "sni", t.Sni)
 	if t.DisableSni {
-		common.SetValue(&q, "disable_sni", "1")
+		q.Set("disable_sni", "1")
 	}
-	if t.CongestionControl != "" {
-		common.SetValue(&q, "congestion_control", t.CongestionControl)
-	}
-	if len(t.Alpn) > 0 {
-		common.SetValue(&q, "alpn", strings.Join(t.Alpn, ","))
-	}
-	if t.UdpRelayMode != "" {
-		common.SetValue(&q, "udp_relay_mode", t.UdpRelayMode)
-	}
+	common.SetValue(&q, "congestion_control", t.CongestionControl)
+	common.SetValue(&q, "alpn", strings.Join(t.Alpn, ","))
+	common.SetValue(&q, "udp_relay_mode", t.UdpRelayMode)
 	if t.ReduceRtt {
-		common.SetValue(&q, "reduce_rtt", "1")
+		q.Set("reduce_rtt", "1")
 	}
 
 	u.RawQuery = q.Encode()

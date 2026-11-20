@@ -1,16 +1,18 @@
 package http
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
 
-	"fmt"
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	tls2 "github.com/daeuniverse/dae/pkg/outbound/transport/tls"
+	"github.com/daeuniverse/dae/pkg/proxylink"
 )
 
 // HttpProxy is an HTTP/HTTPS proxy.
@@ -32,25 +34,11 @@ func BuildHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netprox
 	layer := netproxy.Layer{Data: parentDialer}
 	https := u.Scheme == "https"
 	if https {
-		alpn := query.Get("alpn")
-		if alpn == "" {
-			alpn = "h2,http/1.1"
-		}
-		allowInsecure, _ := strconv.ParseBool(query.Get("allowInsecure"))
-		if !allowInsecure {
-			allowInsecure, _ = strconv.ParseBool(query.Get("allow_insecure"))
-		}
-		if !allowInsecure {
-			allowInsecure, _ = strconv.ParseBool(query.Get("allowinsecure"))
-		}
-		if !allowInsecure {
-			allowInsecure, _ = strconv.ParseBool(query.Get("skipVerify"))
-		}
 		tlsConfig := tls2.TLSConfig{
 			Host:          u.Host,
-			Alpn:          alpn,
+			Alpn:          cmp.Or(query.Get("alpn"), "h2,http/1.1"),
 			Sni:           query.Get("sni"),
-			AllowInsecure: allowInsecure,
+			AllowInsecure: proxylink.AllowInsecure(query),
 		}
 		if err := layer.AppendResult(tlsConfig.Build(option, dialer.NewUpstream(layer.Data))); err != nil {
 			return netproxy.Layer{}, err

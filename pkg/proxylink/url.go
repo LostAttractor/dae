@@ -4,8 +4,20 @@ package proxylink
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 )
+
+// AllowInsecure reads the shared TLS verification aliases used by HTTP, WSS,
+// TUIC and Juicity links. The first value of each key counts, and any true wins.
+func AllowInsecure(query url.Values) bool {
+	for _, key := range []string{"allowInsecure", "allow_insecure", "allowinsecure", "skipVerify"} {
+		if enabled, _ := strconv.ParseBool(query.Get(key)); enabled {
+			return true
+		}
+	}
+	return false
+}
 
 // ParseURL delegates URL syntax to net/url. Hysteria2 alone permits a comma-
 // separated port union in the authority; remove that suffix during parsing,

@@ -1,6 +1,7 @@
 package http
 
 import (
+	"cmp"
 	"fmt"
 	"net"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/http"
+	"github.com/daeuniverse/dae/pkg/proxylink"
 )
 
 func init() {
@@ -40,46 +42,36 @@ func NewHTTP(link string) (dialer.Builder, *dialer.Property, error) {
 	}, nil
 }
 
-func ParseHTTPURL(link string) (data *HTTP, err error) {
+func ParseHTTPURL(link string) (*HTTP, error) {
 	u, err := url.Parse(link)
 	if err != nil {
 		return nil, fmt.Errorf("%w: HTTP proxy URL: %v", dialer.InvalidParameterErr, err.(*url.Error).Err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	var strPort string
+	switch u.Scheme {
+	case "http":
+		strPort = cmp.Or(u.Port(), "80")
+	case "https":
+		strPort = cmp.Or(u.Port(), "443")
+	default:
 		return nil, dialer.InvalidParameterErr
 	}
 	pwd, _ := u.User.Password()
-	strPort := u.Port()
-	if strPort == "" {
-		if u.Scheme == "http" {
-			strPort = "80"
-		} else if u.Scheme == "https" {
-			strPort = "443"
-		}
-	}
 	port, err := strconv.Atoi(strPort)
 	if err != nil {
 		return nil, fmt.Errorf("error when parsing port: %w", err)
 	}
-	allowInsecure, _ := strconv.ParseBool(u.Query().Get("allowInsecure"))
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(u.Query().Get("allow_insecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(u.Query().Get("allowinsecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(u.Query().Get("skipVerify"))
-	}
+
+	query := u.Query()
 	return &HTTP{
 		Name:          u.Fragment,
 		Server:        u.Hostname(),
 		Port:          port,
 		Username:      u.User.Username(),
 		Password:      pwd,
-		SNI:           u.Query().Get("sni"),
+		SNI:           query.Get("sni"),
 		Protocol:      u.Scheme,
-		AllowInsecure: allowInsecure,
+		AllowInsecure: proxylink.AllowInsecure(query),
 	}, nil
 }
 

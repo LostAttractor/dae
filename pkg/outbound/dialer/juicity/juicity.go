@@ -2,6 +2,7 @@ package juicity
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
+	"github.com/daeuniverse/dae/pkg/proxylink"
 )
 
 func init() {
@@ -85,47 +87,31 @@ func (s *Juicity) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (n
 	})
 }
 
-func ParseJuicityURL(u string) (data *Juicity, err error) {
-	t, err := url.Parse(u)
+func ParseJuicityURL(link string) (*Juicity, error) {
+	t, err := url.Parse(link)
 	if err != nil {
-		err = fmt.Errorf("invalid juicity format")
-		return
+		return nil, fmt.Errorf("invalid juicity format")
 	}
-	allowInsecure, _ := strconv.ParseBool(t.Query().Get("allowInsecure"))
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allow_insecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allowinsecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("skipVerify"))
-	}
-	sni := t.Query().Get("peer")
-	if sni == "" {
-		sni = t.Query().Get("sni")
-	}
-	if sni == "" {
-		sni = t.Hostname()
-	}
+
+	query := t.Query()
+	sni := cmp.Or(query.Get("peer"), query.Get("sni"), t.Hostname())
 	port, err := strconv.Atoi(t.Port())
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
 	password, _ := t.User.Password()
-	data = &Juicity{
+	return &Juicity{
 		Name:                  t.Fragment,
 		Server:                t.Hostname(),
 		Port:                  port,
 		User:                  t.User.Username(),
 		Password:              password,
 		Sni:                   sni,
-		AllowInsecure:         allowInsecure,
-		CongestionControl:     t.Query().Get("congestion_control"),
-		PinnedCertchainSha256: t.Query().Get("pinned_certchain_sha256"),
+		AllowInsecure:         proxylink.AllowInsecure(query),
+		CongestionControl:     query.Get("congestion_control"),
+		PinnedCertchainSha256: query.Get("pinned_certchain_sha256"),
 		Protocol:              "juicity",
-	}
-	return data, nil
+	}, nil
 }
 
 func (t *Juicity) ExportToURL() string {
