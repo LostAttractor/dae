@@ -34,7 +34,10 @@ func prepareRequestFraming(out *http.Request) error {
 	if out.Body == nil || out.Body == http.NoBody {
 		return nil
 	}
-	if out.ContentLength == 0 && len(out.Trailer) == 0 {
+	// HTTP/3 GET and HEAD normally omit Content-Length even when FIN arrives
+	// with the headers. Both can be forwarded without adding a length field.
+	implicitLength := out.ProtoMajor == 3 && out.ContentLength < 0 && (out.Method == http.MethodGet || out.Method == http.MethodHead)
+	if (out.ContentLength == 0 || implicitLength) && len(out.Trailer) == 0 {
 		// Zero DATA bytes do not imply END_STREAM / FIN. Only normalize an
 		// empty request when its reader can confirm completion immediately.
 		var ended bool
@@ -52,7 +55,7 @@ func prepareRequestFraming(out *http.Request) error {
 		}
 		if ended && len(out.Trailer) == 0 {
 			_ = out.Body.Close()
-			out.Body = http.NoBody
+			out.Body, out.ContentLength = nil, 0
 			return nil
 		}
 		// An open stream can carry late trailers. Forward its headers now;

@@ -20,6 +20,48 @@ func (b failedRequestBody) Read([]byte) (int, error)  { return 0, b.err }
 func (failedRequestBody) Close() error                { return nil }
 func (b failedRequestBody) TryReadEOF() (bool, error) { return false, b.err }
 
+func TestUnknownLengthHTTP3RequestFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, payload string
+		trailer, omitBody     bool
+	}{
+		{name: "GET with FIN", method: http.MethodGet, omitBody: true},
+		{name: "HEAD with FIN", method: http.MethodHead, omitBody: true},
+		{name: "GET with data", method: http.MethodGet, payload: "upload"},
+		{name: "GET with late trailer", method: http.MethodGet, trailer: true},
+		{name: "POST without length", method: http.MethodPost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := httptest.NewRequest(tc.method, "https://example.com/", nil)
+			source.ProtoMajor, source.ContentLength = 3, -1
+			source.Body = &eofCallbackBody{Reader: strings.NewReader(tc.payload), eof: func() {
+				if tc.trailer {
+					source.Trailer = http.Header{"X-End": {"1"}}
+				}
+			}}
+			out := source.Clone(t.Context())
+			forwardRequestTrailers(out, source)
+			if err := prepareRequestFraming(out); err != nil {
+				t.Fatal(err)
+			}
+			if tc.omitBody {
+				if out.Body != nil || out.ContentLength != 0 {
+					t.Fatal("completed request still has an upload")
+				}
+				return
+			}
+			if out.Body == nil || out.ContentLength != -1 {
+				t.Fatal("lost unknown-length upload")
+			}
+			defer out.Body.Close()
+			got, err := io.ReadAll(out.Body)
+			if err != nil || string(got) != tc.payload || (out.Trailer.Get("X-End") == "1") != tc.trailer {
+				t.Fatalf("body=%q trailer=%v err=%v", got, out.Trailer, err)
+			}
+		})
+	}
+}
+
 func TestZeroLengthRequestTrailerFraming(t *testing.T) {
 	for _, kind := range []string{"empty", "late_trailer", "read_error", "unexpected_data"} {
 		t.Run(kind, func(t *testing.T) {
