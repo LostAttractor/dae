@@ -44,8 +44,8 @@ export function TrafficPanel({ stats }: { stats: PathStats }) {
     ["Download rate", latest.download === null ? "—" : rate(latest.download)],
   ];
   return <div className="traffic-panel">
-    <dl className="traffic-metrics mt-2.5 mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-x-3 gap-y-2.5 tabular-nums">{metrics.map(([label, value]) => <div key={label}>
-      <dt className="text-sm text-kumo-subtle">{label}</dt><dd className="mt-0.5 text-2xl font-semibold">{value}</dd>
+    <dl className="traffic-metrics mt-2.5 mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(100%,6rem),1fr))] gap-x-3 gap-y-2.5 tabular-nums">{metrics.map(([label, value]) => <div key={label} className="flex min-w-0 flex-col justify-between gap-0.5">
+      <dt className="text-xs text-kumo-subtle sm:text-sm">{label}</dt><dd className="text-lg font-semibold sm:text-2xl">{value}</dd>
     </div>)}</dl>
     <figure className="traffic-figure border-t border-kumo-hairline pt-3">
       <figcaption className="mb-2 flex flex-wrap items-center justify-end gap-x-4 gap-y-2">

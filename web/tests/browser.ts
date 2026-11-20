@@ -3253,16 +3253,26 @@ try {
 
   await test("responsive layouts and dark mode keep the popup usable", async () => {
     const checkNodeActions = async (view: string, width: number, height: number) => {
-      const bounds = await js<{ visible: boolean; inset: boolean; sized: boolean }>(`(() => {
+      const bounds = await js<{ visible: boolean; inset: boolean; sized: boolean; labelCentered: boolean; checkCentered: boolean }>(`(() => {
         const row = document.querySelector(".selector-node"), button = row.querySelector(".test-node");
         const card = row.getBoundingClientRect(), choice = row.querySelector(".select-node").getBoundingClientRect(), test = button.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(button);
+        const label = range.getBoundingClientRect();
+        const selected = document.querySelector(".selector-node:has(.select-node[aria-pressed=true])");
+        const selectedCard = selected?.getBoundingClientRect(), check = selected?.querySelector(".node-check svg")?.getBoundingClientRect();
         return { visible: button.checkVisibility(), sized: test.width >= 64 && test.height >= 36,
           inset: Math.abs((card.top + card.bottom) / 2 - (test.top + test.bottom) / 2) <= 1 &&
-            test.top > card.top && test.bottom < card.bottom && test.right < card.right && choice.right <= test.left };
+            test.top > card.top && test.bottom < card.bottom && test.right < card.right && choice.right <= test.left,
+          labelCentered: Math.abs((test.left + test.right) / 2 - (label.left + label.right) / 2) <= 1 &&
+            Math.abs((test.top + test.bottom) / 2 - (label.top + label.bottom) / 2) <= 1.5,
+          checkCentered: !selectedCard || !check || Math.abs((selectedCard.top + selectedCard.bottom) / 2 - (check.top + check.bottom) / 2) <= 1 };
       })()`);
       assert.ok(bounds.visible, `${view} exposes node testing`);
       assert.ok(bounds.inset, `${view} centers the inset Test button without overlapping node selection at ${width}px`);
       assert.ok(bounds.sized, `${view} provides a Test target at Kumo control height at ${width}px`);
+      assert.ok(bounds.labelCentered, `${view} centers the Test button label horizontally and vertically at ${width}px`);
+      assert.ok(bounds.checkCentered, `${view} centers the selected node checkmark vertically at ${width}px`);
       if (width === 1280 && height === 960) {
         await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
         const resting = await js('getComputedStyle(document.querySelector(".selector-node[data-node=node-1]")).backgroundColor');
@@ -3321,6 +3331,9 @@ try {
       await until('document.querySelector("#global-traffic .recharts-surface") !== null');
       await until(`document.querySelectorAll(".traffic-chart").length === ${dualScope ? 2 : 1}`);
       if (dualScope) assert.equal(await js('(() => { const [device, global] = document.querySelectorAll(".status-grid > div"); return global.getBoundingClientRect().top - device.getBoundingClientRect().bottom; })()'), 20, `status scopes keep their 20px divider spacing at ${width}px`);
+      if (width === 390 && height === 844) {
+        assert.equal(await js('(() => { const cells = [...document.querySelectorAll("#global-traffic .traffic-metrics > div")].map(el => el.getBoundingClientRect()); return cells.length === 3 && cells.every(c => Math.abs(c.top - cells[0].top) < 1); })()'), true, "mobile status KPIs stay in one balanced 3-column row at 390px");
+      }
       await until('[...document.querySelectorAll(".traffic-chart")].every(chart => { const svg = chart.querySelector(".recharts-surface"); return svg && Math.abs(svg.getBoundingClientRect().width - chart.clientWidth) <= 1; })');
       assert.equal(await js('[...document.querySelectorAll(".traffic-chart .recharts-line-curve")].every(line => !/NaN|Infinity/.test(line.getAttribute("d")))'), true);
       assert.equal(await js('[...document.querySelectorAll(".traffic-chart .recharts-cartesian-axis-tick")].every(tick => { const rect = tick.getBoundingClientRect(); const chart = tick.closest(".traffic-chart").getBoundingClientRect(); return rect.left >= chart.left - 1 && rect.right <= chart.right + 1 && rect.top >= chart.top - 1 && rect.bottom <= chart.bottom + 1; })'), true, `chart labels fit at ${width}px`);
@@ -3357,6 +3370,17 @@ try {
       await js('document.querySelector(".node-search input").focus()');
       await key("Escape", 27);
       await until('document.querySelectorAll(".selector-node").length === 0');
+      if (width === 1280 && height === 960) {
+        assert.equal(await js(`(() => {
+          const row = document.querySelectorAll("#selectors .selector-row")[1];
+          const name = row.querySelector(".selector-name").getBoundingClientRect();
+          const meta = row.querySelector(".selector-meta").getBoundingClientRect();
+          const badge = row.querySelector(".selection-source [data-kumo-component=Badge]")?.getBoundingClientRect();
+          const center = rect => (rect.top + rect.bottom) / 2;
+          return Math.abs(center(name) - center(meta)) <= 1
+            && (!badge || Math.abs(center(name) - center(badge)) <= 1);
+        })()`), true, "single-line selector heading centers metadata and badge with the group name");
+      }
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await js('window.scrollTo(0, 0)');
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: false });

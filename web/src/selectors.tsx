@@ -96,10 +96,10 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
         <Heading id={id} className="selector-name min-w-0 text-base font-semibold">{selector.name}</Heading>
         <div className="selected-status flex flex-wrap items-center gap-2">{<Health node={selected} />}</div>
       </div>
-      <div className="selector-meta flex flex-wrap items-center gap-2">
+      <div className="selector-meta flex min-h-5 flex-wrap items-center gap-2">
         <span className={`node-count count whitespace-nowrap ${meta}`}>{nodeCount(selector.nodes.length)}</span>
         {fallback ? <InlineNotice className="selection-source selection-warning text-sm" tone="warning" title={`Saved: ${saved.name}`}>Saved choice {saved.status} · Temporary fallback</InlineNotice>
-          : <span className="selection-source" hidden={!selector.default_node_id && !saved} title={saved ? `Saved: ${saved.name}` : ""}><Badge variant="secondary">{selector.overridden ? "Custom" : "Default"}</Badge></span>}
+          : <span className="selection-source items-center [&:not([hidden])]:inline-flex" hidden={!selector.default_node_id && !saved} title={saved ? `Saved: ${saved.name}` : ""}><Badge variant="secondary">{selector.overridden ? "Custom" : "Default"}</Badge></span>}
       </div>
     </div>
     <div ref={control} className={`selector-control grid gap-2 ${!administrator || compact || selector.track_all ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
@@ -171,14 +171,14 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
 function NodeOption({ node, selector, administrator, hidden, onProbe, onSelect }: { node: SelectorNode; selector: SelectorState; administrator: boolean; hidden: boolean; onProbe: () => void; onSelect: () => void }) {
   const selected = node.id === selector.node_id;
   return <div className="selector-node grid grid-cols-[minmax(0,1fr)_auto] items-stretch rounded-md [contain-intrinsic-size:auto_64px] [content-visibility:auto] hover:bg-kumo-tint has-[.select-node:focus-visible]:outline-2 has-[.select-node:focus-visible]:-outline-offset-2 has-[.select-node:focus-visible]:outline-kumo-brand has-[.select-node[aria-pressed=true]]:bg-kumo-info-tint" data-node={node.id} hidden={hidden}>
-    <button className="select-node grid min-h-14 min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-l-md px-2.5 py-2 text-left font-medium text-kumo-default outline-none disabled:cursor-default" type="button" aria-pressed={selected} disabled={!administrator} onClick={onSelect}
+    <button className="select-node grid min-h-14 min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)_auto] content-center items-center gap-x-2 gap-y-1 rounded-l-md px-2.5 py-2 text-left font-medium text-kumo-default outline-none disabled:cursor-default" type="button" aria-pressed={selected} disabled={!administrator} onClick={onSelect}
       title={`${node.name}${node.id === selector.default_node_id ? " · Default" : ""}\n${monitoringLabel(node)}${node.checked_at ? ` · ${checkedLabel(node)}` : ""}`}
       aria-label={`${selected ? "Selected" : "Select"} ${node.name}, ${healthLabels[healthState(node)]} ${latencyLabel(node)}`.trim()}>
-      <span className="node-name truncate">{node.name}</span>
-      <span className="node-check col-start-2 row-span-2 w-4 text-kumo-link" aria-hidden="true">{selected && <CheckIcon size={14} weight="bold" />}</span>
+      <span className="node-name truncate leading-5">{node.name}</span>
+      <span className="node-check col-start-2 row-start-1 row-span-2 inline-flex size-4 items-center justify-center self-center text-kumo-link" aria-hidden="true">{selected && <CheckIcon size={14} weight="bold" />}</span>
       <span className="node-status col-start-1 flex flex-wrap items-center gap-2"><Health node={node} /></span>
     </button>
-    <Button className="test-node mr-2 min-w-16 self-center" type="button" hidden={!administrator || selector.track_all} disabled={node.checking} aria-label={`Test ${node.name}`} onClick={onProbe}>Test</Button>
+    <Button className="test-node mr-2 min-w-16 justify-center self-center" type="button" hidden={!administrator || selector.track_all} disabled={node.checking} aria-label={`Test ${node.name}`} onClick={onProbe}>Test</Button>
   </div>;
 }
 

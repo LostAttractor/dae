@@ -40,7 +40,7 @@ function Shell() {
               </dl>
               <div className="refresh-status contents md:flex md:min-w-0 md:max-w-full md:items-center md:justify-end md:gap-2">
                 <span id="updated" className="col-start-2 row-start-3 min-w-0 max-w-16 justify-self-end text-right text-xs text-kumo-subtle md:max-w-48"></span>
-                <Button id="refresh" type="button" variant="ghost" className="col-start-2 row-start-2 justify-self-end md:px-2.5">
+                <Button id="refresh" type="button" variant="ghost" className="col-start-2 row-start-2 justify-self-end max-md:-mr-3 md:px-2.5">
                   <ArrowsClockwiseIcon className="hidden size-3.5 text-kumo-subtle min-[360px]:block" aria-hidden />
                   Refresh
                 </Button>
@@ -162,7 +162,7 @@ function Shell() {
                 <LayerCard id="diagnostics" render={<section aria-labelledby="diagnostics-title" />} className="diagnostics-card">
                   <LayerCard.Secondary className="setting-heading justify-between">
                     <h2 id="diagnostics-title" className={cardTitle}>Explain a request</h2>
-                    <span title="No test traffic is sent and no settings are changed."><Badge variant="secondary">Read-only</Badge></span>
+                    <span className="inline-flex items-center" title="No test traffic is sent and no settings are changed."><Badge variant="secondary">Read-only</Badge></span>
                   </LayerCard.Secondary>
                   <LayerCard.Primary id="diagnostic-view" className="gap-0 p-4 md:p-5"></LayerCard.Primary>
                 </LayerCard>

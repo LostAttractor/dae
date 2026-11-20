@@ -60,7 +60,7 @@ function ClientSetRow({ set, contextKey, actions, allowed }: { set: ClientSetSta
     <strong className="set-name min-w-0 font-medium @max-[16rem]:col-span-full @max-[16rem]:pt-2">{label}</strong>
     <span className={`set-state w-[3ch] text-center text-sm whitespace-nowrap @max-[16rem]:col-start-2 ${set.joined ? "text-kumo-default" : "text-kumo-subtle"}`} aria-hidden="true">{set.joined ? "On" : "Off"}</span>
     {/* The label extends the switch's touch target to 48 by 44 pixels. */}
-    <label className="client-toggle flex h-11 w-12 cursor-pointer items-center justify-center"><Switch aria-label={label} checked={set.joined} onCheckedChange={() => actions.run(async () => {
+    <label className={`client-toggle flex h-11 w-12 cursor-pointer items-center ${allowed ? "justify-center" : "justify-end"}`}><Switch aria-label={label} checked={set.joined} onCheckedChange={() => actions.run(async () => {
       actions.update(await actions.request<DeviceState>(`/api/device/sets/${encodeURIComponent(set.name)}`, set.joined ? "DELETE" : "PUT"));
     }, `${label} turned ${set.joined ? "off" : "on"} for this device.`)} /></label>
     {allowed && <Collapsible.Root className="set-details contents" open={open} onOpenChange={setOpen}>
@@ -184,7 +184,7 @@ function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: 
               return <div key={set.name} className="managed-set grid grid-cols-[minmax(0,1fr)_max-content_max-content] items-center gap-x-3 border-t border-kumo-hairline py-1 first:border-t-0" data-name={set.name}>
                 <strong className="min-w-0 font-medium">{label}</strong>
                 <span className={`managed-set-state w-[3ch] text-center text-sm ${set.joined ? "text-kumo-default" : "text-kumo-subtle"}`} aria-hidden="true">{set.joined ? "On" : "Off"}</span>
-                <label className="flex h-11 w-12 cursor-pointer items-center justify-center"><Switch id={id} aria-label={label} checked={set.joined} onCheckedChange={() => toggle(set, id)} /></label>
+                <label className="flex h-11 w-12 cursor-pointer items-center justify-end"><Switch id={id} aria-label={label} checked={set.joined} onCheckedChange={() => toggle(set, id)} /></label>
               </div>;
             })}</div> : <Empty size="sm" title="No routing options" />}
           </section>
