@@ -274,11 +274,16 @@ func TestRecentGroupColors(t *testing.T) {
 	withStatusTerminalWidth(t, 80)
 	group := recentTestGroup()
 	group.Connectivity = api.GroupStateChecking
+	group.Nodes[0].Name = "lightsail [interface=cu]"
 	got := renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
-	for _, want := range []string{colorize("CHECKING", text.FgYellow), colorSelected("HK-01", true), "●", "○"} {
+	theme := statusTheme(0)
+	for _, want := range []string{theme.Bold("proxy"), theme.Warn("CHECKING"), theme.Highlight("lightsail [interface=cu]"), "●", "○"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing colored state %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, theme.Dim("[interface=cu]")) {
+		t.Fatalf("recent selection tag should not be dimmed:\n%q", got)
 	}
 	for _, tc := range []struct {
 		state api.GroupState

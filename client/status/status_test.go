@@ -642,6 +642,33 @@ func TestTrafficAndNetworkColorsCoverTheirCells(t *testing.T) {
 	if !selected || !strings.HasPrefix(networks, "\x1b[") || text.StripEscape(networks) != "all tcp(*)" {
 		t.Fatalf("NETWORKS cell is not fully colored: %q", networks)
 	}
+
+	// Path tags inherit their node's unified color (highlight when selected, plain otherwise; never dimmed).
+	theme := statusTheme(0)
+	node.Name = "lightsail [interface=cu]"
+	selectedRow := compactNodeStatusRow(node, 0, api.NetworkValues[string]{node.ID}, false, time.Now())
+	if got := fmt.Sprint(selectedRow[0]); got != theme.Highlight("* ")+theme.Highlight("lightsail [interface=cu] [p=2*,+30ms]") {
+		t.Fatalf("selected path tags lost uniform highlight: %q", got)
+	}
+	unselectedRow := compactNodeStatusRow(node, 0, api.NetworkValues[string]{}, false, time.Now())
+	if got := fmt.Sprint(unselectedRow[0]); got != "  lightsail [interface=cu] [p=2*,+30ms]" || strings.Contains(got, "\x1b") {
+		t.Fatalf("unselected path tags should not be dimmed or split-colored: %q", got)
+	}
+
+	// Table alerts in the header share the same semantic warning/error colors as group alerts.
+	withStatusTerminalWidth(t, 120)
+	var headerOut strings.Builder
+	printHeader(&headerOut, &api.StatusSnapshot{
+		Version: "test",
+		Tables: []api.TableUsage{
+			{Name: "domain-kernel", Scope: "kernel", Alert: &api.TableAlert{Level: healthWarning, Message: "check kernel"}},
+			{Name: "domain-registry", Scope: "userspace", Alert: &api.TableAlert{Level: healthDegraded, Message: "check domain coverage"}},
+		},
+	}, false, false)
+	if !strings.Contains(headerOut.String(), theme.Warn("domain-kernel: check kernel")) ||
+		!strings.Contains(headerOut.String(), theme.Error("domain-registry: check domain coverage")) {
+		t.Fatalf("header table alerts missing semantic colors:\n%q", headerOut.String())
+	}
 }
 
 // A failing network keeps its capability but drops out of the served set.

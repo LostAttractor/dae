@@ -48,28 +48,37 @@ func tableUsageRow(usage api.TableUsage) table.Row {
 	return table.Row{tableName(usage), clitable.Slash(used, limit), ratio, terminaltext.Line(usage.OnFull)}
 }
 
+type tableAlertReason struct {
+	level healthStatus
+	text  string
+}
+
 func tableName(usage api.TableUsage) string {
 	name := terminaltext.Line(usage.Name)
 	if usage.Alert != nil {
+		theme := statusTheme(0)
 		switch usage.Alert.Level {
 		case healthWarning:
-			return colorize(name, text.FgYellow)
+			return theme.Warn(name)
 		case healthDegraded:
-			return colorize(name, text.FgRed)
+			return theme.Error(name)
 		}
 	}
 	return name
 }
 
-func statusTableHealth(snapshot *api.StatusSnapshot) (healthStatus, []string) {
+func statusTableHealth(snapshot *api.StatusSnapshot) (healthStatus, []tableAlertReason) {
 	health := statusHealth(snapshot.Groups)
-	var reasons []string
+	var reasons []tableAlertReason
 	for _, usage := range snapshot.Tables {
 		alert := usage.Alert
 		if alert == nil {
 			continue
 		}
-		reasons = append(reasons, terminaltext.Line(usage.Name)+": "+terminaltext.Compact(alert.Message))
+		reasons = append(reasons, tableAlertReason{
+			level: alert.Level,
+			text:  terminaltext.Line(usage.Name) + ": " + terminaltext.Compact(alert.Message),
+		})
 		if alert.Level == healthDegraded || alert.Level == healthWarning && health == healthHealthy {
 			health = alert.Level
 		}
@@ -305,10 +314,11 @@ func networkRouteLabel(group api.GroupStatus, network api.NetworkIndex) string {
 	}
 	support := group.NetworkSupport(network)
 	if support == api.NetworkSupportConfirmed {
+		theme := statusTheme(0)
 		if group.NetworkRoutable(network) {
-			return colorize("available", text.FgGreen)
+			return theme.OK("available")
 		}
-		return colorize("down", text.FgRed)
+		return theme.Error("down")
 	}
 	return colorNetworkSupport(support)
 }
@@ -401,18 +411,17 @@ func compactFailure(status api.NodeStatus, now time.Time) any {
 	if !recentNodeFailure(status, now) {
 		return "-"
 	}
+	theme := statusTheme(0)
 	availability := status.Availability
 	if !recentFailureEpisode(status, now) {
-		return colorize(fmt.Sprintf("%dchk", availability.Recent24h.ChecksFailed), text.FgYellow)
+		return theme.Warn(fmt.Sprintf("%dchk", availability.Recent24h.ChecksFailed))
 	}
 	formatted := clitable.Slash(failureDuration(now.Sub(availability.LastFailureStartedAt)), failureDuration(availability.LastFailureDuration))
-	color := text.FgYellow
+	style := theme.Warn
 	if status.Health == api.NodeHealthUnhealthy {
-		color = text.FgRed
+		style = theme.Error
 	}
-	return formatted.Decorate(func(value string) string {
-		return colorize(value, color)
-	})
+	return formatted.Decorate(style)
 }
 
 func hasRecentNodeFailure(nodes []api.NodeStatus, now time.Time) bool {
@@ -578,7 +587,8 @@ func orderCompactNodes(group api.GroupStatus) []indexedNode {
 }
 
 func groupHeaderLine(group api.GroupStatus, total api.PathStats) string {
-	connPart := dim("no checks")
+	theme := statusTheme(0)
+	connPart := theme.Dim("no checks")
 	if group.ChecksConnectivity {
 		parts := []string{formatGroupConnectivityState(group)}
 		if group.Availability.Seen {
@@ -602,12 +612,12 @@ func groupHeaderLine(group api.GroupStatus, total api.PathStats) string {
 			}
 		}
 		if len(parens) > 0 {
-			parts = append(parts, dim("("+strings.Join(parens, ", ")+")"))
+			parts = append(parts, theme.Dim("("+strings.Join(parens, ", ")+")"))
 		}
 		connPart = strings.Join(parts, " ")
 	}
 	connsPart := fmt.Sprintf("%d/%d%s", group.Stats.ActiveConnections, group.Stats.TotalConnections, formatOptionalShare(group.Stats, total))
-	return colorize(terminaltext.Line(group.Name), text.Bold) + "  " + connPart + dim(" · ") + dim(groupStatusMetadata(group)) + dim(" · ") + connsPart
+	return theme.Bold(terminaltext.Line(group.Name)) + "  " + connPart + theme.Dim(" · ") + theme.Dim(groupStatusMetadata(group)) + theme.Dim(" · ") + connsPart
 }
 
 func printGroupNetworkSubLines(out io.Writer, group api.GroupStatus, verbose bool, width int) {
@@ -784,13 +794,11 @@ func printGroupStatus(out io.Writer, group api.GroupStatus, total api.PathStats,
 				fmt.Fprintln(out, line)
 			}
 			if node.Failure != nil {
-				causeColor := text.FgYellow
+				causeStyle := theme.Warn
 				if nodeHealth(node) == nodeHealthUnhealthy {
-					causeColor = text.FgRed
+					causeStyle = theme.Error
 				}
-				labelStyle := func(s string) string { return colorize(s, causeColor) }
-				bodyStyle := func(s string) string { return colorize(s, causeColor) }
-				for _, line := range theme.WrapText("    ", "cause: ", formatRecoveryFailure(node.Failure), labelStyle, bodyStyle) {
+				for _, line := range theme.WrapText("    ", "cause: ", formatRecoveryFailure(node.Failure), causeStyle, causeStyle) {
 					fmt.Fprintln(out, line)
 				}
 			}
@@ -816,28 +824,28 @@ func capitalizeLabel(name string) string {
 
 func printHeader(out io.Writer, snapshot *api.StatusSnapshot, verbose, recent bool) {
 	width := getStatusTerminalWidth()
+	theme := statusTheme(width)
 	health, tableReasons := statusTableHealth(snapshot)
-	healthColor := text.FgGreen
+	healthStyle := theme.OK
 	switch health {
 	case healthWarning:
-		healthColor = text.FgYellow
+		healthStyle = theme.Warn
 	case healthDegraded:
-		healthColor = text.FgRed
+		healthStyle = theme.Error
 	}
 	line1 := fmt.Sprintf("dae %s  %s  up %s",
 		snapshot.Version,
-		colorize(strings.ToUpper(string(health)), healthColor),
+		healthStyle(strings.ToUpper(string(health))),
 		formatUptime(snapshot.Uptime),
 	)
 	if verbose && !snapshot.StartedAt.IsZero() {
-		line1 += dim(fmt.Sprintf(" (since %s)", snapshot.StartedAt.Local().Format("2006-01-02 15:04:05")))
+		line1 += theme.Dim(fmt.Sprintf(" (since %s)", snapshot.StartedAt.Local().Format("2006-01-02 15:04:05")))
 	}
 	if !recent && !snapshot.LastReloadAt.IsZero() {
-		line1 += dim(" · reload " + formatAgo(snapshot.LastReloadAt))
+		line1 += theme.Dim(" · reload " + formatAgo(snapshot.LastReloadAt))
 	}
 	writeStatusLine(out, line1, width)
 
-	theme := statusTheme(width)
 	alertPrefix := "Alerts  "
 	firstAlert := true
 	emitAlert := func(textLine string, style func(string) string) {
@@ -862,14 +870,21 @@ func printHeader(out io.Writer, snapshot *api.StatusSnapshot, verbose, recent bo
 			}
 		}
 		if len(degradedGroups) > 0 {
-			emitAlert("degraded groups: "+strings.Join(degradedGroups, ", "), func(s string) string { return colorize(s, text.FgRed) })
+			emitAlert("degraded groups: "+strings.Join(degradedGroups, ", "), theme.Error)
 		}
 		if len(warningGroups) > 0 {
-			emitAlert("warning groups: "+strings.Join(warningGroups, ", "), func(s string) string { return colorize(s, text.FgYellow) })
+			emitAlert("warning groups: "+strings.Join(warningGroups, ", "), theme.Warn)
 		}
 	}
 	for _, reason := range tableReasons {
-		emitAlert(reason, nil)
+		var style func(string) string
+		switch reason.level {
+		case healthDegraded:
+			style = theme.Error
+		case healthWarning:
+			style = theme.Warn
+		}
+		emitAlert(reason.text, style)
 	}
 
 	if recent {
@@ -884,7 +899,7 @@ func printHeader(out io.Writer, snapshot *api.StatusSnapshot, verbose, recent bo
 			}
 			connParts = append(connParts, part)
 		}
-		for _, line := range theme.WrapParts("Conns   ", "        ", connParts, dim(" · "), nil) {
+		for _, line := range theme.WrapParts("Conns   ", "        ", connParts, theme.Dim(" · "), nil) {
 			fmt.Fprintln(out, line)
 		}
 		return
@@ -952,7 +967,7 @@ func printBuiltinStatus(out io.Writer, snapshot *api.StatusSnapshot, verbose boo
 		label := name + strings.Repeat(" ", pad)
 		base := fmt.Sprintf("%d/%d%s", group.Stats.ActiveConnections, group.Stats.TotalConnections, formatOptionalShare(group.Stats, snapshot.Stats))
 		if group.Name == "direct" && snapshot.DirectFallbackConnections > 0 {
-			base += fmt.Sprintf(" · fallback %d", snapshot.DirectFallbackConnections)
+			base += theme.Dim(" · ") + fmt.Sprintf("fallback %d", snapshot.DirectFallbackConnections)
 		}
 		if !verbose {
 			writeStatusLine(out, label+base, width)
@@ -965,7 +980,7 @@ func printBuiltinStatus(out io.Writer, snapshot *api.StatusSnapshot, verbose boo
 			parts = append(parts, fmt.Sprintf("%s %d/%d", index.String(), s.ActiveConnections, s.TotalConnections))
 		}
 		contPrefix := strings.Repeat(" ", text.StringWidthWithoutEscSequences(label))
-		for _, line := range theme.WrapParts(label, contPrefix, parts, dim(" · "), nil) {
+		for _, line := range theme.WrapParts(label, contPrefix, parts, theme.Dim(" · "), nil) {
 			fmt.Fprintln(out, line)
 		}
 	}

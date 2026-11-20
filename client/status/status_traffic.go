@@ -124,9 +124,10 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 		return r
 	}
 
-	rows := []table.Row{trafficRow(colorize("ALL", text.Bold), snapshot.Stats)}
+	theme := statusTheme(getStatusTerminalWidth())
+	rows := []table.Row{trafficRow(theme.Bold("ALL"), snapshot.Stats)}
 	if direct := snapshot.KernelDirect; direct != nil {
-		rows = append(rows, row(colorize("direct (kernel)", text.Bold), api.PathStats{TrafficCounters: direct.TrafficCounters, History: direct.History}))
+		rows = append(rows, row(theme.Bold("direct (kernel)"), api.PathStats{TrafficCounters: direct.TrafficCounters, History: direct.History}))
 	}
 
 	var idleGroups []string
@@ -139,7 +140,7 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 			if label == "direct" {
 				label = "direct (userspace)"
 			}
-			rows = append(rows, row(colorize(label, text.Bold), group.Stats))
+			rows = append(rows, row(theme.Bold(label), group.Stats))
 			continue
 		}
 
@@ -162,17 +163,17 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 					shownNodes = append(shownNodes, i)
 				}
 			}
-			rows = append(rows, row(colorize(clitable.Truncate(name, trafficLabelWidth), text.Bold), group.Stats))
+			rows = append(rows, row(theme.Bold(clitable.Truncate(name, trafficLabelWidth)), group.Stats))
 			idleCount := len(group.Nodes) - len(shownNodes)
 			for i, index := range shownNodes {
 				branch := "  ├ "
 				if i == len(shownNodes)-1 && idleCount == 0 {
 					branch = "  └ "
 				}
-				rows = append(rows, row(dim(branch)+trafficNodeLabel(group, index), group.Nodes[index].Stats))
+				rows = append(rows, row(theme.Dim(branch)+trafficNodeLabel(group, index), group.Nodes[index].Stats))
 			}
 			if idleCount > 0 {
-				rows = append(rows, row(dim(fmt.Sprintf("  └ %d idle", idleCount)), api.PathStats{}))
+				rows = append(rows, row(theme.Dim(fmt.Sprintf("  └ %d idle", idleCount)), api.PathStats{}))
 			}
 			continue
 		}
@@ -186,18 +187,18 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 				nodes = append(nodes, i)
 			}
 		}
-		label := colorize(clitable.Truncate(name, trafficLabelWidth), text.Bold)
+		label := theme.Bold(clitable.Truncate(name, trafficLabelWidth))
 		if len(nodes) == 1 {
 			nodeIdx := nodes[0]
 			dialerName := terminaltext.Compact(nodeLabel(group.Nodes[nodeIdx], nodeIdx))
 			if suffix, ok := strings.CutPrefix(dialerName, name+" "); ok {
 				if remaining := trafficLabelWidth - text.StringWidthWithoutEscSequences(label) - 1; remaining > 0 {
-					label += " " + dim(clitable.Truncate(suffix, remaining))
+					label += " " + theme.Dim(clitable.Truncate(suffix, remaining))
 				}
 			} else if dialerName != name {
 				sepWidth := text.StringWidthWithoutEscSequences(trafficLabelSep)
 				if remaining := trafficLabelWidth - text.StringWidthWithoutEscSequences(label) - sepWidth; remaining > 0 {
-					label += dim(trafficLabelSep) + clitable.Truncate(trafficNodeLabel(group, nodeIdx), remaining)
+					label += theme.Dim(trafficLabelSep) + clitable.Truncate(trafficNodeLabel(group, nodeIdx), remaining)
 				}
 			}
 			nodes = nil
@@ -208,11 +209,11 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 			if i == len(nodes)-1 {
 				branch = "  └ "
 			}
-			rows = append(rows, row(dim(branch)+trafficNodeLabel(group, index), group.Nodes[index].Stats))
+			rows = append(rows, row(theme.Dim(branch)+trafficNodeLabel(group, index), group.Nodes[index].Stats))
 		}
 	}
 
-	return statusTheme(getStatusTerminalWidth()).AdaptiveTable(cols, rows), idleGroups
+	return theme.AdaptiveTable(cols, rows), idleGroups
 }
 
 func renderTraffic(snapshot *api.StatusSnapshot, mode trafficMode) string {
@@ -225,7 +226,7 @@ func printTraffic(out io.Writer, snapshot *api.StatusSnapshot, mode trafficMode)
 	tableStr, idleGroups := renderTrafficWithIdle(snapshot, mode)
 	fmt.Fprintf(out, "\n%s\n%s\n", theme.Section("Traffic"), tableStr)
 	if len(idleGroups) > 0 {
-		for _, line := range theme.WrapParts(dim("Idle (0B): "), "           ", idleGroups, ", ", dim) {
+		for _, line := range theme.WrapParts(theme.Dim("Idle (0B): "), "           ", idleGroups, ", ", theme.Dim) {
 			fmt.Fprintln(out, line)
 		}
 	}

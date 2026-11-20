@@ -143,14 +143,14 @@ func dim(value string) string {
 	return statusTheme(0).Dim(value)
 }
 
-func nodeStateColor(state string) text.Color {
+func nodeStateStyle(theme clitable.Theme, state string) func(string) string {
 	switch state {
 	case nodeHealthHealthy, "connected":
-		return text.FgGreen
+		return theme.OK
 	case nodeHealthUnhealthy, "disconnected", "closed":
-		return text.FgRed
+		return theme.Error
 	default:
-		return text.FgYellow
+		return theme.Warn
 	}
 }
 
@@ -158,32 +158,31 @@ func colorNodeState(state string) string {
 	if state == "" {
 		return "-"
 	}
-	return colorize(state, nodeStateColor(state))
+	return nodeStateStyle(statusTheme(0), state)(state)
 }
 
 func colorNodeStateCell(state, detail string) any {
 	if state == "" {
 		return "-"
 	}
-	color := nodeStateColor(state)
+	style := nodeStateStyle(statusTheme(0), state)
 	if detail == "" {
-		return colorize(state, color)
+		return style(state)
 	}
-	return clitable.WithParen(state, detail).Decorate(func(value string) string {
-		return colorize(value, color)
-	})
+	return clitable.WithParen(state, detail).Decorate(style)
 }
 
 func colorNetworkSupport(support api.NetworkSupportState) string {
+	theme := statusTheme(0)
 	switch support {
 	case "":
 		return "-"
 	case api.NetworkSupportConfirmed:
-		return colorize(string(support), text.FgGreen)
+		return theme.OK(string(support))
 	case api.NetworkSupportUnknown:
-		return colorize(string(support), text.FgYellow)
+		return theme.Warn(string(support))
 	case api.NetworkSupportUnsupported:
-		return colorize(string(support), text.FgHiBlack)
+		return theme.Dim(string(support))
 	default:
 		return string(support)
 	}
@@ -193,42 +192,45 @@ func colorSelected(value string, selected bool) string {
 	if !selected {
 		return value
 	}
-	return colorize(value, text.FgCyan, text.Bold)
+	return statusTheme(0).Highlight(value)
 }
 
 func colorRatio(ratio float64, value string) string {
+	theme := statusTheme(0)
 	switch {
 	case ratio >= healthyUpRatio:
-		return colorize(value, text.FgGreen)
+		return theme.OK(value)
 	case ratio >= degradedUpRatio:
-		return colorize(value, text.FgYellow)
+		return theme.Warn(value)
 	default:
-		return colorize(value, text.FgRed)
+		return theme.Error(value)
 	}
 }
 
 func colorLatency(latencyMs float64, value string) string {
+	theme := statusTheme(0)
 	switch {
 	case latencyMs < fastLatencyMs:
-		return colorize(value, text.FgGreen)
+		return theme.OK(value)
 	case latencyMs < slowLatencyMs:
-		return colorize(value, text.FgYellow)
+		return theme.Warn(value)
 	default:
-		return colorize(value, text.FgRed)
+		return theme.Error(value)
 	}
 }
 
 func formatGroupConnectivityState(group api.GroupStatus) string {
+	theme := statusTheme(0)
 	if !group.ChecksConnectivity {
-		return colorize("N/A", text.FgHiBlack)
+		return theme.Dim("N/A")
 	}
 	switch group.Connectivity {
 	case api.GroupStateAvailable:
-		return colorize("UP", text.FgGreen)
+		return theme.OK("UP")
 	case api.GroupStateUnavailable:
-		return colorize("DOWN", text.FgRed)
+		return theme.Error("DOWN")
 	case api.GroupStateChecking:
-		return colorize("CHECKING", text.FgYellow)
+		return theme.Warn("CHECKING")
 	default:
 		return string(group.Connectivity)
 	}
@@ -441,27 +443,28 @@ func trafficAverage(values []uint64) uint64 {
 
 var trafficSparklineGlyphs = []rune("▁▂▃▄▅▆▇█")
 
-func trafficSpeedColor(bytesPerSecond uint64) text.Color {
+func trafficSpeedStyle(theme clitable.Theme, bytesPerSecond uint64) func(string) string {
 	switch {
 	case bytesPerSecond >= 100_000_000/8:
-		return text.FgRed
+		return theme.Error
 	case bytesPerSecond >= 10_000_000/8:
-		return text.FgYellow
+		return theme.Warn
 	case bytesPerSecond > 0:
-		return text.FgGreen
+		return theme.OK
 	default:
-		return text.FgHiBlack
+		return theme.Dim
 	}
 }
 
 func trafficSparkline(values []uint64, scale uint64, incomplete []bool) string {
+	theme := statusTheme(0)
 	var line strings.Builder
 	if padding := max(api.TrafficHistorySampleCount-len(values), 0); padding > 0 {
-		line.WriteString(colorize(strings.Repeat(".", padding), text.FgHiBlack))
+		line.WriteString(theme.Dim(strings.Repeat(".", padding)))
 	}
 	for i, value := range values {
 		if i < len(incomplete) && incomplete[i] {
-			line.WriteString(colorize(".", text.FgHiBlack))
+			line.WriteString(theme.Dim("."))
 			continue
 		}
 		level := 0
@@ -469,7 +472,7 @@ func trafficSparkline(values []uint64, scale uint64, incomplete []bool) string {
 			level = 1 + int(float64(value)*6/float64(scale))
 			level = min(level, 7)
 		}
-		line.WriteString(colorize(string(trafficSparklineGlyphs[level]), trafficSpeedColor(value)))
+		line.WriteString(trafficSpeedStyle(theme, value)(string(trafficSparklineGlyphs[level])))
 	}
 	return line.String()
 }

@@ -19,17 +19,18 @@ import (
 )
 
 func recentTimeline(group api.GroupStatus) string {
+	theme := statusTheme(0)
 	var timeline strings.Builder
 	for _, state := range group.Availability.Recent.States {
-		plain, glyph, color := ".", "○", text.FgHiBlack
+		plain, glyph, style := ".", "○", theme.Dim
 		switch state {
 		case api.GroupHistoryAvailable:
-			plain, glyph, color = "+", "●", text.FgGreen
+			plain, glyph, style = "+", "●", theme.OK
 		case api.GroupHistoryUnavailable:
-			plain, glyph, color = "x", "●", text.FgRed
+			plain, glyph, style = "x", "●", theme.Error
 		}
-		if colorsEnabled {
-			timeline.WriteString(colorize(glyph, color))
+		if theme.Color {
+			timeline.WriteString(style(glyph))
 		} else {
 			timeline.WriteString(plain)
 		}
@@ -82,6 +83,7 @@ func recentSelections(group api.GroupStatus) []string {
 
 func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 	width := getStatusTerminalWidth()
+	theme := statusTheme(width)
 	includeShare := width == 0 || width >= 80
 	rows := make([]table.Row, 0, len(groups))
 	for _, group := range groups {
@@ -101,7 +103,7 @@ func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 			selections[i] = clitable.Truncate(selection, 32)
 		}
 		rows = append(rows, table.Row{
-			terminaltext.Compact(group.Name),
+			theme.Bold(terminaltext.Compact(group.Name)),
 			formatGroupConnectivityState(group),
 			ratio,
 			history,
@@ -120,7 +122,7 @@ func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 		{Header: "CONNS", Align: text.AlignLeft, DropGroup: 1},
 		{Header: "SELECTED", Align: text.AlignLeft, MinWidth: 14},
 	}
-	return statusTheme(width).AdaptiveTable(cols, rows)
+	return theme.AdaptiveTable(cols, rows)
 }
 
 func PrintRecent(out io.Writer, snapshot *api.StatusSnapshot) {

@@ -16,16 +16,16 @@ import (
 	"github.com/jedib0t/go-pretty/v6/text"
 )
 
-func colorPluginState(state string) text.Color {
+func colorPluginState(theme clitable.Theme, state string) func(string) string {
 	switch strings.ToLower(state) {
 	case "active", "running", "loaded", "ready":
-		return text.FgGreen
+		return theme.OK
 	case "disabled", "inactive", "stopped":
-		return text.FgHiBlack
+		return theme.Dim
 	case "error", "failed", "degraded", "unavailable":
-		return text.FgRed
+		return theme.Error
 	default:
-		return text.FgYellow
+		return theme.Warn
 	}
 }
 
@@ -88,16 +88,13 @@ func RenderPlugins(snapshot api.PluginStatus, withSummary bool) string {
 			if stateText == "" || stateText == "disabled" {
 				state = theme.Dim("disabled")
 			} else {
-				color := colorPluginState(stateText)
-				state = clitable.WithParen(stateText, "disabled").Decorate(func(value string) string {
-					return theme.Style(value, color)
-				})
+				state = clitable.WithParen(stateText, "disabled").Decorate(colorPluginState(theme, stateText))
 			}
 		} else {
 			if stateText == "" {
 				state = "-"
 			} else {
-				state = theme.Style(stateText, colorPluginState(stateText))
+				state = colorPluginState(theme, stateText)(stateText)
 			}
 		}
 		rows = append(rows, table.Row{

@@ -385,21 +385,33 @@ func TestTrafficCollapsesUniqueRelevantDialer(t *testing.T) {
 			Stats:           api.PathStats{UploadBytes: 1024, DownloadBytes: 2048},
 			Nodes:           []api.NodeStatus{{ID: "cu", Name: "lightsail [interface=cu]", Stats: api.PathStats{UploadBytes: 1024, DownloadBytes: 2048}}},
 		},
+		{
+			Name:            "proxy_game",
+			SelectedNodeIDs: api.NetworkValues[string]{"cu", "cu"},
+			Stats:           api.PathStats{UploadBytes: 1024, DownloadBytes: 2048},
+			Nodes:           []api.NodeStatus{{ID: "cu", Name: "lightsail [interface=cu]", Stats: api.PathStats{UploadBytes: 1024, DownloadBytes: 2048}}},
+		},
 	}}
 	if got := renderTraffic(sameNameSnap, trafficOrdinary); !strings.Contains(got, "tor") || strings.Contains(got, "tor · tor") ||
-		!strings.Contains(got, "lightsail [interface=cu]") || strings.Contains(got, "lightsail · lightsail") {
+		!strings.Contains(got, "lightsail [interface=cu]") || strings.Contains(got, "lightsail · lightsail") ||
+		!strings.Contains(got, "proxy_game · lightsail [interface=cu]") {
 		t.Fatalf("duplicate dialer label was not collapsed cleanly:\n%s", got)
 	}
 	oldColor := colorsEnabled
 	colorsEnabled = true
 	gotColor := renderTraffic(sameNameSnap, trafficOrdinary)
-	wantLabel := colorize("lightsail", text.Bold) + " " + dim("[interface=cu]")
-	badSuffix := colorSelected("[interface=cu]", true)
+	theme := statusTheme(0)
+	wantLabel := theme.Bold("lightsail") + " " + theme.Dim("[interface=cu]")
+	wantDistinctLabel := theme.Bold("proxy_game") + theme.Dim(trafficLabelSep) + theme.Highlight("lightsail [interface=cu]")
+	badSuffix := theme.Highlight("[interface=cu]")
 	colorsEnabled = oldColor
 	if strings.Contains(gotColor, badSuffix) {
 		t.Fatalf("collapsed suffix should not be highlighted with selected color:\n%q", gotColor)
 	}
 	if !strings.Contains(gotColor, wantLabel) {
 		t.Fatalf("collapsed suffix should be dimmed after bold group name:\n%q", gotColor)
+	}
+	if !strings.Contains(gotColor, wantDistinctLabel) {
+		t.Fatalf("collapsed distinct dialer should highlight full dialer+tag uniformly:\n%q", gotColor)
 	}
 }
