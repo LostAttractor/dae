@@ -18,6 +18,7 @@ import (
 
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/pkg/outbound/pool"
 	logrus "github.com/sirupsen/logrus"
 )
 
@@ -26,6 +27,11 @@ var serial atomic.Uint64
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type responseBufferPool struct{}
+
+func (responseBufferPool) Get() []byte    { return pool.GetBuffer(32 << 10) }
+func (responseBufferPool) Put(buf []byte) { pool.PutBuffer(buf) }
 
 // Handler has a connection-local transport pool: different original flows,
 // destinations, outbound policies and TLS identities cannot share its sockets.
@@ -157,7 +163,8 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		*proxy = httputil.ReverseProxy{
 			// The destination is already set. Director preserves forwarding
 			// headers and the raw query; request preparation can fail in RoundTrip.
-			Director: func(*http.Request) {},
+			Director:   func(*http.Request) {},
+			BufferPool: responseBufferPool{},
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				forwardRequestTrailers(req, source)
 				managedReq, forward := plugin.NewHostRequest(req, plugin.RequestOptions{

@@ -34,7 +34,7 @@ func waitHostState(t *testing.T, h *Host, ready func(*Host) bool) {
 	t.Fatal("host did not reach expected lifecycle state")
 }
 
-func tcpDrainClient(t *testing.T, h *Host, roots *x509.CertPool, protocol string, plan UpstreamPlanner) (*http.Client, <-chan error) {
+func tcpDrainClient(t testing.TB, h *Host, roots *x509.CertPool, protocol string, plan UpstreamPlanner) (*http.Client, <-chan error) {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

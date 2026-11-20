@@ -27,7 +27,7 @@ import (
 	"github.com/daeuniverse/quic-go/http3"
 )
 
-func http3TestAuthority(t *testing.T) (*localca.Authority, *x509.CertPool) {
+func http3TestAuthority(t testing.TB) (*localca.Authority, *x509.CertPool) {
 	t.Helper()
 	dir := t.TempDir()
 	cert, key := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
@@ -47,7 +47,7 @@ func http3TestAuthority(t *testing.T) (*localca.Authority, *x509.CertPool) {
 	return authority, roots
 }
 
-func http3TestPacketConn(t *testing.T) net.PacketConn {
+func http3TestPacketConn(t testing.TB) net.PacketConn {
 	t.Helper()
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -57,7 +57,7 @@ func http3TestPacketConn(t *testing.T) net.PacketConn {
 	return conn
 }
 
-func http3TestUpstream(t *testing.T, cfg *tls.Config, handler http.Handler) net.Addr {
+func http3TestUpstream(t testing.TB, cfg *tls.Config, handler http.Handler) net.Addr {
 	t.Helper()
 	conn := http3TestPacketConn(t)
 	server := &http3.Server{TLSConfig: cfg, Handler: handler, QUICConfig: &quic.Config{Allow0RTT: false}}
@@ -74,7 +74,7 @@ func http3TestUpstream(t *testing.T, cfg *tls.Config, handler http.Handler) net.
 	return conn.LocalAddr()
 }
 
-func http3TestClient(t *testing.T, host *Host, roots *x509.CertPool, name string, upstream net.Addr) (*http.Client, <-chan error, *atomic.Int32) {
+func http3TestClient(t testing.TB, host *Host, roots *x509.CertPool, name string, upstream net.Addr) (*http.Client, <-chan error, *atomic.Int32) {
 	t.Helper()
 	intercepted, clientPackets := http3TestPacketConn(t), http3TestPacketConn(t)
 	clientQUIC := &quic.Transport{Conn: clientPackets}

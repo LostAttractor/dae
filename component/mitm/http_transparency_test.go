@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,7 @@ import (
 )
 
 // Compare one upstream with and without a pure-inspection MITM listener.
-func passthroughClients(t *testing.T, downstream, upstream string, handler http.Handler) (direct, intercepted *http.Client) {
+func passthroughClients(t testing.TB, downstream, upstream string, handler http.Handler) (direct, intercepted *http.Client) {
 	t.Helper()
 	ca, roots := http3TestAuthority(t)
 	p := &testPlugin{plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com"), PreserveRoute: true}}},
@@ -324,5 +325,58 @@ func TestPassthroughHTTP3RetryTrailers(t *testing.T) {
 	resp.Body.Close()
 	if err != nil || resp.StatusCode != 200 || string(body) != "accepted" || attempts.Load() != 2 {
 		t.Fatalf("retry: status=%d body=%q attempts=%d read=%v", resp.StatusCode, body, attempts.Load(), err)
+	}
+}
+
+// Exercise concurrent streams over established TLS connections on both sides
+// of the interceptor, including plugin dispatch and upstream route planning.
+func BenchmarkInterceptedResponses(b *testing.B) {
+	for _, major := range []int{2, 3} {
+		protocol := "h" + strconv.Itoa(major)
+		for _, size := range []int{4 << 10, 1 << 20} {
+			b.Run(fmt.Sprintf("%s/%d", protocol, size), func(b *testing.B) {
+				payload := make([]byte, size)
+				length := strconv.Itoa(size)
+				_, client := passthroughClients(b, protocol, protocol, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.ProtoMajor != major {
+						b.Errorf("upstream used %s", r.Proto)
+					}
+					w.Header().Set("Content-Length", length)
+					_, _ = w.Write(payload)
+				}))
+				if transport, ok := client.Transport.(*http.Transport); ok {
+					transport.MaxConnsPerHost = 1
+				}
+				fetch := func() error {
+					resp, err := client.Get("https://example.com/body")
+					if err != nil {
+						return err
+					}
+					defer resp.Body.Close()
+					n, err := io.Copy(io.Discard, resp.Body)
+					if err != nil {
+						return err
+					}
+					if resp.StatusCode != http.StatusOK || n != int64(size) || resp.ProtoMajor != major {
+						return fmt.Errorf("unexpected response: status=%d bytes=%d protocol=%s", resp.StatusCode, n, resp.Proto)
+					}
+					return nil
+				}
+				if err := fetch(); err != nil {
+					b.Fatal(err)
+				}
+				b.SetBytes(int64(size))
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						if err := fetch(); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			})
+		}
 	}
 }
