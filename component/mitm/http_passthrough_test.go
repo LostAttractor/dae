@@ -16,7 +16,8 @@ import (
 func TestPassthroughPreservesForwardingHeaders(t *testing.T) {
 	for _, supplied := range []bool{false, true} {
 		t.Run(map[bool]string{false: "absent", true: "supplied"}[supplied], func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodPost, "https://example.com/rpc?signature=a%2Fb&key=1;2", strings.NewReader("request"))
+			r := httptest.NewRequest(http.MethodPost, "/rpc?signature=a%2Fb&key=1;2", strings.NewReader("request"))
+			r.Host = "example.com"
 			r.RemoteAddr = "192.0.2.10:12345"
 			r.Header.Set("Te", "trailers")
 			if supplied {
@@ -44,7 +45,7 @@ func TestPassthroughPreservesForwardingHeaders(t *testing.T) {
 				return response("ok"), nil
 			}), http.DefaultClient)
 			handler.ServeHTTP(httptest.NewRecorder(), r)
-			if r.RemoteAddr != "192.0.2.10:12345" || !reflect.DeepEqual(r.Header, original) {
+			if r.URL.Scheme != "" || r.URL.Host != "" || r.RemoteAddr != "192.0.2.10:12345" || !reflect.DeepEqual(r.Header, original) {
 				t.Fatal("mutated incoming request")
 			}
 		})

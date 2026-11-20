@@ -53,6 +53,11 @@ func (h *Host) HandlerForFlow(scheme string, flow plugin.Flow, plan UpstreamPlan
 // auxiliary requests are independently routed using their own URLs.
 func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.RoundTripper, client *http.Client) http.Handler {
 	host := flow.Host
+	originalAuthority := (httpAuthority{host: host, port: flow.Port}).String()
+	director := func(out *http.Request) {
+		out.URL.Scheme, out.URL.Host = scheme, out.Host
+		out.RequestURI = ""
+	}
 	var forwards sync.Map // *plugin.Request -> func() (*http.Request, error)
 	chainFor := h.chainsForFlow(flow, func(incoming plugin.Flow) plugin.Handler {
 		return func(e *plugin.Exchange) (*plugin.Response, error) {
@@ -64,8 +69,8 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			if err != nil {
 				return nil, err
 			}
-			request := upstreamRequest(wire, scheme, incoming, flow)
-			response, err := h.roundTrip(transport, request)
+			bindUpstreamRequest(wire, scheme, incoming, originalAuthority)
+			response, err := h.roundTrip(transport, wire)
 			if err != nil {
 				if response != nil && response.Body != nil {
 					_ = response.Body.Close()
@@ -148,8 +153,6 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		if observation != nil && requestFlow.Host != flow.Host {
 			observation.logger.WithFields(logrus.Fields{"event": "mitm_authority_coalesced", "plugin_scope": chain.scoped}).Trace("MITM accepted alternate request authority")
 		}
-		r.URL.Scheme, r.URL.Host = scheme, r.Host
-		r.RequestURI = ""
 		exchange := &plugin.Exchange{Client: client}
 		defer func() {
 			if exchange.Request != nil {
@@ -160,9 +163,7 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		delivery := plugin.DeliveryDefault
 		proxy := &httputil.ReverseProxy{}
 		*proxy = httputil.ReverseProxy{
-			// The destination is already set. Director preserves forwarding
-			// headers and the raw query; request preparation can fail in RoundTrip.
-			Director:   func(*http.Request) {},
+			Director:   director,
 			BufferPool: responseBufferPool{},
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				forwardRequestTrailers(req, source)
@@ -252,15 +253,23 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 					status = failure.Status
 				}
 				http.Error(w, "MITM upstream processing failed", status)
-			}, ErrorLog: log.New(logWriter{h.requestLogger(r), logrus.TraceLevel}, "", 0),
+			}, ErrorLog: log.New(requestLogWriter{h, r}, "", 0),
 		}
 		// ReverseProxy derives X-Forwarded-For from its incoming request, not
 		// the Director's copy. Transparent forwarding must not append our
 		// client's address or change an existing forwarding header.
-		incoming := r.WithContext(r.Context())
-		incoming.RemoteAddr = ""
-		proxy.ServeHTTP(w, incoming)
+		r.RemoteAddr = ""
+		proxy.ServeHTTP(w, r)
 	})
+}
+
+type requestLogWriter struct {
+	host    *Host
+	request *http.Request
+}
+
+func (w requestLogWriter) Write(p []byte) (int, error) {
+	return (logWriter{w.host.requestLogger(w.request), logrus.TraceLevel}).Write(p)
 }
 
 type logWriter struct {

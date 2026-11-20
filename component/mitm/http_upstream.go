@@ -9,20 +9,17 @@ import (
 	"github.com/daeuniverse/dae/component/plugin"
 )
 
-// upstreamRequest separates the HTTP business authority from the authenticated
-// ingress. Only a URL scheme/host/port rewrite changes the network target.
-// Plugins keep their business URL; the transport copy shares Body and Trailer.
-func upstreamRequest(r *http.Request, scheme string, incoming, original plugin.Flow) *http.Request {
+// bindUpstreamRequest receives the private wire request from NewHostRequest.
+// Its URL is still shared with the plugin, which must keep the business authority.
+func bindUpstreamRequest(r *http.Request, scheme string, incoming plugin.Flow, originalAuthority string) {
 	if r.URL.Scheme != scheme || !sameAuthority(r.URL.Host, incoming.Host, incoming.Port, scheme) {
-		return r
+		return
 	}
-	upstream := r.WithContext(r.Context())
-	upstream.URL = r.URL.Clone()
-	if upstream.Host == "" {
-		upstream.Host = r.URL.Host
+	r.URL = r.URL.Clone()
+	if r.Host == "" {
+		r.Host = r.URL.Host
 	}
-	upstream.URL.Host = (httpAuthority{host: original.Host, port: original.Port}).String()
-	return upstream
+	r.URL.Host = originalAuthority
 }
 
 // Select the original route lazily, once per downstream connection. Local
