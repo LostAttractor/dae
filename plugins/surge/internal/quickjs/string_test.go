@@ -6,6 +6,7 @@ package quickjs
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 	"unicode/utf16"
 )
@@ -15,6 +16,7 @@ func FuzzHostString(f *testing.F) {
 		nil, {0, 'a', 0}, {'你', '好'}, {0xd83d, 0xde80},
 		{0xd800, 0xd800, 'x', 0xdc00, 0xdc00}, {0xdc00, 0xd800},
 		{0xd7ff, 0xe000, 0xffff},
+		append(slices.Repeat([]uint16{'a', 0}, 129), '你', 0xd83d, 0xde80, 0xd800),
 	} {
 		data := make([]byte, len(units)*2)
 		for i, unit := range units {
