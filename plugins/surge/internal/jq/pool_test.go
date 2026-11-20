@@ -511,6 +511,19 @@ func TestPoolQueueAndBodyBudget(t *testing.T) {
 	if !errors.Is(err, membuffer.ErrBudgetExhausted) || budget.Status().Used != 0 {
 		t.Fatal(err, budget.Status())
 	}
+	// Two consecutive frames fit a budget as small as either result.
+	budget = membuffer.NewBudget(2)
+	for _, body := range []string{"{}", "[]"} {
+		result, err = pool.Apply(t.Context(), ".", []byte(body), 1024, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(result.Bytes())
+		result.Close()
+		if got != body || budget.Status().Used != 0 {
+			t.Fatalf("got %q, budget %+v", got, budget.Status())
+		}
+	}
 	result, err = pool.Apply(t.Context(), `range(1000000)`, []byte(`{}`), 32, membuffer.NewBudget(4096))
 	result.Close()
 	if !errors.Is(err, membuffer.ErrTooLarge) {

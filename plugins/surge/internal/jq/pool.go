@@ -226,10 +226,7 @@ func (p *Pool) run(parent context.Context, expression string, body []byte, limit
 		if validate || response.Body == 0 || int64(response.Body) > limit {
 			return nil, membuffer.ErrTooLarge
 		}
-		result, err = membuffer.Read(io.LimitReader(w.Output, int64(response.Body)), int64(response.Body), budget)
-		if err == nil && len(result.Bytes()) != int(response.Body) {
-			err = io.ErrUnexpectedEOF
-		}
+		result, err = membuffer.ReadExact(w.Output, int64(response.Body), budget)
 		if err != nil {
 			result.Close()
 			return nil, err
