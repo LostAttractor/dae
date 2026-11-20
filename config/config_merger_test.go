@@ -10,13 +10,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/daeuniverse/dae/common/resource"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/daeuniverse/dae/common/resource"
 )
 
 func writeConfigFile(t *testing.T, path, content string) {
@@ -209,20 +210,21 @@ func TestMergerAllowsEntrySymlinkOutsideEntryDirectory(t *testing.T) {
 
 func TestMergerIncludesEachFileOnce(t *testing.T) {
 	for _, test := range []struct {
-		name, includes string
-		want           []string
-		files          int
+		name, includes, extraSections string
+		want                          []string
+		files                         int
 	}{
 		{name: "duplicate", includes: "shared.dae shared.dae", want: []string{"root", "shared"}, files: 2},
 		{name: "normalized duplicate", includes: "shared.dae ./shared.dae", want: []string{"root", "shared"}, files: 2},
 		{name: "normalized duplicate glob", includes: "s*.dae ./s*.dae s*.dae", want: []string{"root", "shared"}, files: 2},
 		{name: "overlapping glob", includes: "shared.dae s*.dae", want: []string{"root", "shared"}, files: 2},
-		{name: "diamond", includes: "left.dae right.dae", want: []string{"root", "left", "shared", "right"}, files: 4},
+		{name: "diamond", includes: "left.dae right.dae shared.dae", want: []string{"root", "left", "shared", "right"}, files: 4},
+		{name: "repeated sections", includes: "left.dae", extraSections: "global { lan_interface: second }\ninclude { right.dae }\n", want: []string{"root", "second", "left", "shared", "right"}, files: 4},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			entry := filepath.Join(dir, "config.dae")
-			writeConfigFile(t, entry, "include { "+test.includes+" }\nglobal { lan_interface: root }\nrouting { fallback: direct }\n")
+			writeConfigFile(t, entry, "include { "+test.includes+" }\nglobal { lan_interface: root }\n"+test.extraSections+"routing { fallback: direct }\n")
 			writeConfigFile(t, filepath.Join(dir, "shared.dae"), "global { lan_interface: shared }\n")
 			writeConfigFile(t, filepath.Join(dir, "left.dae"), "include { shared.dae }\nglobal { lan_interface: left }\n")
 			writeConfigFile(t, filepath.Join(dir, "right.dae"), "include { shared.dae }\nglobal { lan_interface: right }\n")
@@ -244,14 +246,47 @@ func TestMergerIncludesEachFileOnce(t *testing.T) {
 	}
 }
 
+func TestMergerPreservesEmptySections(t *testing.T) {
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "config.dae")
+	writeConfigFile(t, entry, "include { child.dae }\nglobal {}\ngroup {}\ngroup {}\n")
+	writeConfigFile(t, filepath.Join(dir, "child.dae"), "node {}\n")
+	sections, _, err := NewMerger(entry).Merge()
+	if err != nil || len(sections) != 4 {
+		t.Fatalf("empty sections: count=%d error=%v", len(sections), err)
+	}
+	for _, section := range sections {
+		if section.Name == "include" {
+			continue
+		}
+		if len(section.Items) != 0 || (section.Items == nil) != (section.Name == "global") {
+			t.Fatalf("wrong empty items for section %q: %#v", section.Name, section.Items)
+		}
+	}
+}
+
 func TestMergerPreservesCircularIncludeDetection(t *testing.T) {
 	dir := t.TempDir()
 	entry := filepath.Join(dir, "config.dae")
-	writeConfigFile(t, filepath.Join(dir, "config.d", "child.dae"), "include { config.dae ./config.dae }\n")
+	child := filepath.Join(dir, "config.d", "child.dae")
+	writeConfigFile(t, child, "include { config.dae ./config.dae }\n")
 	writeConfigFile(t, entry, "include { config.d/child.dae ./config.d/*.dae config.d/*.dae }\nglobal {}\nrouting { fallback: direct }\n")
 
-	if _, _, err := NewMerger(entry).Merge(); !errors.Is(err, ErrCircularInclude) {
+	merger := NewMerger(entry)
+	if _, _, err := merger.Merge(); !errors.Is(err, ErrCircularInclude) {
 		t.Fatalf("error = %v, want ErrCircularInclude", err)
+	}
+	writeConfigFile(t, child, "global { lan_interface: child }\n")
+	sections, entries, err := merger.Merge()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("retry after a cycle: files=%v error=%v", entries, err)
+	}
+	conf, err := New(sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conf.Global.LanInterface; !slices.Equal(got, []string{"child"}) {
+		t.Fatalf("retry interfaces = %v, want [child]", got)
 	}
 }
 
@@ -289,6 +324,26 @@ func TestMergerRejectsExcessiveIncludeDepth(t *testing.T) {
 	}
 	if _, _, err := NewMerger(filepath.Join(dir, "0.dae")).Merge(); err == nil || !strings.Contains(err.Error(), "depth exceeds") {
 		t.Fatalf("Merge deep include error = %v, want depth limit", err)
+	}
+}
+
+func TestMergeEntryCountsBytesAcrossReads(t *testing.T) {
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "config.dae")
+	child := filepath.Join(dir, "child.dae")
+	writeConfigFile(t, entry, "#x")
+	writeConfigFile(t, child, "#y")
+	merge := configMerge{Merger: NewMerger(entry), mergedBytes: maxMergedConfigSize - 2}
+	defer func() {
+		if merge.opener != nil {
+			_ = merge.opener.Close()
+		}
+	}()
+	if _, err := merge.readEntry(t.Context(), entry); err != nil {
+		t.Fatalf("read at merged byte limit: %v", err)
+	}
+	if _, err := merge.readEntry(t.Context(), child); err == nil || !strings.Contains(err.Error(), "merged configuration exceeds") {
+		t.Fatalf("read over merged byte limit: %v", err)
 	}
 }
 

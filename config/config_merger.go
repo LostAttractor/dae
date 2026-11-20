@@ -49,25 +49,25 @@ func (e *UnsafePermissionsError) Error() string {
 }
 
 type Merger struct {
-	entry             string
-	entryDir          string
-	entryToSectionMap map[string]map[string][]*config_parser.Item
-	activeEntries     map[string]bool
-	mergedBytes       int64
-	initErr           error
+	entry    string
+	entryDir string
+	initErr  error
+}
+
+type configMerge struct {
+	*Merger
+	sections    map[string]*config_parser.Section
+	visits      map[string]bool // true while the file is on the DFS stack
+	opener      *secureFileOpener
+	mergedBytes int64
 }
 
 func NewMerger(entry string) *Merger {
 	entry, err := filepath.Abs(entry)
-	if err == nil {
-		entry = filepath.Clean(entry)
-	}
 	return &Merger{
-		entry:             entry,
-		entryDir:          filepath.Dir(entry),
-		entryToSectionMap: map[string]map[string][]*config_parser.Item{},
-		activeEntries:     make(map[string]bool),
-		initErr:           err,
+		entry:    entry,
+		entryDir: filepath.Dir(entry),
+		initErr:  err,
 	}
 }
 
@@ -76,28 +76,30 @@ func (m *Merger) Merge() ([]*config_parser.Section, []string, error) {
 }
 
 // MergeContext freezes file selection and validated source bytes, not parsed state.
-func (m *Merger) MergeContext(ctx context.Context) (sections []*config_parser.Section, entries []string, err error) {
+func (m *Merger) MergeContext(ctx context.Context) ([]*config_parser.Section, []string, error) {
 	if m.initErr != nil {
 		return nil, nil, fmt.Errorf("failed to resolve config entry path: %w", m.initErr)
 	}
-	var opener *secureFileOpener
+	merge := configMerge{
+		Merger:   m,
+		sections: make(map[string]*config_parser.Section),
+		visits:   make(map[string]bool),
+	}
 	defer func() {
-		if opener != nil {
-			_ = opener.Close()
+		if merge.opener != nil {
+			_ = merge.opener.Close()
 		}
 	}()
-	m.mergedBytes = 0
-	clear(m.entryToSectionMap)
 
-	err = m.dfsMerge(ctx, &opener, m.entry, "", 0)
-	if ctx.Err() != nil {
-		err = ctx.Err()
+	err := merge.dfsMerge(ctx, m.entry, "", 0)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, ctxErr
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	entries = slices.AppendSeq(make([]string, 0, len(m.entryToSectionMap)), maps.Keys(m.entryToSectionMap))
-	return m.convertMapToSections(m.entryToSectionMap[m.entry]), entries, nil
+	sections := slices.AppendSeq(make([]*config_parser.Section, 0, len(merge.sections)), maps.Values(merge.sections))
+	return sections, slices.Collect(maps.Keys(merge.visits)), nil
 }
 
 func relativePathWithin(root, path string) (string, error) {
@@ -115,57 +117,46 @@ func (m *Merger) relativeEntryPath(entry string) (string, error) {
 	return relativePathWithin(m.entryDir, entry)
 }
 
-func (m *Merger) readEntry(ctx context.Context, opener **secureFileOpener, entry string) (err error) {
-	if len(m.entryToSectionMap) == maxConfigFiles {
-		return fmt.Errorf("configuration includes more than %d files", maxConfigFiles)
-	}
-
+func (m *configMerge) readEntry(ctx context.Context, entry string) ([]*config_parser.Section, error) {
 	// Check filename
 	if !strings.HasSuffix(entry, ".dae") {
-		return &InvalidFilenameError{Path: entry}
+		return nil, &InvalidFilenameError{Path: entry}
 	}
 	if strings.ContainsRune(entry, 0) {
-		return fmt.Errorf("config path contains NUL: %w", os.ErrInvalid)
+		return nil, fmt.Errorf("config path contains NUL: %w", os.ErrInvalid)
 	}
-	read := func(ctx context.Context) ([]byte, error) {
+	b, err := resource.ReadInput(ctx, "config/file:"+m.entryDir+"\x00"+entry, func(ctx context.Context) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if *opener == nil {
+		if m.opener == nil {
 			var err error
-			*opener, err = newSecureFileOpener(m.entryDir)
+			m.opener, err = newSecureFileOpener(m.entryDir)
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize config file opener for %v: %w", m.entryDir, err)
 			}
 		}
-		return m.readConfigFile(*opener, entry)
-	}
-	var b []byte
-	if resource.HasInputs(ctx) {
-		b, err = resource.ReadInput(ctx, "config/file:"+m.entryDir+"\x00"+entry, read)
-	} else {
-		b, err = read(ctx)
-	}
+		return m.readConfigFile(entry)
+	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(b) > maxConfigFileSize {
-		return fmt.Errorf("config file %v exceeds %d bytes", entry, maxConfigFileSize)
+		return nil, fmt.Errorf("config file %v exceeds %d bytes", entry, maxConfigFileSize)
 	}
 	m.mergedBytes += int64(len(b))
 	if m.mergedBytes > maxMergedConfigSize {
-		return fmt.Errorf("merged configuration exceeds %d bytes", maxMergedConfigSize)
+		return nil, fmt.Errorf("merged configuration exceeds %d bytes", maxMergedConfigSize)
 	}
 	entrySections, err := config_parser.Parse(string(b))
 	if err != nil {
-		return fmt.Errorf("failed to parse config file %v:\n%w", entry, err)
+		return nil, fmt.Errorf("failed to parse config file %v:\n%w", entry, err)
 	}
 	config_parser.SetSourceFile(entrySections, entry)
-	m.entryToSectionMap[entry] = m.convertSectionsToMap(entrySections)
-	return nil
+	return entrySections, nil
 }
 
-func (m *Merger) readConfigFile(opener *secureFileOpener, entry string) ([]byte, error) {
+func (m *configMerge) readConfigFile(entry string) ([]byte, error) {
 	var f *os.File
 	var err error
 	if entry == m.entry {
@@ -174,7 +165,7 @@ func (m *Merger) readConfigFile(opener *secureFileOpener, entry string) ([]byte,
 		// the lexical entry directory below.
 		f, err = openConfigEntry(entry)
 	} else {
-		f, err = opener.Open(entry)
+		f, err = m.opener.Open(entry)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to securely open config file %v: %w", entry, err)
@@ -322,29 +313,47 @@ func globConfigFiles(pattern string, limit int) ([]string, error) {
 	return matches, nil
 }
 
-func (m *Merger) dfsMerge(ctx context.Context, opener **secureFileOpener, entry string, fatherEntry string, depth int) (err error) {
-	if m.activeEntries[entry] {
-		return fmt.Errorf("%w: %v -> %v -> ... -> %v", ErrCircularInclude, fatherEntry, entry, fatherEntry)
-	}
-	if _, merged := m.entryToSectionMap[entry]; merged {
+func (m *configMerge) dfsMerge(ctx context.Context, entry, parent string, depth int) error {
+	if active, visited := m.visits[entry]; visited {
+		if active {
+			return fmt.Errorf("%w: %v -> %v -> ... -> %v", ErrCircularInclude, parent, entry, parent)
+		}
 		return nil
 	}
 	if depth > maxIncludeDepth {
 		return fmt.Errorf("configuration include depth exceeds %d at %v", maxIncludeDepth, entry)
 	}
-	m.activeEntries[entry] = true
-	defer delete(m.activeEntries, entry)
-	if err = m.readEntry(ctx, opener, entry); err != nil {
+	if len(m.visits) == maxConfigFiles {
+		return fmt.Errorf("configuration includes more than %d files", maxConfigFiles)
+	}
+	m.visits[entry] = true
+	sections, err := m.readEntry(ctx, entry)
+	if err != nil {
 		return err
 	}
-	sectionMap := m.entryToSectionMap[entry]
-	// Extract childEntries.
-	includes := sectionMap["include"]
-	var patterEntries = make([]string, 0, len(includes))
-	for _, include := range includes {
-		switch v := include.Value.(type) {
-		case *config_parser.Param:
-			nextEntry := v.String(true, false)
+	// Append before descending to preserve depth-first order within each section.
+	var patternEntries []string
+	for _, section := range sections {
+		merged, repeated := m.sections[section.Name]
+		if repeated {
+			merged.Items = append(merged.Items, section.Items...)
+		} else {
+			merged = section
+			m.sections[section.Name] = merged
+		}
+		// A lone root section keeps its parsed slice; merged sections use an empty slice.
+		if merged.Items == nil && (repeated || depth > 0) {
+			merged.Items = []*config_parser.Item{}
+		}
+		if section.Name != "include" {
+			continue
+		}
+		for _, include := range section.Items {
+			param, ok := include.Value.(*config_parser.Param)
+			if !ok {
+				return fmt.Errorf("unsupported include grammar in %v: expected a configuration file path or glob pattern", entry)
+			}
+			nextEntry := param.String(true, false)
 			if !filepath.IsAbs(nextEntry) {
 				nextEntry = filepath.Join(m.entryDir, nextEntry)
 			}
@@ -352,16 +361,14 @@ func (m *Merger) dfsMerge(ctx context.Context, opener **secureFileOpener, entry 
 			if _, err := m.relativeEntryPath(nextEntry); err != nil {
 				return fmt.Errorf("invalid include path %v in %v: %w", nextEntry, entry, err)
 			}
-			patterEntries = append(patterEntries, nextEntry)
-		default:
-			return fmt.Errorf("unsupported include grammar in %v: expected a configuration file path or glob pattern", entry)
+			patternEntries = append(patternEntries, nextEntry)
 		}
 	}
 	// DFS and merge children recursively.
 	var childEntries []string
 	if resource.HasInputs(ctx) {
 		selection, readErr := resource.ReadInput(ctx, "config/includes:"+m.entryDir+"\x00"+entry, func(context.Context) ([]byte, error) {
-			children, err := unsqueezeEntries(patterEntries, maxConfigFiles)
+			children, err := unsqueezeEntries(patternEntries, maxConfigFiles)
 			if err != nil {
 				return nil, err
 			}
@@ -375,7 +382,7 @@ func (m *Merger) dfsMerge(ctx context.Context, opener **secureFileOpener, entry 
 			childEntries = strings.Split(string(selection), "\x00")
 		}
 	} else {
-		childEntries, err = unsqueezeEntries(patterEntries, maxConfigFiles)
+		childEntries, err = unsqueezeEntries(patternEntries, maxConfigFiles)
 		if err != nil {
 			return err
 		}
@@ -388,50 +395,10 @@ func (m *Merger) dfsMerge(ctx context.Context, opener **secureFileOpener, entry 
 		if _, err := m.relativeEntryPath(nextEntry); err != nil {
 			return err
 		}
-		if err = m.dfsMerge(ctx, opener, nextEntry, entry, depth+1); err != nil {
+		if err := m.dfsMerge(ctx, nextEntry, entry, depth+1); err != nil {
 			return err
 		}
 	}
-	/// Merge into father. Do not need to retrieve sectionMap again because go map is a reference.
-	if fatherEntry == "" {
-		// We are already on the top.
-		return nil
-	}
-	fatherSectionMap := m.entryToSectionMap[fatherEntry]
-	for sec := range sectionMap {
-		items := m.mergeItems(fatherSectionMap[sec], sectionMap[sec])
-		fatherSectionMap[sec] = items
-	}
+	m.visits[entry] = false
 	return nil
-}
-
-func (m *Merger) convertSectionsToMap(sections []*config_parser.Section) (sectionMap map[string][]*config_parser.Item) {
-	sectionMap = make(map[string][]*config_parser.Item)
-	for _, sec := range sections {
-		items, ok := sectionMap[sec.Name]
-		if ok {
-			sectionMap[sec.Name] = m.mergeItems(items, sec.Items)
-		} else {
-			sectionMap[sec.Name] = sec.Items
-		}
-	}
-	return sectionMap
-}
-
-func (m *Merger) convertMapToSections(sectionMap map[string][]*config_parser.Item) (sections []*config_parser.Section) {
-	sections = make([]*config_parser.Section, 0, len(sectionMap))
-	for name, items := range sectionMap {
-		sections = append(sections, &config_parser.Section{
-			Name:  name,
-			Items: items,
-		})
-	}
-	return sections
-}
-
-func (m *Merger) mergeItems(to, from []*config_parser.Item) (items []*config_parser.Item) {
-	items = make([]*config_parser.Item, len(to)+len(from))
-	copy(items, to)
-	copy(items[len(to):], from)
-	return items
 }
