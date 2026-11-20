@@ -36,8 +36,9 @@ func TestScriptHTTPRequestBodyReservesBeforeDecode(t *testing.T) {
 	}
 	for _, data := range []string{"", "a", "ab", "abc", "abcd"} {
 		for _, options := range []scriptHTTPOptions{{Body: &data}, {Binary: new(base64.StdEncoding.EncodeToString([]byte(data)))}} {
-			budget := membuffer.NewBudget(1024)
-			body, err := scriptHTTPRequestBody(options, int64(max(1, len(data))), budget)
+			limit := int64(max(1, len(data)))
+			budget := membuffer.NewBudget(limit)
+			body, err := scriptHTTPRequestBody(options, limit, budget)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,6 +50,30 @@ func TestScriptHTTPRequestBodyReservesBeforeDecode(t *testing.T) {
 				t.Fatal("leaked request body")
 			}
 		}
+	}
+}
+
+func BenchmarkScriptHTTPRequestBody(b *testing.B) {
+	text := strings.Repeat("abcd", 64<<10)
+	for _, test := range []struct {
+		name string
+		opts scriptHTTPOptions
+	}{
+		{"text", scriptHTTPOptions{Body: &text}},
+		{"base64", scriptHTTPOptions{Binary: new(base64.StdEncoding.EncodeToString([]byte(text)))}},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			budget := membuffer.NewBudget(4 << 20)
+			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				body, err := scriptHTTPRequestBody(test.opts, 1<<20, budget)
+				if err != nil {
+					b.Fatal(err)
+				}
+				body.Close()
+			}
+		})
 	}
 }
 

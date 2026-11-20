@@ -5,12 +5,10 @@ package surge
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -89,8 +87,6 @@ func scriptHTTP(ctx context.Context, client *http.Client, spec string, maxBody i
 	return scriptHTTPResponse(ctx, req, resp, maxBody, budget, options.FullHeaders)
 }
 
-// Stream into reserved storage. Text conversion and base64 decoding cannot
-// allocate a whole unaccounted request body before the size/budget check.
 func scriptHTTPRequestBody(options scriptHTTPOptions, limit int64, budget *membuffer.Budget) (*membuffer.View, error) {
 	if budget == nil {
 		return nil, membuffer.ErrBudgetRequired
@@ -98,21 +94,15 @@ func scriptHTTPRequestBody(options scriptHTTPOptions, limit int64, budget *membu
 	if options.Binary == nil && (options.Body == nil || *options.Body == "") || options.Binary != nil && *options.Binary == "" {
 		return membuffer.Copy(nil, budget)
 	}
-	var reader io.Reader = strings.NewReader("")
-	if options.Binary != nil {
-		reader = base64.NewDecoder(base64.StdEncoding, strings.NewReader(*options.Binary))
-	} else if options.Body != nil {
-		if int64(len(*options.Body)) > limit {
-			return nil, membuffer.ErrTooLarge
-		}
-		reader = strings.NewReader(*options.Body)
+	if options.Binary == nil && int64(len(*options.Body)) > limit {
+		return nil, membuffer.ErrTooLarge
 	}
-	return membuffer.Read(reader, limit, budget)
+	return readScriptBody(options.Body, options.Binary, limit, budget)
 }
 
 func scriptHTTPResponse(ctx context.Context, req *http.Request, resp *http.Response, maxBody int64, budget *membuffer.Budget, fullHeaders bool) (string, membuffer.Reservation, error) {
 	defer resp.Body.Close()
-	raw, err := membuffer.Read(fileio.NewContextReader(ctx, resp.Body), maxBody, budget)
+	raw, err := membuffer.ReadComplete(fileio.NewContextReader(ctx, resp.Body), maxBody, budget)
 	defer raw.Close()
 	if err != nil {
 		return "", membuffer.Reservation{}, err
