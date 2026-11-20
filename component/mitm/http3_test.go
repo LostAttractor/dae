@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +20,7 @@ import (
 
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/internal/testutil/https"
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/quic-go"
@@ -28,59 +28,22 @@ import (
 )
 
 func http3TestAuthority(t testing.TB) (*localca.Authority, *x509.CertPool) {
-	t.Helper()
-	dir := t.TempDir()
-	cert, key := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
-	if err := localca.Generate(cert, key, "HTTP/3 MITM test", time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	authority, err := localca.Load(cert, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := localca.ReadCertificate(cert)
-	if err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(root)
-	return authority, roots
+	return https.NewTLSAuthority(t)
 }
 
 func http3TestPacketConn(t testing.TB) net.PacketConn {
-	t.Helper()
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return conn
+	return https.ListenUDP(t, "127.0.0.1:0")
 }
 
 func http3TestUpstream(t testing.TB, cfg *tls.Config, handler http.Handler) net.Addr {
-	t.Helper()
-	conn := http3TestPacketConn(t)
-	server := &http3.Server{TLSConfig: cfg, Handler: handler, QUICConfig: &quic.Config{Allow0RTT: false}}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(conn) }()
-	t.Cleanup(func() {
-		_ = server.Close()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Error("upstream HTTP/3 server did not stop")
-		}
-	})
-	return conn.LocalAddr()
+	return https.NewHTTP3Upstream(t, "127.0.0.1:0", cfg, handler)
 }
 
 func http3TestClient(t testing.TB, host *Host, roots *x509.CertPool, name string, upstream net.Addr) (*http.Client, <-chan error, *atomic.Int32) {
 	t.Helper()
-	intercepted, clientPackets := http3TestPacketConn(t), http3TestPacketConn(t)
-	clientQUIC := &quic.Transport{Conn: clientPackets}
-	t.Cleanup(func() { _ = clientQUIC.Close() })
-	flow := plugin.Flow{Host: name, Port: 443}
-	flow.Source = netip.MustParseAddrPort(clientPackets.LocalAddr().String())
+	intercepted := http3TestPacketConn(t)
+	transport, source := https.NewHTTP3Transport(t, roots, intercepted.LocalAddr())
+	flow := plugin.Flow{Host: name, Port: 443, Source: source}
 	flow.Destination = netip.MustParseAddrPort(intercepted.LocalAddr().String())
 	var tcpDials atomic.Int32
 	served := make(chan error, 1)
@@ -101,13 +64,6 @@ func http3TestClient(t testing.TB, host *Host, roots *x509.CertPool, name string
 				return conn, upstream, err
 			}))
 	}()
-	transport := &http3.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: roots},
-		Dial: func(ctx context.Context, _ string, cfg *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
-			return clientQUIC.Dial(ctx, intercepted.LocalAddr(), cfg, quicConfig)
-		},
-	}
-	t.Cleanup(func() { _ = transport.Close() })
 	return &http.Client{Transport: transport, Timeout: 3 * time.Second}, served, &tcpDials
 }
 
