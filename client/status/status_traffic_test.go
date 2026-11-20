@@ -84,7 +84,7 @@ func TestTrafficColumnsAlignAcrossScopes(t *testing.T) {
 			}
 			return text.StringWidthWithoutEscSequences(line[:position])
 		}
-		if column(lines[0], "AVG/MAX ↓") >= column(lines[0], "TOTAL ↑") || !strings.HasSuffix(lines[0], "TOTAL ↓") {
+		if column(lines[0], "/MAX ↓") >= column(lines[0], "TOTAL ↑") || !strings.HasSuffix(lines[0], "TOTAL ↓") {
 			t.Fatalf("totals did not follow both rate columns:\n%s", got)
 		}
 		for _, tc := range []struct {
@@ -96,11 +96,16 @@ func TestTrafficColumnsAlignAcrossScopes(t *testing.T) {
 				t.Fatalf("scope totals shifted:\n%s", got)
 			}
 		}
-		if column(lines[1], "800/800Kbps") != column(lines[0], "AVG/MAX ↑") ||
-			column(lines[1], "1.60/1.60Mbps") != column(lines[0], "AVG/MAX ↓") ||
-			column(lines[3], "1.60/2.40Kbps") != column(lines[0], "AVG/MAX ↑") ||
-			column(lines[3], "8.00/12.0Kbps") != column(lines[0], "AVG/MAX ↓") {
-			t.Fatalf("rate columns shifted:\n%s", got)
+		// Verify both "/" in AVG/MAX and "(" in TOTAL shares align vertically.
+		if column(lines[1], "/800Kbps") != column(lines[0], "/MAX ↑") ||
+			column(lines[1], "/1.60Mbps") != column(lines[0], "/MAX ↓") ||
+			column(lines[3], "/2.40Kbps") != column(lines[0], "/MAX ↑") ||
+			column(lines[3], "/12.0Kbps") != column(lines[0], "/MAX ↓") {
+			t.Fatalf("rate '/' separators misaligned:\n%s", got)
+		}
+		if column(lines[2], " (73%)") != column(lines[3], " (12%)") ||
+			column(lines[2], " (49%)") != column(lines[3], " (25%)") {
+			t.Fatalf("inline share '(' misaligned:\n%s", got)
 		}
 	}
 }
@@ -149,7 +154,7 @@ func TestTrafficIsOneSharedBottomTable(t *testing.T) {
 		} else {
 			Print(&out, snapshot, mode == trafficVerbose)
 		}
-		before, after, found := strings.Cut(out.String(), "\n"+sectionHeader("Traffic", 0)+"\n")
+		before, after, found := strings.Cut(out.String(), "\n"+statusTheme(0).Section("Traffic")+"\n")
 		if !found || strings.Contains(after, "── Traffic") || strings.Contains(before, "bps") || strings.Contains(before, "Total:") || strings.Contains(before, "TOTAL ↑") {
 			t.Fatalf("mode=%v: traffic remained scattered:\n%s", mode, out.String())
 		}
@@ -196,7 +201,8 @@ func TestStatusSharesUseProcessTotalsAndMatchingSampleWindows(t *testing.T) {
 		}
 		_, after, found := strings.Cut(example.output, "\ndirect (kernel)")
 		line, _, _ := strings.Cut(after, "\n")
-		if !found || !strings.Contains(line, example.up) || !strings.Contains(line, example.down) {
+		collapsed := strings.Join(strings.Fields(line), " ")
+		if !found || !strings.Contains(collapsed, example.up) || !strings.Contains(collapsed, example.down) {
 			t.Fatalf("missing kernel direct or inline share:\n%s", example.output)
 		}
 	}
@@ -209,7 +215,8 @@ func TestStatusSharesUseProcessTotalsAndMatchingSampleWindows(t *testing.T) {
 	if !strings.Contains(line, "█.") {
 		t.Fatalf("missing sample did not leave a gap in the trend:\n%s", got)
 	}
-	if !strings.Contains(line, "500B (50%)") || !strings.Contains(line, "800B (40%)") {
+	collapsed := strings.Join(strings.Fields(line), " ")
+	if !strings.Contains(collapsed, "500B (50%)") || !strings.Contains(collapsed, "800B (40%)") {
 		t.Fatalf("incomplete sample broke cumulative totals/shares:\n%s", got)
 	}
 }

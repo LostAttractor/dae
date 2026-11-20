@@ -7,14 +7,14 @@ package status
 
 import (
 	"fmt"
-	"github.com/daeuniverse/dae/api"
 	"math/bits"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/jedib0t/go-pretty/v6/text"
-	"golang.org/x/term"
 )
 
 type healthStatus = api.GroupHealth
@@ -111,28 +111,21 @@ var colorsEnabled bool
 // SetColorMode configures process-wide status colors before rendering.
 // Auto respects terminal detection and the environment; always and never override both.
 func SetColorMode(mode string) error {
-	switch mode {
-	case "auto":
-		forceColor, noColor := os.Getenv("FORCE_COLOR"), os.Getenv("NO_COLOR")
-		forced := forceColor != "" && forceColor != "0" && forceColor != "false"
-		disabled := noColor != "" && noColor != "0"
-		colorsEnabled = forced || (!disabled && os.Getenv("TERM") != "dumb" && term.IsTerminal(int(os.Stdout.Fd())))
-	case "always":
-		colorsEnabled = true
-	case "never":
-		colorsEnabled = false
-	default:
-		return fmt.Errorf("invalid --color value %q: expected auto, always, or never", mode)
+	theme, err := clitable.NewTheme(os.Stdout, mode)
+	if err != nil {
+		return err
 	}
+	colorsEnabled = theme.Color
 	return nil
 }
 
 var getStatusTerminalWidth = func() int {
-	width, _, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil {
-		return 0
-	}
-	return width
+	theme, _ := clitable.NewTheme(os.Stdout, "never")
+	return theme.Width
+}
+
+func statusTheme(width int) clitable.Theme {
+	return clitable.Theme{Width: width, Color: colorsEnabled}
 }
 
 const (
@@ -143,32 +136,42 @@ const (
 )
 
 func colorize(value string, colors ...text.Color) string {
-	if !colorsEnabled {
-		return value
-	}
-	return text.Escape(value, text.Colors(colors).EscapeSeq())
+	return statusTheme(0).Style(value, colors...)
 }
 
 func dim(value string) string {
-	return colorize(value, text.FgHiBlack)
+	return statusTheme(0).Dim(value)
 }
 
-func colorNodeState(state, detail string) string {
+func nodeStateColor(state string) text.Color {
+	switch state {
+	case nodeHealthHealthy, "connected":
+		return text.FgGreen
+	case nodeHealthUnhealthy, "disconnected", "closed":
+		return text.FgRed
+	default:
+		return text.FgYellow
+	}
+}
+
+func colorNodeState(state string) string {
 	if state == "" {
 		return "-"
 	}
-	value := state
-	if detail != "" {
-		value += " (" + detail + ")"
+	return colorize(state, nodeStateColor(state))
+}
+
+func colorNodeStateCell(state, detail string) any {
+	if state == "" {
+		return "-"
 	}
-	color := text.FgYellow
-	switch state {
-	case nodeHealthHealthy, "connected":
-		color = text.FgGreen
-	case nodeHealthUnhealthy, "disconnected", "closed":
-		color = text.FgRed
+	color := nodeStateColor(state)
+	if detail == "" {
+		return colorize(state, color)
 	}
-	return colorize(value, color)
+	return clitable.WithParen(state, detail).Decorate(func(value string) string {
+		return colorize(value, color)
+	})
 }
 
 func colorNetworkSupport(support api.NetworkSupportState) string {
@@ -354,10 +357,6 @@ func formatAgoWithChecks(timestamp time.Time, checks int64) string {
 		return formatted
 	}
 	return fmt.Sprintf("%s (+%d chk)", formatted, checks)
-}
-
-func formatFailure(startedAt time.Time, duration time.Duration) string {
-	return failureCell(startedAt, duration).String()
 }
 
 func formatIECBytes(n int64) string {

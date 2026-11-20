@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
@@ -62,9 +64,9 @@ func recentSelections(group api.GroupStatus) []string {
 		}
 		mask &= visible
 		remaining &^= mask
-		label := emptyDash(id)
+		label := emptyDash(terminaltext.Compact(id))
 		if index := slices.IndexFunc(group.Nodes, func(node api.NodeStatus) bool { return id != "" && node.ID == id }); index >= 0 {
-			label = strings.Join(strings.Fields(nodeLabel(group.Nodes[index], index)), " ")
+			label = terminaltext.Compact(nodeLabel(group.Nodes[index], index))
 		}
 		label = colorSelected(label, id != "")
 		if mask != visible {
@@ -96,41 +98,37 @@ func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 		}
 		selections := recentSelections(group)
 		for i, selection := range selections {
-			selections[i] = truncateStatusCell(selection, 32)
-		}
-		right := fmt.Sprint(group.Stats.TotalConnections)
-		if includeShare {
-			right += formatOptionalShare(group.Stats, total)
+			selections[i] = clitable.Truncate(selection, 32)
 		}
 		rows = append(rows, table.Row{
-			group.Name,
+			terminaltext.Compact(group.Name),
 			formatGroupConnectivityState(group),
 			ratio,
 			history,
-			fmt.Sprintf("%d/%s", group.Stats.ActiveConnections, right),
+			connCountsWithShareCell(group.Stats, total, includeShare),
 			strings.Join(selections, "; "),
 		})
 	}
 	if len(rows) == 0 {
 		return ""
 	}
-	cols := []statusColSpec{
-		{header: "GROUP", align: text.AlignLeft, minWidth: 10, maxWidth: 20},
-		{header: "STATE", align: text.AlignLeft},
-		{header: "24H", align: text.AlignLeft},
-		{header: "1H", align: text.AlignLeft, dropGroup: 2},
-		{header: "CONNS", align: text.AlignLeft, dropGroup: 1},
-		{header: "SELECTED", align: text.AlignLeft, minWidth: 14},
+	cols := []clitable.Column{
+		{Header: "GROUP", Align: text.AlignLeft, MinWidth: 10, MaxWidth: 20},
+		{Header: "STATE", Align: text.AlignLeft},
+		{Header: "24H", Align: text.AlignLeft},
+		{Header: "1H", Align: text.AlignLeft, DropGroup: 2},
+		{Header: "CONNS", Align: text.AlignLeft, DropGroup: 1},
+		{Header: "SELECTED", Align: text.AlignLeft, MinWidth: 14},
 	}
-	return renderAdaptiveTable(cols, rows, width)
+	return statusTheme(width).AdaptiveTable(cols, rows)
 }
 
 func PrintRecent(out io.Writer, snapshot *api.StatusSnapshot) {
-	width := getStatusTerminalWidth()
+	theme := statusTheme(getStatusTerminalWidth())
 	printHeader(out, snapshot, false, true)
 	printTables(out, snapshot.Tables, false)
 	if groups := renderRecentGroups(snapshot.Groups, snapshot.Stats); groups != "" {
-		fmt.Fprintf(out, "\n%s\n%s\n", sectionHeader("Groups", width), groups)
+		fmt.Fprintf(out, "\n%s\n%s\n", theme.Section("Groups"), groups)
 	}
 	printTraffic(out, snapshot, trafficRecent)
 }

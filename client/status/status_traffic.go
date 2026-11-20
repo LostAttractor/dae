@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
@@ -27,13 +29,13 @@ const (
 	trafficLabelSep   = " · "
 )
 
-func trafficRateCell(average, maximum uint64) string {
+func trafficRateCell(average, maximum uint64) clitable.Cell {
 	averageValue, averageUnit := formatBitRateParts(average)
 	maximumValue, maximumUnit := formatBitRateParts(maximum)
 	if averageUnit == maximumUnit {
 		averageUnit = ""
 	}
-	return averageValue + averageUnit + "/" + maximumValue + maximumUnit
+	return clitable.Slash(averageValue+averageUnit, maximumValue+maximumUnit)
 }
 
 func hasTraffic(value api.PathStats) bool {
@@ -47,7 +49,7 @@ func hasRecentTraffic(value api.PathStats) bool {
 func trafficRow(label string, value api.PathStats) table.Row {
 	row := table.Row{label,
 		"-", "-", "-", "-",
-		formatBytes(value.UploadBytes), formatBytes(value.DownloadBytes)}
+		clitable.WithParen(formatBytes(value.UploadBytes)), clitable.WithParen(formatBytes(value.DownloadBytes))}
 	upload, download := value.History.UploadBytesPerSecond, value.History.DownloadBytesPerSecond
 	if len(upload) > 0 {
 		incomplete := value.History.IncompleteSamples
@@ -65,7 +67,7 @@ func trafficRow(label string, value api.PathStats) table.Row {
 
 func trafficNodeLabel(group api.GroupStatus, index int) string {
 	node := group.Nodes[index]
-	label := strings.Join(strings.Fields(nodeLabel(node, index)), " ")
+	label := terminaltext.Compact(nodeLabel(node, index))
 	return colorSelected(label, slices.Contains(group.SelectedNodeIDs[:], node.ID))
 }
 
@@ -78,12 +80,12 @@ func truncateTrafficLabel(label string, width int) string {
 			groupW := text.StringWidthWithoutEscSequences(groupPart)
 			sepW := text.StringWidthWithoutEscSequences(sep)
 			if groupW+sepW+2 <= width {
-				return groupPart + sep + truncateStatusCell(dialerPart, width-groupW-sepW)
+				return groupPart + sep + clitable.Truncate(dialerPart, width-groupW-sepW)
 			}
-			return truncateStatusCell(groupPart, width)
+			return clitable.Truncate(groupPart, width)
 		}
 	}
-	return truncateStatusCell(label, width)
+	return clitable.Truncate(label, width)
 }
 
 func completeTrafficSamples(values []uint64, incomplete []bool) []uint64 {
@@ -104,21 +106,21 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 	if mode == trafficRecent {
 		include = hasRecentTraffic
 	}
-	cols := []statusColSpec{
-		{header: "TARGET", align: text.AlignLeft, minWidth: trafficLabelMin, maxWidth: trafficLabelWidth, truncate: truncateTrafficLabel},
-		{header: "UP 1M", align: text.AlignLeft},
-		{header: "DOWN 1M", align: text.AlignLeft},
-		{header: "AVG/MAX ↑", align: text.AlignLeft, dropGroup: 1},
-		{header: "AVG/MAX ↓", align: text.AlignLeft, dropGroup: 1},
-		{header: "TOTAL ↑", align: text.AlignLeft},
-		{header: "TOTAL ↓", align: text.AlignLeft},
+	cols := []clitable.Column{
+		{Header: "TARGET", Align: text.AlignLeft, MinWidth: trafficLabelMin, MaxWidth: trafficLabelWidth, Truncate: truncateTrafficLabel},
+		{Header: "UP 1M", Align: text.AlignLeft},
+		{Header: "DOWN 1M", Align: text.AlignLeft},
+		{Header: clitable.Parts("AVG", "/", "MAX ↑"), Align: text.AlignLeft, DropGroup: 1},
+		{Header: clitable.Parts("AVG", "/", "MAX ↓"), Align: text.AlignLeft, DropGroup: 1},
+		{Header: "TOTAL ↑", Align: text.AlignLeft},
+		{Header: "TOTAL ↓", Align: text.AlignLeft},
 	}
 
 	totalUp, totalDown := float64(snapshot.Stats.UploadBytes), float64(snapshot.Stats.DownloadBytes)
 	row := func(label string, value api.PathStats) table.Row {
 		r := trafficRow(label, value)
-		r[5] = formatBytes(value.UploadBytes) + formatInlineShare(float64(value.UploadBytes), totalUp)
-		r[6] = formatBytes(value.DownloadBytes) + formatInlineShare(float64(value.DownloadBytes), totalDown)
+		r[5] = clitable.WithParen(formatBytes(value.UploadBytes), formatInlineShareValue(float64(value.UploadBytes), totalUp))
+		r[6] = clitable.WithParen(formatBytes(value.DownloadBytes), formatInlineShareValue(float64(value.DownloadBytes), totalDown))
 		return r
 	}
 
@@ -141,7 +143,7 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 			continue
 		}
 
-		name := strings.Join(strings.Fields(group.Name), " ")
+		name := terminaltext.Compact(group.Name)
 		if mode == trafficVerbose {
 			hasAnyNodeTraffic := false
 			for _, node := range group.Nodes {
@@ -160,7 +162,7 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 					shownNodes = append(shownNodes, i)
 				}
 			}
-			rows = append(rows, row(colorize(truncateStatusCell(name, trafficLabelWidth), text.Bold), group.Stats))
+			rows = append(rows, row(colorize(clitable.Truncate(name, trafficLabelWidth), text.Bold), group.Stats))
 			idleCount := len(group.Nodes) - len(shownNodes)
 			for i, index := range shownNodes {
 				branch := "  ├ "
@@ -184,18 +186,18 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 				nodes = append(nodes, i)
 			}
 		}
-		label := colorize(truncateStatusCell(name, trafficLabelWidth), text.Bold)
+		label := colorize(clitable.Truncate(name, trafficLabelWidth), text.Bold)
 		if len(nodes) == 1 {
 			nodeIdx := nodes[0]
-			dialerName := strings.Join(strings.Fields(nodeLabel(group.Nodes[nodeIdx], nodeIdx)), " ")
+			dialerName := terminaltext.Compact(nodeLabel(group.Nodes[nodeIdx], nodeIdx))
 			if suffix, ok := strings.CutPrefix(dialerName, name+" "); ok {
 				if remaining := trafficLabelWidth - text.StringWidthWithoutEscSequences(label) - 1; remaining > 0 {
-					label += " " + dim(truncateStatusCell(suffix, remaining))
+					label += " " + dim(clitable.Truncate(suffix, remaining))
 				}
 			} else if dialerName != name {
 				sepWidth := text.StringWidthWithoutEscSequences(trafficLabelSep)
 				if remaining := trafficLabelWidth - text.StringWidthWithoutEscSequences(label) - sepWidth; remaining > 0 {
-					label += dim(trafficLabelSep) + truncateStatusCell(trafficNodeLabel(group, nodeIdx), remaining)
+					label += dim(trafficLabelSep) + clitable.Truncate(trafficNodeLabel(group, nodeIdx), remaining)
 				}
 			}
 			nodes = nil
@@ -210,8 +212,7 @@ func renderTrafficWithIdle(snapshot *api.StatusSnapshot, mode trafficMode) (stri
 		}
 	}
 
-	width := getStatusTerminalWidth()
-	return renderAdaptiveTable(cols, rows, width), idleGroups
+	return statusTheme(getStatusTerminalWidth()).AdaptiveTable(cols, rows), idleGroups
 }
 
 func renderTraffic(snapshot *api.StatusSnapshot, mode trafficMode) string {
@@ -220,11 +221,11 @@ func renderTraffic(snapshot *api.StatusSnapshot, mode trafficMode) string {
 }
 
 func printTraffic(out io.Writer, snapshot *api.StatusSnapshot, mode trafficMode) {
-	width := getStatusTerminalWidth()
+	theme := statusTheme(getStatusTerminalWidth())
 	tableStr, idleGroups := renderTrafficWithIdle(snapshot, mode)
-	fmt.Fprintf(out, "\n%s\n%s\n", sectionHeader("Traffic", width), tableStr)
+	fmt.Fprintf(out, "\n%s\n%s\n", theme.Section("Traffic"), tableStr)
 	if len(idleGroups) > 0 {
-		for _, line := range wrapIndentedLine(dim("Idle (0B): "), "           ", idleGroups, ", ", width, dim) {
+		for _, line := range theme.WrapParts(dim("Idle (0B): "), "           ", idleGroups, ", ", dim) {
 			fmt.Fprintln(out, line)
 		}
 	}

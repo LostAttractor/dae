@@ -93,3 +93,72 @@ func TestRenderMITMRealisticSummaryAndMultibyteWrap(t *testing.T) {
 		t.Fatalf("continuation indent = %d spaces, want display width %d (line: %q)\n%s", leadingSpaces, wantIndent, cont, cjkOut)
 	}
 }
+
+func TestRenderMITMAdaptiveWidthAndColors(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 80)
+	colorsEnabled = true
+	snap := api.PluginStatus{
+		CompiledPlugins: []string{"surge", "youtube"},
+		BufferMemory:    api.BufferMemoryStatus{Used: 1 << 20, Limit: 64 << 20, Peak: 2 << 20, Denied: 4},
+		Plugins: []api.PluginInstanceStatus{
+			{
+				ID: "surge", Type: "surge", Enabled: true, State: "active",
+				DeclaredScopes: 12, HTTPActive: true, Scopes: 12, DestinationRules: 8,
+				Details: json.RawMessage(`{"model":"alpha\u001b[31m\nnext","beta":"11111111111111111111","gamma":"22222222222222222222","delta":"33333333333333333333"}`),
+			},
+			{
+				ID: "broken", Type: "custom", Enabled: false, State: "error",
+				DeclaredScopes: 1, HTTPActive: false, HTTPReason: "certificate authority unavailable for long host list",
+			},
+		},
+	}
+	out := RenderMITM(snap, true)
+	for line := range strings.SplitSeq(out, "\n") {
+		if w := text.StringWidthWithoutEscSequences(line); w > 80 {
+			t.Fatalf("RenderMITM exceeded 80 cols (%d): %q", w, line)
+		}
+	}
+	if !strings.Contains(out, colorize("active", text.FgGreen)) || !strings.Contains(out, colorize("denied 4", text.FgYellow)) {
+		t.Fatalf("RenderMITM missing semantic colors:\n%q", out)
+	}
+	plain := text.StripEscape(out)
+	if !strings.Contains(plain, "model=alpha next") {
+		t.Fatalf("RenderMITM did not sanitize scalar string:\n%s", plain)
+	}
+}
+
+func TestRenderMITMLargeIntegersAndOperationsSummary(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 0)
+	snap := api.PluginStatus{
+		CompiledPlugins: []string{"dns-cache", "youtube"},
+		Plugins: []api.PluginInstanceStatus{
+			{
+				ID: "dns-cache", Type: "dns-cache", Enabled: true, State: "active",
+				Details: json.RawMessage(`{"bytes":123456,"entries":42,"hits":100,"limit":32768,"memory_limit":67108864,"misses":20}`),
+			},
+			{
+				ID: "youtube", Type: "youtube", Enabled: true, State: "active", HTTPActive: true, Scopes: 1, DeclaredScopes: 1,
+				Details: json.RawMessage(`{"operations":[{"operation":"player","unit":"request","outcomes":[{"outcome":"rewritten","count":4},{"outcome":"not_modified","count":2}]},{"operation":"config","unit":"observation","outcomes":[{"outcome":"key_observed","count":1}]}]}`),
+			},
+			{
+				ID: "youtube-idle", Type: "youtube", Enabled: true, State: "active", HTTPActive: true, Scopes: 1, DeclaredScopes: 1,
+				Details: json.RawMessage(`{"operations":[]}`),
+			},
+		},
+	}
+	out := RenderMITM(snap, true)
+	if strings.Contains(out, "e+07") {
+		t.Fatalf("RenderMITM printed scientific notation for large integer:\n%s", out)
+	}
+	for _, want := range []string{
+		"memory_limit=67108864",
+		"youtube: player/request: rewritten=4, not_modified=2 · config/observation: key_observed=1",
+		"youtube-idle: no recorded operations",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("RenderMITM missing %q:\n%s", want, out)
+		}
+	}
+}

@@ -117,9 +117,15 @@ func TestRecentColumnsAlignAcrossGroups(t *testing.T) {
 				if column(line, strings.LastIndex(line, groups[i].Nodes[0].Name)) != column(header, strings.Index(header, "SELECTED")) {
 					t.Fatalf("node names shifted between groups:\n%s", got)
 				}
-				counts := fmt.Sprintf("%d/%d", groups[i].Stats.ActiveConnections, groups[i].Stats.TotalConnections)
-				if strings.Contains(line, " / ") || column(line, strings.Index(line, counts)) != column(header, strings.Index(header, "CONNS")) {
-					t.Fatalf("active counts shifted or gained fallback fields:\n%s", got)
+				connsCol := column(header, strings.Index(header, "CONNS"))
+				slashIdx := strings.Index(line, "/")
+				slashPos := column(line, slashIdx)
+				activeStr := fmt.Sprint(groups[i].Stats.ActiveConnections)
+				activeIdx := strings.LastIndex(line[:slashIdx], activeStr)
+				if strings.Contains(line, " / ") ||
+					column(line, activeIdx) != connsCol ||
+					slashPos != column(lines[1], strings.Index(lines[1], "/")) {
+					t.Fatalf("active counts or '/' shifted across groups:\n%s", got)
 				}
 			}
 			if strings.Contains(got, "ipv6:") || strings.Contains(got, "tcp6:") || strings.Contains(got, "ipv4:") {

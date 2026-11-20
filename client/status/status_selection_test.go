@@ -39,7 +39,7 @@ func TestDormantStatusShowsOnlyHealthySleep(t *testing.T) {
 	if !strings.Contains(annotatedNodeLabel(node, 0), "[degraded]") || strings.Contains(rendered, "dormant") || strings.Contains(rendered, "[recover") {
 		t.Fatalf("failed sleeping path hid its failure:\n%s", rendered)
 	}
-	if got := compactNodeState(node, now); got != "unavailable (recheck 10s)" {
+	if got := fmt.Sprint(compactNodeState(node, now)); got != "unavailable (recheck 10s)" {
 		t.Fatalf("failed path hid its actual health and retry: %s", got)
 	}
 	if got := fmt.Sprint(nodeLatency(node)); got != "-" {

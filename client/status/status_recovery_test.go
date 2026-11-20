@@ -1,6 +1,7 @@
 package status
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 		RetryAt: now.Add(1700 * time.Millisecond),
 	}
 	compact := compactNodeStatusRow(node, 0, api.NetworkValues[string]{}, false, now)
-	if got := compact[2]; got != "unavailable (retry #3, 1.7s)" {
+	if got := fmt.Sprint(compact[2]); got != "unavailable (retry #3, 1.7s)" {
 		t.Fatalf("compact recovery = %q", got)
 	}
 	verbose := verboseNodePrimaryRow(node, 0, api.NetworkValues[string]{}, now)
@@ -52,7 +53,7 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 			status.Health = api.NodeHealthHealthy
 		}
 		status.Recovery.Action, status.Recovery.Phase = test.action, test.phase
-		got := compactNodeState(status, now)
+		got := fmt.Sprint(compactNodeState(status, now))
 		if got != test.color+test.want+"\x1b[0m" {
 			t.Errorf("compact state = %q, want %q in %q", got, test.want, test.color)
 		}
@@ -82,7 +83,7 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 		t.Fatalf("unchecked recovery = %q", got)
 	}
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryBlocked, Action: "replenish", BlockedBy: "auth"}
-	if got := compactNodeState(node, now); got != "unavailable (blocked: auth)" {
+	if got := fmt.Sprint(compactNodeState(node, now)); got != "unavailable (blocked: auth)" {
 		t.Fatalf("blocked recovery = %q", got)
 	}
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryQueued, Action: "replenish", BlockedBy: "connectivity_slot"}
@@ -94,15 +95,15 @@ func TestStatusRecoveryUsesActualDeadlineAndExecutor(t *testing.T) {
 	node.ConfirmingFailure = true
 	node.Health = api.NodeHealthConfirming
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryQueued, Action: "verify", BlockedBy: "failure_confirmation"}
-	if got := compactNodeState(node, now); got != "confirming (recheck queued)" {
+	if got := fmt.Sprint(compactNodeState(node, now)); got != "confirming (recheck queued)" {
 		t.Fatalf("pending failure confirmation was hidden: %q", got)
 	}
 	node.Recovery.BlockedBy = "connectivity_slot"
-	if got := compactNodeState(node, now); got != "confirming (check queued)" {
+	if got := fmt.Sprint(compactNodeState(node, now)); got != "confirming (check queued)" {
 		t.Fatalf("failure confirmation waiting for a slot was hidden: %q", got)
 	}
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryVerifying, Action: "verify"}
-	if got := compactNodeState(node, now); got != "confirming (verifying)" {
+	if got := fmt.Sprint(compactNodeState(node, now)); got != "confirming (verifying)" {
 		t.Fatalf("active failure confirmation was hidden: %q", got)
 	}
 }

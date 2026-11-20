@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
@@ -153,7 +154,7 @@ func TestDomainTableDetailsFitTerminal(t *testing.T) {
 	}
 	kernel := false
 	for _, line := range strings.Split(output, "\n") {
-		cells := strings.Join(strings.Fields(line), " ")
+		cells := strings.Join(strings.Fields(strings.ReplaceAll(line, " /", "/")), " ")
 		kernel = kernel || cells == "domain-kernel 161/162 99.4% omit"
 	}
 	if !kernel {
@@ -204,8 +205,20 @@ func TestCapacityTablesSharedAcrossStatusModes(t *testing.T) {
 			t.Fatalf("status did not share the table rendering:\n%s", out.String())
 		}
 	}
+	compactSpacesBeforeSlash := func(s string) string {
+		fields := strings.Fields(s)
+		var out []string
+		for _, f := range fields {
+			if len(f) > 1 && strings.HasPrefix(f, "/") && len(out) > 0 {
+				out[len(out)-1] += f
+				continue
+			}
+			out = append(out, f)
+		}
+		return strings.Join(out, " ")
+	}
 	// Healthy LRU and pool usage stays out of ordinary views.
-	brief := strings.Join(strings.Fields(attention), " ")
+	brief := compactSpacesBeforeSlash(attention)
 	for _, want := range []string{
 		"domain-kernel unavailable/16 - omit", "udp-reply-sockets 7/10 70.0% reject",
 		"domain-kernel: candidates 3 · omitted unavailable · pending 2",
@@ -226,7 +239,7 @@ func TestCapacityTablesSharedAcrossStatusModes(t *testing.T) {
 		t.Fatalf("healthy tables printed a section:\n%s", healthy.String())
 	}
 	tables := all
-	output := strings.Join(strings.Fields(tables), " ")
+	output := compactSpacesBeforeSlash(tables)
 	for _, want := range []string{
 		"tcp_flow_map 16/16 100.0% evict", "domain-kernel unavailable/16 - omit",
 		"Userspace tables:", "udp-sources 4/8 50.0% reject",
@@ -274,8 +287,14 @@ func TestStatusTableClipsRowsToFitTerminal(t *testing.T) {
 	}
 
 	colorsEnabled = true
-	if got := truncateStatusCell(colorize("网络节点", text.FgGreen), 5); text.StringWidthWithoutEscSequences(got) != 5 || text.StripEscape(got) != "网络…" {
+	if got := clitable.Truncate(colorize("网络节点", text.FgGreen), 5); text.StringWidthWithoutEscSequences(got) != 5 || text.StripEscape(got) != "网络…" {
 		t.Fatalf("ANSI/CJK truncation = %q", got)
+	}
+	withoutStatusColors(t)
+	var clipped strings.Builder
+	writeStatusLine(&clipped, "Direct  127/10743", 12)
+	if got := strings.TrimSuffix(clipped.String(), "\n"); !strings.HasSuffix(got, "…") || text.StringWidthWithoutEscSequences(got) > 12 {
+		t.Fatalf("writeStatusLine clipped without ellipsis or exceeded width: %q", got)
 	}
 }
 
@@ -375,7 +394,7 @@ func TestNodeStateUsesHealthWhenChecksEnabled(t *testing.T) {
 	}
 	node.SessionDetail.State = "connected"
 	node.Recovery = api.RecoverySnapshot{Phase: api.RecoveryConnecting, Action: "replenish", Attempt: 1}
-	if got := compactNodeState(node, time.Now()); got != "connected (replenishing #1)" {
+	if got := fmt.Sprint(compactNodeState(node, time.Now())); got != "connected (replenishing #1)" {
 		t.Fatalf("unchecked capacity state = %q", got)
 	}
 }
@@ -558,7 +577,18 @@ func TestCompactFailureFollowsAvailability(t *testing.T) {
 	printGroupStatus(&out, api.GroupStatus{Nodes: []api.NodeStatus{node}}, api.PathStats{}, false)
 	_, paths, _ := strings.Cut(out.String(), "  PATH")
 	header, path, _ := strings.Cut("PATH"+paths, "\n")
-	cols, row := strings.Fields(header), strings.Fields(path)
+	collapse := func(line string) []string {
+		var out []string
+		for _, f := range strings.Fields(line) {
+			if strings.HasPrefix(f, "/") && len(out) > 0 {
+				out[len(out)-1] += f
+				continue
+			}
+			out = append(out, f)
+		}
+		return out
+	}
+	cols, row := collapse(header), collapse(path)
 	if len(cols) != 8 || len(row) != len(cols) || cols[6] != "FAIL/DUR" || row[6] == "-" {
 		t.Fatalf("missing compact failure column:\n%s", out.String())
 	}
@@ -578,16 +608,16 @@ func TestNetworkCompaction(t *testing.T) {
 
 func TestTrafficFormatting(t *testing.T) {
 	value := api.PathStats{TrafficCounters: api.TrafficCounters{UploadBytes: 3 * 1024, DownloadBytes: 5 * 1024}}
-	if row := trafficRow("", value); row[5] != "3.00K" || row[6] != "5.00K" {
+	if row := trafficRow("", value); fmt.Sprint(row[5]) != "3.00K" || fmt.Sprint(row[6]) != "5.00K" {
 		t.Fatalf("traffic totals: %v", row)
 	}
-	if got, want := trafficRateCell(1_250_000, 12_500_000), "10.0/100Mbps"; got != want {
+	if got, want := trafficRateCell(1_250_000, 12_500_000).String(), "10.0/100Mbps"; got != want {
 		t.Fatalf("rate threshold pair = %q, want %q", got, want)
 	}
-	if got, want := trafficRateCell(100, 110), "800/880bps"; got != want {
+	if got, want := trafficRateCell(100, 110).String(), "800/880bps"; got != want {
 		t.Fatalf("same-unit rate pair = %q, want %q", got, want)
 	}
-	if got, want := trafficRateCell(100, 1_250_000), "800bps/10.0Mbps"; got != want {
+	if got, want := trafficRateCell(100, 1_250_000).String(), "800bps/10.0Mbps"; got != want {
 		t.Fatalf("mixed-unit rate pair = %q, want %q", got, want)
 	}
 	maximum := ^uint64(0)

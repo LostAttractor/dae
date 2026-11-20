@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 )
 
 func formatRetryCountdown(d time.Duration) string {
@@ -140,7 +141,7 @@ func formatRecoveryFailure(f *api.FailureSnapshot) string {
 	}
 	summary := strings.Join(parts, "/")
 	if f.Message != "" {
-		summary += ": " + strings.Join(strings.Fields(f.Message), " ")
+		summary += ": " + terminaltext.Compact(f.Message)
 	}
 	return summary
 }

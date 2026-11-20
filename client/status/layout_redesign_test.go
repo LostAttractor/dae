@@ -351,8 +351,8 @@ func TestRealisticStatusLayouts(t *testing.T) {
 		"── Groups", "── Traffic",
 		"日本标准 IEPL 专线 1 -> lightsail", "日本标准 IEPL 专线 12 ->",
 		"日本标准 IEPL 专线 12", "台湾高级 IEPL 专线 6",
-		"AVG/MAX ↑", "AVG/MAX ↓", "TOTAL ↑", "TOTAL ↓",
-		"221M (56%)", "1004M (20%)", "662K (0.2%)", "1.73M (<0.1%)",
+		"MAX ↑", "MAX ↓", "TOTAL ↑", "TOTAL ↓",
+		"(56%)", "(20%)", "(0.2%)", "(<0.1%)",
 		"ss(smux)", "lightsail [interface=cu]",
 	} {
 		if !strings.Contains(ordText, want) {

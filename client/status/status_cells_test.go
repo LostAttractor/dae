@@ -41,6 +41,29 @@ func TestVerboseStatusKeepsEachNodeWithItsMetadata(t *testing.T) {
 	}
 }
 
+func TestStatusSanitizesGroupAndFailureText(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 120)
+	snapshot := &api.StatusSnapshot{
+		Groups: []api.GroupStatus{{
+			Name: "proxy\x1b[31m\nbad\x1b[0m", Health: api.GroupHealthWarning, ChecksConnectivity: true,
+			Nodes: []api.NodeStatus{{
+				ID: "n1", Name: "node", Protocol: "ss\x1b[31m", Subtag: "sub\t\x1b[2Jtag",
+				Health: api.NodeHealthUnhealthy, ChecksConnectivity: true,
+				Failure: &api.FailureSnapshot{Layer: "tcp", Scope: "dial", Reason: "timeout", Message: "dial \x1b[31mfailed\nline2"},
+			}},
+		}},
+	}
+	var out strings.Builder
+	Print(&out, snapshot, true)
+	if strings.ContainsRune(out.String(), '\x1b') {
+		t.Fatalf("ANSI escape leaked into status output:\n%q", out.String())
+	}
+	if !strings.Contains(out.String(), "dial failed line2") {
+		t.Fatalf("sanitized failure message missing:\n%s", out.String())
+	}
+}
+
 func TestStatusCompositeMetricsAlign(t *testing.T) {
 	withoutStatusColors(t)
 	withStatusTerminalWidth(t, 0)
@@ -51,7 +74,12 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 	second.Stats.ActiveConnections, second.Stats.TotalConnections = 8, 402
 	first.Availability.LastFailureStartedAt, first.Availability.LastFailureDuration = now.Add(-time.Hour), 0
 	second.Availability.LastFailureStartedAt, second.Availability.LastFailureDuration = now.Add(-2*time.Hour), 85*time.Second
+	first.Health, second.Health = api.NodeHealthConfirming, api.NodeHealthUnhealthy
+	first.Recovery = api.RecoverySnapshot{Phase: api.RecoveryBackoff, Action: "verify", RetryAt: now.Add(3 * time.Second)}
+	second.Recovery = api.RecoverySnapshot{Phase: api.RecoveryBackoff, Attempt: 1, RetryAt: now.Add(15 * time.Second)}
 	first.Latency.Last, first.Latency.Avg10, first.Latency.MovingAvg = 9*time.Millisecond, 1020*time.Millisecond, 40*time.Millisecond
+	first.Health = api.NodeHealthHealthy
+	second.Health = api.NodeHealthHealthy
 	first.Availability.UpRatio = 1
 	first.Availability.ChecksFailed, first.Availability.ChecksTotal = 1, 20000
 	second.Availability.ChecksFailed, second.Availability.ChecksTotal = 12, 999
@@ -84,27 +112,34 @@ func TestStatusCompositeMetricsAlign(t *testing.T) {
 			if len(lines) != 3 {
 				t.Fatalf("unexpected table lines: %s", rendered)
 			}
+			// Verify both column starts and internal "/" separators align across rows.
 			for _, check := range []struct {
+				name   string
 				header string
 				row1   string
 				row2   string
 			}{
-				{"LAT(ms)", "9/1020/40", "10/20/30"},
-				{"UP/24H", "100.0/98.0%", "99.0/98.0%"},
-				{"CONNS", "47/89296", "8/402"},
+				{"LAT(ms) first /", "", "/1020", "/20"},
+				{"LAT(ms) second /", "", "/40", "/30"},
+				{"UP/24H /", "/24H", "/98.0%", "/98.0%"},
+				{"CONNS /", "", "/89296", "/402"},
 			} {
-				hCol := column(lines[0], check.header)
 				r1Col := column(lines[1], check.row1)
 				r2Col := column(lines[2], check.row2)
-				if hCol != r1Col || hCol != r2Col {
-					t.Fatalf("verbose=%t color=%t column %s misaligned (hdr=%d, r1=%d, r2=%d):\n%s",
-						verbose, color, check.header, hCol, r1Col, r2Col, rendered)
+				if r1Col != r2Col {
+					t.Fatalf("verbose=%t color=%t %s misaligned (r1=%d, r2=%d):\n%s",
+						verbose, color, check.name, r1Col, r2Col, rendered)
+				}
+				if check.header != "" && column(lines[0], check.header) != r1Col {
+					t.Fatalf("verbose=%t color=%t %s header misaligned:\n%s", verbose, color, check.name, rendered)
 				}
 			}
 			if !verbose {
-				hCol := column(lines[0], "FAIL/DUR")
-				if column(lines[1], "1h0m/0s") != hCol || column(lines[2], "2h0m/1m25s") != hCol {
-					t.Fatalf("color=%t FAIL/DUR misaligned:\n%s", color, rendered)
+				if column(lines[0], "/DUR") != column(lines[1], "/0s") || column(lines[1], "/0s") != column(lines[2], "/1m25s") {
+					t.Fatalf("color=%t FAIL/DUR / misaligned:\n%s", color, rendered)
+				}
+				if column(lines[1], " (recheck") != column(lines[2], " (retry") {
+					t.Fatalf("color=%t STATE (detail) misaligned:\n%s", color, rendered)
 				}
 			}
 		}
@@ -132,7 +167,7 @@ func TestTableUsageAlignParts(t *testing.T) {
 		tableUsageRow(api.TableUsage{Name: "two", Used: 4}),
 	}
 	got := clitable.AlignRows(usage)
-	if got[0][1] != "20000/unlimited" || got[1][1] != "4/unlimited" {
+	if got[0][1] != "20000/unlimited" || got[1][1] != "4    /unlimited" {
 		t.Fatalf("usage counts: %+v", got)
 	}
 }
