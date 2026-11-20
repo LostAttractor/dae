@@ -307,7 +307,7 @@ func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.
 		if implementation == nil {
 			return instances, fmt.Errorf("plugins.%s: Build returned a nil plugin", spec.ID)
 		}
-		instance := adopt(spec.ID, spec.Type, implementation, prepared.Plan)
+		instance := Adopt(spec.ID, spec.Type, implementation, prepared.Plan)
 		instance.input, instance.Metrics, instance.logger = input, registry, local.Logger
 		instances = append(instances, PreparedInstance{Instance: instance, commit: prepared.Commit})
 	}

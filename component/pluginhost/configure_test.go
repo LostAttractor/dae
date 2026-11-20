@@ -5,6 +5,7 @@ package pluginhost
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"reflect"
@@ -12,7 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/daeuniverse/dae/component/plugin"
 )
@@ -283,154 +284,135 @@ func (w *blockingWorker) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func TestInstanceActivateParentContextAndReuse(t *testing.T) {
+func newWorkerInstance() (*Instance, *blockingWorker) {
 	w := &blockingWorker{started: make(chan struct{}), stopped: make(chan struct{})}
-	inst := Adopt("w", "fixture", w, plugin.Plan{})
-	defer inst.Release()
+	return Adopt("w", "fixture", w, plugin.Plan{}), w
+}
 
-	parent1, cancel1 := context.WithCancel(t.Context())
-	parent2, cancel2 := context.WithCancel(t.Context())
-	defer cancel2()
-
-	_, release1, err := inst.Activate(parent1)
+func activateWorker(t *testing.T, inst *Instance, parent context.Context) func() {
+	t.Helper()
+	_, release, err := inst.Activate(parent)
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-w.started
-	_, release2, err := inst.Activate(parent2)
-	if err != nil {
-		t.Fatal(err)
+	return release
+}
+
+// Wait for cancellation callbacks before checking both ownership and worker lifetime.
+func (w *blockingWorker) checkOwners(t *testing.T, inst *Instance, want int) {
+	t.Helper()
+	synctest.Wait()
+	if got := len(inst.parentStops); got != want {
+		t.Errorf("live parents = %d, want %d", got, want)
 	}
-	defer release2()
-	// Canceling parent1 while parent2 is active must keep the worker alive.
-	cancel1()
-	release1()
 	select {
 	case <-w.stopped:
-		t.Fatal("worker stopped while second active owner remained")
+		if want != 0 {
+			t.Fatal("worker stopped with live parents")
+		}
 	default:
+		if want == 0 {
+			t.Fatal("worker still running after last parent canceled")
+		}
 	}
-	// Canceling the last active parent stops the worker.
-	cancel2()
-	<-w.stopped
+}
+
+func TestInstanceActivateParentContextAndReuse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inst, w := newWorkerInstance()
+		defer inst.Release()
+		parent1, cancel1 := context.WithCancel(t.Context())
+		parent2, cancel2 := context.WithCancel(t.Context())
+		defer cancel2()
+
+		release1 := activateWorker(t, inst, parent1)
+		<-w.started
+		release2 := activateWorker(t, inst, parent2)
+		defer release2()
+		cancel1()
+		release1()
+		w.checkOwners(t, inst, 1)
+
+		cancel2()
+		w.checkOwners(t, inst, 0)
+		if _, _, err := inst.Activate(t.Context()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("reactivating a stopped worker: %v", err)
+		}
+	})
+}
+
+func TestInstanceActivationsWithSameParent(t *testing.T) {
+	inst, w := newWorkerInstance()
+	parent := t.Context()
+	first := activateWorker(t, inst, parent)
+	second := activateWorker(t, inst, parent)
+	first()
+	// The second activation still owns the worker after the first releases.
+	third := activateWorker(t, inst, parent)
+	if err := inst.Release(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.stopped:
+	default:
+		t.Fatal("last reference released before worker stopped")
+	}
+	second()
+	third()
 }
 
 func TestInstanceActivateDrainForHandoffAndCallbackCleanup(t *testing.T) {
-	for _, cancelOldBeforeRelease := range []bool{false, true} {
-		t.Run(map[bool]string{false: "retire_before_cancel", true: "cancel_before_retire"}[cancelOldBeforeRelease], func(t *testing.T) {
-			w := &blockingWorker{started: make(chan struct{}), stopped: make(chan struct{})}
-			inst := Adopt("w", "fixture", w, plugin.Plan{})
-			defer inst.Release()
+	for name, cancelOldFirst := range map[string]bool{"retire_before_cancel": false, "cancel_before_retire": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inst, w := newWorkerInstance()
+				defer inst.Release()
+				old, cancelOld := context.WithCancel(t.Context())
+				releaseOld := activateWorker(t, inst, old)
+				<-w.started
 
-			parent1, cancel1 := context.WithCancel(t.Context())
-			defer cancel1()
-			_, release1, err := inst.Activate(parent1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			<-w.started
+				// DrainFor owns a temporary activation between old and new hosts.
+				releaseTemp := activateWorker(t, inst, context.Background())
+				if cancelOldFirst {
+					cancelOld()
+					w.checkOwners(t, inst, 1)
+				}
+				releaseOld()
+				releaseOld() // Idempotent.
 
-			// Simulate DrainFor: temporary background activation while retiring old host.
-			_, releaseTemp, err := inst.Activate(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cancelOldBeforeRelease {
-				cancel1()
-			}
-			release1()
-			release1() // Idempotent.
-
-			// New host activates with its own cancelable parent, then DrainFor releases.
-			parent2, cancel2 := context.WithCancel(t.Context())
-			_, release2, err := inst.Activate(parent2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer release2()
-			releaseTemp()
-			releaseTemp() // Idempotent.
-
-			if !cancelOldBeforeRelease {
-				cancel1()
-			}
-			select {
-			case <-w.stopped:
-				t.Fatal("worker stopped while new host parent was still live")
-			case <-time.After(20 * time.Millisecond):
-			}
-
-			inst.mu.Lock()
-			stops := len(inst.parentStops)
-			inst.mu.Unlock()
-			if stops != 1 {
-				t.Fatalf("retained parent cancel callbacks = %d, want 1", stops)
-			}
-
-			// Canceling parent2 must stop the worker immediately without calling release2.
-			cancel2()
-			select {
-			case <-w.stopped:
-			case <-time.After(time.Second):
-				t.Fatal("worker leaked after all active parent contexts were canceled")
-			}
-
-			inst.mu.Lock()
-			stops = len(inst.parentStops)
-			inst.mu.Unlock()
-			if stops != 0 {
-				t.Fatalf("parent cancel callbacks after final cancel = %d, want 0", stops)
-			}
+				next, cancelNext := context.WithCancel(t.Context())
+				releaseNext := activateWorker(t, inst, next)
+				defer releaseNext()
+				releaseTemp()
+				releaseTemp() // Idempotent.
+				if !cancelOldFirst {
+					cancelOld()
+				}
+				w.checkOwners(t, inst, 1)
+				cancelNext()
+				w.checkOwners(t, inst, 0)
+			})
 		})
 	}
-
 	t.Run("repeated_host_switches_do_not_leak_callbacks", func(t *testing.T) {
-		w := &blockingWorker{started: make(chan struct{}), stopped: make(chan struct{})}
-		inst := Adopt("w", "fixture", w, plugin.Plan{})
-		defer inst.Release()
-
-		currentParent, currentCancel := context.WithCancel(t.Context())
-		_, currentRelease, err := inst.Activate(currentParent)
-		if err != nil {
-			t.Fatal(err)
-		}
-		<-w.started
-
-		for range 32 {
-			_, releaseTemp, err := inst.Activate(context.Background())
-			if err != nil {
-				t.Fatal(err)
+		synctest.Test(t, func(t *testing.T) {
+			inst, w := newWorkerInstance()
+			defer inst.Release()
+			parent, cancel := context.WithCancel(t.Context())
+			release := activateWorker(t, inst, parent)
+			<-w.started
+			for range 32 {
+				releaseTemp := activateWorker(t, inst, context.Background())
+				release()
+				cancel()
+				parent, cancel = context.WithCancel(t.Context())
+				release = activateWorker(t, inst, parent)
+				releaseTemp()
+				w.checkOwners(t, inst, 1)
 			}
-			currentRelease()
-			currentCancel()
-
-			nextParent, nextCancel := context.WithCancel(t.Context())
-			_, nextRelease, err := inst.Activate(nextParent)
-			if err != nil {
-				t.Fatal(err)
-			}
-			releaseTemp()
-			currentParent, currentCancel, currentRelease = nextParent, nextCancel, nextRelease
-
-			inst.mu.Lock()
-			stops := len(inst.parentStops)
-			inst.mu.Unlock()
-			if stops != 1 {
-				t.Fatalf("retained parent cancel callbacks after switch = %d, want 1", stops)
-			}
-		}
-		defer currentRelease()
-
-		select {
-		case <-w.stopped:
-			t.Fatal("worker stopped prematurely during host switches")
-		default:
-		}
-		currentCancel()
-		select {
-		case <-w.stopped:
-		case <-time.After(time.Second):
-			t.Fatal("worker leaked after final parent context canceled")
-		}
+			defer release()
+			cancel()
+			w.checkOwners(t, inst, 0)
+		})
 	})
 }

@@ -27,8 +27,6 @@ type Instance struct {
 	input       instanceInput
 	mu          sync.Mutex
 	refs        int
-	active      int
-	liveParents int
 	nextStopID  uint64
 	parentStops map[uint64]func() bool
 	started     time.Time
@@ -38,10 +36,6 @@ type Instance struct {
 }
 
 func Adopt(id, typ string, implementation plugin.Plugin, plan plugin.Plan) *Instance {
-	return adopt(id, typ, implementation, plan)
-}
-
-func adopt(id, typ string, implementation plugin.Plugin, plan plugin.Plan) *Instance {
 	return &Instance{ID: id, Type: typ, Plugin: implementation, Plan: plan, refs: 1,
 		logger: log.WithField("plugin_instance", id)}
 }
@@ -72,38 +66,14 @@ func (i *Instance) Activate(parent context.Context) (time.Time, func(), error) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.refs == 0 || (i.active == 0 || i.liveParents <= 0) && i.cancel != nil {
+	if i.refs == 0 || i.cancel != nil && len(i.parentStops) == 0 {
 		return time.Time{}, nil, net.ErrClosed
-	}
-	i.active++
-	i.liveParents++
-	parentLive := true
-	var stop func() bool
-	var stopID uint64
-	if parent.Done() != nil {
-		stopID = i.nextStopID
-		i.nextStopID++
-		stop = context.AfterFunc(parent, func() {
-			i.mu.Lock()
-			if parentLive {
-				parentLive = false
-				i.liveParents--
-				delete(i.parentStops, stopID)
-				if i.liveParents <= 0 && i.cancel != nil {
-					i.cancel()
-				}
-			}
-			i.mu.Unlock()
-		})
-		if i.parentStops == nil {
-			i.parentStops = make(map[uint64]func() bool)
-		}
-		i.parentStops[stopID] = stop
 	}
 	if i.started.IsZero() {
 		i.started = time.Now()
 		if worker, ok := i.Plugin.(plugin.Worker); ok {
 			ctx, cancel := context.WithCancel(context.Background())
+			i.parentStops = make(map[uint64]func() bool)
 			i.cancel, i.done = cancel, make(chan struct{})
 			go func() {
 				defer close(i.done)
@@ -113,52 +83,47 @@ func (i *Instance) Activate(parent context.Context) (time.Time, func(), error) {
 			}()
 		}
 	}
-	started := i.started
-	release := sync.OnceFunc(func() {
+	if i.cancel == nil {
+		return i.started, func() {}, nil
+	}
+
+	// An activation owns the worker until its parent cancels or the host releases it.
+	id := i.nextStopID
+	i.nextStopID++
+	release := func() {
 		i.mu.Lock()
-		i.active--
-		if parentLive {
-			parentLive = false
-			i.liveParents--
+		stop := i.parentStops[id]
+		if stop == nil {
+			i.mu.Unlock()
+			return
 		}
-		if stop != nil {
-			delete(i.parentStops, stopID)
-		}
-		if (i.active == 0 || i.liveParents <= 0) && i.cancel != nil {
+		delete(i.parentStops, id)
+		if len(i.parentStops) == 0 {
 			i.cancel()
 		}
 		i.mu.Unlock()
-		if stop != nil {
-			stop()
-		}
-	})
-	return started, release, nil
+		stop()
+	}
+	i.parentStops[id] = context.AfterFunc(parent, release)
+	return i.started, release, nil
 }
 
 func (i *Instance) Release() error {
 	i.mu.Lock()
 	i.refs--
-	last := i.refs == 0
-	var stops []func() bool
-	if last {
-		if len(i.parentStops) != 0 {
-			stops = make([]func() bool, 0, len(i.parentStops))
-			for _, stop := range i.parentStops {
-				stops = append(stops, stop)
-			}
-			i.parentStops = nil
-		}
-		if i.cancel != nil {
-			i.cancel()
-		}
+	if i.refs != 0 {
+		i.mu.Unlock()
+		return nil
+	}
+	stops := i.parentStops
+	i.parentStops = nil
+	if i.cancel != nil {
+		i.cancel()
 	}
 	done := i.done
 	i.mu.Unlock()
 	for _, stop := range stops {
 		stop()
-	}
-	if !last {
-		return nil
 	}
 	if done != nil {
 		<-done
