@@ -40,8 +40,12 @@ func parseAuthority(authority, scheme string) (httpAuthority, bool) {
 		return httpAuthority{}, false
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if ip, err := netip.ParseAddr(host); err == nil {
-		host = ip.Unmap().String()
+	// Accepted IPv4 literals are already canonical. Only IPv6 can need
+	// compression or conversion from a mapped address.
+	if strings.Contains(host, ":") {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			host = ip.Unmap().String()
+		}
 	}
 	return httpAuthority{host: host, port: uint16(port)}, host != ""
 }
@@ -55,8 +59,13 @@ func (a httpAuthority) matches(host string, port uint16) bool {
 	if a.port != port {
 		return false
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return a.host == ip.Unmap().String()
+	if a.host == host {
+		return true
+	}
+	if strings.Contains(host, ":") {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			return a.host == ip.Unmap().String()
+		}
 	}
 	return strings.EqualFold(a.host, strings.TrimSuffix(host, "."))
 }

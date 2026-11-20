@@ -226,6 +226,24 @@ func authorityTestClient(t *testing.T, host *Host, roots *x509.CertPool, protoco
 	return &http.Client{Transport: transport, Timeout: 3 * time.Second}
 }
 
+func TestSameAuthorityHostNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		authority, host string
+		match           bool
+	}{
+		{"WWW.EXAMPLE.:443", "www.example", true},
+		{"192.0.2.1", "::ffff:192.0.2.1", true},
+		{"[::ffff:c000:201]", "192.0.2.1", true},
+		{"192.0.2.01", "192.0.2.1", false},
+		{"[fe80::1%25eth0]", "fe80:0::1%eth0", true},
+		{"[fe80::1%25eth0]", "fe80::1%ETH0", false},
+	} {
+		if got := sameAuthority(tc.authority, tc.host, 443, "https"); got != tc.match {
+			t.Errorf("sameAuthority(%q, %q) = %v, want %v", tc.authority, tc.host, got, tc.match)
+		}
+	}
+}
+
 func TestHTTPAuthorityAdmissionBoundaries(t *testing.T) {
 	for _, test := range []struct {
 		name, scheme, authority, reason string
