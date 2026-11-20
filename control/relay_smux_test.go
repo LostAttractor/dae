@@ -23,7 +23,7 @@ func TestCopyRelaySmuxFrames(t *testing.T) {
 		done <- err
 	}()
 	var received bytes.Buffer
-	if err := copyRelay(&received, reader); err != nil {
+	if err := copyRelay(relayBufferLarge, &received, reader); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {

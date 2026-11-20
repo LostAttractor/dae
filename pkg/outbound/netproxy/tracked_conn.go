@@ -111,6 +111,14 @@ func BuffersWriterOf(conn net.Conn) BuffersWriter {
 	return writer
 }
 
+// PreferredWriteSizeOf returns the connection's bulk write size hint, if any.
+func PreferredWriteSizeOf(conn net.Conn) int {
+	if writer, ok := untrackConn(conn).(interface{ PreferredWriteSize() int }); ok {
+		return writer.PreferredWriteSize()
+	}
+	return 0
+}
+
 // PassthroughReader is implemented by adapters whose reads may become a
 // verbatim pass-through. ReadPassthrough returns the wrapped connection once
 // every later read is served from it unchanged, and nil before then.

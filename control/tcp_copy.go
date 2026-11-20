@@ -86,5 +86,9 @@ func (w *trafficWriter) Write(b []byte) (int, error) {
 }
 
 func relayEndpointDirection(dst, src *relayEndpoint, add func(uint64)) error {
-	return copyRelay(&trafficWriter{Writer: dst, add: add}, src)
+	bulkSize := relayBufferLarge
+	if size := netproxy.PreferredWriteSizeOf(dst.conn); size > relayBufferSmall {
+		bulkSize = min(bulkSize, size)
+	}
+	return copyRelay(bulkSize, &trafficWriter{Writer: dst, add: add}, src)
 }

@@ -17,7 +17,7 @@ const (
 // copyRelay keeps quiet directions small and grows for sustained full reads.
 // Sustained small reads return the large buffer before the next blocking read.
 // It does not change deadlines or wait to fill a buffer before forwarding data.
-func copyRelay(dst io.Writer, src io.Reader) error {
+func copyRelay(bulkSize int, dst io.Writer, src io.Reader) error {
 	buf := pool.GetBuffer(relayBufferSmall)
 	defer func() { pool.PutBuffer(buf) }()
 	fullReads, smallReads := 0, 0
@@ -55,7 +55,7 @@ func copyRelay(dst io.Writer, src io.Reader) error {
 				fullReads = 0
 			}
 			if fullReads == 2 {
-				size = relayBufferLarge
+				size = bulkSize
 			}
 		} else {
 			if n < relayBufferSmall {

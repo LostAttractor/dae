@@ -102,6 +102,14 @@ func WriteStreamRequest(buf *bytes.Buffer, streamRequest *StreamRequest) error {
 	return socks5.WriteAddr(streamRequest.Destination, buf)
 }
 
+// PreferredWriteSize leaves room for the header in a pooled smux stream frame.
+func (c *Conn) PreferredWriteSize() int {
+	if c.layer != netproxy.LayerSMUX || c.udp {
+		return 0
+	}
+	return smuxMaxFrame - smuxHeaderSize
+}
+
 func (c *Conn) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()

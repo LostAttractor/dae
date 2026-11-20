@@ -31,7 +31,7 @@ func BenchmarkRelayIdleMemory(b *testing.B) {
 					for range directions {
 						workers.Go(func() {
 							reads := 0
-							_ = copyRelay(io.Discard, relayReadFunc(func(p []byte) (int, error) {
+							_ = copyRelay(relayBufferLarge, io.Discard, relayReadFunc(func(p []byte) (int, error) {
 								if bulk && reads < 2 {
 									reads++
 									return len(p), nil
@@ -68,7 +68,7 @@ func BenchmarkCopyRelay(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			for b.Loop() {
-				if err := copyRelay(io.Discard, bytes.NewReader(payload)); err != nil {
+				if err := copyRelay(relayBufferLarge, io.Discard, bytes.NewReader(payload)); err != nil {
 					b.Fatal(err)
 				}
 			}

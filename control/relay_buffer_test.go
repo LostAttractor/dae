@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"testing"
+
+	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
 type relayReadFunc func([]byte) (int, error)
@@ -25,7 +28,7 @@ func TestCopyRelayAdaptsToTraffic(t *testing.T) {
 		want.Write(chunk)
 	}
 	var initial, largest, last int
-	err := copyRelay(&got, relayReadFunc(func(p []byte) (int, error) {
+	err := copyRelay(relayBufferLarge, &got, relayReadFunc(func(p []byte) (int, error) {
 		if initial == 0 {
 			initial = len(p)
 		}
@@ -49,6 +52,51 @@ func TestCopyRelayAdaptsToTraffic(t *testing.T) {
 	}
 }
 
+type relaySizedConn struct {
+	*relayTestConn
+	size int
+}
+
+func (c *relaySizedConn) PreferredWriteSize() int { return c.size }
+
+func TestRelayBulkSizeThroughTracking(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		hint, want int
+	}{
+		{"smux payload", relayBufferLarge - 8, relayBufferLarge - 8},
+		{"no hint", 0, relayBufferLarge},
+		{"negative hint", -1, relayBufferLarge},
+		{"undersized hint", relayBufferSmall - 1, relayBufferLarge},
+		{"oversized hint", math.MaxInt, relayBufferLarge},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			src := relayTestNewConn()
+			reads := 0
+			src.read = func(p []byte) (int, error) {
+				reads++
+				if reads <= 2 {
+					if len(p) != relayBufferSmall {
+						t.Fatalf("initial buffer = %d, want %d", len(p), relayBufferSmall)
+					}
+					return len(p), nil
+				}
+				if len(p) != test.want {
+					t.Fatalf("bulk buffer = %d, want %d", len(p), test.want)
+				}
+				return 0, io.EOF
+			}
+			dst := netproxy.TrackConn(&relaySizedConn{relayTestNewConn(), test.hint}, func() {})
+			defer dst.Close()
+			var counted uint64
+			err := relayEndpointDirection(&relayEndpoint{conn: dst}, &relayEndpoint{conn: src}, func(n uint64) { counted += n })
+			if err != nil || counted != 2*relayBufferSmall {
+				t.Fatalf("counted %d bytes, error %v", counted, err)
+			}
+		})
+	}
+}
+
 func TestCopyRelayIOResults(t *testing.T) {
 	failure := errors.New("connection failed")
 	for _, test := range []struct {
@@ -66,7 +114,7 @@ func TestCopyRelayIOResults(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			reads := 0
-			err := copyRelay(relayWriteFunc(func(p []byte) (int, error) {
+			err := copyRelay(relayBufferLarge, relayWriteFunc(func(p []byte) (int, error) {
 				if string(p) != "abc" {
 					t.Fatalf("forwarded %q, want abc", p)
 				}
