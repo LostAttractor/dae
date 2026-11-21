@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -112,6 +113,29 @@ if '--dry-run' in args:
     def test_registry_failure_cannot_update_tags(self):
         self.assertNotEqual(self.publish(FIXTURE_FAIL_DRY_RUN='1').returncode, 0)
         self.assertEqual(self.calls(), [['buildx', 'imagetools', 'create', '--dry-run', *self.references]])
+
+
+class BuildContextTest(unittest.TestCase):
+    def test_docker_sends_build_inputs_only(self):
+        if not shutil.which('docker') or subprocess.run(
+                ['docker', 'version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            self.skipTest('Docker daemon unavailable')
+        with tempfile.TemporaryDirectory(prefix='dae-context-') as temp:
+            context = Path(temp) / 'src'
+            output = Path(temp) / 'output'
+            context.mkdir()
+            shutil.copyfile(ROOT / '.dockerignore', context / '.dockerignore')
+            (context / 'Dockerfile').write_text('FROM scratch\nCOPY . /\n')
+            included = {'Makefile', 'main.go', 'web/src/app.ts', 'plugins.cfg.example', 'third_party/module/go.mod'}
+            excluded = {'config.dae', 'web/.env.local', 'web/.npmrc', 'local.key', 'private.json',
+                        'web/src/public/local.html', 'build/backup.go', 'internal/webui/assets/local.js'}
+            for name in included | excluded:
+                path = context / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('fixture')
+            subprocess.run(['docker', 'buildx', 'build', '--network=none', '--output', f'type=local,dest={output}',
+                            str(context)], check=True, capture_output=True)
+            self.assertEqual({p.relative_to(output).as_posix() for p in output.rglob('*') if p.is_file()}, included)
 
 
 if __name__ == '__main__':

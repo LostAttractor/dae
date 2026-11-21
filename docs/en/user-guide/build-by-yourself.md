@@ -26,6 +26,9 @@ make
 
 Pinned third-party forks live as Git submodules: `third_party/go-yamux`, `third_party/quic-go`, `third_party/quickjs-go` (a fork of [buke/quickjs-go](https://github.com/buke/quickjs-go)), and `kern/headers`. After switching revisions, run `git submodule update --init --recursive`. `make` initializes missing submodules automatically, but you must initialize them manually before running `go` or `docker build` directly.
 
+Make writes plugin registrations and generated eBPF objects into the checkout.
+Use separate worktrees when building different plugin selections or eBPF configurations concurrently.
+
 ### NixOS and Flake builds
 
 - **Dev shell**: Run `direnv allow && make` (or `nix-shell --run make`). Regular builds may link against host libc.
@@ -162,7 +165,7 @@ scripts/check-static.sh dae
 
 ### Docker
 
-The Dockerfile builds static musl binaries in an Ubuntu/Clang 23 stage and copies only the daemon into the final Alpine image. No config, service files, or Geo data are bundled. Local `go.work` and `plugins.cfg` are excluded from the build context. Pass `--build-arg VERSION=...` to set the embedded version.
+The Dockerfile builds static musl binaries in an Ubuntu/Clang 23 stage and copies only the daemon into the final Alpine image. `.dockerignore` lists the build inputs sent to the builder, including the versioned `plugins.cfg.example`. Local deployment settings, dotenv files, and previous Web output stay outside the build context. Pass `--build-arg VERSION=...` to set the embedded version.
 
 Default entrypoint command is `dae run -c /etc/dae/config.dae`. Mount your config (and optional Geo data) from the host:
 
