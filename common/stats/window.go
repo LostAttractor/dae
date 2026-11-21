@@ -125,3 +125,60 @@ func trimTimePoints(points []time.Time, cutoff time.Time) []time.Time {
 	}
 	return points
 }
+
+// groupSwitches tracks cumulative and 24-hour rolling node selection switch
+// events for an outbound group. availabilityStore.mu serializes all access.
+type groupSwitches struct {
+	failoversTotal int64
+	reselectsTotal int64
+	manualTotal    int64
+	failoverTimes  []time.Time
+	reselectTimes  []time.Time
+	manualTimes    []time.Time
+	lastSwitchAt   time.Time
+	lastFailoverAt time.Time
+}
+
+func (g *groupSwitches) record(now time.Time, reason api.SelectionSwitchReason) {
+	switch reason {
+	case api.SelectionSwitchFailover:
+		g.failoversTotal++
+		g.failoverTimes = append(g.failoverTimes, now)
+		g.lastFailoverAt = now
+	case api.SelectionSwitchReselect:
+		g.reselectsTotal++
+		g.reselectTimes = append(g.reselectTimes, now)
+	case api.SelectionSwitchManual:
+		g.manualTotal++
+		g.manualTimes = append(g.manualTimes, now)
+	default:
+		return
+	}
+	g.lastSwitchAt = now
+	g.prune(now.Add(-recentAvailabilityDuration))
+}
+
+func (g *groupSwitches) prune(cutoff time.Time) {
+	g.failoverTimes = trimTimePoints(g.failoverTimes, cutoff)
+	g.reselectTimes = trimTimePoints(g.reselectTimes, cutoff)
+	g.manualTimes = trimTimePoints(g.manualTimes, cutoff)
+}
+
+func (g *groupSwitches) snapshot(now time.Time) api.SelectionSwitches {
+	g.prune(now.Add(-recentAvailabilityDuration))
+	failovers24h := int64(len(g.failoverTimes))
+	reselects24h := int64(len(g.reselectTimes))
+	manual24h := int64(len(g.manualTimes))
+	return api.SelectionSwitches{
+		Total:               g.failoversTotal + g.reselectsTotal + g.manualTotal,
+		FailoversTotal:      g.failoversTotal,
+		ReselectsTotal:      g.reselectsTotal,
+		ManualSwitchesTotal: g.manualTotal,
+		Recent24h:           failovers24h + reselects24h + manual24h,
+		Failovers24h:        failovers24h,
+		Reselects24h:        reselects24h,
+		ManualSwitches24h:   manual24h,
+		LastSwitchAt:        g.lastSwitchAt,
+		LastFailoverAt:      g.lastFailoverAt,
+	}
+}

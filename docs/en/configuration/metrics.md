@@ -27,6 +27,8 @@ scrape_configs:
 | `dae_process_traffic_bytes_total` | `network`, `direction` | Process-lifetime payload bytes (includes observed kernel-direct TCP/UDP payload); shared with global status. |
 | `dae_group_connections_total` | `outbound`, `network` | Process-lifetime userspace connections per outbound group, including retired paths. |
 | `dae_group_traffic_bytes_total` | `outbound`, `network`, `direction` | Process-lifetime payload bytes per outbound group, including retired paths. |
+| `dae_group_selection_switches_total` | `outbound`, `reason` | Cumulative outbound group node selection switches by `reason` (`failover`, `reselect`, `manual`); automatic reasons count once per network (`tcp4`/`tcp6`/`udp4`/`udp6`) whose selected node changes (excluding per-connection `random` groups), while `manual` counts once per selector change; retained across reloads for active groups and shared with status `switches`. |
+| `dae_group_timestamp_seconds` | `outbound`, `event` | Unix timestamp of group availability and selection events (`available_since`, `failure_started`, `last_switch`, `last_failover`). |
 
 - Retiring detailed path counters or replacing nodes never reduces process or group totals.
 - Removing a group hides its series; re-adding it resumes its previous totals, including connections that drained while the group was absent.

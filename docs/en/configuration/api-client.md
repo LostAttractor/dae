@@ -119,11 +119,12 @@ dae unstable-20261119  HEALTHY  up 28m17s
 Conns   116/3900 userspace · direct 8/120 (6.9%/3.1%), fallback 3
 
 ── Groups ──────────────────────────────────────────────────────────────
-GROUP     STATE  24H      1H          CONNS                   SELECTED
-proxy_hk  UP     100.00%  ......++++  0/100 (0.0%/2.5%)       Hong Kong 2
-proxy_jp  UP     100.00%  ......++++  108/3780 (93.1%/94.5%)  lightsail
+GROUP     STATE  24H      1H          SW 24H       CONNS                   SELECTED
+proxy_hk  UP     100.00%  ......++++  0            0/100 (0.0%/2.5%)       Hong Kong 2
+proxy_jp  UP     100.00%  ......++++  2 (2 fail)   108/3780 (93.1%/94.5%)  lightsail
 ```
 
+- **`SW 24H`**: Node selection switches over the rolling 24-hour window (highlighting failovers such as `2 fail` or `3 (2 fail)`, manual-only changes as `1 manual`, `0` when none, and `-` for unchecked, `fixed`, or `random` groups; dropped first on very narrow terminals). Automatic switches (`failover`/`reselect`) count once per network (`tcp4`, `tcp6`, `udp4`, `udp6`) whose selected node changes—so a dual-stack failover changing both `tcp4` and `tcp6` counts as `2`—while `random` per-connection policies are excluded and manual selector switches count once per group change.
 - **`CONNS` and `fallback`**: Active/lifetime connections plus share of daemon-wide userspace counts (omitted under 80 columns). `fallback` is a single process-lifetime counter of userspace direct-fallback connections (excluding eBPF-forwarded direct flows; survives reload, resets on restart; not a live count).
 - **`SELECTED`**: Reflects `selected_node_ids` for confirmed or currently selected networks (`unknown`/`unsupported` networks without a selection are omitted). A shared selection prints just the node name; mixed selections join with semicolons (`ipv4:`, `ipv6:`, `tcp:`, `udp:`, or explicit network names). Missing selection shows `-`; `random` indicates per-connection selection. Existing connections keep prior nodes.
 - **`STATE`, `24H`, `1H`**: Current state, time-weighted availability, and ten 6-minute buckets (`+`/`x`/`.` in plain text; green/red/gray dots in color). Unchecked groups show `N/A` and `-`.
@@ -292,7 +293,7 @@ Wire rules and verification specifics:
 
 ## Snapshot semantics and TUI integration
 
-`GET /api/status` uses schema `18`. It is an observational snapshot (not a cross-subsystem transaction), so health checks and selections may update slightly out of phase. Clients ignore additive fields and reject unsupported schemas, `null` bodies, duplicate JSON keys, and type mismatches; requests reject unknown fields.
+`GET /api/status` uses schema `19`. It is an observational snapshot (not a cross-subsystem transaction), so health checks and selections may update slightly out of phase. Clients ignore additive fields and reject unsupported schemas, `null` bodies, duplicate JSON keys, and type mismatches; requests reject unknown fields.
 
 | Field | Semantics |
 | --- | --- |
@@ -304,7 +305,7 @@ Wire rules and verification specifics:
 | `networks` | Per-network stats in fixed order `tcp4`, `tcp6`, `udp4`, `udp6` |
 | `tables` | Kernel tables and userspace pools (`scope`, `on_full`, optional `error` and `alert`; `limit: 0` = unlimited); `domain-registry` `used`/`limit` are estimated bytes & budget, `breakdown.pairs` counts pairs, `domains`/`ips`/`ipv4`/`ipv6` count distinct names/IPs (`ips = ipv4 + ipv6`), `gc` counts time-collected pairs; `domain-kernel` `candidates` counts pre-capacity IPs |
 | `buffer_memory` | Process-wide body buffer memory budget (present even with no active plugins) |
-| `groups` | Outbound group policy, criticality, health, stats, nodes, and `selected_node_ids` (same 4-network order; `""` = unselected) |
+| `groups` | Outbound group policy, criticality, health, availability (including 24h/lifetime `switches`), stats, nodes, and `selected_node_ids` (same 4-network order; `""` = unselected) |
 | `groups[].nodes[].support` | Learned capability per network (`unknown`, `confirmed`, `unsupported`), distinct from current health |
 | `plugins` | Instance state, counts, and admin-only `details` (Surge exposes `enabled`, `modules`, `runtimes`) |
 

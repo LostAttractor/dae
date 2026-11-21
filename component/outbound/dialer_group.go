@@ -57,7 +57,7 @@ type DialerGroup struct {
 	networkAvailable  [common.NetworkTypeCount]bool
 	networkElecting   [common.NetworkTypeCount]bool
 	availabilityKnown bool
-	statsDeferred     bool
+	statsDeferred     atomic.Bool
 	startupReady      chan struct{}
 	startupReadyOnce  sync.Once
 	observers         map[*connectivityObserver]struct{}
@@ -353,7 +353,7 @@ func (g *DialerGroup) DeferStats() {
 	if g.checksStarted {
 		return
 	}
-	g.statsDeferred = true
+	g.statsDeferred.Store(true)
 	for _, d := range g.Dialers {
 		d.DeferStats()
 	}
@@ -363,7 +363,7 @@ func (g *DialerGroup) DeferStats() {
 func (g *DialerGroup) PublishStats() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.statsDeferred {
+	if !g.statsDeferred.Load() {
 		return
 	}
 	for _, d := range g.Dialers {
@@ -372,7 +372,13 @@ func (g *DialerGroup) PublishStats() {
 	if g.availabilityKnown {
 		stats.DefaultStore.RecordGroup(g.Name, g.anyNetworkAvailable())
 	}
-	g.statsDeferred = false
+	g.statsDeferred.Store(false)
+}
+
+func (g *DialerGroup) recordSelectionSwitch(reason api.SelectionSwitchReason) {
+	if !g.statsDeferred.Load() {
+		stats.DefaultStore.RecordGroupSelectionSwitch(g.Name, reason)
+	}
 }
 
 func (g *DialerGroup) Connectivity() (api.GroupState, api.GroupAvailability) {
@@ -402,7 +408,7 @@ func (g *DialerGroup) recordAvailability(previous, available bool) {
 		}
 	}
 	g.availabilityKnown = true
-	if !g.statsDeferred {
+	if !g.statsDeferred.Load() {
 		stats.DefaultStore.RecordGroup(g.Name, available)
 	}
 }

@@ -393,6 +393,9 @@
           "seen": {
             "type": "boolean"
           },
+          "switches": {
+            "$ref": "#/components/schemas/SelectionSwitches"
+          },
           "up_ratio": {
             "format": "double",
             "type": "number"
@@ -411,7 +414,63 @@
           "checks_failed",
           "checks_since_alive",
           "recent_24h",
-          "recent"
+          "recent",
+          "switches"
+        ],
+        "type": "object"
+      },
+      "SelectionSwitches": {
+        "properties": {
+          "failovers_24h": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failovers_total": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_failover_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_switch_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "manual_switches_24h": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "manual_switches_total": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recent_24h": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reselects_24h": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reselects_total": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "failovers_total",
+          "reselects_total",
+          "manual_switches_total",
+          "recent_24h",
+          "failovers_24h",
+          "reselects_24h",
+          "manual_switches_24h"
         ],
         "type": "object"
       },
@@ -1297,7 +1356,7 @@
             "type": "array"
           },
           "schema": {
-            "const": 18,
+            "const": 19,
             "format": "int64",
             "type": "integer"
           },
@@ -1728,7 +1787,7 @@
     }
   },
   "info": {
-    "description": "Status schema 17. Tables report kernel and userspace capacity, full-table behavior, optional usage errors and server-computed alerts; a full LRU table normally evicts rather than rejecting new entries. Direct fallback connections are a single process-lifetime counter outside path statistics. Node latency includes successful probes only; selection reports degradation and scoring independently. Domain tables report the estimated retained history bytes and its budget, domain/IP and pair counts, kernel candidates and time-based GC. User and administrator APIs on api.listen, disabled by default. A port binds configured LAN interfaces; an explicit IP:port binds that address. The mode-0600 Unix socket always provides local administration. Administrator credentials include user privileges. Device identity is independent of privileges and requires verified LAN ingress. Mutations require X-Dae-API: 1. JSON APIs reject query parameters. web_origins restricts all browser origins, defaulting to same-origin; cross-site management requests are rejected. Browsers use HttpOnly session cookies, tools use raw keys. Reverse proxies require HTTPS upstream, the literal upstream Host, preserved Origin and X-Dae-Proxy: 1. Forwarding headers only remove LAN/self and browser-trust-proof capabilities; they never grant identity. Plain HTTP is limited to CA bootstrap operations. A challenge proof requires HTTPS. Unix peer credentials authorize local administration independently of TCP security schemes.",
+    "description": "Status schema 19. Tables report kernel and userspace capacity, full-table behavior, optional usage errors and server-computed alerts; a full LRU table normally evicts rather than rejecting new entries. Direct fallback connections are a single process-lifetime counter outside path statistics. Node latency includes successful probes only; selection reports degradation and scoring independently. Domain tables report the estimated retained history bytes and its budget, domain/IP and pair counts, kernel candidates and time-based GC. User and administrator APIs on api.listen, disabled by default. A port binds configured LAN interfaces; an explicit IP:port binds that address. The mode-0600 Unix socket always provides local administration. Administrator credentials include user privileges. Device identity is independent of privileges and requires verified LAN ingress. Mutations require X-Dae-API: 1. JSON APIs reject query parameters. web_origins restricts all browser origins, defaulting to same-origin; cross-site management requests are rejected. Browsers use HttpOnly session cookies, tools use raw keys. Reverse proxies require HTTPS upstream, the literal upstream Host, preserved Origin and X-Dae-Proxy: 1. Forwarding headers only remove LAN/self and browser-trust-proof capabilities; they never grant identity. Plain HTTP is limited to CA bootstrap operations. A challenge proof requires HTTPS. Unix peer credentials authorize local administration independently of TCP security schemes.",
     "title": "dae runtime API",
     "version": "1.0.0"
   },

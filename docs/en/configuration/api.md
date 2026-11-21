@@ -170,7 +170,7 @@ General request contract:
 | --- | --- |
 | `PUT /api/session` | Raw HTTPS Bearer key → `200` `{role, expires_at}` + HttpOnly session cookie; rejects existing sessions, anonymous LAN, and Unix access |
 | `DELETE /api/session` | Empty body → `204`; clears browser session cookie without revoking copied sessions |
-| `GET /api/status` | User: global runtime status (schema `18`) |
+| `GET /api/status` | User: global runtime status (schema `19`) |
 | `GET /api/device` | Caller IP, MAC, sets (`name`, `description`, `joined`), and MITM state (`enabled`, `override`, `default`, `ca_fingerprint`); `403` if MAC unknown |
 | `GET /api/device/status` | Verified direct LAN only: caller device settings and MAC-attributed userspace upstream stats |
 | `POST /api/device/mitm-tests` | Empty body → `201` with browser challenge URLs; does not change MITM settings |
@@ -218,7 +218,7 @@ In MITM state, `override: null` means config inheritance and `default` shows the
 
 ### Status snapshot and plugins
 
-- **Schema and transport**: Daemon status uses schema `18` at `/api/status` over `/var/run/dae.sock` (no `api.listen` needed) for `dae status`, `dae plugins status`, and plugin commands. Use matching CLI and daemon versions.
+- **Schema and transport**: Daemon status uses schema `19` at `/api/status` over `/var/run/dae.sock` (no `api.listen` needed) for `dae status`, `dae plugins status`, and plugin commands. Use matching CLI and daemon versions.
 - **Fallback & tables**: Top-level `direct_fallback_connections` counts process-lifetime no-connectivity fallbacks to direct established in userspace (excluding eBPF-forwarded direct flows; not on path/group/node stats). `tables` lists kernel tables and userspace pools with `scope` (`kernel`/`userspace`), `on_full` (`evict`/`reject`/`omit`/`unlimited`), optional `error` (nonempty means `used` is unavailable, not zero), and optional `alert` (`level`: `warning`/`degraded`, `message`). `limit: 0` means unlimited. Domain tables add time-based GC, kernel `candidates`, and `pending` changes; `domain-registry` `used`/`limit` are estimated history bytes and budget (not RSS), with `breakdown` (`pairs`, `domains`, `ips`, `ipv4`, `ipv6`, `gc`, `incomplete_buckets`, `omitted_pairs`).
 - **Plugins & filtering**: `compiled_plugins` lists registered plugin types (excluding the system MITM diagnostic). `plugins` lists accepted instances (`id`, `type`, `enabled`, lifecycle state, rule counts, including disabled instances and system diagnostic). `declared_scopes` vs effective `scopes` reflect the HTTP switch (disabled instances report zero and no `details`). `http_active` means effective scopes can process HTTP (not a guarantee of device capture or worker health); when inactive, `http_reason` is `disabled`, `no_scopes`, `mitm_disabled`, `prepared`, `draining`, or `unavailable`.
 - **Role visibility & CLI**: User and anonymous LAN callers keep stats and common plugin state but omit all `plugins[].details` (full plugin reports and script notifications require admin; automatic plugin state excludes config credentials while notifications keep script-authored text). `dae plugins status --json` prints process-wide `compiled_plugins`, `buffer_memory`, and full `plugins` even when empty or filtered; `dae plugins <type> status --instance <ID>` selects one instance; plain `dae status` omits plugin details. Node latencies include successful samples only; automatic groups expose degradation and scoring in `selection`. Failed reloads leave accepted plugin state unchanged.

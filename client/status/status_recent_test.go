@@ -52,14 +52,32 @@ func TestRecentGroupOverviewAndTrends(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("want a header and one single-line group row:\n%s", got)
 	}
-	if header := strings.Join(strings.Fields(lines[0]), " "); header != "GROUP STATE 24H 1H CONNS SELECTED" {
+	if header := strings.Join(strings.Fields(lines[0]), " "); header != "GROUP STATE 24H 1H SW 24H CONNS SELECTED" {
 		t.Fatalf("unclear column labels: %s", header)
 	}
-	if overview := strings.Join(strings.Fields(lines[1]), " "); overview != "proxy UP 99.92% +.x....... 31/0 HK-01" {
+	if overview := strings.Join(strings.Fields(lines[1]), " "); overview != "proxy UP 99.92% +.x....... 0 31/0 HK-01" {
 		t.Fatalf("selection or counters missing: %s", overview)
 	}
 	if text.StringWidthWithoutEscSequences(lines[1]) > 96 {
 		t.Fatalf("ordinary group does not fit 96 columns:\n%s", got)
+	}
+}
+
+func TestRecentGroupSwitchesColumn(t *testing.T) {
+	withoutStatusColors(t)
+	withStatusTerminalWidth(t, 120)
+	failoverGroup := recentTestGroup()
+	failoverGroup.Name = "failover_grp"
+	failoverGroup.Availability.Switches = api.SelectionSwitches{Recent24h: 3, Failovers24h: 2, Reselects24h: 1}
+	manualGroup := recentTestGroup()
+	manualGroup.Name = "selector_grp"
+	manualGroup.Policy = "selector"
+	manualGroup.Availability.Switches = api.SelectionSwitches{Recent24h: 2, ManualSwitches24h: 2}
+	got := renderRecentGroups([]api.GroupStatus{failoverGroup, manualGroup}, api.PathStats{})
+	for _, want := range []string{"3 (2 fail)", "2 manual"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing switch summary %q:\n%s", want, got)
+		}
 	}
 }
 
@@ -206,7 +224,7 @@ func TestRecentUncheckedAndUnobservedGroups(t *testing.T) {
 	group.Connectivity = api.GroupStateChecking
 	group.SelectedNodeIDs = api.NetworkValues[string]{}
 	got = renderRecentGroups([]api.GroupStatus{group}, api.PathStats{})
-	if !strings.Contains(strings.Join(strings.Fields(got), " "), "CHECKING - +.x....... 31/0 -") || strings.Contains(got, "99.92%") {
+	if !strings.Contains(strings.Join(strings.Fields(got), " "), "CHECKING - +.x....... - 31/0 -") || strings.Contains(got, "99.92%") {
 		t.Fatalf("unobserved group shows stale availability:\n%s", got)
 	}
 }

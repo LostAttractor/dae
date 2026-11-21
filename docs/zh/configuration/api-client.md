@@ -119,11 +119,12 @@ dae unstable-20261119  HEALTHY  up 28m17s
 Conns   116/3900 userspace · direct 8/120 (6.9%/3.1%), fallback 3
 
 ── Groups ──────────────────────────────────────────────────────────────
-GROUP     STATE  24H      1H          CONNS                   SELECTED
-proxy_hk  UP     100.00%  ......++++  0/100 (0.0%/2.5%)       香港 2
-proxy_jp  UP     100.00%  ......++++  108/3780 (93.1%/94.5%)  lightsail
+GROUP     STATE  24H      1H          SW 24H       CONNS                   SELECTED
+proxy_hk  UP     100.00%  ......++++  0            0/100 (0.0%/2.5%)       香港 2
+proxy_jp  UP     100.00%  ......++++  2 (2 fail)   108/3780 (93.1%/94.5%)  lightsail
 ```
 
+- **`SW 24H`**：过去 24 小时滚动窗口内的选路切换次数（包含故障转移时标出如 `2 fail` 或 `3 (2 fail)`，仅手动切换显示 `1 manual`，无切换显示 `0`，无检查、`fixed` 或 `random` 组显示 `-`；终端过窄时最先折叠）。自动切换（`failover`/`reselect`）按**每个实际发生节点变更的网络（`tcp4`、`tcp6`、`udp4`、`udp6`）**各计 1 次——因此双栈故障同时切换 `tcp4` 与 `tcp6` 会记为 `2`；逐连接选路的 `random` 策略不计入自动切换；手动 selector 切换每次组切换计 1 次。
 - **`CONNS` 与 `fallback`**：显示活动/累计连接数及占全局用户态连接的比例（终端不足 80 列时省去占比）。`fallback` 是单一的进程级用户态 direct 回退累计值（不含 eBPF 直接转发的 fallback 流，跨 reload 保留，重启清零，不代表当前正在 fallback 的连接数）。
 - **`SELECTED`**：按 `selected_node_ids` 展示已确认支持或已有选择的网络（省略无选择的 `unknown`/`unsupported` 网络）。各网络一致时只显示节点名；不一致时以分号拼接（`ipv4:`、`ipv6:`、`tcp:`、`udp:` 或具体网络名）。无选择显示 `-`，逐连接随机选择显示 `random`。已有连接保持原节点。
 - **`STATE`、`24H`、`1H`**：当前状态、时间加权可用率和 10 个 6 分钟连通性桶（无色 `+`/`x`/`.`，彩色绿/红/灰空心点）。无连通性检查的组显示 `N/A` 与 `-`。
@@ -292,7 +293,7 @@ HTTP 状态码契约（客户端应按状态码而非英文错误文案处理；
 
 ## 状态字段与 Go / TUI 集成
 
-`GET /api/status` 当前 schema 为 `18`。状态是观察快照而非跨子系统事务，探测与选路可能先后更新。客户端容忍新增字段，拒绝不支持的 schema、`null` 响应、重复 JSON 键与类型错误；请求拒绝未知字段。
+`GET /api/status` 当前 schema 为 `19`。状态是观察快照而非跨子系统事务，探测与选路可能先后更新。客户端容忍新增字段，拒绝不支持的 schema、`null` 响应、重复 JSON 键与类型错误；请求拒绝未知字段。
 
 | 字段 | 语义 |
 | --- | --- |
@@ -304,7 +305,7 @@ HTTP 状态码契约（客户端应按状态码而非英文错误文案处理；
 | `networks` | 分网络统计，固定顺序 `tcp4`、`tcp6`、`udp4`、`udp6` |
 | `tables` | 内核表与用户态资源池（`scope`、`on_full`、可选 `error` 与 `alert`；`limit: 0` 无上限）；`domain-registry` 的 `used`/`limit` 为估算字节与预算，`breakdown.pairs` 计配对数，`domains`/`ips`/`ipv4`/`ipv6` 为去重计数（`ips = ipv4 + ipv6`），`gc` 为时间回收数；`domain-kernel` 的 `candidates` 为容量筛选前候选 IP 数 |
 | `buffer_memory` | 进程级 body buffer 内存预算（无活动插件时也存在） |
-| `groups` | 出站组策略、关键性、健康、统计、节点及 `selected_node_ids`（同四网络顺序；`""` 表示未选中） |
+| `groups` | 出站组策略、关键性、健康、可用性（含 24h/累计 `switches`）、统计、节点及 `selected_node_ids`（同四网络顺序；`""` 表示未选中） |
 | `groups[].nodes[].support` | 按网络学到的能力（`unknown`、`confirmed`、`unsupported`），独立于当前健康 |
 | `plugins` | 插件实例状态、计数及管理员专用 `details`（Surge 含 `enabled`、`modules`、`runtimes`） |
 

@@ -9,6 +9,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/dae/api"
 )
 
 func recordAvailability(recent *recentAvailability, at time.Time, alive, checked bool) {
@@ -64,5 +66,26 @@ func TestRecentAvailabilityKeepsCheckAtFirstObservation(t *testing.T) {
 	got := recent.snapshot(now, now)
 	if got.ChecksTotal != 1 || got.ChecksFailed != 1 {
 		t.Fatalf("checks = %d/%d, want failures/total 1/1", got.ChecksFailed, got.ChecksTotal)
+	}
+}
+
+func TestGroupSwitchesTrailing24Hours(t *testing.T) {
+	now := time.Date(2026, time.August, 7, 12, 0, 0, 0, time.UTC)
+	var sw groupSwitches
+	sw.record(now.Add(-25*time.Hour), api.SelectionSwitchFailover) // outside 24h window
+	sw.record(now.Add(-24*time.Hour), api.SelectionSwitchFailover) // inclusive boundary
+	sw.record(now.Add(-2*time.Hour), api.SelectionSwitchReselect)
+	sw.record(now.Add(-time.Hour), api.SelectionSwitchFailover)
+	sw.record(now.Add(-10*time.Minute), api.SelectionSwitchManual)
+
+	got := sw.snapshot(now)
+	if got.Total != 5 || got.FailoversTotal != 3 || got.ReselectsTotal != 1 || got.ManualSwitchesTotal != 1 {
+		t.Fatalf("cumulative switches = %+v", got)
+	}
+	if got.Recent24h != 4 || got.Failovers24h != 2 || got.Reselects24h != 1 || got.ManualSwitches24h != 1 {
+		t.Fatalf("24h switches = %+v", got)
+	}
+	if !got.LastFailoverAt.Equal(now.Add(-time.Hour)) || !got.LastSwitchAt.Equal(now.Add(-10*time.Minute)) {
+		t.Fatalf("switch timestamps = %+v", got)
 	}
 }

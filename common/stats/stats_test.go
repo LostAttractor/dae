@@ -244,6 +244,26 @@ func TestRecordGroup_Snapshot(t *testing.T) {
 	if v, ok := collectedMetricValue(t, store, "dae_group_timestamp_seconds", map[string]string{"outbound": name, "event": "failure_started"}); !ok || v == 0 {
 		t.Error("group failure_started timestamp should be set")
 	}
+	store.RecordGroupSelectionSwitch(name, api.SelectionSwitchFailover)
+	store.RecordGroupSelectionSwitch(name, api.SelectionSwitchReselect)
+	store.RecordGroupSelectionSwitch(name, api.SelectionSwitchManual)
+	avail = store.GetGroup(name)
+	if avail.Switches.Total != 3 || avail.Switches.Failovers24h != 1 || avail.Switches.Reselects24h != 1 || avail.Switches.ManualSwitches24h != 1 {
+		t.Fatalf("group switches snapshot = %+v", avail.Switches)
+	}
+	if avail.Switches.LastFailoverAt.IsZero() || avail.Switches.LastSwitchAt.IsZero() {
+		t.Fatalf("group switch timestamps should be set: %+v", avail.Switches)
+	}
+	for _, reason := range []string{"failover", "reselect", "manual"} {
+		if v, ok := collectedMetricValue(t, store, "dae_group_selection_switches_total", map[string]string{"outbound": name, "reason": reason}); !ok || v != 1 {
+			t.Errorf("dae_group_selection_switches_total{reason=%s} = %v (%v), want 1", reason, v, ok)
+		}
+	}
+	for _, event := range []string{"last_switch", "last_failover"} {
+		if v, ok := collectedMetricValue(t, store, "dae_group_timestamp_seconds", map[string]string{"outbound": name, "event": event}); !ok || v == 0 {
+			t.Errorf("dae_group_timestamp_seconds{event=%s} = %v (%v), want nonzero", event, v, ok)
+		}
+	}
 }
 
 func TestRecordNode_FailureEpisodes(t *testing.T) {

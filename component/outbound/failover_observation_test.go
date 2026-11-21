@@ -9,6 +9,7 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/stats"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 )
 
@@ -142,6 +143,153 @@ func TestFailoverObservesRecoveredSameTierPeer(t *testing.T) {
 		synctest.Wait()
 		if primary.attempts.Load()+peer.attempts.Load() != before {
 			t.Fatal("completed observation enabled periodic failover probes")
+		}
+	})
+}
+
+func TestSelectionSwitchMetricsDistinguishFailoverReselectAndManual(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		primary, backup := new(failoverTransport), new(failoverTransport)
+		primary.delay.Store(int64(10 * time.Millisecond))
+		backup.delay.Store(int64(30 * time.Millisecond))
+		g := newFailoverTestGroup(t, testFailoverPolicy(), nil, true, primary, backup)
+		stats.DefaultStore.Reconcile(nil, map[string]bool{g.Name: true, "manual-selector-metrics": true})
+		t.Cleanup(func() { stats.DefaultStore.Reconcile(nil, nil) })
+
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		if g.SelectedDialer(testNetworkType) != g.Dialers[0] {
+			t.Fatal("initial primary was not selected")
+		}
+		// Initial selection at startup must not count as a switch or failover.
+		if sw := stats.DefaultStore.GetGroup(g.Name).Switches; sw.Total != 0 {
+			t.Fatalf("initial selection counted as switch: %+v", sw)
+		}
+
+		// Primary goes offline -> failover to backup on both TCP4 and TCP6.
+		primary.offline.Store(true)
+		g.Dialers[0].RequestManualCheck()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if g.SelectedDialer(common.NetworkTCP4.NetworkType()) != g.Dialers[1] || g.SelectedDialer(common.NetworkTCP6.NetworkType()) != g.Dialers[1] {
+			t.Fatal("backup did not take over on both families after primary failure")
+		}
+		sw := stats.DefaultStore.GetGroup(g.Name).Switches
+		if sw.FailoversTotal != 2 || sw.Failovers24h != 2 || sw.ReselectsTotal != 0 || sw.LastFailoverAt.IsZero() {
+			t.Fatalf("expected 2 per-network failovers after dual-stack primary failure, got %+v", sw)
+		}
+
+		// Primary recovers and beats backup on latency -> reselect (not failover) on both families.
+		primary.offline.Store(false)
+		g.Dialers[0].RequestManualCheck()
+		time.Sleep(testFailoverPolicy().FailureRecovery + 200*time.Millisecond)
+		synctest.Wait()
+		if g.SelectedDialer(common.NetworkTCP4.NetworkType()) != g.Dialers[0] || g.SelectedDialer(common.NetworkTCP6.NetworkType()) != g.Dialers[0] {
+			t.Fatal("recovered faster primary was not reselected on both families")
+		}
+		sw = stats.DefaultStore.GetGroup(g.Name).Switches
+		if sw.FailoversTotal != 2 || sw.ReselectsTotal != 2 || sw.Total != 4 {
+			t.Fatalf("expected 2 failovers + 2 reselects, got %+v", sw)
+		}
+
+		// Manual selector switch counts under manual_switches.
+		manualGroup := NewDialerGroup(g.Dialers[0].GlobalOption, "manual-selector-metrics", GroupKindSelector,
+			[]*dialer.Dialer{g.Dialers[0], g.Dialers[1]}, emptyAnnotations(2),
+			dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Selector})
+		defer manualGroup.Close()
+		if err := manualGroup.SetSelection(g.Dialers[1].StatsID()); err != nil {
+			t.Fatal(err)
+		}
+		manualSw := stats.DefaultStore.GetGroup("manual-selector-metrics").Switches
+		if manualSw.ManualSwitchesTotal != 1 || manualSw.ManualSwitches24h != 1 || manualSw.FailoversTotal != 0 || manualSw.LastSwitchAt.IsZero() {
+			t.Fatalf("expected 1 manual switch, got %+v", manualSw)
+		}
+	})
+}
+
+func TestSelectionSwitchMetricsCountDualStackFailoverConsistently(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recreate bool
+	}{
+		{name: "warm_peers", recreate: false},
+		{name: "wakeup_peers", recreate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				primary := new(failoverTransport)
+				backupV6 := &failoverTransport{ipv6Only: true}
+				backupV4 := new(failoverTransport)
+				primary.delay.Store(int64(5 * time.Millisecond))
+				backupV6.delay.Store(int64(20 * time.Millisecond))
+				backupV4.delay.Store(int64(20 * time.Millisecond))
+				backupV4.ipv6Offline.Store(true)
+
+				g := newFailoverTestGroup(t, testFailoverPolicy(), nil, tc.recreate, primary, backupV6, backupV4)
+				stats.DefaultStore.Reconcile(nil, map[string]bool{g.Name: true})
+				t.Cleanup(func() { stats.DefaultStore.Reconcile(nil, nil) })
+
+				time.Sleep(200 * time.Millisecond)
+				synctest.Wait()
+				if g.SelectedDialer(common.NetworkTCP4.NetworkType()) != g.Dialers[0] || g.SelectedDialer(common.NetworkTCP6.NetworkType()) != g.Dialers[0] {
+					t.Fatalf("initial primary was not selected on both families: tcp4=%v tcp6=%v",
+						g.SelectedDialer(common.NetworkTCP4.NetworkType()), g.SelectedDialer(common.NetworkTCP6.NetworkType()))
+				}
+
+				primary.offline.Store(true)
+				g.Dialers[0].RequestManualCheck()
+				time.Sleep(200 * time.Millisecond)
+				synctest.Wait()
+
+				if g.SelectedDialer(common.NetworkTCP4.NetworkType()) != g.Dialers[2] || g.SelectedDialer(common.NetworkTCP6.NetworkType()) != g.Dialers[1] {
+					t.Fatalf("expected tcp4->backupV4 and tcp6->backupV6, got tcp4=%v tcp6=%v",
+						g.SelectedDialer(common.NetworkTCP4.NetworkType()), g.SelectedDialer(common.NetworkTCP6.NetworkType()))
+				}
+				sw := stats.DefaultStore.GetGroup(g.Name).Switches
+				if sw.FailoversTotal != 2 || sw.Failovers24h != 2 || sw.ReselectsTotal != 0 || sw.Total != 2 {
+					t.Fatalf("expected consistent per-network count of 2 failovers for %s, got %+v", tc.name, sw)
+				}
+			})
+		})
+	}
+}
+
+func TestSelectionSwitchMetricsIgnoreRandomPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, second := new(failoverTransport), new(failoverTransport)
+		first.delay.Store(int64(5 * time.Millisecond))
+		second.delay.Store(int64(20 * time.Millisecond))
+		policy := testFailoverPolicy()
+		policy.Policy = consts.DialerSelectionPolicy_Random
+		g := newFailoverTestGroup(t, policy, nil, false, first, second)
+		stats.DefaultStore.Reconcile(nil, map[string]bool{g.Name: true})
+		t.Cleanup(func() { stats.DefaultStore.Reconcile(nil, nil) })
+
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		if g.SelectedDialer(common.NetworkTCP4.NetworkType()) != nil || g.SelectedDialer(common.NetworkTCP6.NetworkType()) != nil {
+			t.Fatal("random group must not expose a fixed SelectedDialer")
+		}
+
+		// Taking down either node must not record a failover or reselect.
+		first.offline.Store(true)
+		g.Dialers[0].RequestManualCheck()
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+
+		first.offline.Store(false)
+		g.Dialers[0].RequestManualCheck()
+		time.Sleep(policy.FailureRecovery + 200*time.Millisecond)
+		synctest.Wait()
+
+		second.offline.Store(true)
+		g.Dialers[1].RequestManualCheck()
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+
+		sw := stats.DefaultStore.GetGroup(g.Name).Switches
+		if sw.Total != 0 || sw.FailoversTotal != 0 || sw.ReselectsTotal != 0 || sw.Failovers24h != 0 {
+			t.Fatalf("random policy must not record selection switches, got %+v", sw)
 		}
 	})
 }

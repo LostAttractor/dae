@@ -22,11 +22,36 @@ type Availability struct {
 	Recent24h AvailabilityWindow `json:"recent_24h"`
 }
 
+// SelectionSwitchReason classifies why an outbound group changed its selected node.
+type SelectionSwitchReason string
+
+const (
+	SelectionSwitchFailover SelectionSwitchReason = "failover"
+	SelectionSwitchReselect SelectionSwitchReason = "reselect"
+	SelectionSwitchManual   SelectionSwitchReason = "manual"
+)
+
+// SelectionSwitches summarizes node selection changes for an outbound group
+// over process lifetime and the recent 24-hour observation window.
+type SelectionSwitches struct {
+	Total               int64     `json:"total"`
+	FailoversTotal      int64     `json:"failovers_total"`
+	ReselectsTotal      int64     `json:"reselects_total"`
+	ManualSwitchesTotal int64     `json:"manual_switches_total"`
+	Recent24h           int64     `json:"recent_24h"`
+	Failovers24h        int64     `json:"failovers_24h"`
+	Reselects24h        int64     `json:"reselects_24h"`
+	ManualSwitches24h   int64     `json:"manual_switches_24h"`
+	LastSwitchAt        time.Time `json:"last_switch_at,omitzero"`
+	LastFailoverAt      time.Time `json:"last_failover_at,omitzero"`
+}
+
 // GroupAvailability adds current and recent aggregate connectivity states to
 // the time-weighted availability statistics of an outbound group.
 type GroupAvailability struct {
 	Availability
-	Recent GroupStateWindow `json:"recent"`
+	Recent   GroupStateWindow  `json:"recent"`
+	Switches SelectionSwitches `json:"switches"`
 }
 
 // AvailabilityWindow summarizes availability over a bounded observation

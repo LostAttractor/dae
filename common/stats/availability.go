@@ -20,7 +20,7 @@ import (
 type availabilityStore struct {
 	mu         sync.Mutex
 	nodes      map[string]*nodeStats
-	groups     map[string]*availability
+	groups     map[string]*groupAvailability
 	selections []SelectionMetricsSource
 	metrics    availabilityMetrics
 }
@@ -28,7 +28,7 @@ type availabilityStore struct {
 func newAvailabilityStore() *availabilityStore {
 	return &availabilityStore{
 		nodes:   make(map[string]*nodeStats),
-		groups:  make(map[string]*availability),
+		groups:  make(map[string]*groupAvailability),
 		metrics: newAvailabilityMetrics(),
 	}
 }
@@ -58,11 +58,11 @@ func (s *availabilityStore) Reconcile(activeNodes map[string]NodeIdentity, activ
 	}
 	s.nodes = nodes
 
-	groups := make(map[string]*availability, len(activeGroups))
+	groups := make(map[string]*groupAvailability, len(activeGroups))
 	for name := range activeGroups {
 		group := s.groups[name]
 		if group == nil {
-			group = new(availability)
+			group = new(groupAvailability)
 		}
 		groups[name] = group
 	}
@@ -96,6 +96,11 @@ type availability struct {
 type nodeStats struct {
 	NodeIdentity
 	availability
+}
+
+type groupAvailability struct {
+	availability
+	switches groupSwitches
 }
 
 func (a *availability) record(alive, checked bool, now, failureStartedAt time.Time) {
@@ -234,6 +239,16 @@ func (s *availabilityStore) RecordGroup(name string, available bool) {
 	group.record(available, false, time.Now(), time.Time{})
 }
 
+func (s *availabilityStore) RecordGroupSelectionSwitch(name string, reason api.SelectionSwitchReason) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	group := s.groups[name]
+	if group == nil {
+		return
+	}
+	group.switches.record(time.Now(), reason)
+}
+
 func (s *availabilityStore) GetGroup(name string) api.GroupAvailability {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -245,5 +260,6 @@ func (s *availabilityStore) GetGroup(name string) api.GroupAvailability {
 	return api.GroupAvailability{
 		Availability: group.snapshot(now),
 		Recent:       group.recent.groupWindow(now),
+		Switches:     group.switches.snapshot(now),
 	}
 }

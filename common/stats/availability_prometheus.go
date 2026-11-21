@@ -110,8 +110,14 @@ var (
 	)
 	groupTimestampDesc = prometheus.NewDesc(
 		"dae_group_timestamp_seconds",
-		"Unix timestamp of an outbound group availability event.",
+		"Unix timestamp of an outbound group availability or selection switch event.",
 		[]string{"outbound", "event"},
+		nil,
+	)
+	groupSelectionSwitchesDesc = prometheus.NewDesc(
+		"dae_group_selection_switches_total",
+		"Cumulative outbound group node selection switches by reason.",
+		[]string{"outbound", "reason"},
 		nil,
 	)
 )
@@ -120,7 +126,7 @@ func (s *availabilityStore) describe(ch chan<- *prometheus.Desc) {
 	for _, descriptor := range []*prometheus.Desc{
 		checkLatencyDesc, selectionRankDesc, selectionScoreDesc,
 		nodeAliveDesc, nodeTimestampDesc, nodeChecksDesc, nodeChecksSinceAliveDesc,
-		groupAvailableDesc, groupTimestampDesc,
+		groupAvailableDesc, groupTimestampDesc, groupSelectionSwitchesDesc,
 	} {
 		ch <- descriptor
 	}
@@ -140,6 +146,7 @@ func (s *availabilityStore) collectAvailability(ch chan<- prometheus.Metric) {
 	type groupSnapshot struct {
 		name string
 		api.Availability
+		switches api.SelectionSwitches
 	}
 
 	s.mu.Lock()
@@ -153,10 +160,7 @@ func (s *availabilityStore) collectAvailability(ch chan<- prometheus.Metric) {
 	}
 	groups := make([]groupSnapshot, 0, len(s.groups))
 	for name, group := range s.groups {
-		snapshot := group.snapshot(now)
-		if snapshot.Seen {
-			groups = append(groups, groupSnapshot{name, snapshot})
-		}
+		groups = append(groups, groupSnapshot{name, group.snapshot(now), group.switches.snapshot(now)})
 	}
 	s.mu.Unlock()
 
@@ -173,9 +177,18 @@ func (s *availabilityStore) collectAvailability(ch chan<- prometheus.Metric) {
 	}
 
 	for _, snapshot := range groups {
-		ch <- prometheus.MustNewConstMetric(groupAvailableDesc, prometheus.GaugeValue, boolValue(snapshot.Alive), snapshot.name)
-		ch <- prometheus.MustNewConstMetric(groupTimestampDesc, prometheus.GaugeValue, unixSeconds(snapshot.AliveSince), snapshot.name, "available_since")
-		ch <- prometheus.MustNewConstMetric(groupTimestampDesc, prometheus.GaugeValue, unixSeconds(snapshot.LastFailureStartedAt), snapshot.name, "failure_started")
+		if snapshot.Seen {
+			ch <- prometheus.MustNewConstMetric(groupAvailableDesc, prometheus.GaugeValue, boolValue(snapshot.Alive), snapshot.name)
+			ch <- prometheus.MustNewConstMetric(groupTimestampDesc, prometheus.GaugeValue, unixSeconds(snapshot.AliveSince), snapshot.name, "available_since")
+			ch <- prometheus.MustNewConstMetric(groupTimestampDesc, prometheus.GaugeValue, unixSeconds(snapshot.LastFailureStartedAt), snapshot.name, "failure_started")
+		}
+		if snapshot.Seen || snapshot.switches.Total > 0 {
+			ch <- prometheus.MustNewConstMetric(groupTimestampDesc, prometheus.GaugeValue, unixSeconds(snapshot.switches.LastSwitchAt), snapshot.name, "last_switch")
+			ch <- prometheus.MustNewConstMetric(groupTimestampDesc, prometheus.GaugeValue, unixSeconds(snapshot.switches.LastFailoverAt), snapshot.name, "last_failover")
+		}
+		ch <- prometheus.MustNewConstMetric(groupSelectionSwitchesDesc, prometheus.CounterValue, float64(snapshot.switches.FailoversTotal), snapshot.name, string(api.SelectionSwitchFailover))
+		ch <- prometheus.MustNewConstMetric(groupSelectionSwitchesDesc, prometheus.CounterValue, float64(snapshot.switches.ReselectsTotal), snapshot.name, string(api.SelectionSwitchReselect))
+		ch <- prometheus.MustNewConstMetric(groupSelectionSwitchesDesc, prometheus.CounterValue, float64(snapshot.switches.ManualSwitchesTotal), snapshot.name, string(api.SelectionSwitchManual))
 	}
 }
 

@@ -81,6 +81,27 @@ func recentSelections(group api.GroupStatus) []string {
 	return selections
 }
 
+func recentSwitches(group api.GroupStatus, theme clitable.Theme) string {
+	sw := group.Availability.Switches
+	if sw.Recent24h == 0 {
+		if !group.Availability.Seen || group.Policy == "fixed" || group.Policy == "random" || group.Policy == "" {
+			return "-"
+		}
+		return theme.Dim("0")
+	}
+	if sw.Failovers24h > 0 {
+		textValue := fmt.Sprintf("%d fail", sw.Failovers24h)
+		if sw.Recent24h > sw.Failovers24h {
+			textValue = fmt.Sprintf("%d (%d fail)", sw.Recent24h, sw.Failovers24h)
+		}
+		return theme.Warn(textValue)
+	}
+	if sw.ManualSwitches24h == sw.Recent24h {
+		return fmt.Sprintf("%d manual", sw.ManualSwitches24h)
+	}
+	return fmt.Sprintf("%d", sw.Recent24h)
+}
+
 func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 	width := getStatusTerminalWidth()
 	theme := statusTheme(width)
@@ -107,6 +128,7 @@ func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 			formatGroupConnectivityState(group),
 			ratio,
 			history,
+			recentSwitches(group, theme),
 			connCountsWithShareCell(group.Stats, total, includeShare),
 			strings.Join(selections, "; "),
 		})
@@ -118,8 +140,9 @@ func renderRecentGroups(groups []api.GroupStatus, total api.PathStats) string {
 		{Header: "GROUP", Align: text.AlignLeft, MinWidth: 10, MaxWidth: 20},
 		{Header: "STATE", Align: text.AlignLeft},
 		{Header: "24H", Align: text.AlignLeft},
-		{Header: "1H", Align: text.AlignLeft, DropGroup: 2},
-		{Header: "CONNS", Align: text.AlignLeft, DropGroup: 1},
+		{Header: "1H", Align: text.AlignLeft, DropGroup: 3},
+		{Header: "SW 24H", Align: text.AlignLeft, DropGroup: 1},
+		{Header: "CONNS", Align: text.AlignLeft, DropGroup: 2},
 		{Header: "SELECTED", Align: text.AlignLeft, MinWidth: 14},
 	}
 	return theme.AdaptiveTable(cols, rows)

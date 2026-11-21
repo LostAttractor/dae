@@ -611,6 +611,16 @@ func groupHeaderLine(group api.GroupStatus, total api.PathStats) string {
 				parens = append(parens, "fail "+ago+"/"+dur)
 			}
 		}
+		if sw := group.Availability.Switches; sw.Recent24h > 0 {
+			switch {
+			case sw.Failovers24h > 0 && sw.Recent24h > sw.Failovers24h:
+				parens = append(parens, fmt.Sprintf("24h %d sw/%d fail", sw.Recent24h, sw.Failovers24h))
+			case sw.Failovers24h > 0:
+				parens = append(parens, fmt.Sprintf("24h %d fail", sw.Failovers24h))
+			default:
+				parens = append(parens, fmt.Sprintf("24h %d sw", sw.Recent24h))
+			}
+		}
 		if len(parens) > 0 {
 			parts = append(parts, theme.Dim("("+strings.Join(parens, ", ")+")"))
 		}

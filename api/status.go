@@ -7,7 +7,7 @@ package api
 
 import "time"
 
-const StatusSchemaVersion = 18
+const StatusSchemaVersion = 19
 
 type NetworkValues[T any] [NetworkTypeCount]T
 

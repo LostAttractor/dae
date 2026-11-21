@@ -170,7 +170,7 @@ client {
 | --- | --- |
 | `PUT /api/session` | HTTPS 原始 Bearer key → `200` `{role, expires_at}` 及 HttpOnly 会话 Cookie；拒绝已有会话、匿名 LAN 与 Unix 隐式权限 |
 | `DELETE /api/session` | 空正文 → `204`，清除浏览器会话 Cookie，不吊销已复制会话 |
-| `GET /api/status` | 普通权限：全局运行状态（schema `18`） |
+| `GET /api/status` | 普通权限：全局运行状态（schema `19`） |
 | `GET /api/device` | 当前设备 IP、MAC、集合（`name`、`description`、`joined`）与 MITM 状态（`enabled`、`override`、`default`、`ca_fingerprint`）；无法识别 MAC 返回 `403` |
 | `GET /api/device/status` | 仅已识别直连 LAN：当前设备设置及按 MAC 归属的用户态上游统计 |
 | `POST /api/device/mitm-tests` | 空正文 → `201` 返回浏览器挑战 URL，不改变 MITM 设置 |
@@ -218,7 +218,7 @@ MITM 状态中 `override: null` 表示继承配置，`default` 为配置对该�
 
 ### 状态快照与插件报告
 
-- **Schema 与访问**：守护进程状态 schema 为 `18`，通过 Unix socket `/var/run/dae.sock` 的 `/api/status` 提供（无需开启 `api.listen`），供 `dae status`、`dae plugins status` 及插件命令使用。请保持 CLI 与守护进程版本一致。
+- **Schema 与访问**：守护进程状态 schema 为 `19`，通过 Unix socket `/var/run/dae.sock` 的 `/api/status` 提供（无需开启 `api.listen`），供 `dae status`、`dae plugins status` 及插件命令使用。请保持 CLI 与守护进程版本一致。
 - **回退计数与容量表**：顶层 `direct_fallback_connections` 统计进程生命周期内因无可用节点而在用户态成功建立的 direct 回退连接（不含 eBPF 直接转发的 fallback 流，也不出现在路径/组/节点统计中）。`tables` 覆盖内核表与用户态资源池，包含 `scope`（`kernel`/`userspace`）、`on_full`（`evict`/`reject`/`omit`/`unlimited`）、可选 `error`（非空表示 `used` 不可用而非零）和可选 `alert`（`level` 为 `warning`/`degraded` 及 `message`）；`limit: 0` 表示无上限。域名表另提供时间 GC、内核 `candidates` 和待重试 `pending`；`domain-registry` 的 `used`/`limit` 为保留历史估算字节数与预算（非 RSS），`breakdown` 含 `pairs`、`domains`、`ips`、`ipv4`、`ipv6`、`gc`、`incomplete_buckets`、`omitted_pairs`。
 - **插件与权限过滤**：`compiled_plugins` 列出已注册插件类型（不含系统 MITM 诊断）。`plugins` 列出已接受实例（ID、类型、`enabled`、宿主生命周期状态与规则数，含禁用实例与系统诊断）。`declared_scopes` 与有效 `scopes` 体现 HTTP 总开关（禁用实例计数为零且无 `details`）。`http_active` 表示有效范围可参与 HTTP 处理（不保证设备截获或 worker 健康）；未生效时 `http_reason` 为 `disabled`、`no_scopes`、`mitm_disabled`、`prepared`、`draining` 或 `unavailable`。
 - **角色可见性与 CLI**：普通用户与匿名 LAN 保留统计及插件通用状态，但省略所有 `plugins[].details`（完整插件报告与通知需管理员权限；自动插件状态排除配置凭据，通知保留脚本显式写入的文本）。`dae plugins status --json` 即使在无活动实例或按实例筛选时也输出进程级 `compiled_plugins`、`buffer_memory` 与完整 `plugins`；`dae plugins <类型> status --instance <ID>` 查询单实例；普通 `dae status` 不展开插件详情。节点延迟仅统计成功样本；自动组在 `selection` 中暴露降级与评分。失败重载不会改变已接受的插件状态。

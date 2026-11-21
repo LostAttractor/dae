@@ -27,6 +27,8 @@ scrape_configs:
 | `dae_process_traffic_bytes_total` | `network`, `direction` | 进程生命周期内的有效载荷字节数（包含观察到的内核直连 TCP/UDP 流量），与全局 status 共用数据源。 |
 | `dae_group_connections_total` | `outbound`, `network` | 按出站组累计的进程生命周期用户态连接数，包含已回收路径。 |
 | `dae_group_traffic_bytes_total` | `outbound`, `network`, `direction` | 按出站组累计的进程生命周期有效载荷字节数，包含已回收路径。 |
+| `dae_group_selection_switches_total` | `outbound`, `reason` | 按出站组累计的节点切换次数，`reason` 取值 `failover`（故障转移）、`reselect`（自动重选）、`manual`（手动切换）；自动切换按每个实际变更节点的网络（`tcp4`/`tcp6`/`udp4`/`udp6`）各计 1 次（不含逐连接选路的 `random` 组），手动切换每次选择器变更计 1 次；活跃组跨重载保留，与 status 中的 `switches` 共用数据源。 |
+| `dae_group_timestamp_seconds` | `outbound`, `event` | 出站组可用性与选路切换事件的 Unix 时间戳（`available_since`、`failure_started`、`last_switch`、`last_failover`）。 |
 
 - 回收路径明细或替换节点不会减少进程或出站组总量。
 - 从配置中移除出站组会隐藏其序列；重新加入后从原累计值继续累加（包含移除期间排空的连接）。

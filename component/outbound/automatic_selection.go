@@ -247,7 +247,7 @@ func (s *automaticSelection) scheduleLocked(cause *dialer.Dialer) (changed commi
 		}
 		if best, monitored, ok := s.bestAlive(index, current.dialer); ok && (!usable || s.prefer(best, current, state.force)) {
 			failed := s.selected[index]
-			s.commitLocked(index, best.dialer)
+			s.commitLocked(index, best.dialer, usable)
 			changed[index] = true
 			// Verify a node switched to on an earlier observation: a takeover
 			// from a failed path, or a switch to an unmonitored node. The path
@@ -394,12 +394,19 @@ func (s *automaticSelection) changedLocked(network common.NetworkIndex) {
 
 // commitLocked selects an alive path. The caller refreshes demand, which keeps
 // the selected transport awake, and publishes the change.
-func (s *automaticSelection) commitLocked(network common.NetworkIndex, d *dialer.Dialer) {
+func (s *automaticSelection) commitLocked(network common.NetworkIndex, d *dialer.Dialer, previousUsable bool) {
 	previous := s.selected[network]
 	s.selected[network] = d
 	s.networks[network].measuredAt = d.SelectionSnapshot(network.NetworkType()).MeasuredAt
 	if previous != d {
 		s.logSelection(previous, d, network.NetworkType())
+		if previous != nil && !s.g.SelectsPerConnection() {
+			if !previousUsable {
+				s.g.recordSelectionSwitch(api.SelectionSwitchFailover)
+			} else {
+				s.g.recordSelectionSwitch(api.SelectionSwitchReselect)
+			}
+		}
 	}
 	s.changedLocked(network)
 }
@@ -412,11 +419,12 @@ func (s *automaticSelection) commit(network common.NetworkIndex, job *selectionJ
 		s.mu.Unlock()
 		return false
 	}
-	if current, ok := s.current(network); ok && current.dialer != d && !s.prefer(candidate, current, job.force) {
+	current, usable := s.current(network)
+	if usable && current.dialer != d && !s.prefer(candidate, current, job.force) {
 		s.mu.Unlock()
 		return false
 	}
-	s.commitLocked(network, d)
+	s.commitLocked(network, d, usable)
 	job.committed = true
 	s.refreshDemandLocked()
 	s.mu.Unlock()

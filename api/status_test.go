@@ -18,6 +18,12 @@ func TestStatusWireRoundTrip(t *testing.T) {
 	want.KernelDirect = &TrafficStats{UploadBytes: 1<<53 + 1, DownloadBytes: 200, History: TrafficHistory{
 		UploadBytesPerSecond: []uint64{25, 0}, DownloadBytesPerSecond: []uint64{40, 0}, IncompleteSamples: []bool{false, true},
 	}}
+	want.Groups[0].Availability.Switches = SelectionSwitches{
+		Total: 5, FailoversTotal: 2, ReselectsTotal: 2, ManualSwitchesTotal: 1,
+		Recent24h: 3, Failovers24h: 1, Reselects24h: 1, ManualSwitches24h: 1,
+		LastSwitchAt:   time.Unix(200, 0).UTC(),
+		LastFailoverAt: time.Unix(150, 0).UTC(),
+	}
 	want.Groups[0].Nodes[0].InitialCheckDone = true
 	want.Groups[0].Nodes[0].Availability.LastFailureDuration = time.Second
 	want.Groups[0].Nodes[0].Dormant = true
@@ -43,7 +49,7 @@ func TestStatusWireRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"last":30000000`, `"last_failure_duration":1000000000`, `"schema":18`, `"uptime":3600000000234`, `"scope":"kernel"`, `"on_full":"evict"`, `"error":"read map: permission denied"`, `"plugins":`, `"direct_fallback_connections":9007199254740993`, `"kernel_direct":{"upload_bytes":9007199254740993,`, `"alert":{"level":"degraded","message":"Domain history is incomplete"}`} {
+	for _, field := range []string{`"last":30000000`, `"last_failure_duration":1000000000`, `"schema":19`, `"uptime":3600000000234`, `"scope":"kernel"`, `"on_full":"evict"`, `"error":"read map: permission denied"`, `"plugins":`, `"direct_fallback_connections":9007199254740993`, `"kernel_direct":{"upload_bytes":9007199254740993,`, `"alert":{"level":"degraded","message":"Domain history is incomplete"}`, `"failovers_24h":1`, `"failovers_total":2`, `"last_failover_at":"1970-01-01T00:02:30Z"`} {
 		if !strings.Contains(string(payload), field) {
 			t.Fatalf("wire representation missing %s", field)
 		}
