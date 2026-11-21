@@ -684,23 +684,50 @@ func (s *automaticSelection) availableLocked(network common.NetworkIndex) bool {
 // request context spans job replacements and both IP families. Backoff after a
 // failed election is never a request queue.
 func (s *automaticSelection) wait(ctx context.Context, network common.NetworkIndex) bool {
+	return s.waitAny(ctx, network)
+}
+
+// waitAny waits until any of the allowed networks has an available path, or
+// until none of them can still elect a path within ctx.
+func (s *automaticSelection) waitAny(ctx context.Context, networks ...common.NetworkIndex) bool {
+	if len(networks) == 0 {
+		return false
+	}
 	for {
 		s.mu.Lock()
-		available := s.availableLocked(network)
+		available := false
+		for _, network := range networks {
+			if s.availableLocked(network) {
+				available = true
+				break
+			}
+		}
 		if !s.started || s.ctx.Err() != nil || available {
 			s.mu.Unlock()
 			return available
 		}
-		state := &s.networks[network]
-		if state.disabled || state.job == nil && state.retryAt.After(time.Now()) {
+		now := time.Now()
+		var waitA, waitB <-chan struct{}
+		for _, network := range networks {
+			state := &s.networks[network]
+			if state.disabled || state.job == nil && state.retryAt.After(now) {
+				continue
+			}
+			if waitA == nil {
+				waitA = state.changed
+			} else if waitB == nil {
+				waitB = state.changed
+			}
+		}
+		if waitA == nil {
 			s.mu.Unlock()
 			return false
 		}
-		changed := state.changed
 		s.signal()
 		s.mu.Unlock()
 		select {
-		case <-changed:
+		case <-waitA:
+		case <-waitB:
 		case <-ctx.Done():
 			return false
 		case <-s.ctx.Done():

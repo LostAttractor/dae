@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -121,6 +122,7 @@ func (g *DialerGroup) ChangeSelection(id string, commit func() error) error {
 		g.connections.networks[i].selected = g.Dialers[index].StatsID()
 	}
 	g.Dialers[index].RequestConnectivityCheck()
+	g.recordSelectionSwitch(api.SelectionSwitchManual)
 	return nil
 }
 
@@ -215,17 +217,27 @@ func (g *DialerGroup) Select(ctx context.Context, networkType *common.NetworkTyp
 
 // awaitElection waits within both the selection timeout and ctx while an
 // election may still select a path for the network, or for a name target
-// (strictIP false) for its other address family.
+// (strictIP false) for either allowed address family simultaneously.
 func (g *DialerGroup) awaitElection(ctx context.Context, network common.NetworkType, strictIP bool) {
-	if g.automatic == nil || g.automatic.available(network.Index()) {
+	if g.automatic == nil {
+		return
+	}
+	if strictIP {
+		if g.automatic.available(network.Index()) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(ctx, g.selectionPolicy.SelectionTimeout)
+		defer cancel()
+		g.automatic.wait(ctx, network.Index())
+		return
+	}
+	other := otherFamily(network)
+	if g.automatic.available(network.Index()) || g.automatic.available(other.Index()) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.selectionPolicy.SelectionTimeout)
 	defer cancel()
-	if !g.automatic.wait(ctx, network.Index()) && !strictIP {
-		other := otherFamily(network)
-		g.automatic.wait(ctx, other.Index())
-	}
+	g.automatic.waitAny(ctx, network.Index(), other.Index())
 }
 
 func otherFamily(network common.NetworkType) common.NetworkType {

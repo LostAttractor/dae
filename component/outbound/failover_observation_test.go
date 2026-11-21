@@ -293,3 +293,62 @@ func TestSelectionSwitchMetricsIgnoreRandomPolicy(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectConnectionDoesNotWaitForUnavailableFamilyWhenOtherFamilyReady(t *testing.T) {
+	t.Run("ipv6_already_available", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v4Hung := new(failoverTransport)
+			v4Hung.ipv6Offline.Store(true)
+			v4Hung.delay.Store(int64(time.Minute)) // IPv4 check stays pending across the full 15s SelectionTimeout
+			v6Ready := &failoverTransport{ipv6Only: true}
+			v6Ready.delay.Store(int64(10 * time.Millisecond))
+
+			policy := testFailoverPolicy()
+			policy.SelectionTimeout = 15 * time.Second
+			policy.ProbeTimeout = 15 * time.Second
+			g := newFailoverTestGroup(t, policy, nil, false, v4Hung, v6Ready)
+
+			// Let IPv6 finish electing while IPv4 remains blocked in its election.
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			if g.SelectedDialer(common.NetworkTCP6.NetworkType()) != g.Dialers[1] {
+				t.Fatal("IPv6 peer was not available")
+			}
+
+			started := time.Now()
+			selection, err := g.SelectConnection(t.Context(), *common.NetworkTCP4.NetworkType(), false)
+			elapsed := time.Since(started)
+			if err != nil || selection.Dialer != g.Dialers[1] || selection.Network != *common.NetworkTCP6.NetworkType() {
+				t.Fatalf("domain selection = %+v, err=%v; want IPv6 dialer", selection, err)
+			}
+			if elapsed != 0 {
+				t.Fatalf("domain selection waited %v for IPv4 while IPv6 was already available", elapsed)
+			}
+		})
+	})
+
+	t.Run("ipv6_finishes_while_both_electing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v4Hung := new(failoverTransport)
+			v4Hung.ipv6Offline.Store(true)
+			v4Hung.delay.Store(int64(time.Minute))
+			v6Fast := &failoverTransport{ipv6Only: true}
+			v6Fast.delay.Store(int64(25 * time.Millisecond))
+
+			policy := testFailoverPolicy()
+			policy.SelectionTimeout = 15 * time.Second
+			policy.ProbeTimeout = 15 * time.Second
+			g := newFailoverTestGroup(t, policy, nil, false, v4Hung, v6Fast)
+
+			started := time.Now()
+			selection, err := g.SelectConnection(t.Context(), *common.NetworkTCP4.NetworkType(), false)
+			elapsed := time.Since(started)
+			if err != nil || selection.Dialer != g.Dialers[1] || selection.Network != *common.NetworkTCP6.NetworkType() {
+				t.Fatalf("domain selection = %+v, err=%v; want IPv6 dialer", selection, err)
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("domain selection waited %v instead of continuing when IPv6 became ready", elapsed)
+			}
+		})
+	})
+}
