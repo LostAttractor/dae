@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,44 @@ import type { HMRPayload } from "vite";
 import { serverPort } from "./server.ts";
 
 const configFile = fileURLToPath(new URL("../vite.config.ts", import.meta.url));
+
+test("local deployment and development settings leave production assets byte-identical", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "dae-web-build-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const web = fileURLToPath(new URL("..", import.meta.url));
+  await mkdir(join(directory, "tooling"));
+  await mkdir(join(directory, "src/public"), { recursive: true });
+  await symlink(join(web, "node_modules"), join(directory, "node_modules"), "dir");
+  for (const path of ["build.ts", "vite.config.ts", "tooling/api-target.ts", "package.json", "tsconfig.json", "src/style.css"]) {
+    await copyFile(join(web, path), join(directory, path));
+  }
+  await writeFile(join(directory, "src/index.html"), '<script type="module" src="/app.ts"></script>');
+  await writeFile(join(directory, "src/app.ts"), `
+    import "./style.css";
+    import { createElement } from "react";
+    document.body.textContent = JSON.stringify([createElement("p"), import.meta.env]);
+  `);
+  const build = async (env: NodeJS.ProcessEnv) => {
+    execFileSync(process.execPath, ["--import", "tsx", "build.ts"], { cwd: directory, env, stdio: "pipe" });
+    const dist = join(directory, "dist");
+    const entries = await readdir(dist, { recursive: true, withFileTypes: true });
+    return Object.fromEntries(await Promise.all(entries.filter(entry => entry.isFile()).map(async entry => {
+      const path = join(entry.parentPath, entry.name);
+      return [path.slice(dist.length), await readFile(path)] as const;
+    })));
+  };
+  const expected = await build(process.env);
+  for (const path of [".env.local", ".env.production"]) {
+    await writeFile(join(directory, path), "DAE_API_URL=broken\nNODE_ENV=development\nVITE_LOCAL_MARKER=local\n");
+  }
+  for (const path of [".postcssrc.json", "src/tsconfig.json"]) await writeFile(join(directory, path), "invalid JSON");
+  await writeFile(join(directory, "src/local draft.md"), "z-[456789]");
+  await writeFile(join(directory, "src/public/local.ts"), 'export const marker = "z-[987654]";');
+  const actual = await build({ ...process.env, NODE_ENV: "development", VITE_USER_NODE_ENV: "development",
+    VITE_LOCAL_MARKER: "from-shell", DAE_API_URL: "https://local.example:9443", DAE_DEV_TLS_KEY: "/missing" });
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
+  for (const path of Object.keys(expected)) assert.ok(actual[path]!.equals(expected[path]!), path);
+});
 
 test("deployment target accepts only HTTPS origins, including proxy domains", () => {
   assert.equal(apiTarget(undefined), "");
@@ -44,14 +82,11 @@ test("Vite serves independent assets and reloads changed source", async t => {
       server: { port: 0, fs: { allow: [directory, fileURLToPath(new URL("..", import.meta.url))] } },
       optimizeDeps: { noDiscovery: true },
     });
-    const production = await resolveConfig({ configFile, logLevel: "silent" }, "build");
-    assert.equal(production.define?.__DAE_API_URL__, JSON.stringify(target), "build and development share the fixed API target");
-    assert.equal(vite.config.define?.__DAE_API_URL__, production.define?.__DAE_API_URL__);
-    const plugin = production.plugins.find(plugin => plugin.name === "dae-api-target");
-    assert.ok(plugin && typeof plugin.generateBundle === "function");
-    const emitted: unknown[] = [];
-    await Reflect.apply(plugin.generateBundle, { emitFile: (asset: unknown) => emitted.push(asset) }, []);
-    assert.deepEqual(emitted, [{ type: "asset", fileName: "dae-web.json", source: JSON.stringify({ api_origin: target }) }]);
+    process.env.DAE_API_URL = "not-an-origin";
+    const options = { configFile, logLevel: "silent" as const };
+    await assert.rejects(resolveConfig(options, "serve"), /DAE_API_URL/);
+    assert.equal((await resolveConfig(options, "build")).envDir, false);
+    assert.equal((await resolveConfig(options, "serve", "production", "production", true)).envDir, false);
   } finally {
     process.env = previous;
   }
@@ -105,7 +140,7 @@ test("only the dev server reads the TLS pair and serves its certificate", async 
   const cert = join(directory, "cert.pem"), key = join(directory, "key.pem");
   const config = { configFile, root: directory, logLevel: "silent" as const, server: { port: 0 }, optimizeDeps: { noDiscovery: true } };
   const previous = process.env;
-  process.env = { ...previous, DAE_DEV_TLS_CERT: cert, DAE_DEV_TLS_KEY: "", DAE_API_CA: "" };
+  process.env = { ...previous, DAE_API_URL: "", DAE_DEV_TLS_CERT: cert, DAE_DEV_TLS_KEY: "", DAE_API_CA: "" };
   t.after(() => { process.env = previous; });
   await assert.rejects(resolveConfig(config, "serve"), /Set both DAE_DEV_TLS_CERT and DAE_DEV_TLS_KEY/);
   assert.equal((await resolveConfig(config, "build")).server.https, undefined);
@@ -130,7 +165,6 @@ test("only the dev server reads the TLS pair and serves its certificate", async 
   await assert.rejects(resolveConfig({ ...router, server: { host: true } }, "serve"), /must bind to 127.0.0.1/);
   const build = await resolveConfig(router, "build");
   assert.equal(build.server.proxy, undefined);
-  assert.equal(build.define?.__DAE_API_URL__, JSON.stringify(process.env.DAE_API_URL));
   process.env.DAE_DEV_TLS_KEY = process.env.DAE_DEV_TLS_CERT = "";
   await assert.rejects(resolveConfig(router, "serve"), /Set both DAE_DEV_TLS_CERT and DAE_DEV_TLS_KEY/);
   process.env.DAE_DEV_TLS_CERT = cert;

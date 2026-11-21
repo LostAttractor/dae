@@ -184,3 +184,18 @@ func TestAssetRepresentations(t *testing.T) {
 		t.Fatal("served an orphaned sidecar")
 	}
 }
+
+func TestWebConfigIgnoresCompressedSidecar(t *testing.T) {
+	dir := t.TempDir()
+	writeMetadata(t, dir, "https://api.example")
+	if err := os.WriteFile(filepath.Join(dir, "dae-web.json.gz"), []byte("stale sidecar"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("GET", "/dae-web.json", nil)
+	request.Header.Set("Accept-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	Handler(dir).ServeHTTP(w, request)
+	if w.Code != 200 || w.Header().Get("Content-Encoding") != "" || w.Body.String() != `{"api_origin":"https://api.example"}` {
+		t.Fatalf("unexpected config response: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+}

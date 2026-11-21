@@ -1,7 +1,7 @@
 // HTTP boundary shared by browser clients. All paths are relative to the API origin.
 import type { MITMTestProof, CertificateTest } from "./types.ts";
+import { origin } from "./api-origin.ts";
 
-const origin = __DAE_API_URL__ || location.origin;
 export const apiOrigin = () => origin;
 export const loginAvailable = location.protocol === "https:" && new URL(origin).protocol === "https:";
 const credentials = loginAvailable ? "include" : "omit";

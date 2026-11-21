@@ -11,7 +11,8 @@ function boundary(page = "https://panel.example", target = "") {
   const proof = { id: "proof", ca_fingerprint: "test-ca" };
   const module = { exports: {} };
   runInNewContext(source, {
-    module, URL, AbortSignal, __DAE_API_URL__: target, location: new URL(page),
+    module, URL, AbortSignal, location: new URL(page),
+    require(name: string) { assert.equal(name, "./api-origin.ts"); return { origin: target || new URL(page).origin }; },
     // Accessing either browser storage is a regression.
     get localStorage() { throw new Error("Unexpected localStorage access"); },
     get sessionStorage() { throw new Error("Unexpected sessionStorage access"); },

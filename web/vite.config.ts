@@ -10,12 +10,11 @@ import { apiTarget } from "./tooling/api-target.ts";
 const root = fileURLToPath(new URL("./", import.meta.url));
 
 export default defineConfig(({ command, mode, isPreview }): UserConfig => {
-  const env = loadEnv(mode, root, "DAE_");
   const dev = command === "serve" && !isPreview;
+  const env = dev ? loadEnv(mode, root, "DAE_") : {};
   const router = dev && mode === "router";
   const upstream = apiTarget(env.DAE_API_URL);
-  const target = router ? "" : upstream;
-  const metadata = JSON.stringify({ api_origin: target });
+  const metadata = JSON.stringify({ api_origin: router ? "" : upstream });
   const { DAE_DEV_TLS_CERT: cert, DAE_DEV_TLS_KEY: key } = env;
   let https;
   if (dev && (cert || key || router)) {
@@ -31,7 +30,11 @@ export default defineConfig(({ command, mode, isPreview }): UserConfig => {
   if (router && !upstream) throw new Error("Set DAE_API_URL to the router's HTTPS API origin for dev:router");
   return {
     root: join(root, "src"),
-    envDir: root,
+    envDir: dev ? root : false,
+    envPrefix: [],
+    publicDir: false,
+    tsconfig: join(root, "tsconfig.json"),
+    css: { postcss: {} },
     appType: "mpa",
     plugins: [react(), tailwindcss(), {
       name: "dae-api-target",
@@ -52,7 +55,6 @@ export default defineConfig(({ command, mode, isPreview }): UserConfig => {
         });
       },
     }],
-    define: { __DAE_API_URL__: JSON.stringify(target) },
     server: {
       https,
       host: "127.0.0.1",

@@ -313,7 +313,7 @@ web:
 
 # Only frontend build output crosses into the daemon's Go package.
 web-assets: web
-	@if ! diff -qr "$(WEB_OUTPUT)" internal/webui/assets >/dev/null 2>&1; then \
+	@if ! diff -qr --no-dereference "$(WEB_OUTPUT)" internal/webui/assets >/dev/null 2>&1; then \
 		rm -rf internal/webui/assets && mkdir -p internal/webui/assets && \
 		cp -R "$(WEB_OUTPUT)/." internal/webui/assets/; \
 	fi

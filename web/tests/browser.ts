@@ -21,7 +21,7 @@ import { createServer as createViteServer } from "vite";
 
 const profile = await mkdtemp(join(tmpdir(), "dae-web-"));
 const source = join(profile, "public");
-await promisify(execFile)(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../build.ts", import.meta.url)), source], { env: { ...process.env, DAE_API_URL: "" } });
+await promisify(execFile)(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../build.ts", import.meta.url)), source], { env: { ...process.env, DAE_API_URL: "not-an-origin" } });
 assert.deepEqual(JSON.parse(await readFile(join(source, "dae-web.json"), "utf8")), { api_origin: "" });
 for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
   if (!entry.isFile()) continue;
@@ -174,14 +174,14 @@ const httpServer = createServer(async (req, res) => {
   try {
     if (!url.startsWith("/api/")) {
       const path = url === "/" ? "index.html" : url.slice(1);
-      if (!/^(?:assets\/)?[\w-]+\.(html|js|css)$/.test(path)) { res.writeHead(404).end(); return; }
+      if (path !== "dae-web.json" && !/^(?:assets\/)?[\w-]+\.(html|js|css)$/.test(path)) { res.writeHead(404).end(); return; }
       if (path.startsWith("assets/traffic-chart-")) {
         chartRequests.push(path);
         const response = chartResponse;
         if (response) await response.release.promise;
         if (response?.fail) { res.writeHead(503, { "Cache-Control": "no-store" }).end(); return; }
       }
-      const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css" };
+      const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", json: "application/json" };
       res.writeHead(200, {
         "Content-Type": types[path.split(".").at(-1)!], "Cache-Control": "no-store",
         "Content-Security-Policy": `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://${new URL(origin).hostname.includes(":") ? "*" : new URL(origin).hostname}:${serverPort(server)}/api/ https://203.0.113.254:443/test/ https://*:443/test/; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
@@ -534,6 +534,25 @@ try {
   await call("Runtime.enable");
   await call("Network.enable");
   await call("Log.enable");
+
+  await test("deployed API configuration takes effect on reload", async () => {
+    const metadata = join(source, "dae-web.json");
+    const api = origin;
+    try {
+      await writeFile(metadata, JSON.stringify({ api_origin: "http://invalid.example" }));
+      await call("Page.reload");
+      await until('document.querySelector("#app")?.textContent.includes("/dae-web.json")');
+      assert.equal(await js('performance.getEntriesByType("resource").some(r => new URL(r.name).pathname.startsWith("/api/"))'), false);
+
+      await writeFile(metadata, JSON.stringify({ api_origin: api }));
+      origin = api.replace("https:", "http:");
+      await page();
+      assert.equal(await js('performance.getEntriesByType("resource").find(r => new URL(r.name).pathname === "/api/certificate")?.name'), api + "/api/certificate");
+    } finally {
+      origin = api;
+      await writeFile(metadata, JSON.stringify({ api_origin: "" }));
+    }
+  });
 
   await test("review regression: initial access failures retry without a manual refresh", async () => {
     fixture.mode = "lan";

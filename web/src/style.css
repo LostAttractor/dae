@@ -1,5 +1,7 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
 @import "@cloudflare/kumo/styles/tailwind";
+@source "./**/*.{html,ts,tsx}";
+@source not "./public";
 @source "../node_modules/@cloudflare/kumo/dist";
 
 /* Kumo's categorical chart palette for the two traffic series. */

@@ -197,6 +197,7 @@ func TestBundleMetadataFailsClosed(t *testing.T) {
 		`{"api_origin":"https://api.example/"}`, `{"api_origin":"https://user:secret@api.example"}`,
 		`{"api_origin":"https://api.example?x=1"}`, `{"api_origin":"https://api.example#fragment"}`,
 		`{"api_origin":"https://api.example;script-src *"}`, `{"api_origin":"https://API.example"}`,
+		`{"api_origin":"https://api.example;sandbox"}`,
 		`{"api_origin":"https://api.example:443"}`, `{"api_origin":"https://api.example:0"}`, `{"api_origin":"https://api.example:65536"}`,
 		`{"api_origin":"https://[not-an-ip]"}`, `{"api_origin":"https://[fe80::1%25eth0]"}`, `{"api_origin":"https://[2001:0DB8::1]"}`,
 		`{"api_origin":"https://api.example:"}`, `{"api_origin":"https://api.example:09080"}`, strings.Repeat(" ", 4097),

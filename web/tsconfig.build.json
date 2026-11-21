@@ -4,5 +4,5 @@
     "types": ["node"],
     "lib": ["ES2024"]
   },
-  "include": ["build.ts", "vite.config.ts"]
+  "include": ["build.ts", "vite.config.ts", "tooling/build-state.ts"]
 }

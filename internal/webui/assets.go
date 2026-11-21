@@ -44,7 +44,8 @@ func serveAsset(files fs.FS, w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Add("Vary", "Accept-Encoding")
 	gzipQuality, identityQuality := encodingQualities(strings.Join(r.Header.Values("Accept-Encoding"), ","))
 	compressed := false
-	if gzipQuality > 0 && gzipQuality >= identityQuality {
+	// The browser must receive the same configuration that dae reads for CSP.
+	if name != "dae-web.json" && gzipQuality > 0 && gzipQuality >= identityQuality {
 		if zipped, err := files.Open(name + ".gz"); err == nil {
 			defer zipped.Close()
 			zipInfo, err := zipped.Stat()

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -27,6 +28,8 @@ import (
 var embedded embed.FS
 
 var assets, _ = fs.Sub(embedded, "assets")
+
+var httpsHostSource = regexp.MustCompile(`^https://[a-z0-9.-]+(:[0-9]+)?$`)
 
 // Read from the same root as the bundle, never from daemon configuration.
 func apiConnectSource(files fs.FS) (string, error) {
@@ -61,6 +64,9 @@ func apiConnectSource(files fs.FS) (string, error) {
 			port = p
 		}
 		return "https://*:" + port + "/api/", nil
+	}
+	if !httpsHostSource.MatchString(origin) {
+		return "", fmt.Errorf("invalid Web API hostname")
 	}
 	return origin + "/api/", nil
 }

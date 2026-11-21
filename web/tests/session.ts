@@ -46,12 +46,13 @@ try {
   children.push(server);
   const origins = JSON.parse(await output(server, /^(\{[^\n]+\})\n/m)) as Record<Entry, string>;
   assert.deepEqual(Object.keys(origins).sort(), ["cross-site", "direct", "proxy", "same-site"]);
+  const apiModule = await transpile("api", "esm");
   for (const name of Object.keys(origins) as Entry[]) {
     const directory = join(assets, name);
     await mkdir(directory);
     const target = apiTarget(name === "same-site" || name === "cross-site" ? origins.direct : "");
     await writeFile(join(directory, "dae-web.json"), JSON.stringify({ api_origin: target }));
-    await writeFile(join(directory, "api.js"), await transpile("api", "esm", target));
+    await writeFile(join(directory, "api.js"), apiModule);
     await writeFile(join(directory, "probe.js"), `
       import {request, certificateRequest, apiOrigin, errorStatus, errorMessage, HTTPError} from "./api.js";
       const result = async action => {

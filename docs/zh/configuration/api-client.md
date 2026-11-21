@@ -144,15 +144,17 @@ make -C web
 DAE_WEB_ROOT=/opt/dae-web dae run -c /etc/dae/config.dae
 ```
 
+请在部署副本中修改配置。Make 会重新生成被改动的构建产物。
+
 - **托管与缓存**：资源按请求读取，更新时请整体替换目录（已有哈希文件名须保持不可变）。整个目录公开可读（`/api/` 与证书下载优先由 API handler 处理）。dae 直接返回预构建的 `.gz` 文件不做运行时压缩；`assets/` 下含哈希的 JS/CSS 使用一年期不可变缓存，HTML 与未哈希文件使用 `no-store`。
-- **API 目标与 CSP**：`DAE_API_URL` 在开发与构建时固定 API 目标（默认相对 `/api/`；显式值必须是无路径、无 userinfo/query/fragment 的 HTTPS origin，无运行时切换）。前端常量与 `dae-web.json` 同源解析；daemon 从实际提供的产物读取 `dae-web.json` 并生成 CSP（元数据缺失或非法时拒绝提供页面）。外部静态服务器应配置一致的 CSP（同源反代只需 `connect-src 'self'`，同站直连仅放行固定 API 与证明端点，绝不放开任意 `https:`；注意浏览器的 IPv6 CSP 限制）。
+- **API 目标与 CSP**：浏览器在页面加载时从部署目录的 `/dae-web.json` 读取 `api_origin`。空字符串使用同源 `/api/`。独立 API 填写规范化的 HTTPS origin（小写主机名，省略默认端口 `:443`，无路径、用户信息、查询串或片段）。修改后刷新页面即可生效。daemon 读取同一文件生成 CSP，配置缺失或非法时拒绝提供页面。外部静态服务器应配置一致的 CSP（同源反代只需 `connect-src 'self'`，同站直连仅放行固定 API 与证明端点，绝不放开任意 `https:`；注意浏览器的 IPv6 CSP 限制）。
 
 ### 同站直连
 
-原生 dae API 仅接受 IP 字面地址。将独立静态页托管在同一 IP 的 HTTPS 8443 端口、直连 dae HTTPS 9080 端口的示例：
+原生 dae API 仅接受 IP 字面地址。要让同一 IP 上的独立 HTTPS 静态页从 8443 端口直连 dae 的 9080 端口，在部署目录的 `dae-web.json` 填入：
 
-```sh
-DAE_API_URL=https://192.168.1.1:9080 make web
+```json
+{"api_origin":"https://192.168.1.1:9080"}
 ```
 
 ```text
@@ -169,7 +171,7 @@ api {
 
 ### 同源 HTTPS 反向代理
 
-将默认构建（不设 `DAE_API_URL`）部署到 `https://dae-ui.example.com`，浏览器经同源 `/api/` 访问 nginx。浏览器信任 nginx 证书，nginx 通过可信渠道获取 dae 公开 CA（`ca.pem`）并验证上游；绝不复制 CA 私钥或在代理中注入长期 API key。
+将默认构建（`api_origin` 为空字符串）部署到 `https://dae-ui.example.com`，浏览器经同源 `/api/` 访问 nginx。浏览器信任 nginx 证书，nginx 通过可信渠道获取 dae 公开 CA（`ca.pem`）并验证上游；绝不复制 CA 私钥或在代理中注入长期 API key。
 
 dae 配置：
 
@@ -215,7 +217,7 @@ server {
 
 ### 前端本地开发
 
-- **静态开发服务器**：`pnpm --dir web dev` 沿用与生产一致的固定 `DAE_API_URL` 契约。调试登录仍须 HTTPS 页面、同站直连或同源 HTTPS 反代及精确 `web_origins`（普通 HTTP localhost 页面无法通过放宽白名单登录远程 API）。
+- **静态开发服务器**：`pnpm --dir web dev` 从环境变量或 `web/.env.local` 读取 `DAE_API_URL`，通过 `/dae-web.json` 将目标提供给页面。生产构建忽略该设置。调试登录仍须 HTTPS 页面、同站直连或同源 HTTPS 反代及精确 `web_origins`（普通 HTTP localhost 页面无法通过放宽白名单登录远程 API）。
 - **本地 HTTPS 热更新**：在 `web/.env.local` 同时配置 `DAE_DEV_TLS_CERT` 与 `DAE_DEV_TLS_KEY`（私钥放在工作区外），仅启用开发服务器 HTTPS，不改变 API 目标也不启动反代。
 - **直连真实路由器调试登录**：使用 `pnpm --dir web dev:router`，设置 `DAE_API_URL` 指向路由器 HTTPS 地址（Node 未信任证书时再设 `DAE_API_CA` 指向公开 CA PEM），将 `https://127.0.0.1:5173` 加入路由器 `api.web_origins` 后访问该地址。仅此模式会代理相对 `/api/` 请求，绝不注入 key 或授予 LAN 身份。
 

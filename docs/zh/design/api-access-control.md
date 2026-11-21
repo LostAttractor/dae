@@ -59,7 +59,7 @@ API 同时承担两类独立职责：面向本地客户端与浏览器的管理�
 - **请求校验**：TCP `Host` 必须是实际连接的 IP 与端口，防 DNS rebinding。带 `Origin` 的管理请求须同源或精确命中 `web_origins`；允许来源的成功与错误响应均带精确 ACAO、credentials 和 `Vary: Origin`。预检只检来源、方法和请求头，不要求 Cookie 或 LAN 身份也不授业务权限，实际请求重新鉴权。JSON 修改请求须带 `X-Dae-API: 1`；无 `Origin` 的 Cookie 请求须带 `Sec-Fetch-Site: same-origin`；标记为 `cross-site` 的管理请求一律拒绝，无法通过扩展白名单放行。
 - **同源与同站**：同源要求协议、主机、端口全相同；同站按浏览器规则判断、可跨端口。原生 API 使用 IP 字面地址，同站跨源直连通常指同一 IP 的两个 HTTPS 端口，而非任意两个 LAN 地址。页面只支持同站直连或同源反代。无凭据的挑战证明 GET 使用独立的挑战 Origin 绑定，不套用管理请求的跨站禁令。
 - **签名与优先级**：会话签名绑定 `role`、`Host` 与端口并使用该角色自己的 key，轮换单个 key 只失效该角色会话。管理请求用 `credentials: include`，HTTP 安装页与证明 GET 用 `credentials: omit`。Cookie 不按端口隔离（同主机所有 HTTPS 服务须可信，建议专用管理主机名），标签页共享登录状态。显式 `Authorization` 优先：错 key 不回退 Cookie，错 Cookie 不回退匿名权限，正确原始 key 可替换过期 Cookie。`web_origins` 不是认证或防火墙。
-- **构建期目标与 CSP**：页面目标由开发/构建时的 `DAE_API_URL` 固定（默认相对 `/api/`；显式值仅接受无路径前缀的 HTTPS origin），前端常量与 `dae-web.json` 共用解析。daemon 从实际托管产物读取元数据并与证明目标拼出 CSP，缺失或非法时直接失败，不放宽到任意 HTTPS。客户端不提供运行时地址切换或凭据存储。
+- **部署目标与 CSP**：浏览器在每次页面加载时从同源 `/dae-web.json` 读取一次 `api_origin`。默认产物使用同源 `/api/`，部署者可以指定规范化的 HTTPS origin。daemon 读取同一文件，将 API 与证明端点加入 CSP。配置缺失或非法会阻止页面启动。开发服务器根据环境变量提供该文件。客户端不在 Web Storage 中保存凭据。
 
 ## 反向代理的能力边界
 

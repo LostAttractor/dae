@@ -144,15 +144,17 @@ make -C web
 DAE_WEB_ROOT=/opt/dae-web dae run -c /etc/dae/config.dae
 ```
 
+Keep deployment edits in the deployed copy. Make regenerates altered build output.
+
 - **Serving & caching**: Files are read per request; replace the entire directory atomically when updating (keep hashed filenames immutable). The entire directory is public (`/api/` and CA download routes take precedence). dae serves pre-built `.gz` sidecars directly without runtime compression; hashed `assets/` get a 1-year immutable cache while HTML/unhashed files use `no-store`.
-- **API target & CSP**: `DAE_API_URL` fixes the API target at build/dev time (defaults to relative `/api/`; explicit values must be an HTTPS origin with no path, userinfo, query, or fragment; no runtime switcher). Both the frontend constant and `dae-web.json` come from the same parser; dae reads `dae-web.json` from the active bundle to build CSP (missing/invalid metadata disables page serving). External static servers must match CSP (`connect-src 'self'` for same-origin proxy; exact API + proof endpoints for same-site direct, never open `https:`; note browser IPv6 CSP limitations).
+- **API target & CSP**: On page load, the browser reads `api_origin` from the deployed `/dae-web.json`. An empty string uses same-origin `/api/`. Set a canonical HTTPS origin for a separate API (lowercase host, no default `:443`, path, userinfo, query or fragment). Reload the page after changing the file. dae reads the same file to build CSP and refuses to serve the page if the configuration is missing or invalid. External static servers must match CSP (`connect-src 'self'` for same-origin proxy; exact API + proof endpoints for same-site direct, never open `https:`; note browser IPv6 CSP limitations).
 
 ### Same-site direct access
 
-Native dae APIs accept literal IPs only. To serve an independent HTTPS page on port `8443` calling dae on port `9080` of the same IP:
+Native dae APIs accept literal IPs only. To serve an independent HTTPS page on port `8443` calling dae on port `9080` of the same IP, set the deployed `dae-web.json` to:
 
-```sh
-DAE_API_URL=https://192.168.1.1:9080 make web
+```json
+{"api_origin":"https://192.168.1.1:9080"}
 ```
 
 ```text
@@ -169,7 +171,7 @@ The browser must trust both the static page certificate and dae's CA. Because di
 
 ### Same-origin HTTPS reverse proxy
 
-Deploy a default bundle (without `DAE_API_URL`) at `https://dae-ui.example.com` so the browser calls same-origin `/api/`. The browser trusts nginx's certificate while nginx trusts dae's public CA (`ca.pem` copied via a trusted channel). Never copy dae's CA private key or inject a long-lived API key in nginx.
+Deploy a default bundle (empty `api_origin`) at `https://dae-ui.example.com` so the browser calls same-origin `/api/`. The browser trusts nginx's certificate while nginx trusts dae's public CA (`ca.pem` copied via a trusted channel). Never copy dae's CA private key or inject a long-lived API key in nginx.
 
 dae config:
 
@@ -215,7 +217,7 @@ Proxy contract and boundaries:
 
 ### Frontend local development
 
-- **Static dev server**: `pnpm --dir web dev` uses the same fixed `DAE_API_URL` contract as production. Login development still requires HTTPS, same-site direct access or a same-origin HTTPS proxy, and exact `web_origins` (an HTTP localhost page cannot log in to a remote API by widening the allowlist).
+- **Static dev server**: `pnpm --dir web dev` reads `DAE_API_URL` from the environment or `web/.env.local` and serves that target in `/dae-web.json`. Production builds ignore this setting. Login development still requires HTTPS, same-site direct access or a same-origin HTTPS proxy, and exact `web_origins` (an HTTP localhost page cannot log in to a remote API by widening the allowlist).
 - **Local HTTPS HMR**: Set both `DAE_DEV_TLS_CERT` and `DAE_DEV_TLS_KEY` in `web/.env.local` (keep the key outside the workspace). This enables HTTPS for Vite without changing the API target or starting a proxy.
 - **Real router login**: Run `pnpm --dir web dev:router` with `DAE_API_URL` set to the router's HTTPS endpoint (and optional `DAE_API_CA` pointing to its public CA PEM), add `https://127.0.0.1:5173` to the router's `api.web_origins`, and open that URL. Only `dev:router` proxies relative `/api/` requests; it never injects keys or grants LAN identity.
 

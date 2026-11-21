@@ -22,7 +22,9 @@ def write(path, data):
 def record():
     with (root / 'calls.jsonl').open('a') as f:
         f.write(json.dumps([name, *args]) + '\n')
-if name in ('clang', 'llvm-strip', 'node'):
+if name == 'node' and args != ['--version']:
+    os.execv(os.environ['FIXTURE_NODE'], ['node', *args])
+elif name in ('clang', 'llvm-strip', 'node'):
     print((root / 'tool-version').read_text())
 elif name == 'go':
     if args[0] == 'env':
@@ -58,6 +60,7 @@ elif name == 'pnpm':
         output = pathlib.Path(args[2])
         shutil.rmtree(output, ignore_errors=True)
         write(output / 'index.html', 'fixture')
+        write(output / 'dae-web.json', '{"api_origin":""}')
         write(output / 'assets/app.js', 'fixture')
     else:
         raise RuntimeError(args)
@@ -69,20 +72,23 @@ class IncrementalBuildTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='dae-build-')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        for path in ('Makefile', 'web/Makefile'):
+        for path in ('Makefile', 'web/Makefile', 'web/tooling/build-state.ts'):
             self.write(path, (ROOT / path).read_text())
         for path in ('go.mod', 'go.sum', '.gitmodules', 'control/control.go',
                      'trace/trace.go', 'control/kern/main.c', 'trace/kern/main.c',
                      'kern/headers/nested/header.h', 'cmd/dae-bpf-pack/main.go',
                      'web/src/app.ts', 'web/tooling/tool.ts', 'web/tests/test.ts',
+                     'web/vite.config.ts', 'web/build.ts',
                      'web/tsconfig.json', 'web/tsconfig.build.json',
-                     'web/package.json', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'):
+                     'pnpm-lock.yaml', 'pnpm-workspace.yaml'):
             self.write(path, '')
+        for path in ('package.json', 'web/package.json'):
+            self.write(path, '{"type":"module"}')
         self.write('tool-version', 'fixture-1')
         for name in ('go', 'clang', 'llvm-strip', 'node', 'pnpm'):
             self.write('bin/' + name, '#!' + sys.executable + '\n' + TOOL)
             (self.root / 'bin' / name).chmod(0o755)
-        self.environment = dict(os.environ, FIXTURE_ROOT=str(self.root),
+        self.environment = dict(os.environ, FIXTURE_ROOT=str(self.root), FIXTURE_NODE=shutil.which('node'),
                                 PATH=f'{self.root / "bin"}:{os.environ["PATH"]}')
         for name in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL', 'CLANG', 'STRIP'):
             self.environment.pop(name, None)
@@ -149,15 +155,16 @@ class IncrementalBuildTest(unittest.TestCase):
         self.make('web-assets')
         index = self.root / 'internal/webui/assets/index.html'
         modified = index.stat().st_mtime_ns
-        for name in ('web/tests/test.ts', 'web/tsconfig.node.json', 'web/tooling/generate-api-types.ts'):
+        for name in ('web/tests/test.ts', 'web/tsconfig.node.json', 'web/tooling/generate-api-types.ts',
+                     'web/.env.local', 'web/local draft.md'):
             self.write(name, 'test changes only')
-        self.make('web-assets')
+        self.make('web-assets', DAE_API_URL='not-an-origin', NODE_ENV='development')
         self.assertEqual(len(self.calls('pnpm')), 1)
         self.assertEqual(index.stat().st_mtime_ns, modified)
-        for name in ('web/src/app.ts', 'web/src/added.ts', 'web/tooling/tool.ts', 'web/tsconfig.build.json'):
+        for name in ('web/src/app.ts', 'web/src/added file.ts', 'web/tooling/tool.ts', 'web/tsconfig.build.json'):
             self.write(name, 'changed')
             self.make('web-assets')
-        (self.root / 'web/src/added.ts').unlink()
+        (self.root / 'web/src/added file.ts').unlink()
         self.make('web-assets')
         self.assertEqual(len(self.calls('pnpm')), 6)
         index.unlink()
@@ -174,6 +181,22 @@ class IncrementalBuildTest(unittest.TestCase):
         shutil.rmtree(self.root / 'node_modules')
         self.make('web-assets')
         self.assertTrue((self.root / 'node_modules/.modules.yaml').exists())
+
+    def test_web_build_repairs_modified_and_extra_outputs_before_embedding(self):
+        self.make('web-assets')
+        for change in ('config', 'extra file', 'symlink'):
+            with self.subTest(change=change):
+                path = self.root / 'build/web/.local-marker'
+                if change == 'config':
+                    self.write('build/web/dae-web.json', '{"api_origin":"https://local.example"}')
+                elif change == 'symlink':
+                    path.symlink_to(self.root / 'tool-version')
+                else:
+                    path.write_text('local marker')
+                self.make('web-assets')
+                for base in ('build/web', 'internal/webui/assets'):
+                    self.assertEqual((self.root / base / 'dae-web.json').read_text(), '{"api_origin":""}')
+                    self.assertFalse(os.path.lexists(self.root / base / '.local-marker'))
 
 
 if __name__ == '__main__':

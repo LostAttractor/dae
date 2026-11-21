@@ -1,7 +1,11 @@
 import "./style.css";
-import { loginAvailable } from "./api.ts";
 import { followColorScheme } from "./color-mode.ts";
 
 followColorScheme();
-if (loginAvailable) void import("./app.ts");
-else void import("./setup.tsx");
+const api = await import("./api.ts").catch(() => {
+  document.getElementById("app")!.textContent = "Unable to load the API configuration. Check /dae-web.json and reload.";
+});
+if (api) {
+  if (api.loginAvailable) void import("./app.ts");
+  else void import("./setup.tsx");
+}

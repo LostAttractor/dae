@@ -20,7 +20,7 @@ api {
     # allow_lan_anonymous: true  # User privileges only; default false.
     # web_origins: 'https://dae-ui.example.com' # Exact page origin, including key/Cookie requests.
     # Same-origin is allowed by default. Cross-site management is rejected even when listed.
-    # Fixed frontend DAE_API_URL: same-site HTTPS direct access or same-origin HTTPS proxy.
+    # An independent Web page sets its API origin in the deployed dae-web.json.
     # A proxy verifies dae CA, rewrites Host to API IP:port, preserves Origin and always
     # sets X-Dae-Proxy: 1. No anonymous/self/CA-MITM verification through proxies.
     # See docs/en/configuration/api-client.md for the TLS proxy example; never use Unix/HTTP upstreams.
