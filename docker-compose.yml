@@ -9,5 +9,6 @@ services:
     volumes:
       - /sys:/sys
       - /etc/dae:/etc/dae
+      - /var/lib/dae:/var/lib/dae
       # Optional, only when rules reference Geo data files:
       # - /usr/local/share/dae:/usr/local/share/dae:ro

@@ -167,11 +167,12 @@ scripts/check-static.sh dae
 
 The Dockerfile builds static musl binaries in an Ubuntu/Clang 23 stage and copies only the daemon into the final Alpine image. `.dockerignore` lists the build inputs sent to the builder, including the versioned `plugins.cfg.example`. Local deployment settings, dotenv files, and previous Web output stay outside the build context. Pass `--build-arg VERSION=...` to set the embedded version.
 
-Default entrypoint command is `dae run -c /etc/dae/config.dae`. Mount your config (and optional Geo data) from the host:
+Default entrypoint command is `dae run -c /etc/dae/config.dae`. Mount your config, persistent state directory `/var/lib/dae` (for managed CA, runtime settings, and caches), and optional Geo data from the host:
 
 ```yaml
 volumes:
   - /etc/dae:/etc/dae
+  - /var/lib/dae:/var/lib/dae
   - /usr/local/share/dae:/usr/local/share/dae:ro
 ```
 

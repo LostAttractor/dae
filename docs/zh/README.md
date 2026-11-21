@@ -149,7 +149,7 @@ CI 产物、Release 二进制和 Docker 镜像都不附带 Geo 数据文件，�
 docker pull ghcr.io/lostattractor/dae:next
 ```
 
-镜像包含 dae，不含配置文件和 Geo 数据。请从宿主机挂载 `/etc/dae/config.dae`（及所需 Geo 数据）。详情见[容器构建文档（英文）](../en/user-guide/build-by-yourself.md#docker)。
+镜像包含 dae，不含配置文件和 Geo 数据。请从宿主机挂载 `/etc/dae/config.dae`、持久化状态目录 `/var/lib/dae`（存放托管 CA、运行时设置与缓存）以及所需 Geo 数据。详情见[容器构建文档（英文）](../en/user-guide/build-by-yourself.md#docker)。
 
 也可以使用 Docker Compose 构建并启动：
 

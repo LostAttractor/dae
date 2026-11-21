@@ -148,7 +148,7 @@ Images are published to `ghcr.io/lostattractor/dae`:
 docker pull ghcr.io/lostattractor/dae:next
 ```
 
-The image includes the daemon. Mount `/etc/dae/config.dae` (and any Geo data files) from the host. See the [Docker guide](user-guide/build-by-yourself.md#docker) for details.
+The image includes the daemon. Mount `/etc/dae/config.dae`, persistent state directory `/var/lib/dae` (for managed CA, runtime settings, and caches), and any Geo data files from the host. See the [Docker guide](user-guide/build-by-yourself.md#docker) for details.
 
 Or build and run with Docker Compose:
 
