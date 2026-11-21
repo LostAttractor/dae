@@ -65,11 +65,11 @@ node {
 
 List hops from entry to exit, including any per-node multiplex options. HTTP/3 requires UDP support along the path. For an off-host exit, set `DAE_BENCH_ORIGIN_IP` to a local address reachable by the exit. The echo and HTTPS origins listen on ephemeral ports at that address.
 
-A local sing-box executable can start the peers automatically. This covers TCP for HTTP CONNECT and both TCP and UDP for SOCKS5, Shadowsocks, Shadowsocks 2022, VLESS/WS, VMess, Trojan, AnyTLS, Hysteria2 and TUIC.
+Run the same TCP and UDP workloads through the configured chain. The UDP case is skipped for outbounds that report no UDP support.
 
 ```sh
-DAE_BENCH_SING_BOX=sing-box GOWORK=off go test -tags=no_webui -run '^$' \
-  -bench '^BenchmarkOutboundRelay$/^sing-box$' -cpu=4 -benchtime=1x ./control
+DAE_BENCH_OUTBOUND_FILE="$PWD/outbound.dae" GOWORK=off go test -tags=no_webui -run '^$' \
+  -bench '^BenchmarkOutboundRelay$/^configured$' -cpu=4 -benchtime=1x ./control
 ```
 
 The plugin benchmark loads instances in native `.dae` configuration order from the compiled registry. The command below runs the bundled Surge example. To supply a workload, set `DAE_BENCH_PLUGIN_SCENARIO=/absolute/path/case.json` and point its `config` at your test configuration (mode `0600`). HTTP cases also accept the outbound file above. [Example scenario](../../../internal/daemon/testdata/plugin-benchmark/http.json)

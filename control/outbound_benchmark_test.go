@@ -201,9 +201,6 @@ func BenchmarkOutboundRelay(b *testing.B) {
 			benchOutboundCase(b, func(testing.TB, string) []outbound.NodeDescriptor { return nodes }, true, benchfixture.OriginIP(b))
 		})
 	}
-	if binary := os.Getenv("DAE_BENCH_SING_BOX"); binary != "" {
-		b.Run("sing-box", func(b *testing.B) { benchSingBoxOutbounds(b, binary) })
-	}
 }
 
 func TestOutboundRelayBenchmarkFixture(t *testing.T) {

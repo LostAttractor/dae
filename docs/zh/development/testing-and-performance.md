@@ -130,11 +130,11 @@ node {
 
 多跳按声明顺序从入口连到末跳，可使用节点的多路复用选项。HTTP/3 需要支持 UDP 的出站链。若末跳在另一台主机，把 `DAE_BENCH_ORIGIN_IP` 设为末跳可达的本机 IP，回显和 HTTPS 源站会在该地址使用临时端口。
 
-也可以用本机 sing-box 自动启动测试对端。以下命令覆盖 HTTP CONNECT 的 TCP，以及 SOCKS5、Shadowsocks、Shadowsocks 2022、VLESS/WS、VMess、Trojan、AnyTLS、Hysteria2、TUIC 的 TCP 和 UDP。
+以下命令让同一套 TCP 和 UDP 负载走配置的出站链。出站明确返回不支持 UDP 时，基准会跳过 UDP 项。
 
 ```sh
-DAE_BENCH_SING_BOX=sing-box GOWORK=off go test -tags=no_webui -run '^$' \
-  -bench '^BenchmarkOutboundRelay$/^sing-box$' -cpu=4 -benchtime=1x ./control
+DAE_BENCH_OUTBOUND_FILE="$PWD/outbound.dae" GOWORK=off go test -tags=no_webui -run '^$' \
+  -bench '^BenchmarkOutboundRelay$/^configured$' -cpu=4 -benchtime=1x ./control
 ```
 
 插件基准从当前编译的插件注册表加载原生 `.dae` 配置及实例顺序。以下命令运行内置 Surge 样例。使用自己的场景时，设置 `DAE_BENCH_PLUGIN_SCENARIO=/绝对路径/case.json`，让 JSON 中的 `config` 指向权限为 `0600` 的测试配置。HTTP 场景也可同时使用上面的出站文件。[场景示例](../../../internal/daemon/testdata/plugin-benchmark/http.json)
