@@ -28,6 +28,7 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 	src = common.ConvergeAddrPort(src)
 	dst = common.ConvergeAddrPort(dst)
 	if dst.Port() == 53 && routingResult.Must == 0 {
+		dst = scopedDNSDestination(dst, routingResult.Ifindex, true)
 		c.domainActivity().observe(dst.Addr(), "", time.Now())
 		observe := c.domainActivity().connection(dst.Addr(), "")
 		lConn = &activityConn{lConn, observe}

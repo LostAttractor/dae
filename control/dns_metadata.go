@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"strconv"
 	"syscall"
 	"unsafe"
 
@@ -45,7 +46,11 @@ func parseUDPMetadata(oob []byte) (metadata udpMetadata, valid bool) {
 			if len(data) != unix.SizeofSockaddrInet6 || binary.NativeEndian.Uint16(data) != unix.AF_INET6 {
 				return udpMetadata{}, false
 			}
-			destination = netip.AddrPortFrom(netip.AddrFrom16([16]byte(data[8:24])), binary.BigEndian.Uint16(data[2:4]))
+			addr := netip.AddrFrom16([16]byte(data[8:24]))
+			if scopeID := binary.NativeEndian.Uint32(data[24:28]); scopeID != 0 && addr.IsLinkLocalUnicast() {
+				addr = addr.WithZone(strconv.FormatUint(uint64(scopeID), 10))
+			}
+			destination = netip.AddrPortFrom(addr, binary.BigEndian.Uint16(data[2:4]))
 		case header.Level == unix.SOL_SOCKET && header.Type == unix.SO_MARK:
 			if haveMark || len(data) != 4 {
 				return udpMetadata{}, false

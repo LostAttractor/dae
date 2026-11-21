@@ -40,6 +40,17 @@ func TestDNSMetadataParsing(t *testing.T) {
 			}
 		}
 	}
+	var sockaddr [unix.SizeofSockaddrInet6]byte
+	binary.NativeEndian.PutUint16(sockaddr[:], unix.AF_INET6)
+	binary.BigEndian.PutUint16(sockaddr[2:], 53)
+	addr := netip.MustParseAddr("fe80::1").As16()
+	copy(sockaddr[8:], addr[:])
+	binary.NativeEndian.PutUint32(sockaddr[24:], 7)
+	oob := appendControlMessage(nil, unix.SOL_IPV6, unix.IPV6_RECVORIGDSTADDR, sockaddr[:])
+	got, valid := parseUDPMetadata(oob)
+	if !valid || got.destination != netip.MustParseAddrPort("[fe80::1%7]:53") {
+		t.Fatalf("link-local scope lost: metadata=%+v valid=%v", got, valid)
+	}
 }
 
 func TestDNSMetadataKeepsSocketDropReporting(t *testing.T) {

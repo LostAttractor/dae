@@ -72,7 +72,21 @@ func (r *dnsRelay) Close() error {
 	return nil
 }
 
+// scopedDNSDestination binds a link-local IPv6 DNS target to the trusted host
+// interface index captured by eBPF. Ingress sockets inside daeNetns report the
+// netkit peer's scope rather than the host link, so override replaces it.
+func scopedDNSDestination(dst netip.AddrPort, ifindex uint32, override bool) netip.AddrPort {
+	if ifindex == 0 || !dst.IsValid() || !dst.Addr().Is6() || !dst.Addr().IsLinkLocalUnicast() {
+		return dst
+	}
+	if !override && dst.Addr().Zone() != "" {
+		return dst
+	}
+	return netip.AddrPortFrom(dst.Addr().WithZone(strconv.FormatUint(uint64(ifindex), 10)), dst.Port())
+}
+
 func (c *ControlPlane) dnsRequest(wire []byte, network string, src, dst netip.AddrPort, identity routingResult) (*plugin.DNSExchange, bool, error) {
+	dst = scopedDNSDestination(dst, identity.Ifindex, false)
 	proto := consts.L4ProtoStr_TCP
 	if network == "udp" {
 		proto = consts.L4ProtoStr_UDP
@@ -192,7 +206,15 @@ func (matcher *RoutingMatcher) dnsRoute(ctx context.Context, network, address, h
 	if err != nil {
 		return nil, routeDecision{}, fmt.Errorf("DNS plugin dial target must be an IP:port: %w", err)
 	}
-	if target.Port() == 0 || target.Addr().Zone() != "" {
+	if target.Port() == 0 {
+		return nil, routeDecision{}, fmt.Errorf("DNS plugin dial target requires a nonzero port")
+	}
+	trustedLinkLocal := hostname == "" &&
+		target == request.OriginalDestination &&
+		request.Destination == request.OriginalDestination &&
+		target.Addr().Is6() && target.Addr().IsLinkLocalUnicast() &&
+		target.Addr().Zone() != ""
+	if target.Addr().Zone() != "" && !trustedLinkLocal {
 		return nil, routeDecision{}, fmt.Errorf("DNS plugin dial target requires a nonzero port and an unzoned IP")
 	}
 	if err := ctx.Err(); err != nil {
@@ -222,6 +244,9 @@ func (matcher *RoutingMatcher) dnsRoute(ctx context.Context, network, address, h
 	}
 	if err == nil && decision.outbound == consts.OutboundBlock {
 		err = errors.New("DNS destination blocked by routing")
+	}
+	if err == nil && target.Addr().Zone() != "" && decision.outbound != consts.OutboundDirect {
+		err = fmt.Errorf("scoped IPv6 DNS destination %s requires direct outbound", target)
 	}
 	decision.apply(param.routingResult)
 	return param, decision, err
@@ -343,7 +368,8 @@ func (c *ControlPlane) handleDNSUDP(wire []byte, src, dst netip.AddrPort, identi
 		r.finish()
 		return
 	}
-	request, bypass, err := c.dnsRequest(wire, "udp", src, dst, identity)
+	upstreamDst := scopedDNSDestination(dst, identity.Ifindex, true)
+	request, bypass, err := c.dnsRequest(wire, "udp", src, upstreamDst, identity)
 	if err != nil {
 		r.finish()
 		return

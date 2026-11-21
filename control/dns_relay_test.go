@@ -19,6 +19,7 @@ import (
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/plugin"
+	cache "github.com/daeuniverse/dae/plugins/dns-cache"
 	dns "github.com/miekg/dns"
 )
 
@@ -614,5 +615,129 @@ func TestProcessDNSObserverReceivesResolverAndOriginalMetadata(t *testing.T) {
 	}
 	if request.HasResolver() || request.Chain != 0 {
 		t.Fatalf("processDNS mutated caller request: hasResolver=%v chain=%d", request.HasResolver(), request.Chain)
+	}
+}
+
+func TestDNSLinkLocalDirectRelayPreservesHostZoneAndIsolatesCache(t *testing.T) {
+	matcher, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", ""))
+	var dialed []string
+	var mu sync.Mutex
+	direct := downloadTestGroup(t, "direct", func(_ context.Context, network, target string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, network+":"+target)
+		mu.Unlock()
+		answerIP := "198.51.100.7"
+		if target == "[fe80::1%9]:53" {
+			answerIP = "198.51.100.9"
+		}
+		conn, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			if network == "tcp" {
+				wire, err := netutils.ReadDNSFrame(server)
+				if err != nil {
+					return
+				}
+				m := new(dns.Msg)
+				if m.Unpack(wire) != nil {
+					return
+				}
+				reply := new(dns.Msg).SetReply(m)
+				reply.Answer = []dns.RR{testARecord(m.Question[0].Name, answerIP)}
+				reply.Answer[0].Header().Ttl = 60
+				out, _ := reply.Pack()
+				_ = netutils.WriteDNSFrame(server, out)
+				return
+			}
+			buf := make([]byte, 2048)
+			n, err := server.Read(buf)
+			if err != nil {
+				return
+			}
+			m := new(dns.Msg)
+			if m.Unpack(buf[:n]) != nil {
+				return
+			}
+			reply := new(dns.Msg).SetReply(m)
+			reply.Answer = []dns.RR{testARecord(m.Question[0].Name, answerIP)}
+			reply.Answer[0].Header().Ttl = 60
+			out, _ := reply.Pack()
+			_, _ = server.Write(out)
+		}()
+		return conn, nil
+	})
+	unused := downloadTestDialer(func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed })
+	proxy := downloadTestGroup(t, "proxy", unused)
+	host, err := mitm.New(mitm.Options{DisableHTTP: true}, integrationDNSInstance(t, "cache", cache.Plugin, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	c := &ControlPlane{
+		dnsRelay:       newDNSRelay(),
+		routingMatcher: matcher,
+		mitmHost:       host,
+		deviceRoutes:   new(deviceRoutes),
+		outbounds:      []*outbound.DialerGroup{direct, downloadTestGroup(t, "block", unused), proxy},
+	}
+	defer c.dnsRelay.Close()
+
+	for _, network := range []string{"udp", "tcp"} {
+		for _, tc := range []struct {
+			ifindex uint32
+			wantIP  string
+		}{{7, "198.51.100.7"}, {9, "198.51.100.9"}} {
+			src := netip.MustParseAddrPort("[fe80::10]:40000")
+			dst := scopedDNSDestination(netip.MustParseAddrPort("[fe80::1]:53"), tc.ifindex, true)
+			identity := routingResult{CaptureFlags: captureDNS, Outbound: uint8(consts.OutboundDirect), Ifindex: tc.ifindex}
+			query := dnsTestRequest(t, "linklocal."+network+".example.", uint16(tc.ifindex))
+			request, bypass, err := c.dnsRequest(dnsTestWire(t, query), network, src, dst, identity)
+			if err != nil || bypass {
+				t.Fatalf("%s ifindex %d dnsRequest: bypass=%v err=%v", network, tc.ifindex, bypass, err)
+			}
+			var gotWire []byte
+			terminal := relayDNSUDP
+			if network == "tcp" {
+				terminal = func(ctx context.Context, r *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+					return exchangeUnpooledDNS(ctx, ctx, r, nil, func([]byte) error { return nil })
+				}
+			}
+			if err := c.processDNS(t.Context(), request, identity, false, terminal, func(wire []byte) error {
+				gotWire = bytes.Clone(wire)
+				return nil
+			}); err != nil {
+				t.Fatalf("%s ifindex %d processDNS: %v", network, tc.ifindex, err)
+			}
+			reply := new(dns.Msg)
+			if err := reply.Unpack(gotWire); err != nil || len(reply.Answer) != 1 || reply.Answer[0].(*dns.A).A.String() != tc.wantIP {
+				t.Fatalf("%s ifindex %d reply = %v (err=%v), want %s", network, tc.ifindex, reply, err, tc.wantIP)
+			}
+		}
+	}
+	wantDials := []string{"udp:[fe80::1%7]:53", "udp:[fe80::1%9]:53", "tcp:[fe80::1%7]:53", "tcp:[fe80::1%9]:53"}
+	mu.Lock()
+	gotDials := append([]string(nil), dialed...)
+	mu.Unlock()
+	if len(gotDials) != len(wantDials) {
+		t.Fatalf("dials = %v, want %v", gotDials, wantDials)
+	}
+	for i := range wantDials {
+		if gotDials[i] != wantDials[i] {
+			t.Fatalf("dials = %v, want %v", gotDials, wantDials)
+		}
+	}
+
+	// Untrusted plugin-supplied zone or non-direct outbound for a zoned target must still be rejected.
+	identity := routingResult{CaptureFlags: captureDNS, Outbound: uint8(consts.OutboundDirect), Ifindex: 7}
+	req, _, err := c.dnsRequest(nil, "udp", netip.MustParseAddrPort("[fe80::10]:40000"), netip.MustParseAddrPort("[fe80::1%7]:53"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.dnsUpstreamOption(t.Context(), "udp", "[fe80::1%9]:53", "", req, identity); err == nil {
+		t.Fatal("accepted mismatched plugin-supplied zone")
+	}
+	proxyIdentity := routingResult{CaptureFlags: captureDNS, Outbound: 2, Ifindex: 7}
+	if _, err := c.dnsUpstreamOption(t.Context(), "udp", "[fe80::1%7]:53", "", req, proxyIdentity); err == nil {
+		t.Fatal("accepted non-direct outbound for scoped link-local DNS target")
 	}
 }
