@@ -283,7 +283,7 @@ func (s *diagnosticState) assumed(assumptions api.DiagnosticAssumptions, mac [6]
 }
 
 func (c *ControlPlane) resolveDiagnosticDestination(ctx context.Context, request *api.ExplainRequest) (source, host string, chosen netip.Addr, candidates []netip.Addr, note string) {
-	if !request.Resolve || request.Kind != "flow" || request.Flow.Destination.IP != "" {
+	if !request.Resolve || (request.Kind != "flow" && request.Kind != "plugins") || request.Flow.Destination.IP != "" {
 		return "", "", netip.Addr{}, nil, ""
 	}
 	host = strings.TrimSuffix(strings.ToLower(cmp.Or(request.Flow.Destination.Domain, diagnosticHostname(*request))), ".")

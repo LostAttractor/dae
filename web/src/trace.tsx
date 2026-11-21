@@ -390,7 +390,7 @@ function countLabel(count: number, singular: string, plural = `${singular}s`) {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
-function stageSummaryParts(counts: Record<StepCategory, number>): string[] {
+function stageSummaryParts(counts: Record<StepCategory, number>, includeInactive = false): string[] {
   const parts: string[] = [];
   if (counts.selected) parts.push(`${counts.selected} selected`);
   if (counts.matched) parts.push(`${counts.matched} matched`);
@@ -399,7 +399,41 @@ function stageSummaryParts(counts: Record<StepCategory, number>): string[] {
   if (counts.error) parts.push(`${counts.error} error`);
   if (counts.miss) parts.push(`${counts.miss} no match`);
   if (counts.not_reached) parts.push(`${counts.not_reached} not reached`);
+  if (includeInactive && counts.inactive) parts.push(`${counts.inactive} inactive`);
   return parts;
+}
+
+function stageVerdict(stage: StageGroup): { label: string; variant: BadgeVariant; warningText: boolean } | null {
+  const selected = [...stage.steps].reverse().find(step => step.status === "selected");
+  if (selected) {
+    if (selected.match === "ambiguous" || selected.reason === "ambiguous_handoff") {
+      return { label: "Handoff → userspace", variant: "warning", warningText: true };
+    }
+    if (selected.action === "flow_end") {
+      return { label: "Handoff → userspace", variant: "secondary", warningText: false };
+    }
+    if (selected.outbound) {
+      return { label: `Selected → ${selected.outbound}`, variant: "success", warningText: false };
+    }
+    return { label: "Selected", variant: "success", warningText: false };
+  }
+  if (stage.counts.error) return { label: "Error", variant: "error", warningText: false };
+  return null;
+}
+
+function sameStringList(a?: string[], b?: string[]): boolean {
+  const left = a || [], right = b || [];
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function decisionChanged(current: ExplainResult, compared: ExplainResult): boolean {
+  const a = current.decision, b = compared.decision;
+  return a.complete !== b.complete
+    || a.verdict !== b.verdict
+    || (a.outbound || "") !== (b.outbound || "")
+    || (a.rule_id || "") !== (b.rule_id || "")
+    || (a.policy || "") !== (b.policy || "")
+    || !sameStringList(a.targets, b.targets);
 }
 
 const impactBlockPreviewLimit = 10;
@@ -427,7 +461,7 @@ function ImpactTreeNode({ node }: { node: StepNode }) {
   return <div className="trace-use-node group/use" data-transition={transition?.state || "inherited"}>
     <TraceStep step={node.step} />
     <div className={`trace-use-block mb-2.5 group-last/use:mb-0 border-l-2 pl-3.5 ${rail}`}>
-      <div className="trace-use-header flex flex-wrap items-center justify-between gap-x-2 gap-y-1 py-1.5">
+      <div className="trace-use-header flex flex-wrap items-center justify-between gap-x-2 gap-y-1 py-0.5">
         <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
           {transition && transition.state !== "inactive" && (
             <Badge className={transition.warningText ? "text-kumo-default" : undefined} variant={transition.variant}>{transition.label}</Badge>
@@ -438,7 +472,7 @@ function ImpactTreeNode({ node }: { node: StepNode }) {
           </span>
         </span>
         <button type="button"
-          className="trace-use-toggle inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+          className="trace-use-toggle -mr-2 inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
           aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
           <span>{expanded ? "Hide" : `Show ${countText}`}</span>
           <CaretDownIcon className={`transition-transform ${expanded ? "" : "-rotate-90"}`} size={11} weight="bold" aria-hidden />
@@ -448,7 +482,7 @@ function ImpactTreeNode({ node }: { node: StepNode }) {
         {visibleChildren.map(child => <ImpactTreeNode key={`${child.step.id || child.step.expression}:${child.index}`} node={child} />)}
         {hiddenCount > 0 && (
           <button type="button"
-            className="trace-use-more flex w-full cursor-pointer items-center gap-1.5 py-2 text-left text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+            className="trace-use-more flex min-h-9 w-full cursor-pointer items-center gap-1.5 rounded-md py-2 text-left text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
             onClick={() => setShowAll(true)}>
             <span>Show {countLabel(hiddenCount, "more rule")}{target ? ` in ${target}` : ""}</span>
           </button>
@@ -520,10 +554,13 @@ function TraceStep({ step, extraHint, activePolicy }: { step: ExplainStep; extra
         </div>}
         <p>{detailReason}</p>
         {step.policy && step.status !== "inactive" && <p className={note}>{policyStates[policyMatchState(step)].description}</p>}
-        <p className={note}>Stage: {words(step.stage)}{step.parent && step.parent !== step.policy ? ` · Context: ${step.parent}` : ""}</p>
+        <div className="trace-step-facts flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+          <span className={note}>Stage: <span className="text-kumo-default">{words(step.stage)}</span></span>
+          {step.parent && step.parent !== step.policy && <span className={note}>Context: <span className="font-mono text-xs text-kumo-default">{step.parent}</span></span>}
+          {step.outbound && <span>Outbound: <strong className="font-medium">{step.outbound}</strong>{step.mark ? ` · mark ${step.mark}` : ""}</span>}
+          {!!step.targets?.length && <span>Targets: <span className="font-mono">{step.targets.join(", ")}</span></span>}
+        </div>
         <p className={code}>{step.expression}</p>
-        {step.outbound && <p className="text-sm">Outbound: <strong className="font-medium">{step.outbound}</strong>{step.mark ? ` · mark ${step.mark}` : ""}</p>}
-        {!!step.targets?.length && <p className="text-sm">Targets: <span className="font-mono">{step.targets.join(", ")}</span></p>}
         {(step.sources || []).map((source, index) => <p key={index} className={code}>{source.file || "configuration"}:{source.line || 0}:{source.column || 0} {source.expression}</p>)}
         {(step.conditions || []).map((condition, index) => {
           const cond = classifyCondition(condition);
@@ -533,9 +570,10 @@ function TraceStep({ step, extraHint, activePolicy }: { step: ExplainStep; extra
               <strong className="min-w-0 break-all font-mono text-sm font-semibold">{condition.expression}</strong>
             </div>
             <p className={note}>{condition.reason === "membership_change" ? reasonText(condition.reason) : `${words(condition.status)} · ${reasonText(condition.reason)}`}</p>
-            <p className={code}>{condition.reason === "membership_change"
-              ? `Before: ${condition.actual || "—"}\nAfter: ${condition.expected || "—"}`
-              : `Actual: ${condition.actual || "—"}\nExpected: ${condition.expected || "—"}`}</p>
+            <div className={`${code} grid gap-x-4 gap-y-1 sm:grid-cols-2`}>
+              <div>{condition.reason === "membership_change" ? `Before: ${condition.actual || "—"}` : `Actual: ${condition.actual || "—"}`}</div>
+              <div>{condition.reason === "membership_change" ? `After: ${condition.expected || "—"}` : `Expected: ${condition.expected || "—"}`}</div>
+            </div>
           </div>;
         })}
       </>}
@@ -625,7 +663,7 @@ function FoldedRun({ foldKind, nodes, blockName }: { foldKind: FoldKind; nodes: 
     }
   }
   return <div className="trace-folded-run group/fold" data-fold={foldKind}>
-    <div ref={toggleRef} role="button" tabIndex={0} className="trace-folded-toggle flex w-full cursor-pointer items-center gap-2 rounded-md py-2 text-left text-xs text-kumo-subtle select-text hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+    <div ref={toggleRef} role="button" tabIndex={0} className="trace-folded-toggle flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-md py-2 text-left text-xs text-kumo-subtle select-text hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
       aria-expanded={open} onClick={toggle} onKeyDown={onKeyDown}>
       <CaretDownIcon className={`shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} size={11} weight="bold" aria-hidden />
       <span>{summary}</span>
@@ -705,7 +743,7 @@ function InactiveBucketView({ bucket, activePolicy }: { bucket: InactiveBucket; 
       <TraceSteps steps={visibleSteps} activePolicy={activePolicy} />
       {hiddenCount > 0 && (
         <button type="button"
-          className="trace-inactive-more flex w-full cursor-pointer items-center gap-1.5 py-2 text-left text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+          className="trace-inactive-more flex min-h-9 w-full cursor-pointer items-center gap-1.5 rounded-md py-2 text-left text-xs text-kumo-subtle hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
           onClick={() => setShowAll(true)}>
           <span>Show {countLabel(hiddenCount, "more rule")}{bucket.owner ? ` in ${bucket.owner}` : ""}</span>
         </button>
@@ -716,9 +754,9 @@ function InactiveBucketView({ bucket, activePolicy }: { bucket: InactiveBucket; 
 
 function RuleTrace({ steps, activePolicy, defaultOpen = false }: { steps: ExplainStep[]; activePolicy?: string; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [inactiveOpen, setInactiveOpen] = useState(false);
   const [filter, setFilter] = useState("flow");
   const { active, inactive } = useMemo(() => groupStages(steps), [steps]);
+  const [inactiveOpen, setInactiveOpen] = useState(() => active.length === 0 && inactive.length > 0);
   const inactiveBuckets = useMemo(() => groupInactiveSteps(inactive, activePolicy), [inactive, activePolicy]);
   const counts = useMemo(() => {
     const c: Record<StepCategory, number> = { selected: 0, matched: 0, skipped: 0, miss: 0, uncertain: 0, not_reached: 0, inactive: 0, referenced: 0, error: 0 };
@@ -751,15 +789,23 @@ function RuleTrace({ steps, activePolicy, defaultOpen = false }: { steps: Explai
     ? `${countLabel(inactiveBuckets.length, "group")} · ${countLabel(inactive.length, "rule")}`
     : countLabel(inactive.length, "rule");
 
+  const globalSummary = stageSummaryParts(counts, true);
+
   return <Disclosure className={`${section} trace-rule-list`} title="Rule trace" meta={countLabel(steps.length, "rule")} isOpen={open} onOpenChange={setOpen}>
     {open && <>
-      <div className="trace-filter max-w-sm">
-        <Select label="Show" className="w-full" value={filter} onValueChange={value => setFilter(String(value))} items={filterLabels} />
+      <div className="trace-toolbar flex flex-wrap items-end justify-between gap-3">
+        <div className="trace-filter w-full max-w-sm">
+          <Select label="Show" className="w-full" value={filter} onValueChange={value => setFilter(String(value))} items={filterLabels} />
+        </div>
+        {globalSummary.length > 0 && (
+          <p className="trace-summary text-xs text-kumo-subtle tabular-nums">{globalSummary.join(" · ")}</p>
+        )}
       </div>
       {filter === "flow" || filter === "key" || filter === "all" ? (
         <div className="trace-stages grid gap-4">
           {active.map((stage, index) => {
             const parts = stageSummaryParts(stage.counts);
+            const verdict = stageVerdict(stage);
             return <section key={`${stage.key}:${index}`} className={`trace-stage grid ${framedOutline}`}>
               <div className="trace-stage-header flex flex-wrap items-start justify-between gap-x-4 gap-y-1.5 border-b border-kumo-hairline px-3.5 py-2.5 sm:px-4 sm:py-3">
                 <div className="flex min-w-0 items-start gap-2.5">
@@ -771,7 +817,10 @@ function RuleTrace({ steps, activePolicy, defaultOpen = false }: { steps: Explai
                     {stage.subtitle && <p className="text-xs text-kumo-subtle">{stage.subtitle}</p>}
                   </div>
                 </div>
-                {parts.length > 0 && <span className="text-xs text-kumo-subtle tabular-nums">{parts.join(" · ")}</span>}
+                <div className="flex flex-wrap items-center gap-2">
+                  {verdict && <Badge className={`trace-stage-verdict ${verdict.warningText ? "text-kumo-default" : ""}`} variant={verdict.variant}>{verdict.label}</Badge>}
+                  {parts.length > 0 && <span className="text-xs text-kumo-subtle tabular-nums">{parts.join(" · ")}</span>}
+                </div>
               </div>
               <div className="trace-stage-body px-3.5 py-1 sm:px-4">
                 <TraceTreeNodes nodes={stage.roots} mode={treeMode} collapseSkippedChildren={treeMode !== "all"} />
@@ -840,15 +889,18 @@ function MissingContext({ decision, context, onEdit, onUseIP }: TraceActions & {
   // An inherited IPv4 identity cannot simulate an IPv6 connection (or vice versa).
   const candidates = [...new Set((decision.targets || []).map(target => target.match(/^\[([^\]]+)\]:\d+$/)?.[1] || target.match(/^(\d+\.\d+\.\d+\.\d+):\d+$/)?.[1]).filter(ip => ip && (!source || ip.includes(":") === source.includes(":"))))];
   if (!missing.length) return null;
-  return <div className="trace-missing mb-4">
-    <h4 className="mb-3 text-base font-semibold">Complete the missing information</h4>
-    <ul className="mb-4 grid gap-3">{missing.map(field => <li key={field} className="grid gap-0.5"><strong className="font-medium">{missingFields[field]?.[0] || words(field)}</strong><span className="text-kumo-subtle">{missingFields[field]?.[1] || "Supply this field in Advanced context if it is known. Omitted values remain unknown."}</span></li>)}</ul>
-    <div className="button-row flex flex-wrap gap-2">
-      {missing.includes("destination.ip") && <Button type="button" onClick={() => onEdit("ip")}>Enter destination IP</Button>}
-      {missing.includes("hostname") && <Button type="button" onClick={() => onEdit("sni")}>Enter hostname</Button>}
-      {missing.some(field => !["destination.ip", "domain_mapping", "hostname"].includes(field)) && <Button type="button" onClick={() => onEdit(missing.includes("destination.port") ? "target" : "overrides")}>Edit test context</Button>}
+  const hasCandidates = missing.includes("destination.ip") && candidates.length > 0;
+  return <div className={`trace-missing mb-4 grid gap-4 ${hasCandidates ? "@2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] @2xl:items-start @2xl:gap-5" : ""}`}>
+    <div className="grid min-w-0 gap-3">
+      <h4 className="text-base font-semibold">Complete the missing information</h4>
+      <ul className="grid gap-2.5">{missing.map(field => <li key={field} className="grid gap-0.5"><strong className="font-medium">{missingFields[field]?.[0] || words(field)}</strong><span className="text-kumo-subtle">{missingFields[field]?.[1] || "Supply this field in Advanced context if it is known. Omitted values remain unknown."}</span></li>)}</ul>
+      <div className="button-row flex flex-wrap gap-2">
+        {missing.includes("destination.ip") && <Button type="button" onClick={() => onEdit("ip")}>Enter destination IP</Button>}
+        {missing.includes("hostname") && <Button type="button" onClick={() => onEdit("sni")}>Enter hostname</Button>}
+        {missing.some(field => !["destination.ip", "domain_mapping", "hostname"].includes(field)) && <Button type="button" onClick={() => onEdit(missing.includes("destination.port") ? "target" : "overrides")}>Edit test context</Button>}
+      </div>
     </div>
-    {missing.includes("destination.ip") && candidates.length > 0 && <div className="trace-candidates mt-4 grid gap-2">
+    {hasCandidates && <div className="trace-candidates grid min-w-0 gap-2 border-t border-kumo-hairline pt-4 @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-5">
       <div className="trace-candidate-controls flex max-w-xl flex-wrap items-end gap-2">
         <div className="min-w-0 flex-[1_1_14rem]">
           <Select className="w-full" label={<span className="flex flex-wrap gap-x-3 gap-y-1">Check one cached IP <span className="font-normal text-kumo-subtle">{candidates.length} candidates{source ? ` · ${source.includes(":") ? "IPv6" : "IPv4"}` : ""} · no DNS query</span></span>}
@@ -862,7 +914,7 @@ function MissingContext({ decision, context, onEdit, onUseIP }: TraceActions & {
   </div>;
 }
 
-function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceActions & { title: string; result: ExplainResult; kind: DiagnosticKind; context: DiagnosticField[] }) {
+function TraceResult({ title, result, kind, context, changed = false, onEdit, onUseIP }: TraceActions & { title: string; result: ExplainResult; kind: DiagnosticKind; context: DiagnosticField[]; changed?: boolean }) {
   const decision = result.decision, steps = result.steps || [];
   const [headline, description] = outcome(result, kind);
   const selected = decision.complete && steps.find(step => step.id === decision.rule_id);
@@ -872,7 +924,7 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
   const state = !decision.complete ? "unknown" : decision.verdict === "drop" ? "blocked" : "complete";
 
   const ipField = context.find(field => field.name === "destination.ip");
-  const destinationValue = targets.length === 1 ? targets[0] : targets.length ? `${targets.length} candidates · see details` : decision.original_target || "—";
+  const destinationValue = targets.length === 1 ? targets[0] : targets.length ? `${targets.length} candidates · see details` : decision.original_target || ipField?.value || "—";
   const ipShown = ipField?.value && destinationValue.includes(ipField.value);
   const autoSource = ipField?.source === "cache"
     ? (ipShown ? "from cached DNS" : `cached IP ${ipField.value}`)
@@ -893,34 +945,39 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
 
   return <section className="trace-result @container grid min-w-0 content-start gap-0">
     {/* The surface stays neutral so labels keep their contrast; the ring and icon carry the state. */}
-    <div className={`trace-outcome mb-4 ${framed} data-[state=blocked]:ring-kumo-danger/60 data-[state=unknown]:ring-kumo-warning/70`} data-state={state}>
-      <p className="trace-label mb-1 text-sm text-kumo-subtle">{title}</p>
-      <h3 className="mb-1 flex items-center gap-2 text-xl font-semibold max-sm:text-lg">
-        {state === "unknown" && <WarningIcon className="trace-outcome-icon shrink-0 text-kumo-warning" size={20} weight="fill" aria-hidden />}
-        {state === "blocked" && <ProhibitIcon className="trace-outcome-icon shrink-0 text-kumo-danger" size={20} weight="bold" aria-hidden />}
-        <span>{headline}</span>
-      </h3>
-      <p className="mb-4 max-w-[70ch]">{description}</p>
-      <dl className="trace-facts grid grid-cols-2 gap-3 @xl:grid-cols-[1fr_1fr_2fr] @xl:gap-4 [&>div:last-child]:col-span-full @xl:[&>div:last-child]:col-auto">
-        {facts.map(([label, value]) => <div key={label}><dt className="text-sm text-kumo-subtle">{label}</dt><dd className="mt-0.5 font-medium">{value}</dd></div>)}
-      </dl>
-      {decision.complete && activeStages.length > 1 && (
-        <div className="trace-pipeline mt-4 flex flex-wrap items-center gap-1.5 border-t border-kumo-hairline pt-3 text-xs text-kumo-subtle" aria-label="Processing stages">
-          {activeStages.map((stage, index) => <span key={`${stage.key}:${index}`} className="inline-flex items-center gap-1.5">
-            {index > 0 && <ArrowRightIcon size={12} aria-hidden />}
-            <span className={index === activeStages.length - 1 ? "font-medium text-kumo-default" : undefined}>{stage.title}</span>
-          </span>)}
+    <div className={`trace-outcome mb-4 ${framed} data-[state=blocked]:ring-kumo-danger/60 data-[state=unknown]:ring-kumo-warning/70 ${selected ? "grid gap-4 @3xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] @3xl:items-start @3xl:gap-5" : ""}`} data-state={state}>
+      <div className="trace-outcome-main min-w-0">
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <p className="trace-label text-sm text-kumo-subtle">{title}</p>
+          {changed && <Badge className="text-kumo-default" variant="warning">Changed</Badge>}
         </div>
-      )}
-      {decision.original_outbound && decision.original_outbound !== decision.outbound && <p className="trace-fallback mt-4 border-t border-kumo-hairline pt-4">{decision.original_outbound} is unavailable; fallback outbound: {decision.outbound || "undetermined"}.</p>}
-      {selected && <div className="trace-selected mt-4 grid gap-1.5 border-t border-kumo-hairline pt-4">
+        <h3 className="mb-1 flex items-center gap-2 text-xl font-semibold max-sm:text-lg">
+          {state === "unknown" && <WarningIcon className="trace-outcome-icon shrink-0 text-kumo-warning" size={20} weight="fill" aria-hidden />}
+          {state === "blocked" && <ProhibitIcon className="trace-outcome-icon shrink-0 text-kumo-danger" size={20} weight="bold" aria-hidden />}
+          <span>{headline}</span>
+        </h3>
+        <p className="mb-3.5 max-w-[70ch]">{description}</p>
+        <dl className="trace-facts grid grid-cols-2 gap-3 @xl:grid-cols-[1fr_1fr_2fr] @xl:gap-4 [&>div:last-child]:col-span-full @xl:[&>div:last-child]:col-auto">
+          {facts.map(([label, value]) => <div key={label}><dt className="text-sm text-kumo-subtle">{label}</dt><dd className="mt-0.5 font-medium">{value}</dd></div>)}
+        </dl>
+        {decision.complete && activeStages.length > 1 && (
+          <div className="trace-pipeline mt-4 flex flex-wrap items-center gap-1.5 border-t border-kumo-hairline pt-3 text-xs text-kumo-subtle" aria-label="Processing stages">
+            {activeStages.map((stage, index) => <span key={`${stage.key}:${index}`} className="inline-flex items-center gap-1.5">
+              {index > 0 && <ArrowRightIcon size={12} aria-hidden />}
+              <span className={index === activeStages.length - 1 ? "font-medium text-kumo-default" : undefined}>{stage.title}</span>
+            </span>)}
+          </div>
+        )}
+        {decision.original_outbound && decision.original_outbound !== decision.outbound && <p className="trace-fallback mt-4 border-t border-kumo-hairline pt-4">{decision.original_outbound} is unavailable; fallback outbound: {decision.outbound || "undetermined"}.</p>}
+      </div>
+      {selected && <div className="trace-selected grid min-w-0 content-start gap-2 border-t border-kumo-hairline pt-4 @3xl:border-t-0 @3xl:border-l @3xl:pt-0 @3xl:pl-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <strong className="font-semibold">Deciding rule</strong>
           <span className="text-xs text-kumo-subtle">{stageInfo(selected).title}</span>
         </div>
-        <code className="break-all font-mono text-sm whitespace-pre-wrap">{selected.expression}</code>
+        <code className={`block break-all whitespace-pre-wrap ${codeBlock}`}>{selected.expression}</code>
         <span className="text-sm text-kumo-subtle">{reasonText(selected.reason)}</span>
-        {matchedConditions.length > 0 && <ul className="trace-deciding-conditions mt-1 grid gap-1 text-xs text-kumo-subtle">
+        {matchedConditions.length > 0 && <ul className="trace-deciding-conditions mt-0.5 grid gap-1 text-xs text-kumo-subtle">
           {matchedConditions.map((cond, index) => <li key={index} className="flex items-start gap-x-1.5">
             <span className="inline-flex h-4 shrink-0 items-center"><CheckIcon className="text-kumo-success" size={12} weight="bold" aria-hidden /></span>
             <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
@@ -933,15 +990,15 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
     </div>
     {!decision.complete && <MissingContext decision={decision} context={context} onEdit={onEdit} onUseIP={onUseIP} />}
     {!decision.complete && !decision.missing?.length && result.notes?.length > 0 && <p className="trace-runtime-note mb-4">{result.notes.filter(note => !note.startsWith("Fresh unfragmented flow")).join(" ")}</p>}
-    {steps.length > 0 && <RuleTrace key={`${decision.verdict}:${decision.complete}:${decision.rule_id || ""}:${steps.length}`} steps={steps} activePolicy={decision.policy} defaultOpen={decision.complete && decision.verdict !== "analysis" && activeStages.length > 0} />}
-    {(result.outbounds || []).map((group, index) => <Disclosure className={section} key={index} title={`Outbound nodes · ${group.name}`} meta={group.available ? "available" : "unavailable"}>
+    {steps.length > 0 && <RuleTrace key={`${kind}:${decision.verdict}:${decision.complete}:${decision.rule_id || ""}:${steps.length}`} steps={steps} activePolicy={decision.policy} defaultOpen={kind === "dns" || kind === "plugins" || (decision.complete && decision.verdict !== "analysis" && activeStages.length > 0)} />}
+    {(result.outbounds || []).map((group, index) => <Disclosure className={section} key={`${kind}:outbound:${index}`} title={`Outbound nodes · ${group.name}`} meta={group.available ? "available" : "unavailable"} defaultOpen={kind === "outbound"}>
       <p className={note}>{group.policy || "builtin"} · {group.network}{group.random ? " · random selection at connection time" : ""}</p>
       <ul className={rows}>{group.nodes.map((node, index) => <li key={index} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
         <strong className="font-medium">{node.name}</strong>{node.selected && <Badge variant="info">Selected</Badge>}
         <span className="text-kumo-subtle">{words(node.reason)}{node.selection ? ` · priority ${node.selection.priority} · adjusted score ${node.selection.score / 1e6} ms` : ""}</span>
       </li>)}</ul>
     </Disclosure>)}
-    {domains.length > 0 && <Disclosure className={`${section} trace-domain-evidence`} title={kind === "domain" ? "Cached domain records" : "Domain evidence"} meta={`${domains.length} records`}>
+    {domains.length > 0 && <Disclosure key={`${kind}:domains`} className={`${section} trace-domain-evidence`} title={kind === "domain" ? "Cached domain records" : "Domain evidence"} meta={`${domains.length} records`} defaultOpen={kind === "domain"}>
       <ul className={rows}>{domains.map((entry, index) => {
         const source = entry.source === "dns"
           ? (entry.ip === ipField?.value ? "simulated DNS mapping" : "DNS candidate, not evaluated")
@@ -960,16 +1017,38 @@ function TraceResult({ title, result, kind, context, onEdit, onUseIP }: TraceAct
 }
 
 export function Explanation({ response, kind = "flow", target, onEdit, onUseIP }: TraceActions & { response: ExplainResponse; kind?: DiagnosticKind; target: string }) {
+  const comparedChanged = response.compared ? decisionChanged(response.current, response.compared) : false;
+  const beforeHeadline = response.compared ? outcome(response.current, kind)[0] : "";
+  const afterHeadline = response.compared ? outcome(response.compared, kind)[0] : "";
+  const targetsChanged = response.compared ? !sameStringList(response.current.decision.targets, response.compared.decision.targets) : false;
+  const beforeTargets = (response.current.decision.targets || []).join(", ") || "—";
+  const afterTargets = (response.compared?.decision.targets || []).join(", ") || "—";
+
   return <div className="explanation mt-5 border-t border-kumo-hairline pt-5">
     {/* The scope qualifies every result below, so it sits under the heading rather than after them. */}
-    <div className="mb-3 grid gap-1">
+    <div className="mb-3 grid gap-1.5">
       <div className="trace-heading flex flex-wrap items-baseline gap-x-4 gap-y-1"><h2 className={cardTitle}>Result</h2>{target && <span className="text-kumo-subtle">{target}</span>}</div>
+      {response.compared && (
+        <div className="trace-comparison-delta flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+          <Badge className={comparedChanged ? "text-kumo-default" : undefined} variant={comparedChanged ? "warning" : "secondary"}>{comparedChanged ? "Route changes" : "No route change"}</Badge>
+          <span className="text-kumo-subtle">
+            {comparedChanged
+              ? <>
+                  {beforeHeadline !== afterHeadline || !targetsChanged
+                    ? <><span className="text-kumo-default">{beforeHeadline}</span>{" → "}<span className="font-medium text-kumo-default">{afterHeadline}</span></>
+                    : <span className="text-kumo-default">{beforeHeadline}</span>}
+                  {targetsChanged && <>{" · target "}<span className="font-mono text-kumo-default">{beforeTargets}</span>{" → "}<span className="font-mono font-medium text-kumo-default">{afterTargets}</span></>}
+                </>
+              : `Both resolve to ${beforeHeadline}.`}
+          </span>
+        </div>
+      )}
       {response.compared && <p className={note}>Compare the same target and context. Proposed changes have not been applied.</p>}
       {kind === "flow" && <p className={`trace-scope ${note}`}>For a new connection using the current state. Existing connections may keep their earlier route.</p>}
     </div>
     <div className={`trace-results grid gap-4 ${response.compared ? "trace-comparison min-[960px]:grid-cols-2" : ""}`}>
       <TraceResult title="Current settings" result={response.current} kind={kind} context={response.context} onEdit={onEdit} onUseIP={onUseIP} />
-      {response.compared && <TraceResult title="With proposed changes" result={response.compared} kind={kind} context={response.context} onEdit={onEdit} onUseIP={onUseIP} />}
+      {response.compared && <TraceResult title="With proposed changes" result={response.compared} kind={kind} context={response.context} changed={comparedChanged} onEdit={onEdit} onUseIP={onUseIP} />}
     </div>
     <Disclosure className={section} last title="Input context and raw response">
       <p className={note}>Generation {response.generation} · {response.observed_at}</p>

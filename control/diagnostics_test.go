@@ -960,6 +960,23 @@ func TestDiagnosticsResolveAutoFillCacheAndDNS(t *testing.T) {
 	if ipField.Value != "198.51.100.77" || ipField.Source != "cache" {
 		t.Fatalf("cached destination.ip context = %+v, want 198.51.100.77 [cache]", ipField)
 	}
+
+	// Kind="plugins" shares the same cache/DNS destination IP auto-fill.
+	pluginsReq := baseReq(true)
+	pluginsReq.Kind = "plugins"
+	resp, err = c.Explain(t.Context(), pluginsReq, false)
+	if err != nil || lookupCalls != callsBefore {
+		t.Fatalf("plugins resolve=true cache: calls=%d/%d err=%v", lookupCalls, callsBefore, err)
+	}
+	ipField = api.DiagnosticField{}
+	for _, f := range resp.Context {
+		if f.Name == "destination.ip" {
+			ipField = f
+		}
+	}
+	if ipField.Value != "198.51.100.77" || ipField.Source != "cache" {
+		t.Fatalf("plugins destination.ip cache context = %+v, want 198.51.100.77 [cache]", ipField)
+	}
 }
 
 func TestDiagnosticsMarksInjectedRulesAndKeepsMultiKeyDomainSingleStep(t *testing.T) {

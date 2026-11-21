@@ -90,17 +90,19 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
     rows[Math.max(0, Math.min(rows.length - 1, next))].querySelector<HTMLButtonElement>(".select-node")!.focus();
   }
 
-  return <section className={`selector-row min-w-0 ${framed}${selector.track_all ? " tracking-all" : ""}${compact ? " selector-compact" : ""}`} data-group={selector.name} aria-labelledby={id}>
-    <div className="selector-heading mb-2.5 flex flex-wrap items-start gap-2">
-      <div className="selector-identity flex min-w-0 flex-auto flex-wrap items-center gap-x-3 gap-y-1">
-        <Heading id={id} className="selector-name min-w-0 text-base font-semibold">{selector.name}</Heading>
-        <div className="selected-status flex flex-wrap items-center gap-2">{<Health node={selected} />}</div>
+  return <section className={`selector-row flex min-w-0 flex-col ${framed}${selector.track_all ? " tracking-all" : ""}${compact ? " selector-compact" : ""}`} data-group={selector.name} aria-labelledby={id}>
+    <div className="selector-heading mb-2.5 grid gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <div className="selector-identity flex min-w-0 flex-auto flex-wrap items-center gap-x-2.5 gap-y-1">
+          <Heading id={id} className="selector-name min-w-0 text-base font-semibold">{selector.name}</Heading>
+          <div className="selected-status flex flex-wrap items-center gap-2"><Health node={selected} /></div>
+        </div>
+        <div className="selector-meta flex min-h-5 shrink-0 flex-wrap items-center gap-2">
+          <span className={`node-count count whitespace-nowrap ${meta}`}>{nodeCount(selector.nodes.length)}</span>
+          {!fallback && <span className="selection-source items-center [&:not([hidden])]:inline-flex" hidden={!selector.default_node_id && !saved} title={saved ? `Saved: ${saved.name}` : ""}><Badge variant="secondary">{selector.overridden ? "Custom" : "Default"}</Badge></span>}
+        </div>
       </div>
-      <div className="selector-meta flex min-h-5 flex-wrap items-center gap-2">
-        <span className={`node-count count whitespace-nowrap ${meta}`}>{nodeCount(selector.nodes.length)}</span>
-        {fallback ? <InlineNotice className="selection-source selection-warning text-sm" tone="warning" title={`Saved: ${saved.name}`}>Saved choice {saved.status} · Temporary fallback</InlineNotice>
-          : <span className="selection-source items-center [&:not([hidden])]:inline-flex" hidden={!selector.default_node_id && !saved} title={saved ? `Saved: ${saved.name}` : ""}><Badge variant="secondary">{selector.overridden ? "Custom" : "Default"}</Badge></span>}
-      </div>
+      {fallback && <InlineNotice className="selection-source selection-warning text-sm" tone="warning" title={`Saved: ${saved.name}`}>Saved choice {saved.status} · Temporary fallback</InlineNotice>}
     </div>
     <div ref={control} className={`selector-control grid gap-2 ${!administrator || compact || selector.track_all ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
       <Popover open={open} onOpenChange={next => {
@@ -125,7 +127,7 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
           <Popover.Positioner anchor={control} side="bottom" align="start" sideOffset={6} positionMethod="fixed">
             {/* Skip the tabbable scan; touch still focuses the popup to avoid opening the keyboard. */}
             <Popover.Popup render={<div ref={popup} />} initialFocus={interaction => interaction === "touch" ? popup.current : search.current}
-              className={`node-popover max-h-[min(var(--available-height),28rem)] w-[min(var(--anchor-width),calc(100vw-24px))] gap-0 overflow-hidden p-1.5 text-base outline-0 transition-opacity data-starting-style:scale-none data-ending-style:scale-none ${floating}`}>
+              className={`node-popover max-h-[min(var(--available-height),28rem)] w-[min(max(var(--anchor-width),21rem),calc(100vw-24px))] gap-0 overflow-hidden p-1.5 text-base outline-0 transition-opacity data-starting-style:scale-none data-ending-style:scale-none ${floating}`}>
               <Popover.Title className="sr-only">Select a node in {selector.name}</Popover.Title>
               <div className="flex min-h-0 flex-col" onKeyDown={navigate} onFocusCapture={(event) => { focused.current = event.target instanceof HTMLElement ? event.target : null; }}>
                 <InputGroup className="node-search w-full flex-none">
@@ -136,7 +138,7 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
                     <InputGroup.Button shape="square" icon={XIcon} aria-label="Clear search" onClick={() => { setQuery(""); search.current!.focus(); }} />
                   </InputGroup.Addon>}
                 </InputGroup>
-                <p className="node-results mx-2 mt-2 mb-1 flex-none text-xs text-kumo-subtle" role="status">{filter ? `${visible.length} of ${selector.nodes.length} nodes` : nodeCount(visible.length)}</p>
+                <p className="node-results mx-2 mt-2 mb-1 flex-none border-b border-kumo-hairline pb-1.5 text-xs text-kumo-subtle" role="status">{filter ? `${visible.length} of ${selector.nodes.length} nodes` : nodeCount(visible.length)}</p>
                 <div ref={list} className="node-list grid min-h-0 gap-0.5 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">{open && selector.nodes.map(node => <NodeOption key={node.id} node={node} selector={selector} administrator={administrator}
                   hidden={!node.name.toLocaleLowerCase().includes(filter)} onProbe={() => probe(node.id)} onSelect={() => {
                     if (node.id === selector.node_id && selector.saved_selection?.status === "matched") {
@@ -152,17 +154,19 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
       <Button className="test-selected" type="button" hidden={!administrator || compact || selector.track_all} disabled={!selected || selected.checking}
         aria-label={`Test selected node in ${selector.name}`} onClick={() => probe(selector.node_id)}>Test selected</Button>
     </div>
-    {!compact && selected && (!selector.track_all || selected.checked_at) && <div className="selector-monitoring mt-2.5 flex flex-wrap items-center gap-2">
+    {!compact && selected && (!selector.track_all || selected.checked_at) && <div className="selector-monitoring mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1">
       {!selector.track_all && <Badge className="node-monitoring" variant="secondary">{monitoringLabel(selected)}</Badge>}
       <span className={`node-checked empty:hidden max-[420px]:basis-full ${meta}`}>{checkedLabel(selected)}</span>
     </div>}
-    {!compact && <div className="selector-actions mt-3 flex flex-wrap items-center gap-2 [&:not(:has(>:not([hidden])))]:hidden">
-      <span className="tracking-status text-kumo-subtle" title="All nodes are monitored automatically" hidden={!selector.track_all}>Monitoring all nodes</span>
-      <div className="selector-buttons button-row flex flex-wrap gap-2" hidden={!administrator || (selector.track_all && !selector.default_node_id)}>
-        <Button className="test-all" type="button" hidden={!administrator || selector.track_all} disabled={!selector.nodes.length || selector.nodes.every(node => node.checking)}
-          aria-label={`Test all nodes in ${selector.name}`} onClick={() => probe()}>Test All</Button>
-        <Button className="reset" type="button" hidden={!administrator || !selector.default_node_id} disabled={!selector.overridden}
-          onClick={() => save("DELETE", undefined, `${selector.name}: reset to default.`)}>Use default</Button>
+    {!compact && <div className="mt-auto pt-3 [&:not(:has(.selector-actions>:not([hidden])))]:hidden">
+      <div className="selector-actions flex flex-wrap items-center justify-between gap-2 border-t border-kumo-hairline pt-2.5 [&:not(:has(>:not([hidden])))]:hidden">
+        <span className="tracking-status min-h-9 items-center text-sm text-kumo-subtle [&:not([hidden])]:inline-flex" title="All nodes are monitored automatically" hidden={!selector.track_all}>Monitoring all nodes</span>
+        <div className="selector-buttons button-row flex flex-wrap gap-2" hidden={!administrator || (selector.track_all && !selector.default_node_id)}>
+          <Button className="test-all" type="button" hidden={!administrator || selector.track_all} disabled={!selector.nodes.length || selector.nodes.every(node => node.checking)}
+            aria-label={`Test all nodes in ${selector.name}`} onClick={() => probe()}>Test All</Button>
+          <Button className="reset" type="button" hidden={!administrator || !selector.default_node_id} disabled={!selector.overridden}
+            onClick={() => save("DELETE", undefined, `${selector.name}: reset to default.`)}>Use default</Button>
+        </div>
       </div>
     </div>}
   </section>;
@@ -170,13 +174,17 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
 
 function NodeOption({ node, selector, administrator, hidden, onProbe, onSelect }: { node: SelectorNode; selector: SelectorState; administrator: boolean; hidden: boolean; onProbe: () => void; onSelect: () => void }) {
   const selected = node.id === selector.node_id;
+  const isDefault = node.id === selector.default_node_id;
   return <div className="selector-node grid grid-cols-[minmax(0,1fr)_auto] items-stretch rounded-md [contain-intrinsic-size:auto_64px] [content-visibility:auto] hover:bg-kumo-tint has-[.select-node:focus-visible]:outline-2 has-[.select-node:focus-visible]:-outline-offset-2 has-[.select-node:focus-visible]:outline-kumo-brand has-[.select-node[aria-pressed=true]]:bg-kumo-info-tint" data-node={node.id} hidden={hidden}>
     <button className="select-node grid min-h-14 min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)_auto] content-center items-center gap-x-2 gap-y-1 rounded-l-md px-2.5 py-2 text-left font-medium text-kumo-default outline-none disabled:cursor-default" type="button" aria-pressed={selected} disabled={!administrator} onClick={onSelect}
-      title={`${node.name}${node.id === selector.default_node_id ? " · Default" : ""}\n${monitoringLabel(node)}${node.checked_at ? ` · ${checkedLabel(node)}` : ""}`}
+      title={`${node.name}${isDefault ? " · Default" : ""}\n${monitoringLabel(node)}${node.checked_at ? ` · ${checkedLabel(node)}` : ""}`}
       aria-label={`${selected ? "Selected" : "Select"} ${node.name}, ${healthLabels[healthState(node)]} ${latencyLabel(node)}`.trim()}>
       <span className="node-name truncate leading-5">{node.name}</span>
       <span className="node-check col-start-2 row-start-1 row-span-2 inline-flex size-4 items-center justify-center self-center text-kumo-link" aria-hidden="true">{selected && <CheckIcon size={14} weight="bold" />}</span>
-      <span className="node-status col-start-1 flex flex-wrap items-center gap-2"><Health node={node} /></span>
+      <span className="node-status col-start-1 flex flex-wrap items-center gap-2">
+        <Health node={node} />
+        {isDefault && <span className="node-default text-xs font-normal text-kumo-subtle">· Default</span>}
+      </span>
     </button>
     <Button className="test-node mr-2 min-w-16 justify-center self-center" type="button" hidden={!administrator || selector.track_all} disabled={node.checking} aria-label={`Test ${node.name}`} onClick={onProbe}>Test</Button>
   </div>;

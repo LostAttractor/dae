@@ -20,9 +20,9 @@ export function hasSelectedText(container: Node | null): boolean {
 // The height animation clips the panel, and outlines and focus rings are drawn just
 // outside their element, so the flush panel keeps a 4px gutter beyond its content.
 // A `last` section ends its card, whose padding then follows the content directly.
-export function Disclosure({ title, meta, className = "", name, nested = false, last = false, children, isOpen, onOpenChange }: { title: ReactNode; meta?: ReactNode; className?: string; name?: string; nested?: boolean; last?: boolean; children: ReactNode; isOpen?: boolean; onOpenChange?: (open: boolean) => void }) {
+export function Disclosure({ title, meta, className = "", name, nested = false, last = false, children, isOpen, defaultOpen = false, onOpenChange }: { title: ReactNode; meta?: ReactNode; className?: string; name?: string; nested?: boolean; last?: boolean; children: ReactNode; isOpen?: boolean; defaultOpen?: boolean; onOpenChange?: (open: boolean) => void }) {
   const triggerRef = useRef<HTMLDivElement>(null);
-  return <Collapsible.Root className={`disclosure min-w-0 ${className}`} data-name={name} open={isOpen} onOpenChange={(next, details) => {
+  return <Collapsible.Root className={`disclosure min-w-0 ${className}`} data-name={name} open={isOpen} defaultOpen={defaultOpen} onOpenChange={(next, details) => {
     if (details.event instanceof MouseEvent && hasSelectedText(triggerRef.current)) {
       details.cancel();
       return;

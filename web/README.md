@@ -165,16 +165,18 @@ document. Setting remembers its selected section during internal navigation.
   Quick Setting contains a **Selectors** subsection for frequently used outbound node selection. Device Setting
   groups the visiting device's routing memberships and HTTPS preferences. At
   viewport widths of 1024px and above, these cards occupy the left column, with
-  device and authorized global status stacked in the right column. Narrower
-  screens place status below the settings and use scope tabs.
+  the Status card in the right column. Narrower screens place Status below the
+  settings. Status uses **This device** and **All devices** scope tabs at all
+  widths.
 - **Setting** has three sections: **Devices**, **Selector** and **Explain**.
   From 768px, a sidebar beside the content lists the sections; narrower screens
   use a tab bar above the content.
   Devices manages another MAC's memberships and HTTPS preferences; client groups
   load only while this authorized section is active. Selector provides node
   selection, connectivity tests and default restoration. Explain checks routing,
-  DNS policy, cached records, outbound nodes and HTTP plugins, including rule
-  explanations and membership comparisons. Analysis sends no target traffic and
+  DNS policy, cached records and HTTP plugins, including rule
+  explanations and membership comparisons (for per-network outbound node scoring,
+  use `dae explain outbound <group> --network <network>`). Analysis sends no target traffic and
   executes no scripts. Device inputs and explanation results survive navigation.
 
 Quick Setting and Selector share one snapshot and mutation controller. Changing
@@ -230,16 +232,19 @@ Component references and examples are at <https://kumo-ui.com>.
 
 `certificate.ts` runs the current browser's CA trust and interception challenges.
 
-**Setting → Explain** checks connection routing, DNS policy, cached domain records,
-outbound nodes and HTTP plugins. Results start with a plain-language conclusion,
+**Setting → Explain** checks connection routing, DNS policy, cached domain records
+and HTTP plugins (per-network outbound node scoring remains available via
+`dae explain outbound <group> --network <network>`). Results start with a plain-language conclusion,
 the outbound and destination, followed by any missing information and actions to
 complete it. Kernel direct and userspace direct are distinct outcomes; incomplete
 results never present a provisional outbound as a confirmed route. Auto-fill uses
-retained records or queries DNS when a hostname has no destination IP. Retained
+retained records or queries DNS when a hostname has no destination IP, and populates
+the effective destination IP for both connection routing and HTTP plugin checks. Retained
 candidate IPs can be checked individually, using the verified source address
 family. Fresh DNS results simulate only the chosen IP's mapping and do not create
-a kernel domain mapping. Rule traces, domain evidence, technical fields and
-raw responses are collapsed by default; the trace can be filtered by rule status.
+a kernel domain mapping. Primary rule traces and cached domain records open by default
+for completed checks, while secondary domain evidence, technical fields and
+raw responses stay collapsed by default; the trace can be filtered by rule status.
 Expanded sections grow with the page: rule traces, node lists, cached records and
 raw responses never scroll inside their section. The note that a check applies to
 new connections sits under the Result heading, since it qualifies every result.
@@ -331,30 +336,35 @@ note follow. Browser verification is a framed block with a heading, a test actio
 and two labelled results shown as tinted pills. The results appear side by side
 when space permits and stack on narrow screens.
 Status emphasizes active connections and current upload/download rates. Below
-each chart, **Connection statistics** and **Outbounds** are separate, initially
-collapsed sections. Global status also has sibling **Tables** and
-**Plugins** sections, with counts and empty states. Tables identify kernel or
-userspace scope, usage, capacity and full-table behavior (`evict`, `reject`,
-`omit` or `unlimited`). A full LRU table is normal eviction, not an error.
-Unavailable usage shows its error instead of zero or 0%; domain records retain
-candidates, omissions, pending changes and registry breakdowns. Plugin-defined
-reports remain in plugin status rather than being interpreted as capacity tables. Cumulative totals, uptime and
-direct fallback counts belong to Connection statistics. Uptime uses the daemon's
-elapsed duration, independent of the browser's clock. Outbound groups are rows
-of one framed list, each with a compact name-and-count trigger; expanding a row
-reveals its metrics and a named node list. Long node lists scroll inside the group, leaving group headers and
-the other sections in the normal page flow.
+each chart, **Connection statistics** and **Outbounds** are separate sections
+that default to expanded on roomy desktop viewports (at least 1024px wide and
+600px tall) and collapsed on smaller screens. Global status also has sibling
+**Tables** and **Plugins** sections, initially collapsed, with counts and empty
+states. Tables identify kernel or userspace scope, usage, capacity and full-table
+behavior (`evict`, `reject`, `omit` or `unlimited`). A full LRU table is normal
+eviction, not an error. Unavailable usage shows its error instead of zero or 0%;
+domain records retain candidates, omissions, pending changes and registry
+breakdowns. Plugin-defined reports remain in plugin status rather than being
+interpreted as capacity tables. Cumulative totals, uptime, 24h node switches and
+direct fallback counts belong to Connection statistics. Uptime and relative
+failover times use the daemon's clock and elapsed duration, independent of the
+browser's clock. Outbound groups are rows of one framed list, each with a compact
+name-and-count trigger; expanding a row reveals its metrics, 24h switch summary
+and a named node list. Long node lists scroll inside the group, leaving group
+headers and the other sections in the normal page flow.
 Device status continues polling without administrator access. Global status uses
 the same authorization as selectors and is cleared on logout or expiry. The
-visible document refreshes every two seconds; traffic rates use five-second
-samples for up to one minute. Both status scopes consume the same reads,
-without additional counters or polling. Counters cover userspace upstream paths,
-including splice, rather than kernel passthrough or locally answered requests.
+**All devices** tab surfaces active table alert counts and global read failures
+even while **This device** is active. The visible document refreshes every two
+seconds; traffic rates use five-second samples for up to one minute. Both status
+scopes consume the same reads, without additional counters or polling. Counters
+cover userspace upstream paths, including splice, rather than kernel passthrough
+or locally answered requests.
 Scope tabs and the narrow-screen Setting tabs support arrow keys and Home/End,
 selecting the focused tab. Setting sections are links in both forms, so each keeps
 its address; the sidebar is reached with Tab, followed with Enter, and marks the
 current section with `aria-current="page"`.
-Losing global access returns the narrow Overview to device traffic.
+Losing global access returns Overview to device traffic.
 
 Traffic charts share a byte-per-second scale for upload (dashed purple) and
 download (solid blue). The horizontal axis is relative to the latest completed
@@ -502,9 +512,9 @@ Default / Custom state form a separate metadata group. Long names and metadata
 wrap without truncating the heading. Full selector tools retain monitoring and
 last-test details below the picker.
 From 1024px, the settings and status
-columns share a row, with more width allocated to settings. The status card
-stacks device status above global status with a divider.
-Smaller screens stack status below settings and use scope tabs. Status metrics
+columns share a row, with more width allocated to settings. Status uses
+**This device** and **All devices** scope tabs at every width.
+Smaller screens stack status below settings. Status metrics
 wrap according to the panel width. Status stays visible on every screen size.
 Content scrolls vertically when the viewport is short. A stable scrollbar gutter
 keeps the content width steady while panels expand and charts resize.
@@ -582,7 +592,7 @@ Every page is checked for CSP violations. Headless Chromium reports no pointing
 device, so the test launches it with an emulated mouse; touch emulation covers
 coarse pointers.
 It also checks direct page links, browser history, mobile status,
-simultaneous desktop traffic scopes, the Setting sidebar and narrow-screen tabs, shared quick/full selectors, keyboard traffic-scope
+tabbed desktop and mobile traffic scopes, the Setting sidebar and narrow-screen tabs, shared quick/full selectors, keyboard traffic-scope
 switching, independent membership switches and keyboard activation,
 context/explanation requests, invalidation of late diagnostic and routing-preview
 replies, membership-context changes and protected-result cleanup.

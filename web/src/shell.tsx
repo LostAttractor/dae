@@ -59,19 +59,16 @@ function Shell() {
           <div id="overview-page" className={`${frame} grid items-start gap-4 md:gap-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(340px,1fr)]`} data-page="overview">
             <div className="dashboard-main grid min-w-0 gap-4 md:gap-5">
               <LayerCard render={<section aria-labelledby="quick-setting-title" />} className="selectors-card min-w-0">
-                <LayerCard.Secondary><h2 id="quick-setting-title" className={cardTitle}>Quick Setting</h2></LayerCard.Secondary>
+                <LayerCard.Secondary className="justify-between">
+                  <h2 id="quick-setting-title" className={cardTitle}>Quick Setting</h2>
+                  <span id="quick-selector-count" className="count text-sm font-normal text-kumo-default tabular-nums" hidden>Login required</span>
+                </LayerCard.Secondary>
                 <LayerCard.Primary className="gap-0 p-4 md:p-5">
-                  <section aria-labelledby="quick-selectors-title">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-                      <h3 id="quick-selectors-title" className={groupLabel}>Selectors</h3>
-                      <span id="quick-selector-count" className="count text-sm text-kumo-subtle tabular-nums" hidden>Login required</span>
-                    </div>
-                    <div id="quick-selectors-locked" className={framed}>
-                      <p id="quick-access-required" className="access-required font-semibold data-[tone=error]:text-kumo-danger">Login required</p>
-                      <p id="quick-login-hint" className="mt-1 text-kumo-subtle">Enter your API key above to view outbound groups and switch nodes.</p>
-                    </div>
-                    <div id="quick-selectors" className="selector-list grid grid-cols-[repeat(auto-fit,minmax(min(100%,22.5rem),1fr))] gap-3" hidden></div>
-                  </section>
+                  <div id="quick-selectors-locked" className={`${framed} flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1`}>
+                    <p id="quick-access-required" className="access-required font-semibold data-[tone=error]:text-kumo-danger">Login required</p>
+                    <p id="quick-login-hint" className="text-sm text-kumo-subtle">Enter your API key above to view outbound groups and switch nodes.</p>
+                  </div>
+                  <div id="quick-selectors" className="selector-list grid grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))] gap-3" hidden></div>
                 </LayerCard.Primary>
               </LayerCard>
 
@@ -127,7 +124,7 @@ function Shell() {
             <div id="status-view" className="min-w-0"></div>
           </div>
 
-          <div id="setting-page" className={`${frame} grid items-start gap-4 md:grid-cols-[13rem_minmax(0,1fr)] md:gap-5`} data-page="setting" hidden>
+          <div id="setting-page" className={`${frame} grid items-start gap-4 md:grid-cols-[10.5rem_minmax(0,1fr)] md:gap-5 lg:grid-cols-[11.5rem_minmax(0,1fr)]`} data-page="setting" hidden>
             {/* The section list stays in view beside long results. */}
             <nav id="setting-navigation" className="min-w-0 md:sticky md:top-6" aria-label="Setting sections"></nav>
             <div id="setting-content" className="min-w-0">
@@ -154,7 +151,7 @@ function Shell() {
                       <p id="access-required" className="access-required font-semibold data-[tone=error]:text-kumo-danger">Login required</p>
                       <p id="login-hint" className="mt-1 text-kumo-subtle">Enter your API key above to view outbound groups and switch nodes.</p>
                     </div>
-                    <div id="selectors" className="selector-list grid grid-cols-[repeat(auto-fit,minmax(min(100%,22.5rem),1fr))] gap-3" hidden></div>
+                    <div id="selectors" className="selector-list grid grid-cols-[repeat(auto-fit,minmax(min(100%,21rem),1fr))] gap-3 [&:has(>.selector-row:only-child)]:max-w-2xl" hidden></div>
                   </LayerCard.Primary>
                 </LayerCard>
               </div>

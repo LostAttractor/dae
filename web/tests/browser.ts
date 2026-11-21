@@ -107,7 +107,9 @@ let renewAPILeaf: () => Promise<void>;
 function statusGroups(stats: FixtureStats): FixtureGroup[] {
   return [
     { name: "direct", target_kind: "builtin", health: "healthy", stats, nodes: [{ name: "direct", checks_connectivity: false, health: "unknown", stats }] },
-    { name: "proxy_jp", policy: "min_moving_avg", health: "healthy", connectivity: "available", stats, nodes: [
+    { name: "proxy_jp", policy: "min_moving_avg", health: "healthy", connectivity: "available",
+      availability: { switches: { total: 4, failovers_total: 2, reselects_total: 2, manual_switches_total: 0, recent_24h: 3, failovers_24h: 2, reselects_24h: 1, manual_switches_24h: 0, last_switch_at: "2026-10-01T00:05:00Z", last_failover_at: "2026-10-01T00:05:00Z" } },
+      stats, nodes: [
       { name: "Tokyo premium → IPv6", checks_connectivity: true, healthy: true, health: "healthy", stats },
       { name: "Osaka backup", checks_connectivity: true, healthy: false, health: "unhealthy", stats: { active_connections: 0 } },
     ] },
@@ -315,7 +317,7 @@ const httpServer = createServer(async (req, res) => {
       fixture.nextGlobalRead = null;
       const status = override?.status || (fixture.mode === "denied" ? 403 : loginRequired ? 401 : 200);
       const plugins = fixture.plugins.map(plugin => authenticated ? plugin : { ...plugin, details: undefined });
-      const snapshot = { schema: fixture.statusSchema ?? 18, buffer_memory: { limit: 67108864, used: 1048576, peak: 2097152, denied: 3 }, version: "test-daemon", started_at: "2026-10-01T00:00:00Z", uptime: 600e9, stats: { ...fixture.stats, active_connections: 20 }, direct_fallback_connections: 3, groups: structuredClone(fixture.groups), tables: fixture.tables, compiled_plugins: fixture.compiled_plugins, plugins };
+      const snapshot = { schema: fixture.statusSchema ?? 19, buffer_memory: { limit: 67108864, used: 1048576, peak: 2097152, denied: 3 }, version: "test-daemon", started_at: "2026-10-01T00:00:00Z", uptime: 600e9, stats: { ...fixture.stats, active_connections: 20 }, direct_fallback_connections: 3, groups: structuredClone(fixture.groups), tables: fixture.tables, compiled_plugins: fixture.compiled_plugins, plugins };
       override?.started.resolve();
       if (override?.release) await override.release.promise;
       return json(status === 200 ? snapshot : { error: "Global status unavailable" }, status);
@@ -725,26 +727,36 @@ try {
     fixture.nextGlobalRead = { status: 503, started: deferred() };
     await page();
     assert.equal(await js('document.querySelector("#access-title").textContent'), "LAN Access");
-    assert.equal(await js('document.querySelector("#global-status").checkVisibility()'), true);
-    assert.match(await js('document.querySelector("#global-status").textContent'), /Global update failed/);
-    assert.doesNotMatch(await js('document.querySelector("#global-status").textContent'), /Login required/);
-    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 900, deviceScaleFactor: 1, mobile: true });
-    await until('document.querySelector("#global-tab") !== null');
+    await until('document.querySelector("#global-tab")?.textContent === "All devices (failed)"');
+    assert.equal(await js('document.querySelector("#global-tab").checkVisibility()'), true, "global read failure is visible on the tab before switching scopes");
+    assert.equal(await js('document.querySelector("#device-status").checkVisibility()'), true);
     assert.notEqual(await js('document.querySelector("#global-tab").getAttribute("aria-disabled")'), "true");
     await js('document.querySelector("#global-tab").click()');
     await until('document.querySelector("#global-status").checkVisibility()');
     assert.match(await js('document.querySelector("#global-status").textContent'), /Global update failed/);
+    assert.doesNotMatch(await js('document.querySelector("#global-status").textContent'), /Login required/);
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 900, deviceScaleFactor: 1, mobile: true });
+    await until('document.querySelector("#global-status").checkVisibility()');
+    assert.match(await js('document.querySelector("#global-status").textContent'), /Global update failed/);
     await until('!document.querySelector("#global-status").textContent.includes("Global update failed")');
+    assert.equal(await js('document.querySelector("#global-tab").textContent'), "All devices");
   });
 
-  await test("review regression: uptime uses router duration independently of the browser clock", async () => {
+  await test("review regression: uptime and failover ages use router time independently of the browser clock", async () => {
+    fixture.groups = statusGroups(fixture.stats);
+    await page();
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-status").checkVisibility()');
     await setDisclosure("#global-status .connection-details");
+    await setDisclosure("#global-status .outbounds-section");
+    await setDisclosure('#global-groups .status-entry[data-name="proxy_jp"]');
     await js('window.realNow = Date.now');
     try {
       for (const offset of [-3600000, 3600000]) {
         await js(`Date.now = () => window.realNow() + ${offset}; document.querySelector('#refresh').click()`);
         await ready();
         assert.equal(await js('[...document.querySelectorAll("#global-status .status-facts > div")].find(row => row.querySelector("dt").textContent === "Uptime").querySelector("dd").textContent'), "0d 0h 10m");
+        assert.match(await js<string>('document.querySelector(\'#global-groups .status-entry[data-name="proxy_jp"] .status-entry-switches\').textContent'), /last failover 5m ago/);
       }
     } finally { await js('Date.now = window.realNow; delete window.realNow'); }
   });
@@ -1174,7 +1186,7 @@ try {
     assert.equal(await js('document.querySelector("#traffic-content").checkVisibility()'), true);
     await page();
     await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-    await until('document.querySelectorAll(".traffic-chart").length === 2');
+    await until('document.querySelector("#status-view").getBoundingClientRect().left > document.querySelector(".dashboard-main").getBoundingClientRect().right && document.querySelectorAll(".traffic-chart").length === 1');
     await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await until('document.querySelectorAll(".traffic-chart").length === 1 && document.querySelector("#device-traffic .recharts-surface") !== null');
   });
@@ -1323,15 +1335,17 @@ try {
   });
 
   await test("Overview aggregates quick and device settings while Setting has three focused sections", async () => {
-    await until('document.querySelectorAll(".traffic-chart").length === 2');
+    await until('document.querySelectorAll(".traffic-chart").length === 1');
     assert.deepEqual(await js('[...document.querySelectorAll(".page-nav a")].map(link => link.textContent)'), ["Overview", "Setting"]);
     assert.equal(await js('document.querySelector("#page-title").textContent'), "Network Panel");
     assert.equal(await js('document.querySelector("#quick-selectors").checkVisibility()'), true);
     assert.equal(await js('document.querySelector("#device-setting-title").textContent'), "Device Setting");
-    assert.equal(await js('document.querySelector("#device-tab")'), null, "wide screens show both scopes without tabs");
+    assert.equal(await js('document.querySelector("#device-tab") !== null'), true, "wide screens use scope tabs inside the status column");
     assert.match(await js('document.querySelector("#device-traffic .traffic-metrics").textContent'), /Active connections2/);
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-traffic .recharts-surface") !== null');
     assert.match(await js('document.querySelector("#global-traffic .traffic-metrics").textContent'), /Active connections20/);
-    assert.equal(await js('document.querySelector("#device-traffic").getBoundingClientRect().bottom < document.querySelector("#global-traffic").getBoundingClientRect().top'), true);
+    assert.equal(await js('(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(), status = document.querySelector("#status-view").getBoundingClientRect(); return settings.right < status.left && Math.abs(settings.top - status.top) < 1; })()'), true);
     await visit("devices");
     await until('document.querySelector("#managed-client-mac").checkVisibility()');
     assert.deepEqual(await js('[...document.querySelectorAll("#setting-navigation a")].map(link => link.innerText)'), ["Devices", "Selector", "Explain"]);
@@ -1370,7 +1384,7 @@ try {
     await visit("devices");
     assert.equal(await js('document.querySelector("#managed-client-mac").value'), "02:00:00:00:00:44");
     await visit("overview");
-    await until('document.querySelectorAll(".traffic-chart").length === 2');
+    await until('document.querySelectorAll(".traffic-chart").length === 1');
     fixture.mode = "admin_key";
     await js('document.querySelector("#refresh").click()');
     await ready();
@@ -1989,6 +2003,16 @@ try {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
       assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, "comparison fits the viewport");
       assert.equal(await js('(() => { const [before, after] = [...document.querySelectorAll(".trace-result")].map(element => element.getBoundingClientRect()); return innerWidth >= 960 ? before.right < after.left : before.bottom < after.top; })()'), true);
+      if (width === 1280) {
+        assert.match(await js('document.querySelector(".trace-comparison-delta").textContent'), /Route changes/);
+        assert.equal(await js(`(() => {
+          return [...document.querySelectorAll(".trace-comparison .trace-outcome")].every(card => {
+            const main = card.querySelector(".trace-outcome-main").getBoundingClientRect();
+            const selected = card.querySelector(".trace-selected").getBoundingClientRect();
+            return main.bottom < selected.top;
+          });
+        })()`), true, "comparison outcomes stack deciding rule below verdict inside narrow columns");
+      }
       if (process.env.SCREENSHOT_DIR) {
         await js('window.scrollTo(0, 0)');
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
@@ -1997,6 +2021,32 @@ try {
     }
     await js('document.querySelector("#diagnostic-clear-comparison").click()');
     assert.equal(await js('document.querySelector("#diagnostic-comparison").textContent'), "Current settings");
+  });
+
+  await test("comparison reports destination target changes even when outbound and rule stay the same", async () => {
+    fixture.explanation = {
+      schema: 1, generation: 7, observed_at: "2026-10-01T00:10:00Z",
+      context: [{ name: "destination.ip", value: "198.51.100.62", source: "input" }],
+      current: {
+        decision: { complete: true, verdict: "kernel_direct", outbound: "direct", policy: "main", rule_id: "main/0", targets: ["198.51.100.62:443"], original_target: "198.51.100.62:443", mark: 0, must: false },
+        steps: [{ id: "main/0", stage: "routing", status: "selected", match: "match", expression: "dip(198.51.100.0/24) -> direct", outbound: "direct", reason: "rule_matched" }],
+        outbounds: [], domains: [], notes: [],
+      },
+      compared: {
+        decision: { complete: true, verdict: "kernel_direct", outbound: "direct", policy: "main", rule_id: "main/0", targets: ["198.51.100.61:443"], original_target: "198.51.100.62:443", mark: 0, must: false },
+        steps: [{ id: "main/0", stage: "routing", status: "selected", match: "match", expression: "dip(198.51.100.0/24) -> direct", outbound: "direct", reason: "rule_matched" }],
+        outbounds: [], domains: [], notes: [],
+      },
+    };
+    try {
+      await visit("explain");
+      await js('document.querySelector("#diagnostic-target").value = "198.51.100.62:443"; document.querySelector("#diagnostic-form").requestSubmit()');
+      await until('document.querySelector(".trace-comparison-delta") !== null');
+      const delta = await js<string>('document.querySelector(".trace-comparison-delta").textContent');
+      assert.match(delta, /Route changes/);
+      assert.match(delta, /198\.51\.100\.62:443.*198\.51\.100\.61:443/);
+      assert.doesNotMatch(delta, /No route change/);
+    } finally { fixture.explanation = null; }
   });
 
   await test("routing reference labels show policy applicability and preserve text alignment", async () => {
@@ -2119,6 +2169,7 @@ try {
         await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
         await js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
         assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `expanded use() block fits at ${width}px (${scheme})`);
+        assert.equal(await js('[...document.querySelectorAll(".impact-content .trace-use-toggle")].every(btn => btn.getBoundingClientRect().height >= 36)'), true, `use() toggle meets 36px touch target at ${width}px (${scheme})`);
         if (width === 1280) {
           await readableText(".impact-content .trace-use-header > span > :first-child, .impact-content .trace-step-badges > :first-child");
         }
@@ -2303,6 +2354,42 @@ try {
     assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "", "a cached IP for one hostname must not carry over to another target");
   });
 
+  await test("diagnostics clear stale cached IP candidates when source address family changes", async () => {
+    fixture.explanation = {
+      schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z",
+      context: [
+        { name: "source_ip", value: "192.168.1.10", source: "input" },
+        { name: "destination.domain", value: "example.com", source: "input" },
+        { name: "destination.ip", value: "198.51.100.10", source: "cache" },
+      ],
+      current: {
+        decision: { complete: true, verdict: "kernel_direct", outbound: "direct", policy: "main", targets: ["198.51.100.10:443"], mark: 0, must: false },
+        steps: [],
+        domains: [
+          { domain: "example.com", ip: "198.51.100.10", resident: true, source: "registry" },
+          { domain: "example.com", ip: "198.51.100.20", resident: true, source: "registry" },
+        ],
+        outbounds: [], notes: [],
+      },
+    };
+    try {
+      await visit("explain");
+      await setDisclosure(".diagnostic-advanced", true);
+      await choose("#diagnostic-scope", "Custom identity");
+      await js('document.querySelector("#diagnostic-source-ip").value = "192.168.1.10"; document.querySelector("#diagnostic-source-ip").dispatchEvent(new Event("input", { bubbles: true }))');
+      await js('document.querySelector("#diagnostic-target").value = "example.com:443"; document.querySelector("#diagnostic-form").requestSubmit()');
+      await until('document.querySelector("#diagnostic-ip-candidates") !== null');
+      assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "198.51.100.10");
+      await js('document.querySelector("#diagnostic-ip-candidates").click()');
+      await until('document.querySelectorAll(".diagnostic-ip-option").length === 2');
+      await js('document.querySelectorAll(".diagnostic-ip-option")[1].click()');
+      await until('document.querySelector("#diagnostic-ip").value === "198.51.100.20"');
+      await js('document.querySelector("#diagnostic-source-ip").value = "2001:db8::10"; document.querySelector("#diagnostic-source-ip").dispatchEvent(new Event("input", { bubbles: true }))');
+      assert.equal(await js('document.querySelector("#diagnostic-ip-candidates")'), null, "switching source IP family clears stale IPv4 candidates");
+      assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "", "switching source IP family clears destination IP filled from an old candidate");
+    } finally { fixture.explanation = null; }
+  });
+
   await test("diagnostics distinguish kernel direct, userspace direct, blocked and incomplete decisions", async () => {
     await visit("explain");
     await js('document.querySelector("#diagnostic-target").value = "https://198.51.100.10/"');
@@ -2375,6 +2462,7 @@ try {
     await js('document.querySelector("#diagnostic-target").value = "example.com"; document.querySelector("#diagnostic-form").requestSubmit()');
     await until('document.querySelector(".trace-pipeline") !== null');
     assert.equal(lastRequest().body.resolve, true, "empty destination IP enables auto-fill resolve");
+    assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "198.51.100.42", "auto-resolved destination IP is populated into the Destination IP field");
     assert.equal(lastRequest().body.flow?.http?.url, "https://example.com");
     assert.equal(lastRequest().body.flow?.destination.port, 443);
     assert.match(await js('document.querySelector(".trace-facts").textContent'), /resolved to 198\.51\.100\.42 via DNS/);
@@ -2445,7 +2533,15 @@ try {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
       assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, `structured trace fits ${width}px`);
-      await readableText(".trace-stage .trace-step-badges > :first-child, .trace-stage-header h4, .trace-stage .trace-target");
+      await readableText(".trace-stage .trace-step-badges > :first-child, .trace-stage-header h4, .trace-stage-verdict, .trace-stage .trace-target");
+      assert.equal(await js('[...document.querySelectorAll(".trace-folded-toggle")].every(btn => btn.getBoundingClientRect().height >= 36)'), true, `folded rule toggles meet 36px touch target at ${width}px`);
+      if (width === 1280) {
+        assert.equal(await js(`(() => {
+          const main = document.querySelector(".trace-outcome-main").getBoundingClientRect();
+          const selected = document.querySelector(".trace-selected").getBoundingClientRect();
+          return main.right < selected.left && Math.abs(main.top - selected.top) < 1;
+        })()`), true, "single-result outcome splits verdict left of deciding rule on desktop");
+      }
       if (width === 390) {
         assert.equal(await js(`(() => {
           const step = document.querySelector(".trace-children .trace-step");
@@ -2510,7 +2606,15 @@ try {
     await js('document.querySelector(".diagnostic-ip-auto").click()');
     await until('document.querySelector(".trace-facts")?.textContent.includes("cached IP 198.51.100.42")');
     assert.equal(lastRequest().body.resolve, true);
-    assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "");
+    assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "198.51.100.42", "returning to auto-fill populates the actually used cached IP");
+    // Re-submitting without manually editing keeps auto-resolve active rather than pinning the IP as manual input.
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-facts")?.textContent.includes("cached IP 198.51.100.42")');
+    assert.equal(lastRequest().body.resolve, true);
+    assert.equal(lastRequest().body.flow?.destination.ip, undefined);
+    // Changing the target clears the auto-filled IP so it never leaks to another hostname.
+    await js('document.querySelector("#diagnostic-target").value = "other.example"; document.querySelector("#diagnostic-target").dispatchEvent(new Event("input", { bubbles: true }))');
+    assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "", "changing target clears auto-filled destination IP");
   });
 
   await test("advanced context exposes common flow, DNS, outbound and manual identity fields", async () => {
@@ -2563,7 +2667,7 @@ try {
     await js('document.querySelector("#diagnostic-form").requestSubmit()');
     await until('document.querySelector(".trace-result") !== null');
     assert.deepEqual(lastRequest().body.context, { origin: "daemon", policy: "main", source_port: 40123, dscp: 46 });
-    // DNS and outbound modes expose their specific advanced fields.
+    // DNS and HTTP plugins modes expose their specific advanced fields.
     await choose("#diagnostic-kind", "DNS policy");
     await choose("#diagnostic-dns-class", "CH");
     await choose("#diagnostic-dns-rcode", "3 · NXDOMAIN");
@@ -2573,31 +2677,48 @@ try {
       document.querySelector("#diagnostic-form").requestSubmit()`);
     await until('document.querySelector(".trace-result") !== null');
     assert.deepEqual(lastRequest().body.dns, { name: "example.com", type: "A", class: "CH", upstream: "alidns", answer_ips: ["203.0.113.10", "2001:db8::10"], rcode: 3 });
-    await choose("#diagnostic-kind", "Outbound nodes");
-    await choose("#diagnostic-network", "TCP IPv6 (tcp6)");
-    await js('document.querySelector("#diagnostic-target").value = "proxy"; document.querySelector("#diagnostic-form").requestSubmit()');
+    await choose("#diagnostic-kind", "HTTP plugins");
+    assert.equal(await js('document.querySelector("#diagnostic-resolve-field").hidden'), false, "HTTP plugins exposes destination IP lookup mode");
+    await js('document.querySelector("#diagnostic-target").value = "https://example.com/path"; document.querySelector("#diagnostic-ip").value = ""; document.querySelector("#diagnostic-form").requestSubmit()');
     await until('document.querySelector(".trace-result") !== null');
-    assert.equal(lastRequest().body.network, "tcp6");
+    assert.equal(lastRequest().body.kind, "plugins");
+    assert.equal(lastRequest().body.resolve, true, "HTTP plugins auto-resolves destination IP when blank in auto mode");
   });
 
-  await test("diagnostics use analysis-specific summaries for domain, outbound and plugin checks", async () => {
+  await test("diagnostics use analysis-specific summaries and expand primary details by default", async () => {
     await visit("explain");
     const cases: [string, string, Partial<FixtureResult>, string][] = [
       ["domain", "example.com", { domains: [{ domain: "example.com", ip: "198.51.100.10", resident: true, source: "registry" }, { domain: "example.com", ip: "198.51.100.11", resident: false, source: "registry" }] }, "2 cached domain records"],
-      ["outbound", "proxy", { outbounds: [{ name: "proxy", policy: "fixed", network: "tcp4", available: true, random: false, nodes: [{ name: "Tokyo", selected: true, usable: true, reason: "selected" }] }] }, "Selected node: Tokyo"],
-      ["plugins", "https://example.com", { steps: [{ id: "http/disabled", stage: "mitm", expression: "HTTP interception", status: "inactive", match: "miss", reason: "http_disabled" }] }, "HTTP interception is disabled."],
-      ["dns", "example.com", {}, "DNS policy evaluated"],
+      ["plugins", "https://example.com", {
+        domains: [{ domain: "example.com", ip: "198.51.100.10", resident: true, source: "registry" }, { domain: "example.com", ip: "198.51.100.11", resident: false, source: "registry" }],
+        steps: [{ id: "http/disabled", stage: "mitm", expression: "HTTP interception", status: "inactive", match: "miss", reason: "http_disabled" }],
+      }, "HTTP interception is disabled."],
+      ["dns", "example.com", { steps: [{ id: "dns/1", stage: "dns_request", expression: "domain(example.com) -> alidns", status: "selected", match: "match", reason: "rule_match" }] }, "DNS policy evaluated"],
     ];
     for (const [kind, value, extra, headline] of cases) {
-      fixture.explanation = { schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z", context: [], current: {
-        decision: { complete: true, verdict: "analysis", mark: 0, must: false }, steps: [], domains: [], outbounds: [], notes: [], ...extra,
-      } };
-      await choose("#diagnostic-kind", { domain: "Cached domain records", outbound: "Outbound nodes", plugins: "HTTP plugins", dns: "DNS policy" }[kind]!);
+      fixture.explanation = {
+        schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z",
+        context: kind === "plugins" ? [{ name: "destination.domain", value: "example.com", source: "input" }, { name: "destination.ip", value: "198.51.100.10", source: "cache" }] : [],
+        current: { decision: { complete: true, verdict: "analysis", mark: 0, must: false }, steps: [], domains: [], outbounds: [], notes: [], ...extra },
+      };
+      await choose("#diagnostic-kind", { domain: "Cached domain records", plugins: "HTTP plugins", dns: "DNS policy" }[kind]!);
       await js(`document.querySelector("#diagnostic-target").value = ${JSON.stringify(value)}; document.querySelector("#diagnostic-form").requestSubmit()`);
       await until('document.querySelector(".trace-outcome h3") !== null');
       assert.equal(await js('document.querySelector(".trace-outcome h3").textContent'), headline);
-      if (kind === "domain") assert.match(await js('document.querySelector(".trace-facts").textContent'), /Present in kernel1/);
-      if (kind === "outbound") assert.match(await js('document.querySelector(".trace-facts").textContent'), /Groupproxy/);
+      if (kind === "domain") {
+        assert.match(await js('document.querySelector(".trace-facts").textContent'), /Present in kernel1/);
+        assert.equal(await js('document.querySelector(".trace-domain-evidence > .disclosure-trigger").getAttribute("aria-expanded")'), "true", "domain check expands cached records by default");
+      }
+      if (kind === "plugins") {
+        assert.equal(await js('document.querySelector(".trace-rule-list > .disclosure-trigger").getAttribute("aria-expanded")'), "true", "HTTP plugins check expands rule trace by default");
+        assert.equal(await js('document.querySelector(".trace-domain-evidence > .disclosure-trigger").getAttribute("aria-expanded")'), "false", "secondary domain evidence stays collapsed in HTTP plugins check");
+        assert.match(await js('document.querySelector(".trace-facts").textContent'), /198\.51\.100\.10/);
+        assert.match(await js('document.querySelector("#diagnostic-ip-candidates").textContent'), /Cached IPs \(2\)/, "HTTP plugins shares cached IP switcher beside Destination IP");
+      }
+      if (kind === "dns") {
+        assert.equal(await js('document.querySelector(".trace-rule-list > .disclosure-trigger").getAttribute("aria-expanded")'), "true", "DNS policy check expands rule trace by default");
+      }
+      assert.equal(await js('[...document.querySelectorAll(".explanation .disclosure-trigger")].find(el => el.textContent.includes("Technical details")).getAttribute("aria-expanded")'), "false", "Technical details stays collapsed by default");
     }
   });
 
@@ -3093,6 +3214,8 @@ try {
     ];
     await js('document.querySelector("#refresh").click()');
     await ready();
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-status").checkVisibility()');
     await setDisclosure("#global-traffic .plugins-section");
     const text = await js<string>('document.querySelector("#global-traffic .plugins-section").textContent');
     for (const expected of ["Compiled plugins: http, unused", "Enabled; lifecycle: active", "Disabled; lifecycle: disabled", "HTTP: mitm_disabled; scopes (effective/declared): 0/2", "HTTP: active; scopes (effective/declared): 1/1", "future", "not-compiled"]) assert.ok(text.includes(expected), expected);
@@ -3147,11 +3270,14 @@ try {
     const refresh = async () => { await js('document.querySelector("#refresh").click()'); await ready(); };
     await page();
     assert.equal(await js('document.querySelector("#access-title").textContent'), "LAN Access");
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-status").checkVisibility()');
     assert.equal(await js(`${notices}.length`), 0, "usage and fallback counters do not create client-side alerts");
     await setDisclosure("#global-traffic .tables-section", false);
     pool.alert = { level: "warning", message: "Pool warning from API" };
     kernel.alert = { level: "degraded", message: "Domain coverage reduced" };
     await refresh();
+    assert.equal(await js('document.querySelector("#global-tab").textContent'), "All devices (2)");
     assert.deepEqual(await js(`${notices}.map(node => [node.dataset.tone, node.textContent])`), [
       ["error", "Degraded: domain-kernelDomain coverage reduced"],
       ["warning", "Warning: udp-sourcesPool warning from API"],
@@ -3169,6 +3295,7 @@ try {
     ]);
     fixture.nextGlobalRead = { status: 503, started: deferred() };
     await refresh();
+    assert.equal(await js('document.querySelector("#global-tab").textContent'), "All devices (failed)");
     assert.match(await js<string>('document.querySelector("#global-status").textContent'), /Global update failed/);
     assert.equal(await js(`${notices}.length`), 0, "stale warnings do not supersede refresh errors");
 
@@ -3177,16 +3304,21 @@ try {
     delete kernel.alert;
     delete pool.alert;
     await refresh();
+    assert.equal(await js('document.querySelector("#global-tab").textContent'), "All devices");
     assert.equal(await js(`${notices}.length`), 0, "warnings clear with the authoritative alert");
   });
 
   await test("global status rejects the prior traffic schema", async () => {
-    fixture.statusSchema = 17;
-    await page();
-    assert.match(await js('document.querySelector("#global-status").textContent'), /Global update failed/);
     fixture.statusSchema = 18;
+    await page();
+    await until('document.querySelector("#global-tab")?.textContent === "All devices (failed)"');
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-status").checkVisibility()');
+    assert.match(await js('document.querySelector("#global-status").textContent'), /Global update failed/);
+    fixture.statusSchema = 19;
     await js('document.querySelector("#refresh").click()');
     await until('!document.querySelector("#global-status").textContent.includes("Global update failed")');
+    assert.equal(await js('document.querySelector("#global-tab").textContent'), "All devices");
   });
 
   await pollTest("expanded outbound details preserve focus and scrolling across polls", async poll => {
@@ -3200,9 +3332,14 @@ try {
     await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
     await js('document.querySelector("#refresh").click()');
     await ready();
-    await setDisclosure("#global-traffic .outbounds-section");
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-status").checkVisibility()');
     assert.deepEqual(await js('[...document.querySelectorAll("#global-traffic .status-sections > .status-section > .disclosure-trigger .disclosure-title")].map(label => label.textContent)'), ["Connection statistics", "Outbounds", "Tables", "Plugins"]);
-    assert.equal(await js('document.querySelector("#global-traffic .connection-details > .disclosure-trigger").getAttribute("aria-expanded")'), "false", "outbounds open independently of connection totals");
+    assert.equal(await js('document.querySelector("#global-traffic .connection-details > .disclosure-trigger").getAttribute("aria-expanded")'), "true", "desktop widens with connection statistics expanded by default");
+    assert.equal(await js('document.querySelector("#global-traffic .outbounds-section > .disclosure-trigger").getAttribute("aria-expanded")'), "true", "desktop widens with outbounds expanded by default");
+    assert.equal(await js('document.querySelector("#global-traffic .tables-section > .disclosure-trigger").getAttribute("aria-expanded")'), "false", "tables stay collapsed by default");
+    await setDisclosure("#global-traffic .connection-details", false);
+    assert.equal(await js('document.querySelector("#global-traffic .outbounds-section > .disclosure-trigger").getAttribute("aria-expanded")'), "true", "outbounds open independently of connection totals");
     assert.equal(await js('document.querySelectorAll("#global-groups .status-nodes li").length'), 0);
     await js('window.openGroup = document.querySelector("#global-groups .status-entry"); openGroup.querySelector(".disclosure-trigger").click(); openGroup.querySelector(".disclosure-trigger").focus()');
     await until('openGroup.querySelectorAll(".status-nodes li").length === 80');
@@ -3224,7 +3361,7 @@ try {
       return getComputedStyle(groups[0]).borderTopWidth === "0px" && getComputedStyle(groups[1]).borderTopWidth === "1px";
     })()`), true, "grouped entries render top hairline separators between visible siblings");
     assert.equal(await js('(() => { const list = document.querySelector("#global-groups .status-nodes"); return list.scrollHeight > list.clientHeight && list.clientHeight <= 320; })()'), true);
-    assert.equal(await js('(() => { const device = document.querySelector("#device-status").getBoundingClientRect(); const global = document.querySelector("#global-status").getBoundingClientRect(); return device.bottom < global.top && device.left === global.left; })()'), true);
+    assert.equal(await js('(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return settings.right < status.left && Math.abs(settings.top - status.top) < 1; })()'), true);
     await js('document.querySelector("#global-groups .status-nodes").scrollTop = 120');
     fixture.groups[0].nodes[0].health = "unknown";
     fixture.groups[0].nodes[1].health = "confirming";
@@ -3322,15 +3459,11 @@ try {
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
       const certificateExpanded = width >= 768 && height >= 600;
       await until(`(document.querySelector(".certificate-disclosure > .disclosure-trigger").getAttribute("aria-expanded") === "true") === ${certificateExpanded}`);
-      const dualScope = width >= 1024;
-      await until(`(document.querySelector("#global-tab") === null) === ${dualScope}`);
-      if (!dualScope) {
-        await until('document.querySelector("#global-tab") !== null');
-        await js('document.querySelector("#global-tab").click()');
-      }
+      const wideLayout = width >= 1024;
+      await until('document.querySelector("#global-tab") !== null');
+      await js('document.querySelector("#global-tab").click()');
       await until('document.querySelector("#global-traffic .recharts-surface") !== null');
-      await until(`document.querySelectorAll(".traffic-chart").length === ${dualScope ? 2 : 1}`);
-      if (dualScope) assert.equal(await js('(() => { const [device, global] = document.querySelectorAll(".status-grid > div"); return global.getBoundingClientRect().top - device.getBoundingClientRect().bottom; })()'), 20, `status scopes keep their 20px divider spacing at ${width}px`);
+      await until('document.querySelectorAll(".traffic-chart").length === 1');
       if (width === 390 && height === 844) {
         assert.equal(await js('(() => { const cells = [...document.querySelectorAll("#global-traffic .traffic-metrics > div")].map(el => el.getBoundingClientRect()); return cells.length === 3 && cells.every(c => Math.abs(c.top - cells[0].top) < 1); })()'), true, "mobile status KPIs stay in one balanced 3-column row at 390px");
       }
@@ -3372,14 +3505,18 @@ try {
       await until('document.querySelectorAll(".selector-node").length === 0');
       if (width === 1280 && height === 960) {
         assert.equal(await js(`(() => {
-          const row = document.querySelectorAll("#selectors .selector-row")[1];
+          const rows = [...document.querySelectorAll("#selectors .selector-row")];
+          const row = rows[1];
           const name = row.querySelector(".selector-name").getBoundingClientRect();
           const meta = row.querySelector(".selector-meta").getBoundingClientRect();
           const badge = row.querySelector(".selection-source [data-kumo-component=Badge]")?.getBoundingClientRect();
           const center = rect => (rect.top + rect.bottom) / 2;
+          const sameRow = Math.abs(rows[0].getBoundingClientRect().top - rows[1].getBoundingClientRect().top) < 1;
+          const footerAligned = !sameRow || Math.abs(rows[0].querySelector(".selector-actions").getBoundingClientRect().bottom - rows[1].querySelector(".selector-actions").getBoundingClientRect().bottom) <= 1;
           return Math.abs(center(name) - center(meta)) <= 1
-            && (!badge || Math.abs(center(name) - center(badge)) <= 1);
-        })()`), true, "single-line selector heading centers metadata and badge with the group name");
+            && (!badge || Math.abs(center(name) - center(badge)) <= 1)
+            && footerAligned;
+        })()`), true, "single-line selector heading centers metadata and badge, and footers align across row");
       }
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await js('window.scrollTo(0, 0)');
@@ -3396,10 +3533,7 @@ try {
       assert.equal(await js('(() => { const box = document.querySelector(".device-identity").getBoundingClientRect(); const refresh = document.querySelector("#refresh").getBoundingClientRect(); return refresh.width >= 44 && refresh.height >= 36 && (innerWidth <= 760 ? refresh.bottom < box.top : box.right < refresh.left || box.bottom < refresh.top); })()'), true, `identity and refresh remain separate and readable at ${width}px`);
       assert.equal(await js('document.querySelector("#identity").checkVisibility() && document.querySelector("#device-mac").checkVisibility()'), true, `IP and MAC stay visible at ${width}px`);
       assert.equal(await js('document.querySelector("#https-title").closest("section").getBoundingClientRect().top > document.querySelector("#device-title").closest("section").getBoundingClientRect().bottom'), true, "settings stack within their column");
-      assert.equal(await js(`(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return ${dualScope} ? settings.right < status.left && settings.top === status.top : settings.bottom < status.top; })()`), true, `settings and status form separate columns or stacked sections at ${width}px`);
-      if (dualScope) {
-        assert.equal(await js('(() => { const device = document.querySelector("#device-status").getBoundingClientRect(); const global = document.querySelector("#global-status").getBoundingClientRect(); return device.bottom < global.top && device.left === global.left; })()'), true, "device and global status stack within the status column");
-      }
+      assert.equal(await js(`(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return ${wideLayout} ? settings.right < status.left && Math.abs(settings.top - status.top) < 1 : settings.bottom < status.top; })()`), true, `settings and status form separate columns or stacked sections at ${width}px`);
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await js('window.scrollTo(0, 0)');
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
@@ -3428,6 +3562,14 @@ try {
       assert.equal(await js(`(() => { const nav = document.querySelector("#setting-navigation").getBoundingClientRect(); const content = document.querySelector("#setting-content").getBoundingClientRect(); const links = [...document.querySelectorAll("#setting-navigation a, #setting-navigation [role=tab]")].map(link => link.getBoundingClientRect()); return ${width} >= 768 ? nav.right < content.left && nav.top === content.top && links.every((rect, i) => !i || rect.top >= links[i - 1].bottom) : nav.bottom <= content.top && links.every(rect => rect.top === links[0].top); })()`), true, `Setting uses a left sidebar or top tabs at ${width}px`);
       const fieldSizes = await js<{ inputHeight: number; selectHeight: number; inputWidth: number }>('(() => { const input = document.querySelector("#diagnostic-target").getBoundingClientRect(); const select = document.querySelector("#diagnostic-protocol").getBoundingClientRect(); return { inputHeight: input.height, selectHeight: select.height, inputWidth: input.width }; })()');
       assert.equal(fieldSizes.inputHeight === fieldSizes.selectHeight && fieldSizes.inputWidth >= 240, true, `aligned diagnostic inputs at ${width}px: ${JSON.stringify(fieldSizes)}`);
+      if (width === 1280 && height === 960) {
+        assert.equal(await js(`(() => {
+          const kind = document.querySelector("#diagnostic-kind").getBoundingClientRect();
+          const target = document.querySelector("#diagnostic-target").getBoundingClientRect();
+          const protocol = document.querySelector("#diagnostic-protocol").getBoundingClientRect();
+          return Math.abs(kind.top - target.top) < 1 && Math.abs(target.top - protocol.top) < 1 && kind.right < target.left && target.right < protocol.left;
+        })()`), true, "Explain primary query controls share one horizontal row on desktop");
+      }
       assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `testing fits at ${width}px`);
       assert.equal(await js('(() => { const header = document.querySelector(".page-header").getBoundingClientRect(); return [...document.querySelectorAll("#setting-page, footer")].every(element => { const rect = element.getBoundingClientRect(); return Math.abs(rect.left - header.left) < 1 && Math.abs(rect.right - header.right) < 1; }); })()'), true, `testing content aligns with the page at ${width}px`);
       assert.equal(await js('(() => { const nav = document.querySelector(".page-nav").getBoundingClientRect(); const heading = document.querySelector(".page-heading").getBoundingClientRect(); const refresh = document.querySelector("#refresh").getBoundingClientRect(); const links = [...document.querySelectorAll(".page-nav a")].map(link => link.getBoundingClientRect()); const center = rect => (rect.top + rect.bottom) / 2; return (innerWidth <= 760 ? nav.top > heading.bottom && nav.right < refresh.left && Math.abs(center(nav) - center(refresh)) < 1 : nav.left > heading.right && (innerWidth < 1024 || Math.abs(center(nav) - center(refresh)) < 1)) && links.every(link => link.top === links[0].top && link.height >= 32); })()'), true, `header forms one bar on desktop and keeps navigation beside refresh on mobile at ${width}px`);
@@ -3461,6 +3603,8 @@ try {
             && Math.abs(center(text) - center(count)) < 2
             && getComputedStyle(buffer).fontSize === getComputedStyle(compiled).fontSize;
         })()`), true, "non-scrolling node rows align flush right and plugin summary lines match font sizes");
+        assert.match(await js<string>('document.querySelector("#global-traffic .connection-details .status-facts").textContent'), /Node switches \(24h\)3 \(2 failovers\)/);
+        assert.match(await js<string>('document.querySelector(\'#global-groups .status-entry[data-name="proxy_jp"] .status-entry-switches\').textContent'), /24h switches: 2 failovers, 1 reselect · last failover/);
       }
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await delay(250);

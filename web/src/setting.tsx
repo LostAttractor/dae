@@ -42,7 +42,7 @@ export function createSettingNavigation(container: HTMLElement, onChange: (secti
       {visible.map(([key, label, Icon]) => <li key={key}>
         <a id={`setting-${key}-tab`} href={`#setting/${key}`} aria-current={key === value ? "page" : undefined}
           className={`${item} ${key === value ? "bg-(--setting-fill)" : "hover:bg-(--setting-fill)"}`} onClick={follow(key)}>
-          <Icon className="size-4 shrink-0 opacity-40" aria-hidden /><span className="truncate">{label}</span>
+          <Icon className={`size-4 shrink-0 ${key === value ? "opacity-100" : "opacity-50"}`} aria-hidden /><span className="truncate">{label}</span>
         </a>
       </li>)}
     </ul> : <Tabs variant="underline" value={value} activateOnFocus onValueChange={next => { if (isSection(next) && visible.some(([key]) => key === next)) onChange(next); }}

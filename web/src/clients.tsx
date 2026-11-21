@@ -3,6 +3,7 @@ import type { APIRequest, DeviceActions, DeviceState, ClientSetState, ClientImpa
 import { formValue } from "./dom.ts";
 
 interface ClientActions extends DeviceActions { onCompare: (set: ClientSetState) => void }
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
 import { Empty } from "@cloudflare/kumo/components/empty";
@@ -37,15 +38,17 @@ function ClientImpact({ set, contextKey, request, onCompare }: { set: ClientSetS
     {result.error && <StatusBanner tone="error" title="Could not load routing effects" description={result.error}
       action={<Button type="button" onClick={() => setRetry(value => value + 1)}>Retry</Button>} />}
     {impact && <>
-      <div className="impact-summary grid gap-1">
-        <p className="font-medium">Change: {impact.joined_before ? "On" : "Off"} → {impact.joined_after ? "On" : "Off"}.</p>
-        <p className={note}>{impact.connection_behavior === "retain" ? "Existing connections keep their current route." : impact.connection_behavior === "close" ? "This router closes existing connections when routing changes." : `Existing connections: ${impact.connection_behavior}.`}</p>
+      <div className="impact-summary flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="grid min-w-0 gap-1">
+          <p className="font-medium">Change: {impact.joined_before ? "On" : "Off"} → {impact.joined_after ? "On" : "Off"}.</p>
+          <p className={note}>{impact.connection_behavior === "retain" ? "Existing connections keep their current route." : impact.connection_behavior === "close" ? "This router closes existing connections when routing changes." : `Existing connections: ${impact.connection_behavior}.`}</p>
+        </div>
+        <Button className="compare-target shrink-0" type="button" onClick={() => onCompare(set)}>Compare a target</Button>
       </div>
       {impact.rules.length ? <TraceSteps steps={impact.rules} /> : <p className={note}>No active dae routing references.</p>}
-      <div className="impact-actions grid min-w-0 justify-items-start gap-3">
+      <div className="impact-actions grid min-w-0 justify-items-start gap-2">
         {impact.exports.map((exported, index) => <p key={index} className={note}>{exported} · external firewall rules are not evaluated.</p>)}
         <p className={note}>Policy applicability uses this device's ingress. Referenced rules still depend on their conditions and order. Compare a target to evaluate the route.</p>
-        <Button className="compare-target" type="button" onClick={() => onCompare(set)}>Compare a target</Button>
       </div>
     </>}
   </div>;
@@ -157,6 +160,12 @@ function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: 
     }, document.getElementById("managed-mitm-choice"));
   }
 
+  const enabledCount = device ? device.sets.filter(set => set.joined).length : 0;
+  const mitmSummary = !device ? ""
+    : !device.mitm_available ? "HTTPS modules unavailable"
+    : device.mitm_override === null ? "HTTPS: Router default"
+    : device.mitm_override ? "HTTPS: On" : "HTTPS: Off";
+
   return <LayerCard id="managed-clients" render={<section aria-labelledby="managed-clients-title" />} className="setting-section" hidden={!allowed}>
     <LayerCard.Secondary className="setting-heading"><h2 id="managed-clients-title" className={cardTitle}>Device Settings</h2></LayerCard.Secondary>
     <LayerCard.Primary className="gap-0 p-4 md:p-5">
@@ -170,32 +179,44 @@ function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: 
           </div>
           <Button type="submit" variant="primary" value="show">Show settings</Button>
         </fieldset>
+        {!device && !lookup.pending && !lookup.error && <p className={`mt-2 ${note}`}>Enter a LAN device’s MAC address to view and edit its routing rules and HTTPS module setting.</p>}
       </form>
       <div id="managed-client-result" className="empty:hidden" aria-live="polite" aria-busy={lookup.pending}>
         {lookup.pending && !device && <p className="mt-5">Loading device settings…</p>}
         {lookup.error && <StatusBanner tone="error" title="Device settings unavailable" description={lookup.error} />}
         {device && <fieldset className="managed-device-settings min-w-0" disabled={lookup.pending}>
           <legend className="sr-only">Settings for {device.mac}</legend>
-          <section className="mt-5 border-t border-kumo-hairline pt-5" aria-labelledby="managed-routing-title">
-            {/* Editing the MAC clears these settings, so the field above names their device. */}
-            <h3 id="managed-routing-title" className={groupLabel}>Routing Rules</h3>
-            {device.sets.length ? <div className="managed-sets mt-1.5">{device.sets.map((set, index) => {
-              const label = set.description || set.name, id = `managed-set-${index}`;
-              return <div key={set.name} className="managed-set grid grid-cols-[minmax(0,1fr)_max-content_max-content] items-center gap-x-3 border-t border-kumo-hairline py-1 first:border-t-0" data-name={set.name}>
-                <strong className="min-w-0 font-medium">{label}</strong>
-                <span className={`managed-set-state w-[3ch] text-center text-sm ${set.joined ? "text-kumo-default" : "text-kumo-subtle"}`} aria-hidden="true">{set.joined ? "On" : "Off"}</span>
-                <label className="flex h-11 w-12 cursor-pointer items-center justify-end"><Switch id={id} aria-label={label} checked={set.joined} onCheckedChange={() => toggle(set, id)} /></label>
-              </div>;
-            })}</div> : <Empty size="sm" title="No routing options" />}
-          </section>
-          {/* The routing rows' 44px touch targets already leave space below the last row. */}
-          {device.mitm_available ? <section className="mt-2 border-t border-kumo-hairline pt-5" aria-labelledby="managed-https-title">
-            <h3 id="managed-https-title" className={groupLabel}>HTTPS Modules</h3>
-            <StatusBanner tone="warning" title="Install and trust the CA certificate on that device first"
-              description="Otherwise its HTTPS connections fail while HTTPS modules are on." />
-            <div className="mt-3"><MITMChoiceRow id="managed-mitm-choice" value={mitmChoice(device.mitm_override)} defaultLabel="Router default" onChange={choose} /></div>
-            <p className="mt-2 text-sm text-kumo-subtle">Its router default depends on the source IP the device connects from.</p>
-          </section> : <p className={`mt-2 border-t border-kumo-hairline pt-4 ${note}`}>HTTPS modules are not enabled on this router.</p>}
+          <div className="managed-device-header mt-5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-kumo-hairline pt-5">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className={groupLabel}>Device</span>
+              <code className="font-mono text-sm font-medium text-kumo-default">{device.mac}</code>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="secondary">{enabledCount} of {device.sets.length} rules on</Badge>
+              <Badge variant={device.mitm_available && device.mitm_override === true ? "success" : "secondary"}>{mitmSummary}</Badge>
+            </div>
+          </div>
+          <div className={`managed-device-sections mt-5 border-t border-kumo-hairline pt-5 ${device.mitm_available ? "grid gap-y-2 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] lg:gap-8" : "max-w-2xl"}`}>
+            <section className="min-w-0" aria-labelledby="managed-routing-title">
+              <h3 id="managed-routing-title" className={groupLabel}>Routing Rules</h3>
+              {device.sets.length ? <div className="managed-sets mt-1.5">{device.sets.map((set, index) => {
+                const label = set.description || set.name, id = `managed-set-${index}`;
+                return <div key={set.name} className="managed-set grid grid-cols-[minmax(0,1fr)_max-content_max-content] items-center gap-x-3 border-t border-kumo-hairline py-1 first:border-t-0" data-name={set.name}>
+                  <strong className="min-w-0 font-medium">{label}</strong>
+                  <span className={`managed-set-state w-[3ch] text-center text-sm ${set.joined ? "text-kumo-default" : "text-kumo-subtle"}`} aria-hidden="true">{set.joined ? "On" : "Off"}</span>
+                  <label className="flex h-11 w-12 cursor-pointer items-center justify-end"><Switch id={id} aria-label={label} checked={set.joined} onCheckedChange={() => toggle(set, id)} /></label>
+                </div>;
+              })}</div> : <Empty size="sm" title="No routing options" />}
+            </section>
+            {/* The routing rows' 44px touch targets already leave space below the last row on narrow screens. */}
+            {device.mitm_available ? <section className="min-w-0 border-t border-kumo-hairline pt-5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-8" aria-labelledby="managed-https-title">
+              <h3 id="managed-https-title" className={groupLabel}>HTTPS Modules</h3>
+              <StatusBanner tone="warning" title="Install and trust the CA certificate on that device first"
+                description="Otherwise its HTTPS connections fail while HTTPS modules are on." />
+              <div className="mt-3"><MITMChoiceRow id="managed-mitm-choice" value={mitmChoice(device.mitm_override)} defaultLabel="Router default" onChange={choose} /></div>
+              <p className="mt-2 text-sm text-kumo-subtle">Its router default depends on the source IP the device connects from.</p>
+            </section> : <p className={`mt-2 border-t border-kumo-hairline pt-4 ${note}`}>HTTPS modules are not enabled on this router.</p>}
+          </div>
         </fieldset>}
       </div>
     </LayerCard.Primary>

@@ -38,18 +38,18 @@ export function TrafficPanel({ stats }: { stats: PathStats }) {
   });
   const hasSamples = data.some(point => point.upload !== null || point.download !== null);
   const latest = data.at(-1)!;
-  const metrics = [
+  const metrics: [string, string][] = [
     ["Active connections", (stats.active_connections ?? 0).toLocaleString()],
     ["Upload rate", latest.upload === null ? "—" : rate(latest.upload)],
     ["Download rate", latest.download === null ? "—" : rate(latest.download)],
   ];
   return <div className="traffic-panel">
-    <dl className="traffic-metrics mt-2.5 mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(100%,6rem),1fr))] gap-x-3 gap-y-2.5 tabular-nums">{metrics.map(([label, value]) => <div key={label} className="flex min-w-0 flex-col justify-between gap-0.5">
+    <dl className="traffic-metrics mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(100%,6rem),1fr))] gap-x-3 gap-y-2.5 tabular-nums">{metrics.map(([label, value]) => <div key={label} className="flex min-w-0 flex-col justify-between gap-0.5">
       <dt className="text-xs text-kumo-subtle sm:text-sm">{label}</dt><dd className="text-lg font-semibold sm:text-2xl">{value}</dd>
     </div>)}</dl>
     <figure className="traffic-figure border-t border-kumo-hairline pt-3">
-      <figcaption className="mb-2 flex flex-wrap items-center justify-end gap-x-4 gap-y-2">
-        <span className="sr-only">Transfer rate</span>
+      <figcaption className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <span className="chart-caption text-xs text-kumo-subtle">Transfer rate · Recent minute (5s)</span>
         <span className="traffic-legend flex flex-wrap gap-3 text-xs text-kumo-subtle">{series.map((item) => <span key={item.key} className="inline-flex items-center gap-1.5">
           <Swatch series={item.key} />{item.name}
         </span>)}</span>
@@ -61,7 +61,6 @@ export function TrafficPanel({ stats }: { stats: PathStats }) {
           </Suspense>
         </ChartBoundary> : <p className={empty} role="status">{incomplete.length ? "No complete traffic samples." : "Waiting for the first traffic sample…"}</p>}
       </div>
-      <p className="chart-caption mt-1.5 text-xs text-kumo-subtle">Recent minute · 5-second samples</p>
     </figure>
   </div>;
 }

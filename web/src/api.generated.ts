@@ -1633,6 +1633,7 @@ export interface components {
             recent: components["schemas"]["GroupStateWindow"];
             recent_24h: components["schemas"]["AvailabilityWindow"];
             seen: boolean;
+            switches: components["schemas"]["SelectionSwitches"];
             /** Format: double */
             up_ratio: number;
         };
@@ -1897,6 +1898,28 @@ export interface components {
              */
             tracking: "selected" | "monitoring" | "standby";
         };
+        SelectionSwitches: {
+            /** Format: int64 */
+            failovers_24h: number;
+            /** Format: int64 */
+            failovers_total: number;
+            /** Format: date-time */
+            last_failover_at?: string;
+            /** Format: date-time */
+            last_switch_at?: string;
+            /** Format: int64 */
+            manual_switches_24h: number;
+            /** Format: int64 */
+            manual_switches_total: number;
+            /** Format: int64 */
+            recent_24h: number;
+            /** Format: int64 */
+            reselects_24h: number;
+            /** Format: int64 */
+            reselects_total: number;
+            /** Format: int64 */
+            total: number;
+        };
         SelectNodeRequest: {
             node_id: string;
         };
@@ -1985,7 +2008,7 @@ export interface components {
              * Format: int64
              * @constant
              */
-            schema: 18;
+            schema: 19;
             /** Format: date-time */
             started_at: string;
             /** @description Process totals. Traffic includes observed kernel-direct payload; connection counts cover userspace only. */
