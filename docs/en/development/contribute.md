@@ -34,6 +34,34 @@ Test affected Go packages first during iteration, and omit `-count=1` unless you
 - Direct `go test` uses the BPF object generated at build time; no runtime tool paths are needed.
 - [Queueing goals and validation](queueing-tests.md) for matched queueing benchmarks and ablation checks.
 
+### Measure local processing throughput
+
+Run the installed daemon binary on an idle device to estimate its processing capacity assuming an immediately available source and sink. The workloads use memory and require no network peer, running daemon or root access.
+
+```sh
+dae benchmark
+dae benchmark vmess --parallel 1 --duration 3s
+dae benchmark tuic
+dae benchmark mitm
+```
+
+With no argument the command runs every profile. Each row has a fixed payload size and direction. Compare rows with the same cipher or JavaScript runtime. Encoders consume plaintext. Decoders replay wire data prepared and checked before timing.
+
+| Profile | Measured client-side work |
+| --- | --- |
+| `relay` | Copy a resident 1 MiB payload through dae's userspace relay and discard the output. |
+| `http` | Relay 1 MiB through an established HTTP/1.1 CONNECT tunnel. The `x/net HTTP/2 DATA` rows measure only the `golang.org/x/net/http2` framer, writing or parsing a 16 KiB frame. Use a configured HTTP/2 outbound below to exercise the CONNECT transport used by your Go build. |
+| `socks5`, `trojan` | Relay 1 MiB through the established TCP wrapper, or encode and decode a 4 KiB UDP payload with its destination. |
+| `ss`, `ss-stream`, `ss2022` | Classic SS AES-128-GCM records, AES-128-CFB stream or SS2022 AES-128-GCM records. Each direction processes 1 MiB. |
+| `ssr`, `vmess` | SSR `auth_aes128_sha1` framing over AES-128-CFB, or VMess AES-128-GCM body records with length masking and padding. Classic SS, SSR and VMess download initialize the reader once per 1 MiB replay. |
+| `vless`, `vless-encryption`, `vless-vision` | Established VLESS TCP relay, native AEAD records, or the first 16 KiB of Vision padding and unpadding. The encryption rows name the cipher selected by the client, AES-256-GCM on devices with AES-GCM hardware support and ChaCha20-Poly1305 elsewhere. The Vision row measures startup processing. |
+| `anytls` | Send 16 KiB in established PSH frames, or parse and dispatch the frame to a stream and read the payload. |
+| `hysteria2`, `tuic` | Fragment a 4 KiB UDP payload with a fixed 1,200-byte carrier limit, or parse and reassemble the four fragments. |
+| `juicity` | Encode or decode the address, length and 4 KiB payload on an established UDP-over-stream path. |
+| `mitm` | Rewrite and verify a 256 KiB text response. The row names the active Surge runtime (`quickjs` or `nodejs`). Node.js builds require Node on PATH and a delegated memory cgroup. Plugin warnings go to stderr. |
+
+Each row reports the median and range of three timed samples after warm-up, in decimal Mbit/s of processed payload. By default each sample starts operations for one second and includes the time to finish outstanding work. Up to four flows run concurrently, depending on the available CPUs. Use `--parallel 1` for a single flow. Compare the same row, build and flags across devices. The figures exclude socket I/O, kernel splice, outer TLS and QUIC, and optional wrappers such as WebSocket or mux. Use the end-to-end benchmarks below to investigate queueing, flow control and interactions between layers under load. Their steady-state throughput samples follow connection setup.
+
 ### Loopback outbound and MITM protocol benchmarks
 
 Run from the Linux development environment with submodules initialized. Generate the BPF objects for the control package on the first build. The defaults use loopback sockets and need no running dae service or attached BPF programs.

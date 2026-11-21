@@ -99,6 +99,34 @@ python3 scripts/entry-egress-ablation.py --suite loopback-dns
 
 ## 性能测量
 
+### 测量本机处理吞吐
+
+在空闲设备上直接运行已安装的 dae 二进制，即可估算输入随时可读、输出立即被接收时的本端处理能力。负载使用内存，无需网络对端、运行中的 dae 服务或 root 权限。
+
+```sh
+dae benchmark
+dae benchmark vmess --parallel 1 --duration 3s
+dae benchmark tuic
+dae benchmark mitm
+```
+
+不指定参数时运行全部项目。每行使用固定的正文大小和方向。跨设备或版本比较时，选择加密算法或 JavaScript 运行时相同的行。编码直接读取明文，解码回放计时前生成并验证的协议数据。
+
+| 参数 | 实际测量的客户端工作 |
+| --- | --- |
+| `relay` | 将常驻内存的 1 MiB 数据复制到 dae 的用户态转发缓冲区，随后丢弃输出。 |
+| `http` | 通过已建立的 HTTP/1.1 CONNECT 隧道转发 1 MiB。`x/net HTTP/2 DATA` 两行只测 `golang.org/x/net/http2` 写入或解析一个 16 KiB 帧。要测当前 Go 构建使用的 CONNECT 传输，可在下方端到端基准中配置 HTTP/2 出站。 |
+| `socks5`、`trojan` | 通过已建 TCP 隧道转发 1 MiB，或对带目标地址的 4 KiB UDP 数据报编码、解码。 |
+| `ss`、`ss-stream`、`ss2022` | 分别处理经典 SS AES-128-GCM 记录、AES-128-CFB 字节流、SS2022 AES-128-GCM 记录。每个方向每次处理 1 MiB。 |
+| `ssr`、`vmess` | SSR 测 AES-128-CFB 上的 `auth_aes128_sha1` 成帧，VMess 测含长度掩码和填充的 AES-128-GCM 正文记录。经典 SS、SSR 和 VMess 下载每回放 1 MiB 初始化一次读取状态。 |
+| `vless`、`vless-encryption`、`vless-vision` | 分别测已建 VLESS TCP 隧道、native 模式 AEAD 记录、Vision 首批 16 KiB 数据的填充和去填充。加密行标出客户端选用的算法，支持 AES-GCM 硬件加速时使用 AES-256-GCM，其余使用 ChaCha20-Poly1305。Vision 行衡量连接初期的处理开销。 |
+| `anytls` | 在已建流上发送 16 KiB PSH 数据帧，或解析并分发该帧，再从流中读出正文。 |
+| `hysteria2`、`tuic` | 将 4 KiB UDP 正文按固定的 1,200 B 上限分成四片，或解析并重组这四片。 |
+| `juicity` | 在已建立的 UDP-over-stream 路径上编解码地址、长度和 4 KiB 正文。 |
+| `mitm` | 改写并校验 256 KiB 文本响应，行名标出实际使用的 Surge 运行时（`quickjs` 或 `nodejs`）。Node.js 构建要求 PATH 中有 Node，并为 worker 委派 memory cgroup。插件警告写入 stderr。 |
+
+每行给出预热后三轮实测的中位数和范围，按有效载荷换算为十进制 Mbit/s。默认每轮在一秒内发起操作，计时直到最后一笔完成。根据可用 CPU，默认最多四路并发。`--parallel 1` 可测单流。跨设备时应比较同一行并固定构建和参数。数字不含套接字 I/O、内核 splice、外层 TLS、QUIC 或可选的 WebSocket、mux 等封装。要观察负载下的排队、流控和各层交互，请运行下面的端到端基准。端到端的稳态吞吐采样从建连后开始。
+
 ### 回环出站和 MITM 协议基准
 
 在已初始化子模块的 Linux 开发环境中运行以下命令。首次构建需要生成 `control` 使用的 BPF 对象。默认流量只经过本机回环，无需挂载 BPF 或启动 dae 服务。

@@ -172,6 +172,7 @@ func TestAssignCommandGroups(t *testing.T) {
 		{"explain", groupDiagnostics},
 		{"certificate", groupDiagnostics},
 		{"pprof", groupDiagnostics},
+		{"benchmark", groupDiagnostics},
 		{"registry", groupDiagnostics},
 		{"sysdump", groupDiagnostics},
 		{"trace", groupDiagnostics},

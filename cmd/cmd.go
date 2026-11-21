@@ -60,6 +60,7 @@ func assignCommandGroups(root *cobra.Command) {
 		"explain":      groupDiagnostics,
 		"certificate":  groupDiagnostics,
 		"pprof":        groupDiagnostics,
+		"benchmark":    groupDiagnostics,
 		"registry":     groupDiagnostics,
 		"sysdump":      groupDiagnostics,
 		"trace":        groupDiagnostics,
@@ -91,7 +92,7 @@ func Execute() error {
 	ca := newCACommand()
 	plugins := newPluginsCommand(definitions, services)
 	connection.Bind(plugins.PersistentFlags())
-	rootCmd.AddCommand(newRunCommand(definitions), newValidateCommand(definitions), newReloadCommand(false), newReloadCommand(true), newRegistryCommand(), ca, plugins)
+	rootCmd.AddCommand(newRunCommand(definitions), newValidateCommand(definitions), newReloadCommand(false), newReloadCommand(true), newRegistryCommand(), newBenchmarkCommand(definitions["surge"]), ca, plugins)
 	assignCommandGroups(rootCmd)
 	return rootCmd.Execute()
 }
