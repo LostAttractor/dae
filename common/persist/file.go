@@ -18,6 +18,19 @@ import (
 // name relative to the held directory. On error the destination is unchanged.
 // The caller owns directory syncing and any state update after publication.
 func ReplaceFile(ctx context.Context, dir *os.File, name string, data []byte) error {
+	return replaceFile(ctx, dir, name, data, nil)
+}
+
+// ReplaceFileWithStat also returns the identity of the file that was published.
+func ReplaceFileWithStat(ctx context.Context, dir *os.File, name string, data []byte) (*unix.Stat_t, error) {
+	var stat unix.Stat_t
+	if err := replaceFile(ctx, dir, name, data, &stat); err != nil {
+		return nil, err
+	}
+	return &stat, nil
+}
+
+func replaceFile(ctx context.Context, dir *os.File, name string, data []byte, stat *unix.Stat_t) error {
 	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
 		return fmt.Errorf("replacement requires a single filename: %w", fs.ErrInvalid)
 	}
@@ -34,6 +47,9 @@ func ReplaceFile(ctx context.Context, dir *os.File, name string, data []byte) er
 	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
+	}
+	if err == nil && stat != nil {
+		err = unix.Fstat(fd, stat)
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err

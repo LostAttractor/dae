@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -215,4 +217,97 @@ func TestRefreshIntervalsPublicationAndFallback(t *testing.T) {
 			t.Fatal("removed resources retained")
 		}
 	})
+}
+
+func TestRefreshSkipsUnchangedCacheRewriteAndRetriesWriteError(t *testing.T) {
+	var store RefreshStore
+	reads := 0
+	client := &http.Client{Transport: refreshTransport(func(r *http.Request) (*http.Response, error) {
+		reads++
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("subscription-body")), Request: r}, nil
+	})}
+	dir := t.TempDir()
+	key := "https://example.test/sub"
+	load := func(cacheDir string, dueOnly bool) CacheStatus {
+		t.Helper()
+		ctx, session := store.Begin(t.Context(), time.Hour, dueOnly)
+		_, status, err := (Cache{Namespace: "subscriptions", Dir: cacheDir}).Load(ctx, client, LoadOptions{Key: key, MaxBytes: 128}, func(read ReadFunc) (Result, error) {
+			return read(Source{Location: key}, ReadOptions{MaxBytes: 128})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.Commit()
+		return status
+	}
+
+	if status := load(dir, false); status.WriteError != nil {
+		t.Fatalf("initial write failed: %v", status.WriteError)
+	}
+	cachePath := filepath.Join(dir, cacheName(key))
+	before, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status := load(dir, true); status.WriteError != nil {
+		t.Fatalf("dueOnly reload write error: %v", status.WriteError)
+	}
+	after, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || !os.SameFile(before, after) {
+		t.Fatalf("unchanged dueOnly refresh rewrote cache file: reads=%d sameFile=%v", reads, os.SameFile(before, after))
+	}
+
+	// If writing fails (e.g. unwritable path), the next refresh must retry writing once the directory is valid.
+	retryDir := filepath.Join(t.TempDir(), "cache")
+	if err := os.WriteFile(retryDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if status := load(retryDir, true); status.WriteError == nil {
+		t.Fatal("expected write error against regular file path")
+	}
+	if err := os.Remove(retryDir); err != nil {
+		t.Fatal(err)
+	}
+	if status := load(retryDir, true); status.WriteError != nil {
+		t.Fatalf("retry write failed: %v", status.WriteError)
+	}
+	if _, err := os.Stat(filepath.Join(retryDir, cacheName(key))); err != nil {
+		t.Fatalf("cache file was not written after previous write failure: %v", err)
+	}
+}
+
+func TestRefreshRestoresAcceptedCacheAfterAbandonedWrite(t *testing.T) {
+	var store RefreshStore
+	dir := t.TempDir()
+	cache := Cache{Dir: dir, Namespace: "subscriptions"}
+	const key = "https://resources.test/nodes"
+	revision := "accepted"
+	client := &http.Client{Transport: refreshTransport(func(r *http.Request) (*http.Response, error) {
+		if revision == "" {
+			return nil, errors.New("offline")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(revision)), Request: r}, nil
+	})}
+	load := func(store *RefreshStore, dueOnly, commit bool, want string) {
+		t.Helper()
+		ctx, session := store.Begin(t.Context(), time.Hour, dueOnly)
+		value, status, err := cache.Load(ctx, client, LoadOptions{Key: key, MaxBytes: 128}, func(read ReadFunc) (Result, error) {
+			return read(Source{Location: key}, ReadOptions{MaxBytes: 128})
+		})
+		if err != nil || status.WriteError != nil || (status.RefreshError != nil) != (revision == "") || string(value.Data) != want {
+			t.Fatalf("want %q, got %q status=%+v err=%v", want, value.Data, status, err)
+		}
+		if commit {
+			session.Commit()
+		}
+	}
+	load(&store, false, true, "accepted")
+	revision = "abandoned"
+	load(&store, false, false, "abandoned")
+	load(&store, true, true, "accepted")
+	revision = ""
+	load(new(RefreshStore), false, true, "accepted")
 }

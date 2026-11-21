@@ -3,6 +3,7 @@
 package resource
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,6 +44,7 @@ type CacheStatus struct {
 type ReadFunc func(Source, ReadOptions) (Result, error)
 
 type cacheSnapshot struct {
+	file      *unix.Stat_t      // Identity of this revision on disk; replayed inputs have none.
 	Version   int               `json:"version"`
 	Key       string            `json:"key"`
 	Resources map[string]Result `json:"resources"`
@@ -145,10 +147,15 @@ func (c Cache) load[T any](ctx context.Context, client *http.Client, opts LoadOp
 		return value, status, ctx.Err()
 	}
 	if freshErr == nil {
-		session.stage(groupKey, &candidate, checks, false)
 		if c.Dir != "" && len(candidate.Resources) != 0 {
-			status.WriteError = RedactError(c.write(ctx, opts, &candidate))
+			if snapshotsEqual(previous.snapshot, &candidate) && c.stillPublished(previous.snapshot) {
+				candidate.file = previous.snapshot.file
+			} else {
+				candidate.file, status.WriteError = c.write(ctx, opts, &candidate)
+				status.WriteError = RedactError(status.WriteError)
+			}
 		}
+		session.stage(groupKey, &candidate, checks, false)
 		return value, status, ctx.Err()
 	}
 	if c.Dir == "" && previous.snapshot == nil {
@@ -212,8 +219,24 @@ func (c Cache) load[T any](ctx context.Context, client *http.Client, opts LoadOp
 		return value, status, fmt.Errorf("resource refresh failed: %w; cached fallback unusable: %v", freshErr, cacheErr)
 	}
 	status.RefreshError = RedactError(freshErr)
+	if snapshotsEqual(snapshot, fallback) {
+		fallback.file = snapshot.file
+	}
 	session.stage(groupKey, fallback, checks, true)
 	return value, status, nil
+}
+
+func snapshotsEqual(a, b *cacheSnapshot) bool {
+	if a == nil || b == nil || a.Version != b.Version || a.Key != b.Key || len(a.Resources) != len(b.Resources) {
+		return false
+	}
+	for k, ar := range a.Resources {
+		br, ok := b.Resources[k]
+		if !ok || ar.Location != br.Location || !bytes.Equal(ar.Data, br.Data) {
+			return false
+		}
+	}
+	return true
 }
 
 func boundedCachedResult(result Result, opts ReadOptions) (Result, error) {
@@ -234,7 +257,7 @@ func (c Cache) read(ctx context.Context, opts LoadOptions) (*cacheSnapshot, erro
 		return nil, err
 	}
 	defer dir.Close()
-	data, err := readCacheFile(ctx, dir, cacheName(opts.Key), opts.MaxBytes*4/3+8<<20)
+	data, stat, err := readCacheFile(ctx, dir, cacheName(opts.Key), opts.MaxBytes*4/3+8<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -260,23 +283,24 @@ func (c Cache) read(ctx context.Context, opts LoadOptions) (*cacheSnapshot, erro
 			return nil, errors.New("resource cache exceeds the group byte limit")
 		}
 	}
+	snapshot.file = stat
 	return &snapshot, ctx.Err()
 }
 
-func (c Cache) write(ctx context.Context, opts LoadOptions, snapshot *cacheSnapshot) error {
+func (c Cache) write(ctx context.Context, opts LoadOptions, snapshot *cacheSnapshot) (*unix.Stat_t, error) {
 	data, err := json.Marshal(snapshot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if int64(len(data)) > opts.MaxBytes*4/3+8<<20 {
-		return errors.New("encoded resource cache exceeds the size limit")
+		return nil, errors.New("encoded resource cache exceeds the size limit")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	dir, err := openCacheDir(c.Dir, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer dir.Close()
 	return writeCacheFile(ctx, dir, cacheName(opts.Key), data)

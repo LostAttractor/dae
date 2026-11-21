@@ -217,7 +217,7 @@ func TestCacheFileSafetyAndOpenedDirectory(t *testing.T) {
 			opened, err := openCacheDir(dir, false)
 			if err == nil {
 				defer opened.Close()
-				_, err = readCacheFile(t.Context(), opened, name, 128)
+				_, _, err = readCacheFile(t.Context(), opened, name, 128)
 			}
 			if err == nil {
 				t.Fatal("unsafe cache accepted")
@@ -237,7 +237,7 @@ func TestCacheFileSafetyAndOpenedDirectory(t *testing.T) {
 	if err := os.Symlink(target, dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeCacheFile(t.Context(), opened, "entry", []byte("value")); err != nil {
+	if _, err := writeCacheFile(t.Context(), opened, "entry", []byte("value")); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir+"-opened", "entry")); err != nil || string(data) != "value" {
@@ -253,14 +253,14 @@ func TestCacheConcurrentPublicationAndPrune(t *testing.T) {
 	const source = "https://example.test/data"
 	opts := LoadOptions{Key: source, MaxBytes: 128}
 	snapshot := &cacheSnapshot{Version: 1, Key: source, Resources: map[string]Result{source: {Location: source, Data: []byte("value")}}}
-	if err := cache.write(t.Context(), opts, snapshot); err != nil {
+	if _, err := cache.write(t.Context(), opts, snapshot); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			for range 10 {
-				if err := cache.write(t.Context(), opts, snapshot); err != nil {
+				if _, err := cache.write(t.Context(), opts, snapshot); err != nil {
 					t.Error(err)
 					return
 				}
