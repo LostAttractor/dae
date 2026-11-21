@@ -301,3 +301,89 @@ func TestDNSMustBindingWithoutRouteCache(t *testing.T) {
 		})
 	}
 }
+
+func TestDNSFirstFragmentMatchesUnfragmentedClassification(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("IPv6=%v", ipv6), func(t *testing.T) {
+			source := netip.MustParseAddrPort("192.0.2.2:52010")
+			otherDest := netip.MustParseAddrPort("198.51.100.2:443")
+			dnsDest := netip.MustParseAddrPort("198.51.100.1:53")
+			if ipv6 {
+				source = netip.MustParseAddrPort("[2001:db8:1::2]:52010")
+				otherDest = netip.MustParseAddrPort("[2001:db8:2::2]:443")
+				dnsDest = netip.MustParseAddrPort("[2001:db8:2::1]:53")
+			}
+			direct := routingPortRule(53, consts.MatchActionRoute, consts.OutboundDirect)
+			direct.Flags = routingabi.MATCH_FLAG_BYPASS
+			markedDirect := direct
+			markedDirect.Mark = 0x123
+			for _, tc := range []struct {
+				name          string
+				dnsRule       bpftestMatchSet
+				wantWhole     uint32
+				wantWholeMark uint32
+				wantFirstFrag uint32
+			}{
+				{
+					name:          "control_plane",
+					dnsRule:       routingPortRule(53, 0, consts.OutboundControlPlaneRouting),
+					wantWhole:     7,
+					wantFirstFrag: 2,
+				},
+				{
+					name:          "marked_direct",
+					dnsRule:       markedDirect,
+					wantWhole:     ^uint32(0),
+					wantWholeMark: 0x123,
+					wantFirstFrag: 2,
+				},
+				{
+					name:          "unmarked_direct",
+					dnsRule:       direct,
+					wantWhole:     ^uint32(0),
+					wantFirstFrag: ^uint32(0),
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					obj, err := loadTestObjects(t, "LanIngressL2")
+					if err != nil {
+						t.Fatal(err)
+					}
+					installRoutingFlow(t, obj, []bpftestMatchSet{
+						tc.dnsRule,
+						{Type: uint8(consts.MatchType_Fallback), Outbound: uint8(consts.OutboundDirect)},
+					})
+					ctx := dnsTestContext(t)
+					copy(ctx[36:40], ctx[40:44])
+
+					// Populate an unmarked direct ordinary UDP routing cache entry for the same source.
+					nonDNS := bridgePacket(source, otherDest, unix.IPPROTO_UDP, []byte{2, 0, 0, 0, 0, 9}, 0)
+					if status, _, _, err := runBpfProgram(obj.LanIngressL2, nonDNS, ctx); err != nil || status != ^uint32(0) {
+						t.Fatalf("seed direct UDP cache: status=%d err=%v", status, err)
+					}
+
+					whole := bridgePacket(source, dnsDest, unix.IPPROTO_UDP, []byte{2, 0, 0, 0, 0, 9}, 0)
+					firstFrag := dnsReplyFragments(whole, ipv6)[0]
+
+					wholeStatus, _, wholeOut, err := runBpfProgram(obj.LanIngressL2, whole, ctx)
+					if err != nil || wholeStatus != tc.wantWhole {
+						t.Fatalf("whole DNS: status=%d want=%d err=%v", wholeStatus, tc.wantWhole, err)
+					}
+					if mark := binary.NativeEndian.Uint32(wholeOut[8:12]); mark != tc.wantWholeMark {
+						t.Fatalf("whole DNS mark=%#x want=%#x", mark, tc.wantWholeMark)
+					}
+
+					fragStatus, _, fragOut, err := runBpfProgram(obj.LanIngressL2, firstFrag, ctx)
+					if err != nil || fragStatus != tc.wantFirstFrag {
+						t.Fatalf("first fragment DNS: status=%d want=%d err=%v", fragStatus, tc.wantFirstFrag, err)
+					}
+					if tc.wantFirstFrag == ^uint32(0) {
+						if mark := binary.NativeEndian.Uint32(fragOut[8:12]); mark != 0 {
+							t.Fatalf("unmarked direct first fragment mark=%#x want=0", mark)
+						}
+					}
+				})
+			}
+		})
+	}
+}

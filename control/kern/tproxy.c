@@ -1902,11 +1902,15 @@ static __always_inline int do_tproxy_first_fragment(
 			goto direct;
 	}
 	struct udp_routing_cache_key udp_key = {};
+	bool isdns = tuples->five.dport == bpf_htons(53);
 
-	if (l4proto == IPPROTO_UDP) {
+	if (l4proto == IPPROTO_UDP)
+		fill_udp_routing_cache_key(&udp_key, tuples);
+	/* Online DNS is per-destination and must be classified before applying
+	 * the fragment-direct rule, rather than adopting an ordinary UDP direct cache. */
+	if (l4proto == IPPROTO_UDP && (!isdns || stopping())) {
 		struct routing_result *saved = &scratch->route.result;
 
-		fill_udp_routing_cache_key(&udp_key, tuples);
 		if (bpf_map_lookup_elem(&udp_bindings_map, &udp_key))
 			return TCX_DROP;
 		struct udp_binding source = { .source_origin = is_wan ? SOURCE_LOCAL : SOURCE_LAN };
@@ -1918,7 +1922,7 @@ static __always_inline int do_tproxy_first_fragment(
 		    (hit && (saved->outbound != OUTBOUND_DIRECT ||
 			     saved->mark || saved->capture_flags)))
 			return TCX_DROP;
-		if (hit && (tuples->five.dport != bpf_htons(53) || !stopping()))
+		if (hit && !isdns)
 			goto direct;
 	}
 	/* Later fragments cannot prove an offline lifetime; do not admit a new
@@ -1968,12 +1972,20 @@ static __always_inline int do_tproxy_first_fragment(
 		result->flow_flags = decoded.flow_flags | FLOW_OBSERVABLE_DIRECT;
 		fill_route_metadata(result, params, generation, route_epoch, is_wan);
 		if (l4proto == IPPROTO_UDP) {
-			int saved = save_udp_route(&udp_key, result, fallback);
+			if (!isdns || decoded.must) {
+				if (isdns && decoded.must &&
+				    bpf_map_lookup_elem(&udp_bindings_map, &udp_key))
+					return TCX_DROP;
+				int saved = save_udp_route(&udp_key, result, fallback);
 
-			if (saved < 0 || result->outbound != OUTBOUND_DIRECT)
-				return TCX_DROP;
-			if (route_debug_enabled)
-				new_decision = !saved;
+				if (saved < 0 || result->outbound != OUTBOUND_DIRECT ||
+				    result->mark || result->capture_flags)
+					return TCX_DROP;
+				if (route_debug_enabled)
+					new_decision = !saved;
+			} else if (route_debug_enabled) {
+				new_decision = true;
+			}
 		} else {
 			if (save_tcp_flow(&tuples->five, result, fallback, &l4h->tcph, 0))
 				return TCX_DROP;
