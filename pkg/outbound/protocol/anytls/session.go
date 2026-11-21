@@ -1,6 +1,7 @@
 package anytls
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -132,54 +133,62 @@ func (s *session) run() (err error) {
 	defer pool.PutBytesBuffer(body)
 	var header [headerOverHeadSize]byte
 	for {
-		if _, err := io.ReadFull(s.conn, header[:]); err != nil {
+		if err := s.readFrame(&header, body); err != nil {
 			return err
-		}
-		command, id, length := header[0], binary.BigEndian.Uint32(header[1:]), int(binary.BigEndian.Uint16(header[5:]))
-		body.Reset()
-		body.Grow(length)
-		if _, err := io.CopyN(body, s.conn, int64(length)); err != nil {
-			return err
-		}
-		data := body.Bytes()
-		s.streamLock.RLock()
-		stream := s.streams[id]
-		s.streamLock.RUnlock()
-		switch command {
-		case cmdWaste:
-		case cmdPSH:
-			if stream != nil && length != 0 {
-				stream.receive(data)
-			}
-		case cmdFIN, cmdHeartRequest, cmdHeartResponse:
-			if length != 0 {
-				return protocolError(fmt.Sprintf("command %d cannot carry data", command))
-			}
-			if command == cmdFIN && stream != nil {
-				_ = stream.remoteClose()
-			}
-			if command == cmdHeartRequest {
-				if _, err := s.writeFrame(cmdHeartResponse, id, nil, nil, nil); err != nil {
-					return err
-				}
-			}
-		case cmdSYNACK:
-			if length != 0 && stream != nil {
-				stream.reject(fmt.Errorf("target rejected connection: %s", data))
-			}
-		case cmdAlert:
-			return netproxy.WrapFailure(fmt.Errorf("AnyTLS peer alert: %s", data), netproxy.Failure{Layer: netproxy.LayerAnyTLS, Scope: netproxy.ScopeSharedResource, Origin: netproxy.OriginPeer, Reason: netproxy.ReasonRejected})
-		case cmdUpdatePaddingScheme:
-			if padding := NewPaddingFactory(data); padding != nil {
-				s.padding.Store(padding)
-			}
-		case cmdServerSettings:
-			// Version 2 adds optional acknowledgements; opening remains optimistic.
-		default:
-			return protocolError(fmt.Sprintf("invalid server command %d", command))
 		}
 	}
 }
+
+func (s *session) readFrame(header *[headerOverHeadSize]byte, body *bytes.Buffer) error {
+	if _, err := io.ReadFull(s.conn, header[:]); err != nil {
+		return err
+	}
+	command, id, length := header[0], binary.BigEndian.Uint32(header[1:]), int(binary.BigEndian.Uint16(header[5:]))
+	body.Reset()
+	body.Grow(length)
+	if _, err := io.CopyN(body, s.conn, int64(length)); err != nil {
+		return err
+	}
+	data := body.Bytes()
+	s.streamLock.RLock()
+	stream := s.streams[id]
+	s.streamLock.RUnlock()
+	switch command {
+	case cmdWaste:
+	case cmdPSH:
+		if stream != nil && length != 0 {
+			stream.receive(data)
+		}
+	case cmdFIN, cmdHeartRequest, cmdHeartResponse:
+		if length != 0 {
+			return protocolError(fmt.Sprintf("command %d cannot carry data", command))
+		}
+		if command == cmdFIN && stream != nil {
+			_ = stream.remoteClose()
+		}
+		if command == cmdHeartRequest {
+			if _, err := s.writeFrame(cmdHeartResponse, id, nil, nil, nil); err != nil {
+				return err
+			}
+		}
+	case cmdSYNACK:
+		if length != 0 && stream != nil {
+			stream.reject(fmt.Errorf("target rejected connection: %s", data))
+		}
+	case cmdAlert:
+		return netproxy.WrapFailure(fmt.Errorf("AnyTLS peer alert: %s", data), netproxy.Failure{Layer: netproxy.LayerAnyTLS, Scope: netproxy.ScopeSharedResource, Origin: netproxy.OriginPeer, Reason: netproxy.ReasonRejected})
+	case cmdUpdatePaddingScheme:
+		if padding := NewPaddingFactory(data); padding != nil {
+			s.padding.Store(padding)
+		}
+	case cmdServerSettings:
+		// Version 2 adds optional acknowledgements; opening remains optimistic.
+	default:
+		return protocolError(fmt.Sprintf("invalid server command %d", command))
+	}
+	return nil
+}
+
 func protocolError(detail string) error {
 	return netproxy.WrapFailure(errors.New(detail), netproxy.Failure{Layer: netproxy.LayerAnyTLS, Scope: netproxy.ScopeSharedResource, Origin: netproxy.OriginPeer, Reason: netproxy.ReasonProtocol})
 }

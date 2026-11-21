@@ -19,8 +19,7 @@ func NewConn(overlay, carrier net.Conn, userUUID []byte) (*Conn, error) {
 	if len(userUUID) != 16 {
 		return nil, fmt.Errorf("Vision requires a 16-byte UUID")
 	}
-	c := &Conn{overlay: overlay, writePadding: true, readPadding: true, packetsToFilter: 6}
-	copy(c.uuid[:], userUUID)
+	c := newPaddedConn(overlay, [16]byte(userUUID))
 	if encrypted, ok := carrier.(interface{ VisionDirectConn() net.Conn }); ok {
 		c.Conn = encrypted.VisionDirectConn()
 		return c, nil
@@ -59,4 +58,8 @@ func NewConn(overlay, carrier net.Conn, userUUID []byte) (*Conn, error) {
 	c.input = (*bytes.Reader)(unsafe.Add(pointer, input.Offset))
 	c.rawInput = (*bytes.Buffer)(unsafe.Add(pointer, rawInput.Offset))
 	return c, nil
+}
+
+func newPaddedConn(overlay net.Conn, uuid [16]byte) *Conn {
+	return &Conn{overlay: overlay, uuid: uuid, writePadding: true, readPadding: true, packetsToFilter: 6}
 }

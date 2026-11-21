@@ -17,11 +17,21 @@ type sequence struct {
 
 var maxNonce = [12]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
+const aes256GCM = "AES-256-GCM"
+
+// RecordCipherName identifies the native record cipher selected on this device.
+func RecordCipherName() string {
+	if ciphers.HasAESGCMHardwareSupport {
+		return aes256GCM
+	}
+	return "ChaCha20-Poly1305"
+}
+
 func newSequence(context, secret []byte) *sequence {
 	var key [32]byte
 	blake3.DeriveKey(key[:], string(context), secret)
 	var a cipher.AEAD
-	if ciphers.HasAESGCMHardwareSupport {
+	if RecordCipherName() == aes256GCM {
 		block, _ := aes.NewCipher(key[:])
 		a, _ = cipher.NewGCM(block)
 	} else {
