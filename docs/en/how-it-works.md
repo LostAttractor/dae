@@ -44,9 +44,9 @@ Selected packets are redirected into a private L2 device pair: dae prefers **Net
 
 ### Native TCP Splice and Byte Accounting
 
-- **Zero-copy direct relay**: Captured connections routed to native TCP direct use two concurrent Go `io.Copy` workers, allowing Linux `splice(2)`. The upload worker flushes sniffed bytes first while the download worker is already running. EOF half-closes the peer; errors or owner/policy aborts close both ends. MPTCP, protocol adapters, and connections lacking usable kernel counters fall back to buffered copying.
+- **Zero-copy direct relay**: Captured connections routed to native TCP direct use two concurrent Go `TCPConn.ReadFrom` workers, allowing Linux `splice(2)`. The upload worker flushes sniffed bytes first while the download worker is already running. EOF half-closes the peer; errors or owner/policy aborts close both ends. MPTCP, protocol adapters, and sockets without a settled counter baseline (including a deferred TCP Fast Open handshake) use buffered copying.
 - **Socket lookup**: Accepted sockets register in a `SOCKHASH` solely to speed up ownership lookup (misses fall back to network-namespace lookup). No `SK_MSG` or `SK_SKB` programs attach to this map, so `splice(2)` stays enabled.
-- **Byte counters**: A single runtime monitor samples accepted payload writes via `TCP_INFO.bytes_acked` and `SIOCOUTQ` (excluding handshake and FIN). Running samples form monotonic lower bounds, and each finished copy settles exact byte counts before half-closing. Global, per-device, status, and Prometheus views share these totals. Sampling errors keep the last total and suppress idle closing; status queries never trigger sampling or closes.
+- **Byte counters**: A single runtime monitor samples `TCP_INFO.bytes_acked` relative to the post-handshake baseline. It queries `SIOCOUTQ` only when the snapshot shows unsent or unacknowledged data. Running samples form monotonic lower bounds, and each finished copy settles exact byte counts before half-closing. Global, per-device, status, and Prometheus views share these totals. Sampling errors keep the last total and suppress idle closing; status queries never trigger sampling or closes.
 
 ### Idle Timeouts and Failure Detection
 

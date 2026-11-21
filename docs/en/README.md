@@ -111,7 +111,7 @@ zcat /proc/config.gz 2>/dev/null || cat "/boot/config-$(uname -r)" /boot/config 
 | --- | --- |
 | IPv6 interception policy routing | `CONFIG_IPV6_MULTIPLE_TABLES`; missing support logs a warning and skips installing the IPv6 interception route/rule. |
 | Long process names | `bpf_get_current_task` in cgroup socket-address programs; otherwise process-name routing uses truncated task names. |
-| TCP splice acceleration | Native TCP direct relay uses Go `io.Copy` and Linux `splice(2)`. Unsupported sockets or missing kernel counters fall back to buffered copying; no extra BPF program or build tag is needed. |
+| TCP splice acceleration | Native TCP direct relay uses Go `TCPConn.ReadFrom` and Linux `splice(2)`. Unsupported sockets or missing kernel counters fall back to buffered copying; no extra BPF program or build tag is needed. |
 | `dae trace` | Linux 6.13+, kprobes, and accessible kernel symbols/BTF. Included by `make` on `amd64`, `arm64`, `riscv64`, `loong64`, and `ppc64le`; omitted on other daemon targets. Checked by `dae trace`, not `check-kernel`. |
 | Bridge-member matching | See [Routing](configuration/routing.md) for `CONFIG_BRIDGE_NETFILTER` and bridge netfilter settings. |
 | Client-set export | Configured [ipset/nftset exports](configuration/api.md) require their kernel facilities and network-administration privileges. |

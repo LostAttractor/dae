@@ -18,6 +18,7 @@ import (
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/stats"
+	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
@@ -573,8 +574,8 @@ func TestTCPSetupSendsSniffedBytesAsFirstUpstreamWrite(t *testing.T) {
 				t.Fatalf("prefix = %d, want %d", relay.prefix, len(payload))
 			}
 			var rest strings.Builder
-			if err := relay.lConn.(interface{ WriteBufferedTo(io.Writer) error }).WriteBufferedTo(&rest); err != nil || rest.Len() != 0 {
-				t.Fatalf("relay would resend %q: %v", rest.String(), err)
+			if n, err := relay.lConn.(sniffing.ConnSnifferInterface).WriteBufferedTo(&rest); err != nil || n != 0 || rest.Len() != 0 {
+				t.Fatalf("relay would resend %d bytes %q: %v", n, rest.String(), err)
 			}
 		})
 	}

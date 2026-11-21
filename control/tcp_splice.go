@@ -4,55 +4,55 @@ package control
 
 import (
 	"fmt"
-	"io"
 	"net"
 
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
-// nativeTCPPair probes both sockets before consuming any data. Only Runtime
-// lifetime and accepted-sniffer wrappers can be bypassed; protocol adapters,
-// MPTCP and unavailable counters stay on the ordinary copy path.
-func nativeTCPPair(lConn, rConn net.Conn) (conns [2]*net.TCPConn, counters [2]func() (uint64, error)) {
-	left, ok := unwrapSniffer(lConn).(*net.TCPConn)
-	right := netproxy.NativeTCPConn(rConn)
+// Enable both directions together, before either worker consumes data.
+func (p *tcpCopyPair) enableSplice(activity func()) {
+	left, ok := unwrapSniffer(p.endpoints[0].conn).(*net.TCPConn)
+	right := netproxy.NativeTCPConn(p.endpoints[1].conn)
 	if !ok || right == nil {
-		return conns, counters
+		return
 	}
 	upload, err := tcpWriteCounter(right)
 	if err != nil {
-		return conns, counters
+		return
 	}
 	download, err := tcpWriteCounter(left)
 	if err != nil {
-		return conns, counters
+		return
 	}
-	return [2]*net.TCPConn{left, right}, [2]func() (uint64, error){upload, download}
+	p.native = [2]*net.TCPConn{left, right}
+	p.progress.directions[0].read = upload
+	p.progress.directions[1].read = download
+	p.progress.activity = activity // Native copies bypass the activity sniffer.
 }
 
 func copyNativeTCP(dst, src *net.TCPConn, original net.Conn) (uint64, error) {
-	var prefix uint64
+	var prefix int64
 	if sniffer, ok := original.(sniffing.ConnSnifferInterface); ok {
-		// Both workers already run while this potentially blocking write flushes
-		// sniffed data. Count partial writes even when flushing fails.
-		err := sniffer.WriteBufferedTo(&trafficWriter{Writer: dst, add: func(n uint64) { prefix += n }})
+		var err error
+		prefix, err = sniffer.WriteBufferedTo(dst)
 		if err != nil {
-			return prefix, err
+			return uint64(prefix), err
 		}
 	}
-	n, err := io.Copy(dst, src)
-	return prefix + uint64(n), err
+	// TCPConn.ReadFrom enters splice directly for TCP-to-TCP copies.
+	n, err := dst.ReadFrom(src)
+	return uint64(prefix + n), err
 }
 
 // nativeCopyFailure attributes a plain closed-socket error to local cleanup when
 // an owner abort or our own close caused it.
-func nativeCopyFailure(err error, index int, local bool) error {
+func (p *tcpCopyPair) nativeCopyFailure(err error, index int) error {
 	if err == nil {
 		return nil
 	}
 	origin := netproxy.FailureOrigin("")
-	if local && plainClosedError(err) {
+	if plainClosedError(err) && (p.endpoints[0].closed.Load() || p.endpoints[1].closed.Load() || p.abortCause() != nil) {
 		origin = netproxy.OriginLocalCleanup
 	}
 	direction := "upload"

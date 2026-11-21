@@ -140,7 +140,9 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 		// Send the sniffed payload as that write before both copy directions
 		// start, so an early upstream read cannot flush the header alone.
 		err = protocol.Handshake(ctx, conn, func() error {
-			return sniffer.WriteBufferedTo(&trafficWriter{Writer: conn, add: func(n uint64) { prefix += n }})
+			n, err := sniffer.WriteBufferedTo(conn)
+			prefix = uint64(n)
+			return err
 		})
 		if err != nil {
 			return nil, err

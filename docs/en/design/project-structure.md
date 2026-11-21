@@ -57,7 +57,7 @@ Connection setup is separated from ongoing forwarding. DNS and MITM take over co
 | `control/tcp.go` | Sniffing, routing, protocol takeover selection, upstream dialing, and first write to proxy outbounds |
 | `control/tcp_relay.go` | Takeover dispatch, statistics lifecycle, and bidirectional copy coordination |
 | `control/tcp_copy.go` | Connection-pair endpoints, dependencies, progress, unified copy results, counter finalization, and half-close |
-| `control/tcp_splice.go` | Native TCP capability checks, sniffed-prefix writes, and standard-library `io.Copy` |
+| `control/tcp_splice.go` | Native TCP capability checks, sniffed-prefix writes, and standard-library `TCPConn.ReadFrom` |
 | `control/tcp_counters_linux.go`, `tcp_monitor.go` | Kernel write counters and Runtime-shared activity sampling and idle policies |
 | `control/tcp_lifecycle.go` | Per-generation connection-preparation tracking, shared connection ownership, and abort |
 

@@ -146,8 +146,8 @@ func TestConnSnifferZeroTimeoutDoesNotRead(t *testing.T) {
 		t.Fatalf("Read calls = %d, want 0", got)
 	}
 	var prefix bytes.Buffer
-	if err := sniffer.WriteBufferedTo(&prefix); err != nil {
-		t.Fatal(err)
+	if n, err := sniffer.WriteBufferedTo(&prefix); n != 0 || err != nil {
+		t.Fatalf("buffered write = (%d, %v), want (0, nil)", n, err)
 	}
 	if prefix.Len() != 0 {
 		t.Fatalf("buffered prefix = %q, want empty", prefix.Bytes())
@@ -174,42 +174,53 @@ func TestConnSnifferZeroTimeoutDoesNotRead(t *testing.T) {
 	}
 }
 
+type partialPrefixWriter struct{ *bytes.Buffer }
+
+func (w partialPrefixWriter) Write(p []byte) (int, error) {
+	n, _ := w.Buffer.Write(p[:min(3, len(p))])
+	return n, io.ErrClosedPipe
+}
+
 func TestConnSnifferWriteBufferedToExactlyOnce(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-
-	sniffer := NewConnSniffer(server, time.Second)
-	defer sniffer.Close()
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	writeDone := make(chan error, 1)
-	go func() {
-		_, err := client.Write(payload)
-		writeDone <- err
-	}()
-	domain, err := sniffer.SniffTcp()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if domain != "example.com" {
-		t.Fatalf("domain = %q, want example.com", domain)
-	}
-	if err := <-writeDone; err != nil {
-		t.Fatal(err)
-	}
+	for _, test := range []struct {
+		name string
+		want int
+		err  error
+	}{
+		{"complete", len(payload), nil},
+		{"partial", 3, io.ErrClosedPipe},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			sniffer := NewConnSniffer(server, time.Second)
+			defer sniffer.Close()
+			writeDone := make(chan error, 1)
+			go func() {
+				_, err := client.Write(payload)
+				writeDone <- err
+			}()
+			if domain, err := sniffer.SniffTcp(); domain != "example.com" || err != nil {
+				t.Fatalf("sniffed domain = %q, error = %v", domain, err)
+			}
+			if err := <-writeDone; err != nil {
+				t.Fatal(err)
+			}
 
-	var prefix bytes.Buffer
-	if err := sniffer.WriteBufferedTo(&prefix); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(prefix.Bytes(), payload) {
-		t.Fatalf("prefix = %q, want %q", prefix.Bytes(), payload)
-	}
-	prefix.Reset()
-	if err := sniffer.WriteBufferedTo(&prefix); err != nil {
-		t.Fatal(err)
-	}
-	if prefix.Len() != 0 {
-		t.Fatalf("second prefix = %q, want empty", prefix.Bytes())
+			var prefix bytes.Buffer
+			var writer io.Writer = &prefix
+			if test.err != nil {
+				writer = partialPrefixWriter{&prefix}
+			}
+			if n, err := sniffer.WriteBufferedTo(writer); n != int64(test.want) || !errors.Is(err, test.err) || !bytes.Equal(prefix.Bytes(), payload[:test.want]) {
+				t.Fatalf("buffered write = (%d, %v), payload = %q", n, err, prefix.Bytes())
+			}
+			prefix.Reset()
+			if n, err := sniffer.WriteBufferedTo(&prefix); n != 0 || err != nil || prefix.Len() != 0 {
+				t.Fatalf("second buffered write = (%d, %v), payload = %q", n, err, prefix.Bytes())
+			}
+		})
 	}
 }
 

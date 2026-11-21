@@ -144,7 +144,14 @@ func TestNativeTCPAbortAndResetWithBacklog(t *testing.T) {
 			tracked := new(tcpConnectionSet)
 			tracked.add(left)
 			defer tracked.remove(left)
-			done, _ := nativeTestStart(t, left, right, m, policy, route, tracked.lease(left), true)
+			upstream := netproxy.TrackConn(right, func() {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if len(m.connections) != 0 {
+					t.Error("relay still registered for sampling when upstream closed")
+				}
+			})
+			done, _ := nativeTestStart(t, left, upstream, m, policy, route, tracked.lease(left), true)
 			if _, err := client.Write(bytes.Repeat([]byte("x"), 1<<20)); err != nil {
 				t.Fatal(err)
 			}
@@ -255,18 +262,17 @@ func TestNativeTCPHalfClosedIdleTimeout(t *testing.T) {
 
 func TestNativeTCPCounterFailureFallsBackBeforeConsumption(t *testing.T) {
 	left, client := relayTestTCPPair(t)
-	right, server := relayTestTCPPair(t)
-	// A pending application write disqualifies the counter baseline.
-	_ = right.SetWriteBuffer(4096)
-	_ = server.SetReadBuffer(4096)
+	right, _ := relayTestTCPPair(t)
+	// Let the upload probe succeed, then reject the download baseline.
+	_ = left.SetWriteBuffer(4096)
+	_ = client.SetReadBuffer(4096)
 	prefix := bytes.Repeat([]byte("prefix"), 1<<17)
 	prewrite := make(chan error, 1)
-	go func() { _, err := right.Write(prefix); prewrite <- err }()
-	waitNativeCondition(t, func() bool { _, err := tcpWriteCounter(right); return err != nil })
-	traffic := stats.DefaultStore.OpenConnection(stats.Path{Dialer: t.Name(), NodeID: time.Now().String()}, false)
-	defer traffic.Close()
-	if pair, _ := nativeTCPPair(left, right); pair[0] != nil {
-		t.Fatal("accepted invalid baseline")
+	go func() { _, err := left.Write(prefix); prewrite <- err }()
+	waitNativeCondition(t, func() bool { _, err := tcpWriteCounter(left); return err != nil })
+	pair := newTCPCopyPair(&tcpRelay{lConn: left, rConn: right, direct: true}, nil)
+	if pair.native != [2]*net.TCPConn{} || pair.progress.directions[0].read != nil || pair.progress.directions[1].read != nil {
+		t.Fatal("invalid baseline partially enabled splice")
 	}
 	payload := []byte("untouched source")
 	if _, err := client.Write(payload); err != nil {
@@ -276,7 +282,7 @@ func TestNativeTCPCounterFailureFallsBackBeforeConsumption(t *testing.T) {
 	if _, err := io.ReadFull(left, got); err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("probe consumed bytes: %q %v", got, err)
 	}
-	_ = server.Close()
+	_ = client.Close()
 	<-prewrite
 }
 
@@ -367,14 +373,28 @@ func BenchmarkTCPRelay(b *testing.B) {
 	}
 }
 
-func TestNativeTCPRejectsProtocolAdapters(t *testing.T) {
+func TestNativeTCPSelection(t *testing.T) {
 	left, _ := relayTestTCPPair(t)
 	right, _ := relayTestTCPPair(t)
-	// An arbitrary adapter can implement encryption or framing even if it
-	// embeds a TCP socket. Only the explicit Runtime wrapper may be bypassed.
 	adapter := struct{ net.Conn }{right}
-	if pair, _ := nativeTCPPair(left, adapter); pair[0] != nil {
-		t.Fatal("protocol adapter was bypassed")
+	for _, tc := range []struct {
+		name   string
+		direct bool
+		right  net.Conn
+		splice bool
+	}{
+		{"native direct", true, right, true},
+		{"protocol adapter", true, adapter, false},
+		{"proxy", false, right, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pair := newTCPCopyPair(&tcpRelay{lConn: left, rConn: tc.right, direct: tc.direct}, nil)
+			for i, socket := range pair.native {
+				if (socket != nil) != tc.splice || (pair.progress.directions[i].read != nil) != tc.splice {
+					t.Fatalf("direction %d: expected splice=%v", i, tc.splice)
+				}
+			}
+		})
 	}
 }
 

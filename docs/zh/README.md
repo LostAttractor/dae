@@ -112,7 +112,7 @@ zcat /proc/config.gz 2>/dev/null || cat "/boot/config-$(uname -r)" /boot/config 
 | --- | --- |
 | IPv6 捕获策略路由 | `CONFIG_IPV6_MULTIPLE_TABLES`；不可用时告警，跳过安装对应 IPv6 捕获路由/规则。 |
 | 长进程名 | cgroup socket-address 程序支持 `bpf_get_current_task`；否则进程名路由使用截断的 task 名称。 |
-| TCP splice 加速 | 原生 TCP 直连转发使用 Go `io.Copy` 和 Linux `splice(2)`。socket 或内核计数不满足条件时退回缓冲复制，无需额外 BPF 程序或构建标签。 |
+| TCP splice 加速 | 原生 TCP 直连转发使用 Go `TCPConn.ReadFrom` 和 Linux `splice(2)`。socket 或内核计数不满足条件时退回缓冲复制，无需额外 BPF 程序或构建标签。 |
 | `dae trace` | Linux 6.13+、kprobe 及可访问的内核符号/BTF。`make` 在 `amd64`、`arm64`、`riscv64`、`loong64`、`ppc64le` 上包含该命令，其他架构省略。由 `dae trace` 自行检查，不由 `check-kernel` 检查。 |
 | 网桥成员匹配 | 所需的 `CONFIG_BRIDGE_NETFILTER` 与 bridge netfilter 设置见[路由配置](configuration/routing.md)。 |
 | 设备集合导出 | 配置 [ipset/nftset 导出](configuration/api.md) 时，需具备对应内核能力与网络管理权限。 |

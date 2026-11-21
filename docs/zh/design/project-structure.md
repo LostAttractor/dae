@@ -57,7 +57,7 @@ MITM 是可选组件，自有业务插件的实现、测试和文档集中在 `p
 | `control/tcp.go` | 嗅探、路由、协议接管选择、上游拨号及代理出站的首次写入 |
 | `control/tcp_relay.go` | 接管分派、统计生命周期及双向复制协调 |
 | `control/tcp_copy.go` | 连接对的端点、依赖与进度；统一复制结果、计数结算和半关闭 |
-| `control/tcp_splice.go` | 原生 TCP 能力检查、嗅探前缀写出及标准库 `io.Copy` |
+| `control/tcp_splice.go` | 原生 TCP 能力检查、嗅探前缀写出及标准库 `TCPConn.ReadFrom` |
 | `control/tcp_counters_linux.go`、`tcp_monitor.go` | 内核写入计数及 Runtime 共用的活动采样、空闲策略 |
 | `control/tcp_lifecycle.go` | 配置代际的连接准备跟踪、共享连接所有权与中止 |
 

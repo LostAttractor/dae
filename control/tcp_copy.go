@@ -26,16 +26,10 @@ func newTCPCopyPair(r *tcpRelay, traffic *stats.Connection) *tcpCopyPair {
 		progress:  newTCPRelayProgress(traffic),
 		leases:    [4]*netproxy.Lease{netproxy.DependencyOf(r.rConn), r.policyLease, r.routeLease, r.ownerLease},
 	}
-	if !r.direct && r.dialer != nil {
-		p.progress.unanswered = r.dialer.ConfirmUnanswered
-	}
 	if r.direct {
-		var counters [2]func() (uint64, error)
-		if p.native, counters = nativeTCPPair(r.lConn, r.rConn); p.native[0] != nil {
-			// Native copies bypass the sniffer; the monitor reports their activity.
-			p.progress.directions[0].read, p.progress.directions[1].read = counters[0], counters[1]
-			p.progress.activity = r.activity
-		}
+		p.enableSplice(r.activity)
+	} else if r.dialer != nil {
+		p.progress.unanswered = r.dialer.ConfirmUnanswered
 	}
 	return p
 }
@@ -58,8 +52,7 @@ func (p *tcpCopyPair) copy(index int) tcpCopyResult {
 	if p.native[0] != nil {
 		n, err := copyNativeTCP(p.native[1-index], p.native[index], src.conn)
 		p.progress.complete(index, n)
-		local := p.abortCause() != nil || dst.closed.Load() || src.closed.Load()
-		outcome.err = nativeCopyFailure(err, index, local)
+		outcome.err = p.nativeCopyFailure(err, index)
 	} else {
 		outcome.err = relayEndpointDirection(dst, src, func(n uint64) { p.progress.record(index, n) })
 	}

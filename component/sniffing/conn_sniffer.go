@@ -19,7 +19,7 @@ type ConnSnifferInterface interface {
 	net.Conn
 	SniffTcp() (string, error)
 	IsTLS() bool
-	WriteBufferedTo(io.Writer) error
+	WriteBufferedTo(io.Writer) (int64, error)
 }
 
 type ConnSniffer struct {
@@ -48,9 +48,9 @@ func NewConnSniffer(conn net.Conn, timeout time.Duration) ConnSnifferInterface {
 	return s
 }
 
-// WriteBufferedTo writes the buffered sniff bytes exactly once without
-// reading from the underlying connection.
-func (s *ConnSniffer) WriteBufferedTo(w io.Writer) error {
+// WriteBufferedTo consumes the sniffed bytes and returns the number written
+// without reading from the underlying connection.
+func (s *ConnSniffer) WriteBufferedTo(w io.Writer) (int64, error) {
 	<-s.dataReady
 
 	s.readMu.Lock()
@@ -59,11 +59,10 @@ func (s *ConnSniffer) WriteBufferedTo(w io.Writer) error {
 	s.readMu.Unlock()
 
 	if buf == nil {
-		return nil
+		return 0, nil
 	}
 	defer pool.PutBytesBuffer(buf)
-	_, err := buf.WriteTo(w)
-	return err
+	return buf.WriteTo(w)
 }
 
 func (s *ConnSniffer) Read(p []byte) (n int, err error) {
