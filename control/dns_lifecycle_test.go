@@ -144,6 +144,45 @@ func serveTestDNSTCPWithDial(t *testing.T, client, accepted net.Conn, host *mitm
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 }
 
+func TestDNSTCPPoolLeaderUsesOperationDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 500 * time.Millisecond
+		middleware := dnsTestMiddleware(func(next plugin.DNSHandler) plugin.DNSHandler {
+			return func(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+				operation, cancel := context.WithTimeout(ctx, budget)
+				defer cancel()
+				return next(operation, request)
+			}
+		})
+		host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{
+			ID: "short-dns-budget", Plugin: middleware, Plan: middleware.Plan(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = host.Close() })
+		client, accepted := net.Pipe()
+		dialBudget := make(chan time.Duration, 1)
+		serveTestDNSTCPWithDial(t, client, accepted, host, func(ctx context.Context, _, _ string) (net.Conn, error) {
+			deadline, _ := ctx.Deadline()
+			dialBudget <- time.Until(deadline)
+			return nil, context.Canceled
+		})
+		wire := dnsTestWire(t, dnsTestRequest(t, "deadline.example.", 1))
+		if err := netutils.WriteDNSFrame(client, wire); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-dialBudget:
+			if got != budget {
+				t.Fatalf("leader dial budget = %v, want %v", got, budget)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("pooled upstream was not dialed")
+		}
+	})
+}
+
 func TestDNSTCPUpstreamEOFDrainsLastResponse(t *testing.T) {
 	client := dnsTCPTestClient(t, nil, func(peer net.Conn) {
 		wire, err := netutils.ReadDNSFrame(peer)

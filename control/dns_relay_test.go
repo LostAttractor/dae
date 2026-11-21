@@ -741,3 +741,130 @@ func TestDNSLinkLocalDirectRelayPreservesHostZoneAndIsolatesCache(t *testing.T) 
 		t.Fatal("accepted non-direct outbound for scoped link-local DNS target")
 	}
 }
+
+type dnsRedirectByNamePlugin struct {
+	target netip.AddrPort
+	match  string
+}
+
+func (dnsRedirectByNamePlugin) Plan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
+func (p dnsRedirectByNamePlugin) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
+	return func(ctx context.Context, r *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+		if q, ok := r.Question(); ok && q.Name == p.match {
+			r = r.Copy()
+			r.Destination = p.target
+		}
+		return next(ctx, r)
+	}
+}
+
+func TestDNSRelayTCPPoolDoesNotHoldLockAcrossSlowDial(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var slowDials atomic.Int32
+	direct := downloadTestGroup(t, "direct", func(ctx context.Context, network, target string) (net.Conn, error) {
+		if target == "192.0.2.53:53" {
+			if slowDials.Add(1) == 1 {
+				close(slowStarted)
+			}
+			select {
+			case <-releaseSlow:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		conn, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			for {
+				wire, err := netutils.ReadDNSFrame(server)
+				if err != nil {
+					return
+				}
+				m := new(dns.Msg)
+				if m.Unpack(wire) != nil {
+					return
+				}
+				reply := new(dns.Msg).SetReply(m)
+				reply.Answer = []dns.RR{testARecord(m.Question[0].Name, "198.51.100.54")}
+				out, _ := reply.Pack()
+				if netutils.WriteDNSFrame(server, out) != nil {
+					return
+				}
+			}
+		}()
+		return conn, nil
+	})
+	matcher, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", ""))
+	host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{
+		ID:     "redirect-fast",
+		Plugin: dnsRedirectByNamePlugin{match: "fast.example.", target: netip.MustParseAddrPort("192.0.2.54:53")},
+		Plan:   plugin.Plan{DNS: []plugin.DNSScope{{}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	plane := &ControlPlane{
+		dnsRelay:       newDNSRelay(),
+		routingMatcher: matcher,
+		mitmHost:       host,
+		deviceRoutes:   new(deviceRoutes),
+		outbounds:      []*outbound.DialerGroup{direct},
+	}
+	defer plane.dnsRelay.Close()
+
+	client, accepted := net.Pipe()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	done := make(chan error, 1)
+	go func() {
+		defer accepted.Close()
+		done <- plane.serveDNSTCP(accepted, netip.MustParseAddrPort("192.0.2.1:1000"), netip.MustParseAddrPort("192.0.2.53:53"), routingResult{CaptureFlags: captureDNS, Outbound: uint8(consts.OutboundDirect)})
+	}()
+
+	// Send two queries for the slow upstream (they should coalesce onto one dial)
+	// and one query for the fast upstream while the slow dial is still blocked.
+	if err := netutils.WriteDNSFrame(client, dnsTestWire(t, dnsTestRequest(t, "slow1.example.", 1))); err != nil {
+		t.Fatal(err)
+	}
+	<-slowStarted
+	if err := netutils.WriteDNSFrame(client, dnsTestWire(t, dnsTestRequest(t, "slow2.example.", 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := netutils.WriteDNSFrame(client, dnsTestWire(t, dnsTestRequest(t, "fast.example.", 3))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fast query must finish while slow dial is still blocked.
+	wire, err := netutils.ReadDNSFrame(client)
+	if err != nil {
+		t.Fatalf("fast query blocked behind slow dial: %v", err)
+	}
+	m := new(dns.Msg)
+	if err := m.Unpack(wire); err != nil || m.Id != 3 {
+		t.Fatalf("expected fast query (id=3) first, got %v (err=%v)", m, err)
+	}
+
+	close(releaseSlow)
+	seen := map[uint16]bool{3: true}
+	for range 2 {
+		wire, err := netutils.ReadDNSFrame(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := new(dns.Msg)
+		if err := m.Unpack(wire); err != nil {
+			t.Fatal(err)
+		}
+		seen[m.Id] = true
+	}
+	if !seen[1] || !seen[2] {
+		t.Fatalf("missing slow replies: %v", seen)
+	}
+	if got := slowDials.Load(); got != 1 {
+		t.Fatalf("concurrent queries to same upstream dialed %d times, want 1", got)
+	}
+	_ = client.Close()
+	<-done
+}

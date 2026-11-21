@@ -510,22 +510,33 @@ func (c *ControlPlane) serveDNSTCP(conn net.Conn, src, dst netip.AddrPort, ident
 	}
 	// A retained stream belongs to one egress and resolver address. A group
 	// picking nodes per connection keeps the node its stream opened with.
+	// Pending slots let concurrent queries for the same key share one dial
+	// without holding streamsMu across network I/O.
 	type streamKey struct {
 		egress      string
 		destination netip.AddrPort
 	}
-	streams := make(map[streamKey]*dnsStream)
+	type streamEntry struct {
+		ready  chan struct{}
+		stream *dnsStream
+		err    error
+	}
+	streams := make(map[streamKey]*streamEntry)
 	var workers sync.WaitGroup
 	defer func() {
 		cancel()
 		streamsMu.Lock()
-		for _, stream := range streams {
-			_ = stream.conn.Close()
+		for _, entry := range streams {
+			if entry.stream != nil {
+				_ = entry.stream.conn.Close()
+			}
 		}
 		streamsMu.Unlock()
 		workers.Wait()
-		for _, stream := range streams {
-			stream.close()
+		for _, entry := range streams {
+			if entry.stream != nil {
+				entry.stream.close()
+			}
 		}
 	}()
 	terminal := func(operation context.Context, request *plugin.DNSExchange, delivery *dnsTCPDelivery) (*plugin.DNSResponse, error) {
@@ -538,25 +549,48 @@ func (c *ControlPlane) serveDNSTCP(conn net.Conn, src, dst netip.AddrPort, ident
 		if request.IsIndependent() {
 			return exchangeUnpooledDNS(ctx, operation, request, nil, write)
 		}
-		streamsMu.Lock()
 		key := streamKey{request.Egress, request.Destination}
-		stream := streams[key]
-		if stream == nil {
+		streamsMu.Lock()
+		entry := streams[key]
+		dialing := false
+		if entry == nil {
 			// Retained streams are bounded; further egresses, e.g. after
 			// repeated node switches, exchange on their own connection.
 			if len(streams) >= 16 {
 				streamsMu.Unlock()
 				return exchangeUnpooledDNS(ctx, operation, request, nil, write)
 			}
-			upstream, err := request.DialContext(operation, "tcp", request.Destination.String(), "")
-			if err != nil {
-				streamsMu.Unlock()
-				return nil, err
-			}
-			stream = newDNSStream(upstream, 0, write, endRead)
-			streams[key] = stream
+			entry = &streamEntry{ready: make(chan struct{})}
+			streams[key] = entry
+			dialing = true
 		}
 		streamsMu.Unlock()
+		if dialing {
+			upstream, err := request.DialContext(operation, "tcp", request.Destination.String(), "")
+			streamsMu.Lock()
+			if err == nil && ctx.Err() != nil {
+				_ = upstream.Close()
+				err = ctx.Err()
+			}
+			if err != nil {
+				entry.err = err
+				delete(streams, key)
+			} else {
+				entry.stream = newDNSStream(upstream, 0, write, endRead)
+			}
+			close(entry.ready)
+			streamsMu.Unlock()
+		} else {
+			select {
+			case <-entry.ready:
+			case <-operation.Done():
+				return nil, operation.Err()
+			}
+		}
+		if entry.err != nil {
+			return nil, entry.err
+		}
+		stream := entry.stream
 		response, err := stream.exchange(operation, request, nil)
 		if stream.closedAtEOF(err) {
 			endRead()
