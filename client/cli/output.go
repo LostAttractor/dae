@@ -3,11 +3,11 @@
 package cli
 
 import (
-	"bytes"
 	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"io"
 
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/spf13/cobra"
 )
 
@@ -15,18 +15,13 @@ var colorModeCompletions = []string{"auto", "always", "never"}
 
 // WriteJSON marshals value as compact JSON followed by a trailing newline.
 func WriteJSON(w io.Writer, value any, opts ...json.Options) error {
-	if err := json.MarshalWrite(w, value, opts...); err != nil {
-		return err
-	}
-	_, err := io.WriteString(w, "\n")
-	return err
+	return plugincli.WriteJSON(w, value, opts...)
 }
 
 // HasDetails reports whether a plugin status Details payload is non-empty and
 // not JSON null.
 func HasDetails(raw jsonv1.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	return plugincli.HasDetails(raw)
 }
 
 // BindColorFlag binds a local --color flag ("auto"|"always"|"never") and

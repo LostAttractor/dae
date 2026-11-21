@@ -97,7 +97,7 @@ func (c *ControlPlane) activateLinks() error {
 	for _, g := range c.outbounds {
 		g.EnableSelectionTolerance()
 	}
-	log.WithFields(log.Fields{"window": core.domainRegistry.window, "activity": "userspace and captured splice", "kernel_capacity": core.domainRegistry.kernel.max}).Info("Domain retention active; uncaptured kernel-direct traffic does not refresh evidence")
+	log.WithFields(log.Fields{"window": core.domainRegistry.window, "kernel_capacity": core.domainRegistry.kernel.max}).Info("Domain retention active")
 	if c.domainRegistryDir != "" && !c.Runtime().staged {
 		core.domainRegistry.EnablePersistence(c.domainRegistryDir)
 	}
