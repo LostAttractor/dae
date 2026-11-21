@@ -201,17 +201,12 @@ func (t *clientImpl) handleMessage(conn *quic.Conn) error {
 }
 
 func (t *clientImpl) receivePacket(r io.Reader, mode common.UdpRelayMode) {
-	var head [2]byte
-	if _, err := io.ReadFull(r, head[:]); err != nil {
+	packet, err := readPacketCommand(r)
+	if err != nil {
 		t.deferQuicConn(err)
 		return
 	}
-	if head[0] != Ver5 || head[1] != PacketType {
-		return
-	} // heartbeat has no payload
-	packet, err := readPacket(r)
-	if err != nil {
-		t.deferQuicConn(err)
+	if packet == nil {
 		return
 	}
 	if t.udp && t.UdpRelayMode == mode {

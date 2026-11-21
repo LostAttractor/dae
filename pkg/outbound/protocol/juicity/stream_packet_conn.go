@@ -1,6 +1,7 @@
 package juicity
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -37,18 +38,22 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	}()
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
-	m, err := readMetadata(c.Conn)
+	return readUDPPacket(c.Conn, p)
+}
+
+func readUDPPacket(r io.Reader, p []byte) (n int, addr net.Addr, err error) {
+	m, err := readMetadata(r)
 	if err != nil {
 		return 0, nil, err
 	}
 	var header [2]byte
-	if _, err = io.ReadFull(c.Conn, header[:]); err != nil {
+	if _, err = io.ReadFull(r, header[:]); err != nil {
 		return 0, nil, err
 	}
 	length := int(binary.BigEndian.Uint16(header[:]))
-	n, err = io.ReadFull(c.Conn, p[:min(len(p), length)])
+	n, err = io.ReadFull(r, p[:min(len(p), length)])
 	if err == nil && length > n {
-		if _, err = io.CopyN(io.Discard, c.Conn, int64(length-n)); err == nil {
+		if _, err = io.CopyN(io.Discard, r, int64(length-n)); err == nil {
 			err = io.ErrShortBuffer
 		}
 	}
@@ -61,23 +66,34 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.writeTo(p, addr.String())
 }
 func (c *PacketConn) writeTo(p []byte, addr string) (int, error) {
-	if len(p) > 65535 {
-		return 0, fmt.Errorf("Juicity UDP payload exceeds 65535 bytes")
-	}
-	metadata, err := protocol.ParseMetadata(addr)
+	m, err := udpPacketMetadata(addr, len(p))
 	if err != nil {
 		return 0, err
 	}
-	m := Metadata{Metadata: metadata, Network: "udp"}
 	buf := pool.GetBytesBuffer()
 	defer pool.PutBytesBuffer(buf)
-	if err = m.appendTo(buf); err != nil {
+	if err := appendUDPPacket(buf, p, &m); err != nil {
 		return 0, err
 	}
-	buf.Write(binary.BigEndian.AppendUint16(nil, uint16(len(p))))
-	buf.Write(p)
-	if _, err = c.Conn.Write(buf.Bytes()); err != nil {
+	if _, err := c.Conn.Write(buf.Bytes()); err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+func udpPacketMetadata(addr string, length int) (Metadata, error) {
+	if length > 65535 {
+		return Metadata{}, fmt.Errorf("Juicity UDP payload exceeds 65535 bytes")
+	}
+	metadata, err := protocol.ParseMetadata(addr)
+	return Metadata{Metadata: metadata, Network: "udp"}, err
+}
+
+func appendUDPPacket(buf *bytes.Buffer, p []byte, m *Metadata) error {
+	if err := m.appendTo(buf); err != nil {
+		return err
+	}
+	buf.Write(binary.BigEndian.AppendUint16(nil, uint16(len(p))))
+	buf.Write(p)
+	return nil
 }

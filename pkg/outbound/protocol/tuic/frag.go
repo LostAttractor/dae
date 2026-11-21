@@ -2,16 +2,35 @@ package tuic
 
 import (
 	"bytes"
-	"github.com/daeuniverse/quic-go"
 	"net"
 	"time"
+
+	"github.com/daeuniverse/quic-go"
 )
 
 func fragWriteNative(conn *quic.Conn, packet *packetFrame, buf *bytes.Buffer, size int) error {
-	if size <= 0 || (len(packet.DATA)+size-1)/size > 255 {
-		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(max(0, size) * 255)}
+	count, err := nativeFragmentCount(len(packet.DATA), size)
+	if err != nil {
+		return err
 	}
-	count := (len(packet.DATA) + size - 1) / size
+	// Keep the fragment slice table local so small batches can stay on the stack.
+	fragments := make([][]byte, count)
+	if err := appendNativeFragments(packet, buf, size, fragments); err != nil {
+		return err
+	}
+	// A partial set can never be reassembled: queue all fragments or none.
+	return conn.TrySendDatagrams(fragments...)
+}
+
+func nativeFragmentCount(length, size int) (int, error) {
+	if size <= 0 || (length+size-1)/size > 255 {
+		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(max(0, size) * 255)}
+	}
+	return (length + size - 1) / size, nil
+}
+
+func appendNativeFragments(packet *packetFrame, buf *bytes.Buffer, size int, fragments [][]byte) error {
+	count := len(fragments)
 	buf.Reset()
 	ends := make([]int, count)
 	for id, offset := 0, 0; offset < len(packet.DATA); id++ {
@@ -28,13 +47,11 @@ func fragWriteNative(conn *quic.Conn, packet *packetFrame, buf *bytes.Buffer, si
 		ends[id] = buf.Len()
 		offset = end
 	}
-	// A partial set can never be reassembled: queue all fragments or none.
-	fragments := make([][]byte, count)
 	start := 0
 	for id, end := range ends {
 		fragments[id], start = buf.Bytes()[start:end], end
 	}
-	return conn.TrySendDatagrams(fragments...)
+	return nil
 }
 
 type deFragger struct {

@@ -159,6 +159,18 @@ type packetFrame struct {
 	DATA       []byte
 }
 
+// readPacketCommand ignores commands other than a TUIC v5 UDP Packet.
+func readPacketCommand(r io.Reader) (*packetFrame, error) {
+	var head [2]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return nil, err
+	}
+	if head[0] != Ver5 || head[1] != PacketType {
+		return nil, nil
+	}
+	return readPacket(r)
+}
+
 // readPacket consumes a server UDP frame. The caller has consumed its two-byte command.
 func readPacket(r io.Reader) (*packetFrame, error) {
 	var header [8]byte
