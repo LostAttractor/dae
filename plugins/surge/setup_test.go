@@ -110,6 +110,79 @@ test = type=http-request,pattern=^https://target\.test/script,script-path=../scr
 	}
 }
 
+func TestSurgeRejectedScriptRenameKeepsOfflineCacheAndIsolatesSharedURL(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "resources")
+	var renamed, offline atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		switch r.URL.Path {
+		case "/mod.sgmodule":
+			name := "old_script"
+			if renamed.Load() {
+				name = "new_script"
+			}
+			fmt.Fprintf(w, "[MITM]\nhostname = target.test\n[Script]\n%s = type=http-request,pattern=^https://target\\.test/,script-path=/script.js\n", name)
+		case "/script.js":
+			fmt.Fprint(w, `$done({});`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	services := plugin.ResourceServices{BaseDir: dir, ResourceCacheDir: cacheDir, HTTPClient: server.Client(), Logger: log.NewEntry(log.StandardLogger())}
+	confA := Config{
+		Modules: []ModuleSource{{
+			Name:            "mod",
+			Link:            server.URL + "/mod.sgmodule",
+			ScriptIsolation: map[string]bool{"old_script": false},
+		}},
+		ScriptTimeout: time.Second, MemoryLimit: 16 << 20, MaxBodySize: 1 << 20, MaxConcurrentScripts: 1,
+	}
+	confB := Config{
+		Modules:              []ModuleSource{{Name: "mod", Link: server.URL + "/mod.sgmodule"}},
+		ScriptTimeout:        time.Second,
+		MemoryLimit:          16 << 20,
+		MaxBodySize:          1 << 20,
+		MaxConcurrentScripts: 1,
+	}
+
+	// Both instances initially load v1 and populate their respective validated caches.
+	if _, err := prepareModules(t.Context(), confA, services); err != nil {
+		t.Fatalf("initial load A: %v", err)
+	}
+	if _, err := prepareModules(t.Context(), confB, services); err != nil {
+		t.Fatalf("initial load B: %v", err)
+	}
+
+	// Upstream renames the script: instance B accepts v2, while instance A rejects v2
+	// and falls back to its own v1 cache without overwriting it.
+	renamed.Store(true)
+	modsB, err := prepareModules(t.Context(), confB, services)
+	if err != nil || len(modsB) != 1 || modsB[0].Scripts[0].Name != "new_script" {
+		t.Fatalf("instance B v2 load: mods=%+v err=%v", modsB, err)
+	}
+	modsA, err := prepareModules(t.Context(), confA, services)
+	if err != nil || len(modsA) != 1 || modsA[0].Scripts[0].Name != "old_script" {
+		t.Fatalf("instance A did not keep validated v1 fallback: mods=%+v err=%v", modsA, err)
+	}
+
+	// Simulate an offline cold start for both instances: each must retain its own valid snapshot.
+	offline.Store(true)
+	coldA, err := prepareModules(t.Context(), confA, services)
+	if err != nil || len(coldA) != 1 || coldA[0].Scripts[0].Name != "old_script" {
+		t.Fatalf("offline cold start A failed after upstream rename: mods=%+v err=%v", coldA, err)
+	}
+	coldB, err := prepareModules(t.Context(), confB, services)
+	if err != nil || len(coldB) != 1 || coldB[0].Scripts[0].Name != "new_script" {
+		t.Fatalf("offline cold start B failed: mods=%+v err=%v", coldB, err)
+	}
+}
+
 func TestLoadSurgeLocationLoadsScriptsAndPersistsStore(t *testing.T) {
 	for _, test := range []struct {
 		name     string

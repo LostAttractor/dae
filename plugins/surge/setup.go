@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,14 +77,24 @@ func prepareModules(ctx context.Context, conf Config, services plugin.ResourceSe
 				BaseDir:         baseDir,
 				CacheDir:        moduleCache,
 				Arguments:       source.Arguments,
+				CacheScope:      slices.Collect(maps.Keys(source.ScriptIsolation)),
 				RefreshDeadline: refreshDeadline,
+				Validate: func(module *Module) error {
+					if source.Name != "" {
+						module.Name = source.Name
+					}
+					if err := applyModuleIsolation(module, source); err != nil {
+						return err
+					}
+					if module.regexRules() > maxModuleRegexRules {
+						return fmt.Errorf("surge: module exceeds %d regular expression rules", maxModuleRegexRules)
+					}
+					if _, err := moduleScope(module.Hostnames); err != nil {
+						return err
+					}
+					return nil
+				},
 			})
-			if err == nil {
-				if source.Name != "" {
-					module.Name = source.Name
-				}
-				err = applyModuleIsolation(module, source)
-			}
 			if err != nil {
 				// Modules canceled by another failure remain "not loaded".
 				if loadCtx.Err() == nil || !errors.Is(err, context.Canceled) {

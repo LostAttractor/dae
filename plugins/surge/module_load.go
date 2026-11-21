@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,12 @@ type LoadOptions struct {
 	BaseDir   string
 	CacheDir  string
 	Arguments map[string]string
+	// CacheScope isolates disk/memory cache snapshots for modules sharing a URL
+	// but carrying distinct local validation constraints (e.g. per-script overrides).
+	CacheScope []string
+	// Validate checks caller-specific module constraints before the resource cache
+	// accepts and persists the loaded snapshot.
+	Validate func(*Module) error
 	// RefreshDeadline only bounds remote refresh attempts. Cached resources
 	// remain available until the caller's context itself is canceled.
 	RefreshDeadline time.Time
@@ -44,12 +51,20 @@ func Load(ctx context.Context, raw string, client *http.Client, options LoadOpti
 	if !options.RefreshDeadline.IsZero() && options.RefreshDeadline.Before(deadline) {
 		deadline = options.RefreshDeadline
 	}
-	// Deterministic map encoding makes equivalent overrides share a snapshot.
+	// Deterministic map encoding makes equivalent overrides share a snapshot,
+	// while distinct local script constraints keep independent validated caches.
+	var cacheScope []string
+	if len(options.CacheScope) != 0 {
+		cacheScope = slices.Clone(options.CacheScope)
+		slices.Sort(cacheScope)
+		cacheScope = slices.Compact(cacheScope)
+	}
 	key, err := json.Marshal(struct {
-		Source    string
-		Relative  bool              `json:",omitzero"`
-		Arguments map[string]string `json:",omitempty"`
-	}{source.Location, source.Relative, options.Arguments}, json.Deterministic(true))
+		Source     string
+		Relative   bool              `json:",omitzero"`
+		Arguments  map[string]string `json:",omitempty"`
+		CacheScope []string          `json:",omitempty"`
+	}{source.Location, source.Relative, options.Arguments, cacheScope}, json.Deterministic(true))
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +103,11 @@ func Load(ctx context.Context, raw string, client *http.Client, options LoadOpti
 			module.Warnings = append(module.Warnings, warnings...)
 			digest.Write([]byte(module.requirementKey))
 			module.contentKey = fmt.Sprintf("%x", digest.Sum(nil))
+			if options.Validate != nil {
+				if err := options.Validate(module); err != nil {
+					return nil, err
+				}
+			}
 		}
 		return module, err
 	})
