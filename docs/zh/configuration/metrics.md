@@ -28,6 +28,9 @@ scrape_configs:
 | `dae_group_connections_total` | `outbound`, `network` | 按出站组累计的进程生命周期用户态连接数，包含已回收路径。 |
 | `dae_group_traffic_bytes_total` | `outbound`, `network`, `direction` | 按出站组累计的进程生命周期有效载荷字节数，包含已回收路径。 |
 | `dae_group_selection_switches_total` | `outbound`, `reason` | 按出站组累计的节点切换次数，`reason` 取值 `failover`（故障转移）、`reselect`（自动重选）、`manual`（手动切换）；自动切换按每个实际变更节点的网络（`tcp4`/`tcp6`/`udp4`/`udp6`）各计 1 次（不含逐连接选路的 `random` 组），手动切换每次选择器变更计 1 次；活跃组跨重载保留，与 status 中的 `switches` 共用数据源。 |
+| `dae_group_available_seconds_total` | `outbound` | 出站组累计可用秒数；可用 `rate(dae_group_available_seconds_total[24h])` 在任意 Prometheus 时间窗内计算精确时间加权可用率，不受抓取间隔影响。 |
+| `dae_group_unavailable_total` | `outbound` | 出站组从可用转为不可用的累计次数（与节点级 `dae_node_unavailable_total` 对称）。 |
+| `dae_node_alive_seconds_total` | `id`, `subtag`, `dialer` | 节点累计存活秒数（`rate(dae_node_alive_seconds_total[24h])` 可在任意窗口计算精确时间加权可用率）。 |
 | `dae_group_timestamp_seconds` | `outbound`, `event` | 出站组可用性与选路切换事件的 Unix 时间戳（`available_since`、`failure_started`、`last_switch`、`last_failover`）。 |
 
 - 回收路径明细或替换节点不会减少进程或出站组总量。

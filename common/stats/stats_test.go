@@ -8,6 +8,7 @@ package stats
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/daeuniverse/dae/api"
@@ -527,4 +528,65 @@ func TestReconcileConcurrentWithNodeAccess(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestAvailabilityDurationAndGroupUnavailableMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newStoreAt(time.Now())
+		key, subtag, nodeName, groupName := "node-key", "sub", "node-a", "proxy"
+		store.Reconcile(
+			map[string]NodeIdentity{key: {Subtag: subtag, Name: nodeName}},
+			map[string]bool{groupName: true},
+		)
+
+		// Group starts unavailable: unavailable counter stays 0 and available seconds stays 0.
+		store.RecordGroup(groupName, false)
+		time.Sleep(5 * time.Second)
+		if v, ok := collectedMetricValue(t, store, "dae_group_unavailable_total", map[string]string{"outbound": groupName}); !ok || v != 0 {
+			t.Fatalf("initial down dae_group_unavailable_total = %v (%v), want 0", v, ok)
+		}
+		if v, ok := collectedMetricValue(t, store, "dae_group_available_seconds_total", map[string]string{"outbound": groupName}); !ok || v != 0 {
+			t.Fatalf("initial down dae_group_available_seconds_total = %v (%v), want 0", v, ok)
+		}
+
+		// Group becomes available for 10s, then drops (counted once even on repeated false), then recovers for 4s.
+		store.RecordGroup(groupName, true)
+		time.Sleep(10 * time.Second)
+		if v, ok := collectedMetricValue(t, store, "dae_group_available_seconds_total", map[string]string{"outbound": groupName}); !ok || v != 10 {
+			t.Fatalf("available 10s dae_group_available_seconds_total = %v (%v), want 10", v, ok)
+		}
+		store.RecordGroup(groupName, false)
+		store.RecordGroup(groupName, false)
+		time.Sleep(6 * time.Second)
+		if v, ok := collectedMetricValue(t, store, "dae_group_unavailable_total", map[string]string{"outbound": groupName}); !ok || v != 1 {
+			t.Fatalf("after outage dae_group_unavailable_total = %v (%v), want 1", v, ok)
+		}
+		if v, ok := collectedMetricValue(t, store, "dae_group_available_seconds_total", map[string]string{"outbound": groupName}); !ok || v != 10 {
+			t.Fatalf("during outage dae_group_available_seconds_total = %v (%v), want 10", v, ok)
+		}
+		store.RecordGroup(groupName, true)
+		time.Sleep(4 * time.Second)
+		if v, ok := collectedMetricValue(t, store, "dae_group_available_seconds_total", map[string]string{"outbound": groupName}); !ok || v != 14 {
+			t.Fatalf("after recovery dae_group_available_seconds_total = %v (%v), want 14", v, ok)
+		}
+
+		// Node alive seconds must stay monotonic even when a backdated failure timestamp
+		// falls before an earlier scrape, then catch up to exact cumulative uptime.
+		store.RecordNodeCheck(key, true, time.Time{})
+		time.Sleep(10 * time.Second)
+		if v := nodeMetricValue(t, store, "dae_node_alive_seconds_total", key, subtag, nodeName); v != 10 {
+			t.Fatalf("alive 10s dae_node_alive_seconds_total = %v, want 10", v)
+		}
+		backdatedFailure := time.Now().Add(-2 * time.Second)
+		time.Sleep(2 * time.Second)
+		store.RecordNodeCheck(key, false, backdatedFailure) // true uptime is 8s, earlier scrape already exported 10s
+		if v := nodeMetricValue(t, store, "dae_node_alive_seconds_total", key, subtag, nodeName); v != 10 {
+			t.Fatalf("backdated failure decreased counter: dae_node_alive_seconds_total = %v, want 10", v)
+		}
+		store.RecordNodeCheck(key, true, time.Time{})
+		time.Sleep(5 * time.Second) // exact cumulative uptime = 8s + 5s = 13s
+		if v := nodeMetricValue(t, store, "dae_node_alive_seconds_total", key, subtag, nodeName); v != 13 {
+			t.Fatalf("post-recovery dae_node_alive_seconds_total = %v, want 13", v)
+		}
+	})
 }

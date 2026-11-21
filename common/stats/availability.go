@@ -80,6 +80,7 @@ type NodeIdentity struct {
 type availability struct {
 	firstSeen                time.Time
 	totalUp                  time.Duration
+	exportedUp               time.Duration
 	lastAcc                  time.Time
 	failureStartedAt         time.Time
 	completedFailureDuration time.Duration
@@ -100,7 +101,8 @@ type nodeStats struct {
 
 type groupAvailability struct {
 	availability
-	switches groupSwitches
+	unavailableTotal int64
+	switches         groupSwitches
 }
 
 func (a *availability) record(alive, checked bool, now, failureStartedAt time.Time) {
@@ -149,6 +151,27 @@ func (a *availability) record(alive, checked bool, now, failureStartedAt time.Ti
 	a.recent.record(now, transitionAt, alive, checked)
 }
 
+func (a *availability) upDuration(now time.Time) time.Duration {
+	up := a.totalUp
+	if a.alive {
+		up += max(now.Sub(a.lastAcc), 0)
+	}
+	return up
+}
+
+// exportedUpSeconds returns a monotonically non-decreasing cumulative uptime
+// for Prometheus counters even when a node failure timestamp is backdated
+// across an earlier scrape.
+func (a *availability) exportedUpSeconds(now time.Time) float64 {
+	up := a.upDuration(now)
+	if up < a.exportedUp {
+		up = a.exportedUp
+	} else {
+		a.exportedUp = up
+	}
+	return up.Seconds()
+}
+
 func (a *availability) snapshot(now time.Time) api.Availability {
 	if a.firstSeen.IsZero() {
 		return api.Availability{}
@@ -164,10 +187,9 @@ func (a *availability) snapshot(now time.Time) api.Availability {
 		ChecksSinceAlive:     a.checksSinceAlive,
 		Recent24h:            a.recent.snapshot(a.firstSeen, now),
 	}
-	totalUp := a.totalUp
+	totalUp := a.upDuration(now)
 	if snapshot.Alive {
 		snapshot.AliveSince = a.aliveSince
-		totalUp += now.Sub(a.lastAcc)
 	}
 	if !snapshot.LastFailureStartedAt.IsZero() {
 		snapshot.LastFailureDuration = a.completedFailureDuration
@@ -235,6 +257,9 @@ func (s *availabilityStore) RecordGroup(name string, available bool) {
 	group := s.groups[name]
 	if group == nil {
 		return
+	}
+	if group.alive && !available {
+		group.unavailableTotal++
 	}
 	group.record(available, false, time.Now(), time.Time{})
 }
