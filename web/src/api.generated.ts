@@ -1367,6 +1367,8 @@ export interface components {
             context: components["schemas"]["DiagnosticContext"];
             flow?: components["schemas"]["DiagnosticFlow"];
             joined: boolean;
+            /** @description When true and flow.destination.ip is omitted for a hostname, auto-fill a destination IP from cached domain records or DNS lookup without modifying live routing state. */
+            resolve?: boolean;
         };
         ClientSetState: {
             description: string;

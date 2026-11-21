@@ -112,7 +112,7 @@ func NewClientCommand() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					impact = api.ClientImpactRequest{Joined: new(joined), Context: request.Context}
+					impact = api.ClientImpactRequest{Joined: new(joined), Context: request.Context, Resolve: request.Resolve}
 					if flags.target != "" || flags.input != "" {
 						impact.Flow = &request.Flow
 					}

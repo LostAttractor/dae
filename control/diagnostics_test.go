@@ -26,6 +26,7 @@ import (
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/geodata"
 	"google.golang.org/protobuf/proto"
 )
@@ -111,6 +112,51 @@ func TestDiagnosticsMembershipComparisonIsPrivate(t *testing.T) {
 	impact, err := c.ClientImpact(t.Context(), "work", api.ClientImpactRequest{Context: request.Context, Joined: new(true), Flow: &request.Flow}, false)
 	if err != nil || len(impact.Rules) != 2 || impact.Rules[0].Conditions[0].Expected != "true" || impact.Rules[1].Conditions[0].Expected != "false" {
 		t.Fatalf("impact: %+v, %v", impact, err)
+	}
+}
+
+func TestClientImpactResolveAndConnectionBehavior(t *testing.T) {
+	c := diagnosticPlane(t, "client(work) && dip(198.51.100.77) -> block", "")
+	c.closeOnRouteChange = true
+	if c.clients == nil {
+		c.clients = make(map[string]config.Client)
+	}
+	c.clients["work"] = config.Client{Name: "work"}
+	c.clients["export_only"] = config.Client{Name: "export_only", IPSet: "ext_set"}
+	c.core.domainRegistry.Upsert("resolve.example.", netip.MustParseAddr("198.51.100.77"), testBitmap(0), 60, time.Now())
+
+	ctx := diagnosticRequest().Context
+	domainFlow := &api.DiagnosticFlow{Protocol: "tcp", Destination: api.DiagnosticTarget{Domain: "resolve.example", Port: 443}}
+
+	// Routed set with membership change (false -> true) + Resolve=true:
+	// reports close AND resolves the domain IP in the trace.
+	impact, err := c.ClientImpact(t.Context(), "work", api.ClientImpactRequest{Context: ctx, Joined: new(true), Flow: domainFlow, Resolve: true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if impact.ConnectionBehavior != "close" {
+		t.Fatalf("routed membership change behavior = %q, want close", impact.ConnectionBehavior)
+	}
+	if impact.Trace == nil || !impact.Trace.Compared.Decision.Complete || impact.Trace.Compared.Decision.Verdict != "drop" {
+		t.Fatalf("ClientImpact did not forward Resolve into Explain: %+v", impact.Trace)
+	}
+
+	// Routed set with unchanged membership (false -> false): retains connections.
+	noop, err := c.ClientImpact(t.Context(), "work", api.ClientImpactRequest{Context: ctx, Joined: new(false)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noop.ConnectionBehavior != "retain" {
+		t.Fatalf("unchanged membership behavior = %q, want retain", noop.ConnectionBehavior)
+	}
+
+	// Export-only set (ipset/nftset not referenced in dae routing): retains connections even on change.
+	exportOnly, err := c.ClientImpact(t.Context(), "export_only", api.ClientImpactRequest{Context: ctx, Joined: new(true)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exportOnly.ConnectionBehavior != "retain" {
+		t.Fatalf("export-only set behavior = %q, want retain", exportOnly.ConnectionBehavior)
 	}
 }
 

@@ -222,6 +222,7 @@ type ClientImpactRequest struct {
 	Joined  *bool             `json:"joined"`
 	Context DiagnosticContext `json:"context"`
 	Flow    *DiagnosticFlow   `json:"flow,omitempty"`
+	Resolve bool              `json:"resolve,omitzero"`
 }
 
 type ClientImpact struct {

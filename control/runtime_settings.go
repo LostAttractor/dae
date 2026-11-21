@@ -67,6 +67,14 @@ type clientMembershipChange struct {
 	previous, next [][6]byte
 }
 
+func (c *ControlPlane) clientSetAffectsRouting(name string) bool {
+	if c.routingState == nil {
+		return false
+	}
+	_, routed := c.routingState.clientSetSlots[name]
+	return routed
+}
+
 // Decode each changed set once for application and rollback. Only membership
 // changes in routing sets invalidate device connections; export-only sets do not.
 func (c *ControlPlane) clientMembershipChanges(current, next settings.Snapshot) ([]clientMembershipChange, map[[6]byte]bool) {
@@ -78,10 +86,7 @@ func (c *ControlPlane) clientMembershipChanges(current, next settings.Snapshot) 
 		}
 		change := clientMembershipChange{name: name, previous: current.Members(name), next: next.Members(name)}
 		changes = append(changes, change)
-		if c.routingState == nil {
-			continue
-		}
-		if _, routed := c.routingState.clientSetSlots[name]; !routed {
+		if !c.clientSetAffectsRouting(name) {
 			continue
 		}
 		removed := make(map[[6]byte]bool, len(change.previous))

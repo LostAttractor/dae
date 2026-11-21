@@ -95,6 +95,30 @@ func TestClientCLIAdministratorMembership(t *testing.T) {
 	}
 }
 
+func TestClientImpactCLIForwardsResolveFlag(t *testing.T) {
+	var got api.ClientImpactRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/api/clients/work/impact" || r.Header.Get("X-Dae-API") != "1" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if err := json.UnmarshalRead(r.Body, &got); err != nil {
+			t.Fatal(err)
+		}
+		_ = json.MarshalWrite(w, api.ClientImpact{Name: "work", JoinedAfter: true, ConnectionBehavior: "retain"})
+	}))
+	defer server.Close()
+	command := NewClientCommand()
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetArgs([]string{"impact", "work", "--mac", "02:00:00:00:00:10", "--target", "https://example.com", "--resolve", "--api", server.URL, "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Resolve || got.Flow == nil || got.Flow.HTTP == nil || got.Flow.HTTP.URL != "https://example.com" {
+		t.Fatalf("client impact did not forward --resolve: %+v", got)
+	}
+}
+
 func TestExplainAndClientFlagScoping(t *testing.T) {
 	hasFlag := func(cmd *cobra.Command, name string) bool {
 		return cmd.Flags().Lookup(name) != nil || cmd.InheritedFlags().Lookup(name) != nil

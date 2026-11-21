@@ -105,9 +105,6 @@ func (c *ControlPlane) ClientImpact(ctx context.Context, name string, request ap
 		return nil, fmt.Errorf("routing is unavailable")
 	}
 	result := &api.ClientImpact{Generation: c.routingGeneration, Name: name, JoinedAfter: *request.Joined, ConnectionBehavior: "retain", Exports: []string{}, Rules: []api.ExplainStep{}}
-	if c.closeOnRouteChange {
-		result.ConnectionBehavior = "close"
-	}
 	group := c.clients[name]
 	if group.IPSet != "" {
 		result.Exports = append(result.Exports, "ipset:"+group.IPSet)
@@ -124,7 +121,7 @@ func (c *ControlPlane) ClientImpact(ctx context.Context, name string, request ap
 		return nil, err
 	}
 	if request.Flow != nil {
-		result.Trace, err = c.Explain(ctx, api.ExplainRequest{Context: request.Context, Flow: *request.Flow, Compare: &api.DiagnosticAssumptions{ClientSets: map[string]bool{name: *request.Joined}}, Detail: "predicates"}, inherited)
+		result.Trace, err = c.Explain(ctx, api.ExplainRequest{Context: request.Context, Flow: *request.Flow, Compare: &api.DiagnosticAssumptions{ClientSets: map[string]bool{name: *request.Joined}}, Detail: "predicates", Resolve: request.Resolve}, inherited)
 		if err != nil {
 			return nil, err
 		}
@@ -133,6 +130,9 @@ func (c *ControlPlane) ClientImpact(ctx context.Context, name string, request ap
 				result.JoinedBefore = field.Value == "true"
 			}
 		}
+	}
+	if c.closeOnRouteChange && result.JoinedBefore != result.JoinedAfter && c.clientSetAffectsRouting(name) {
+		result.ConnectionBehavior = "close"
 	}
 	outboundNames := map[uint8]string{uint8(consts.OutboundDirect): "direct", uint8(consts.OutboundBlock): "block"}
 	for i, group := range c.outbounds {
