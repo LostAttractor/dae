@@ -172,7 +172,8 @@ All three options apply only to the **first physical stage** (including after `g
 
 **Dual-stack discovery and family expansion**:
 
-- At startup and reload, each entry is resolved via its configured bootstrap DNS transport. A family candidate is created only if it has an address and the kernel can pick a valid route and source address on the local/configured interface (respecting `mark`).
+- At startup and reload, each entry is resolved via its configured bootstrap DNS transport. After a successful lookup, dae creates candidates for families with an address and a valid local route and source address for the configured interface and mark.
+- A failed DNS lookup keeps one candidate for connectivity checks to retry. A single allowed family stays pinned. With both allowed, dialing chooses the family (`egress.ipversion: 0`). The retry candidates follow the discovered candidates in the expanded list.
 - A hostname splits into two candidates (IPv4 first, then IPv6) only when both families pass. A-only nodes, IPv4-only hosts/interfaces, and link-local-only IPv6 interfaces do not get empty IPv6 placeholders. Literal IPs undergo the same local route check.
 - Each family candidate has its own health, latency, stats, and connection pool (multiple IPs of the same family belong to one candidate). Reload to rediscover families after DNS or network changes.
 - Family expansion happens after logical path expansion and counts toward the path limits. `fixed(n)` and `selector(n)` index this expanded list; use `ipversion()` to pin a family.

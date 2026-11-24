@@ -14,14 +14,17 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
 
-func TestEntryVariantsRequireDNSAndLocalFamily(t *testing.T) {
+func TestEntryVariantsUseDNSAndLocalFamily(t *testing.T) {
 	dnsFamilies := new(atomic.Uint32)
 	server, _ := entryTestDNS(t, dnsFamilies)
 	option := &dialer.GlobalOption{DNSResolver: server}
@@ -40,11 +43,13 @@ func TestEntryVariantsRequireDNSAndLocalFamily(t *testing.T) {
 		{"dual DNS on IPv4 host", allFamilies, family4, nil, []int{4}},
 		{"dual DNS on IPv6 host", allFamilies, family6, nil, []int{6}},
 		{"both support dual stack", allFamilies, allFamilies, nil, []int{4, 6}},
-		{"IPv6 filter cannot invent AAAA", family4, allFamilies, new(uint8(family6)), nil},
-		{"IPv6 filter cannot invent local IPv6", allFamilies, family4, new(uint8(family6)), nil},
+		{"IPv6 filter cannot invent AAAA", family4, allFamilies, new(family6), nil},
+		{"IPv6 filter cannot invent local IPv6", allFamilies, family4, new(family6), nil},
 		{"IPv4 filter", allFamilies, allFamilies, new(uint8(family4)), []int{4}},
 		{"no local connectivity", allFamilies, 0, nil, nil},
-		{"no DNS addresses", 0, allFamilies, nil, nil},
+		{"DNS failure keeps an automatic entry", 0, allFamilies, nil, []int{0}},
+		{"DNS failure preserves an IPv6 filter", 0, allFamilies, new(family6), []int{6}},
+		{"DNS failure with all families excluded", 0, allFamilies, new(uint8(0)), nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dnsFamilies.Store(uint32(test.dns))
@@ -72,6 +77,82 @@ func TestEntryVariantsRequireDNSAndLocalFamily(t *testing.T) {
 				t.Fatalf("created families = %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestEntryPathDialsAfterDNSRecovers(t *testing.T) {
+	mask := new(atomic.Uint32)
+	server, _ := entryTestDNS(t, mask)
+	address := net.JoinHostPort("entry.test.", entryAddressListener(t))
+	path := &PathSpec{Nodes: []*NodeInfo{{Property: &dialer.Property{Address: address}}}}
+	option := &dialer.GlobalOption{DNSResolver: server}
+	known := &PathSpec{Nodes: []*NodeInfo{{Property: &dialer.Property{Address: "127.0.0.1:1080"}}}}
+	variants, err := ExpandIPVariants(t.Context(), []*PathSpec{path, known}, option)
+	if err != nil || len(variants) != 2 || variants[0].Nodes[0] != known.Nodes[0] || variants[1].IPVersion != 0 {
+		t.Fatalf("variants = %v, %v; want discovered entry first and one retry candidate", variants, err)
+	}
+	base, err := variants[1].entryDialer(option, new(PathPool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := base.DialContext(t.Context(), "tcp", address); err == nil {
+		_ = conn.Close()
+		t.Fatal("dial succeeded before DNS recovered")
+	} else if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsNotFound {
+		t.Fatalf("dial before DNS recovery = %v, want missing name", err)
+	}
+	mask.Store(uint32(family4))
+	conn, err := base.DialContext(t.Context(), "tcp", address)
+	if err != nil {
+		t.Fatalf("same candidate could not dial after DNS recovered: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestEntryDNSFailureUsesInitialConnectivityCheck(t *testing.T) {
+	server, queries := entryTestDNS(t, new(atomic.Uint32))
+	conf := parseGroupFilterConfig(t, `
+filtered { node(entry) [mark: 0] policy: min_moving_avg }
+`)
+	conf.Global.DNSResolver = server
+	conf.Global.UdpCheckDns = []string{"probe.test:53", "192.0.2.53"}
+	set, err := NewDialerSet([]NodeDescriptor{{Name: "entry", Link: "socks5://entry.test.:1080", Required: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := NewGroupCompiler(set, conf.Group, []string{"filtered"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := compiler.ResolveRoutingTarget("filtered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	materializer := NewGroupMaterializer(compiler, new(Resources), &conf.Global)
+	materialized, err := materializer.MaterializeGroup(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer materialized.Release()
+	group := materialized.Group
+	beforeCheck := queries.Load()
+	start := make(chan struct{})
+	ready, err := group.StartConnectivityChecks(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(start)
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial connectivity check did not finish after DNS failure")
+	}
+	state, _ := group.Connectivity()
+	if state != api.GroupStateUnavailable || queries.Load() <= beforeCheck {
+		t.Fatalf("initial check state = %s, DNS queries = %d (before check %d)", state, queries.Load(), beforeCheck)
+	}
+	if _, err := group.Select(t.Context(), common.NetworkTCP4.NetworkType()); !errors.Is(err, ErrNoAliveDialer) {
+		t.Fatalf("failed candidate did not use normal no-connectivity result: %v", err)
 	}
 }
 

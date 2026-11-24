@@ -28,7 +28,7 @@ type PathSpec struct {
 	Nodes         []*NodeInfo // Physical order: first proxy to final proxy.
 	Annotation    *dialer.Annotation
 	Entry         EntryOptions
-	IPVersion     int  // Physical entrance family; 0 before variant expansion.
+	IPVersion     int  // Physical entrance family; 0 leaves the family to the dialer.
 	showIPVersion bool // Display a family suffix only for a split dual-stack path.
 }
 

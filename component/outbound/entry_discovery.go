@@ -4,7 +4,9 @@ package outbound
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"sync"
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -24,6 +26,7 @@ type entryDiscovery struct {
 	path     *PathSpec
 	families uint8
 	err      error
+	retryDNS bool
 }
 
 // EntryDiscoveries is owned by one configuration preparation. It shares DNS
@@ -133,33 +136,56 @@ func expandIPVariants(ctx context.Context, paths []*PathSpec, discover func(cont
 		return nil, err
 	}
 	for _, entry := range entries {
-		if entry.err != nil {
-			log.WithFields(log.Fields{"entry": entry.key.host, "interface": entry.key.iface}).WithError(entry.err).Warn("Could not discover entry address families; skipping entry")
+		if entry.err == nil {
+			continue
+		}
+		logger := log.WithFields(log.Fields{"entry": entry.key.host, "interface": entry.key.iface}).WithError(entry.err)
+		_, entry.retryDNS = errors.AsType[*net.DNSError](entry.err)
+		if entry.retryDNS {
+			logger.Warn("Could not resolve entry; retaining path for connectivity checks")
+		} else {
+			logger.Warn("Could not discover entry address families; skipping entry")
 		}
 	}
 
 	expanded := make([]*PathSpec, 0, min(len(paths), MaxExpandedPaths))
+	var retry []*PathSpec
 	for i, path := range paths {
-		mask := results[i].families
+		entry := results[i]
+		allowed := allFamilies
 		if path.Entry.Families != nil {
-			mask &= *path.Entry.Families
+			allowed = *path.Entry.Families
 		}
-		for _, family := range []int{4, 6} {
-			bit := family4
-			if family == 6 {
-				bit = family6
+		mask := entry.families & allowed
+		if entry.retryDNS {
+			mask = allowed
+		}
+		var families []int
+		switch mask {
+		case family4:
+			families = []int{4}
+		case family6:
+			families = []int{6}
+		case allFamilies:
+			families = []int{4, 6}
+			if entry.retryDNS {
+				families = []int{0}
 			}
-			if mask&bit == 0 {
-				continue
-			}
-			if len(expanded) == MaxExpandedPaths {
-				return nil, fmt.Errorf("address-family expansion exceeds limit %d", MaxExpandedPaths)
-			}
+		}
+		if len(expanded)+len(retry)+len(families) > MaxExpandedPaths {
+			return nil, fmt.Errorf("address-family expansion exceeds limit %d", MaxExpandedPaths)
+		}
+		for _, family := range families {
 			variant := *path
 			variant.IPVersion = family
-			variant.showIPVersion = mask == allFamilies
-			expanded = append(expanded, &variant)
+			variant.showIPVersion = len(families) == 2
+			if entry.retryDNS {
+				retry = append(retry, &variant)
+			} else {
+				expanded = append(expanded, &variant)
+			}
 		}
 	}
-	return expanded, nil
+	// Keep the discovered candidates at their original selection indices.
+	return append(expanded, retry...), nil
 }

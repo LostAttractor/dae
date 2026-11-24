@@ -35,10 +35,14 @@ func entryTestDNS(t testing.TB, mask *atomic.Uint32) (string, *atomic.Int32) {
 		response.RecursionAvailable = true
 		q := request.Question[0]
 		hdr := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET, Ttl: 1}
-		if q.Qtype == dns.TypeA && mask.Load()&uint32(family4) != 0 {
+		families := mask.Load()
+		if families == 0 {
+			response.Rcode = dns.RcodeNameError
+		}
+		if q.Qtype == dns.TypeA && families&uint32(family4) != 0 {
 			response.Answer = []dns.RR{&dns.A{Hdr: hdr, A: net.ParseIP("127.0.0.1")}}
 		}
-		if q.Qtype == dns.TypeAAAA && mask.Load()&uint32(family6) != 0 {
+		if q.Qtype == dns.TypeAAAA && families&uint32(family6) != 0 {
 			response.Answer = []dns.RR{&dns.AAAA{Hdr: hdr, AAAA: net.ParseIP("::1")}}
 		}
 		_ = w.WriteMsg(response)
