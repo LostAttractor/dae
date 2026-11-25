@@ -118,7 +118,7 @@ dae benchmark mitm
 | `http` | 通过已建立的 HTTP/1.1 CONNECT 隧道转发 1 MiB。`x/net HTTP/2 DATA` 两行只测 `golang.org/x/net/http2` 写入或解析一个 16 KiB 帧。要测当前 Go 构建使用的 CONNECT 传输，可在下方端到端基准中配置 HTTP/2 出站。 |
 | `socks5`、`trojan` | 通过已建 TCP 隧道转发 1 MiB，或对带目标地址的 4 KiB UDP 数据报编码、解码。 |
 | `ss`、`ss-stream`、`ss2022` | 分别处理经典 SS AES-128-GCM 记录、AES-128-CFB 字节流、SS2022 AES-128-GCM 记录。每个方向每次处理 1 MiB。 |
-| `ssr`、`vmess` | SSR 测 AES-128-CFB 上的 `auth_aes128_sha1` 成帧，VMess 测含长度掩码和填充的 AES-128-GCM 正文记录。经典 SS、SSR 和 VMess 下载每回放 1 MiB 初始化一次读取状态。 |
+| `ssr`、`vmess` | SSR 测 AES-128-CFB 上的 `auth_aes128_sha1` 成帧，VMess 测含长度掩码和填充的 AES-128-GCM 正文记录。`ss`、`ss-stream`、`ssr` 和 `vmess` 的下载测试每回放 1 MiB 初始化一次读取状态。 |
 | `vless`、`vless-encryption`、`vless-vision` | 分别测已建 VLESS TCP 隧道、native 模式 AEAD 记录、Vision 首批 16 KiB 数据的填充和去填充。加密行标出客户端选用的算法，支持 AES-GCM 硬件加速时使用 AES-256-GCM，其余使用 ChaCha20-Poly1305。Vision 行衡量连接初期的处理开销。 |
 | `anytls` | 在已建流上发送 16 KiB PSH 数据帧，或解析并分发该帧，再从流中读出正文。 |
 | `hysteria2`、`tuic` | 将 4 KiB UDP 正文按固定的 1,200 B 上限分成四片，或解析并重组这四片。 |

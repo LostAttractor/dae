@@ -53,7 +53,7 @@ With no argument the command runs every profile. Each row has a fixed payload si
 | `http` | Relay 1 MiB through an established HTTP/1.1 CONNECT tunnel. The `x/net HTTP/2 DATA` rows measure only the `golang.org/x/net/http2` framer, writing or parsing a 16 KiB frame. Use a configured HTTP/2 outbound below to exercise the CONNECT transport used by your Go build. |
 | `socks5`, `trojan` | Relay 1 MiB through the established TCP wrapper, or encode and decode a 4 KiB UDP payload with its destination. |
 | `ss`, `ss-stream`, `ss2022` | Classic SS AES-128-GCM records, AES-128-CFB stream or SS2022 AES-128-GCM records. Each direction processes 1 MiB. |
-| `ssr`, `vmess` | SSR `auth_aes128_sha1` framing over AES-128-CFB, or VMess AES-128-GCM body records with length masking and padding. Classic SS, SSR and VMess download initialize the reader once per 1 MiB replay. |
+| `ssr`, `vmess` | SSR `auth_aes128_sha1` framing over AES-128-CFB, or VMess AES-128-GCM body records with length masking and padding. Downloads for `ss`, `ss-stream`, `ssr` and `vmess` initialize the reader once per 1 MiB replay. |
 | `vless`, `vless-encryption`, `vless-vision` | Established VLESS TCP relay, native AEAD records, or the first 16 KiB of Vision padding and unpadding. The encryption rows name the cipher selected by the client, AES-256-GCM on devices with AES-GCM hardware support and ChaCha20-Poly1305 elsewhere. The Vision row measures startup processing. |
 | `anytls` | Send 16 KiB in established PSH frames, or parse and dispatch the frame to a stream and read the payload. |
 | `hysteria2`, `tuic` | Fragment a 4 KiB UDP payload with a fixed 1,200-byte carrier limit, or parse and reassemble the four fragments. |

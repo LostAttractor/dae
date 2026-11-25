@@ -24,7 +24,11 @@ func TestLegacyFlows(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(closeFlow)
-				for range 2 {
+				blocks := 2
+				if profile == "vmess" && !download {
+					blocks += legacyVMessBlocksPerSession
+				}
+				for range blocks {
 					if n, err := run(t.Context()); err != nil || n != legacyBlockSize {
 						t.Fatalf("copied %d bytes, %v", n, err)
 					}
