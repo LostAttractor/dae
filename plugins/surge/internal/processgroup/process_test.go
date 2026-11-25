@@ -8,13 +8,104 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestStartProcessClose(t *testing.T) {
+	cmd := exec.Command("sh", "-c", `read -r line; printf '%s\n' "$line"; exec sleep 60`)
+	p, err := StartProcess(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if p.Group != nil || cmd.SysProcAttr.UseCgroupFD || cmd.SysProcAttr.Pdeathsig != syscall.SIGKILL || !cmd.SysProcAttr.Setpgid {
+		t.Fatal("worker did not inherit the cgroup with a separate process group")
+	}
+	if _, err := io.WriteString(p.Input, "ready\n"); err != nil {
+		t.Fatal(err)
+	}
+	ready(t, p)
+	var calls sync.WaitGroup
+	for range 2 {
+		calls.Go(func() {
+			if err := p.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	calls.Wait()
+	if p.Cmd.ProcessState == nil || p.OOMKilled {
+		t.Fatalf("incorrect terminal state: process=%v OOM=%v", p.Cmd.ProcessState, p.OOMKilled)
+	}
+	if _, err := p.Input.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("worker input remains open: %v", err)
+	}
+	if _, err := p.Output.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("worker output remains open: %v", err)
+	}
+}
+
+func TestStartProcessClosesWrapperDescendants(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	cmd := exec.Command("sh", "-c", `sleep 10 </dev/null >&3 2>&1 & printf '%s\n' "$!"; wait`)
+	cmd.ExtraFiles = []*os.File{writer}
+	p, err := StartProcess(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Output.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(p.Output).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Release()
+	if pgid, err := syscall.Getpgid(pid); err != nil || pgid != cmd.Process.Pid {
+		_ = child.Kill()
+		t.Fatalf("wrapper child process group = %d, %v", pgid, err)
+	}
+	if err := p.Close(); err != nil {
+		_ = child.Kill()
+		t.Fatal(err)
+	}
+	if err := reader.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// EOF confirms the child released its inherited descriptor, even if init
+	// has yet to reap it.
+	var probe [1]byte
+	if _, err := reader.Read(probe[:]); !errors.Is(err, io.EOF) {
+		_ = child.Kill()
+		t.Fatalf("wrapper child still holds its inherited pipe: %v", err)
+	}
+}
 
 func TestProcessDescendantCleanup(t *testing.T) {
 	g, err := NewPool("descendants-test", 256<<20)
@@ -75,7 +166,7 @@ func TestStartRollback(t *testing.T) {
 		}
 	})
 	for range 32 {
-		if _, err := g.Start(exec.Command(filepath.Join(t.TempDir(), "missing")), 64<<20); !errors.Is(err, os.ErrNotExist) {
+		if _, err := g.Start(exec.Command(filepath.Join(t.TempDir(), "missing")), 64<<20); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrPlacementUnsupported) {
 			t.Fatalf("start error: %v", err)
 		}
 	}
