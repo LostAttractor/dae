@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/prometheus/procfs"
@@ -18,7 +19,11 @@ import (
 
 // Current returns the cgroup v2 mount and current group, verified against this process's PID.
 func Current() (root, current string, err error) {
-	path, err := cgroup2.PidGroupPath(os.Getpid())
+	proc, err := procfs.Self()
+	if err != nil {
+		return "", "", err
+	}
+	path, err := unifiedPath(proc)
 	if err != nil {
 		return "", "", err
 	}
@@ -29,7 +34,23 @@ func Current() (root, current string, err error) {
 	return currentPath(path, mounts)
 }
 
+func unifiedPath(proc procfs.Proc) (string, error) {
+	groups, err := proc.Cgroups()
+	if err != nil {
+		return "", err
+	}
+	for _, group := range groups {
+		if group.HierarchyID == 0 && len(group.Controllers) == 0 {
+			return group.Path, nil
+		}
+	}
+	return "", fmt.Errorf("%w: process is outside a unified hierarchy", ErrUnavailable)
+}
+
 func currentPath(path string, mounts []*procfs.MountInfo) (root, current string, err error) {
+	if outsideNamespace(path) {
+		return "", "", fmt.Errorf("%w: cgroup path %q contains parent traversal outside the cgroup namespace", ErrUnavailable, path)
+	}
 	path, err = cleanAbsolute(path)
 	if err != nil {
 		return "", "", err
@@ -39,7 +60,7 @@ func currentPath(path string, mounts []*procfs.MountInfo) (root, current string,
 			continue
 		}
 		// Inherited mounts outside the cgroup namespace have /../ roots.
-		if mount.Root == "/.." || strings.HasPrefix(mount.Root, "/../") {
+		if outsideNamespace(mount.Root) {
 			continue
 		}
 		mountRoot, err := mountPath(mount.Root)
@@ -80,9 +101,13 @@ func currentPath(path string, mounts []*procfs.MountInfo) (root, current string,
 		}
 	}
 	if current == "" {
-		return "", "", fmt.Errorf("no cgroup v2 mount contains process %d at %q", os.Getpid(), path)
+		return "", "", fmt.Errorf("%w: no cgroup v2 mount contains process %d at %q", ErrUnavailable, os.Getpid(), path)
 	}
 	return root, current, nil
+}
+
+func outsideNamespace(path string) bool {
+	return path == "/.." || strings.HasPrefix(path, "/../")
 }
 
 func cleanAbsolute(path string) (string, error) {
@@ -140,22 +165,34 @@ func poolParent(root, current string) (string, error) {
 		name := filepath.Base(path)
 		if strings.HasSuffix(name, ".service") || strings.HasSuffix(name, ".scope") {
 			if path == current {
-				return "", fmt.Errorf("%s needs Delegate=memory and DelegateSubgroup=daemon", path)
+				return "", fmt.Errorf("%w: daemon needs a leaf beneath %s", ErrUnavailable, path)
 			}
 			if path != root {
-				// systemd places the daemon in a subgroup when delegation is configured.
+				controllers, err := os.ReadFile(filepath.Join(path, "cgroup.controllers"))
+				if err != nil {
+					return "", fmt.Errorf("read available controllers in %s: %w", path, err)
+				}
+				if !slices.Contains(strings.Fields(string(controllers)), "memory") {
+					return "", fmt.Errorf("%w: %s does not have the memory controller", ErrUnavailable, path)
+				}
 				if err := os.WriteFile(filepath.Join(path, "cgroup.subtree_control"), []byte("+memory"), 0600); err != nil {
+					if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EBUSY) {
+						err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+					}
 					return "", fmt.Errorf("enable delegated memory controller in %s: %w", path, err)
 				}
 				return path, nil
 			}
 		}
 		if strings.HasSuffix(name, ".slice") {
-			return "", fmt.Errorf("%s is not delegated (systemd: Delegate=memory and DelegateSubgroup=daemon)", path)
+			return "", fmt.Errorf("%w: ancestor %s is a slice", ErrUnavailable, path)
 		}
 		if path == root {
 			// The real hierarchy root has no memory.max, even with memory enabled.
 			if _, err := os.ReadFile(filepath.Join(path, "memory.max")); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+				}
 				return "", fmt.Errorf("cgroup mount root %s lacks a usable memory limit: %w", path, err)
 			}
 		}
@@ -168,7 +205,7 @@ func poolParent(root, current string) (string, error) {
 			return path, nil
 		}
 		if path == root {
-			return "", fmt.Errorf("cgroup mount root %s has no delegated memory controller", path)
+			return "", fmt.Errorf("%w: cgroup mount root %s has no delegated memory controller", ErrUnavailable, path)
 		}
 	}
 }

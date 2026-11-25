@@ -30,6 +30,46 @@ func init() {
 	}
 }
 
+func TestWorkerMemoryLimitWithoutSwap(t *testing.T) {
+	path := t.TempDir()
+	procDir := t.TempDir()
+	memory := filepath.Join(path, "memory.max")
+	if err := os.WriteFile(memory, []byte(strconv.Itoa(WorkerMemory)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorkerMemoryLimit(path, procDir); err == nil {
+		t.Fatal("accepted a worker without visible system-wide proc entries")
+	}
+	if err := os.WriteFile(filepath.Join(procDir, "meminfo"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorkerMemoryLimit(path, procDir); err != nil {
+		t.Fatalf("missing swap interface rejected a limited worker: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(procDir, "swaps"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorkerMemoryLimit(path, procDir); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("missing swap accounting on a swap-capable kernel: %v", err)
+	}
+	swap := filepath.Join(path, "memory.swap.max")
+	if err := os.Mkdir(swap, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorkerMemoryLimit(path, procDir); err == nil || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("swap read error was lost: %v", err)
+	}
+	if err := os.Remove(swap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swap, []byte("max\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorkerMemoryLimit(path, procDir); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unlimited swap accepted: %v", err)
+	}
+}
+
 func testPool(tb testing.TB) *Pool {
 	tb.Helper()
 	pool, release, err := Acquire()

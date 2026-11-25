@@ -3,6 +3,7 @@
 package jq
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,13 @@ func Run(input io.Reader, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := checkWorkerMemoryLimit(path, "/proc"); err != nil {
+		return err
+	}
+	return Serve(input, output)
+}
+
+func checkWorkerMemoryLimit(path, procDir string) error {
 	memory, err := os.ReadFile(filepath.Join(path, "memory.max"))
 	if err != nil {
 		return err
@@ -33,8 +41,22 @@ func Run(input io.Reader, output io.Writer) error {
 		return ErrUnavailable
 	}
 	swap, err := os.ReadFile(filepath.Join(path, "memory.swap.max"))
-	if err != nil || strings.TrimSpace(string(swap)) != "0" {
+	if errors.Is(err, os.ErrNotExist) {
+		// A kernel with swap but no cgroup swap accounting cannot enforce jq's zero-swap limit.
+		if _, err := os.Stat(filepath.Join(procDir, "swaps")); errors.Is(err, os.ErrNotExist) {
+			// A PID-only proc mount also hides swaps. Require visible system-wide proc entries.
+			_, err = os.Stat(filepath.Join(procDir, "meminfo"))
+			return err
+		} else if err != nil {
+			return err
+		}
 		return ErrUnavailable
 	}
-	return Serve(input, output)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(swap)) != "0" {
+		return ErrUnavailable
+	}
+	return nil
 }

@@ -5,11 +5,67 @@
 package processgroup
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/containerd/cgroups/v3/cgroup2"
 )
+
+func TestConfigureMemoryWithoutSwap(t *testing.T) {
+	path := t.TempDir()
+	for _, name := range []string{"memory.max", "memory.oom.group"} {
+		if err := os.WriteFile(filepath.Join(path, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := cgroup2.Load("/", cgroup2.WithMountpoint(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &Group{Manager: manager, Path: path, owner: &Group{}}
+	if err := g.configureMemory(64 << 20); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"memory.max": "67108864", "memory.oom.group": "1"} {
+		data, err := os.ReadFile(filepath.Join(path, name))
+		if err != nil || strings.TrimSpace(string(data)) != want {
+			t.Errorf("%s=%q, %v; want %s", name, data, err, want)
+		}
+	}
+	swap := filepath.Join(path, "memory.swap.max")
+	if _, err := os.Stat(swap); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected swap file: %v", err)
+	}
+	if err := os.Mkdir(swap, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.configureMemory(64 << 20); !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("swap write error ignored: %v", err)
+	}
+}
+
+func TestUnavailableOnAccess(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{syscall.EACCES, true},
+		{syscall.EPERM, true},
+		{syscall.EROFS, true},
+		{syscall.EOPNOTSUPP, true},
+		{syscall.ENOSPC, false},
+		{syscall.EINVAL, false},
+	} {
+		err := unavailableOnAccess(&os.PathError{Op: "mkdir", Path: "/worker", Err: tc.err})
+		if !errors.Is(err, tc.err) || errors.Is(err, ErrUnavailable) != tc.want {
+			t.Errorf("classify %v: %v", tc.err, err)
+		}
+	}
+}
 
 func TestPoolParentMountRoot(t *testing.T) {
 	for _, tc := range []struct {
@@ -52,7 +108,7 @@ func TestPoolParentMountRoot(t *testing.T) {
 				if err != nil || got != root {
 					t.Fatalf("parent=%q, err=%v, want %q", got, err, root)
 				}
-			} else if err == nil || got != "" {
+			} else if !errors.Is(err, ErrUnavailable) || got != "" {
 				t.Fatalf("accepted undelegated root: %q, %v", got, err)
 			}
 			data, err := os.ReadFile(control)
@@ -77,7 +133,7 @@ func TestPoolParentRejectsInvalidPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := poolParent(tc.root, tc.current)
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || got != "" {
+			if err == nil || errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), tc.wantErr) || got != "" {
 				t.Fatalf("invalid path = (%q, %v), want error containing %q", got, err, tc.wantErr)
 			}
 		})
@@ -86,21 +142,26 @@ func TestPoolParentRejectsInvalidPaths(t *testing.T) {
 
 func TestPoolParentDelegationBoundary(t *testing.T) {
 	for _, tc := range []struct {
-		name, unit, current string
-		writable            bool
-		want                string
+		name, unit, current, controllers string
+		writable, unavailable            bool
+		want                             string
 	}{
-		{"service", "app.slice/dae.service", "app.slice/dae.service/daemon", true, "app.slice/dae.service"},
-		{"scope", "app.slice/test.scope", "app.slice/test.scope/daemon", true, "app.slice/test.scope"},
-		{"enable-failure", "app.slice/dae.service", "app.slice/dae.service/daemon", false, ""},
-		{"missing-subgroup", "app.slice/dae.service", "app.slice/dae.service", true, ""},
-		{"nested-service", "app.slice/outer.service/inner.service", "app.slice/outer.service/inner.service/daemon", true, "app.slice/outer.service/inner.service"},
-		{"slice", "app.slice", "app.slice/daemon", true, ""},
+		{"service", "app.slice/dae.service", "app.slice/dae.service/daemon", "memory", true, false, "app.slice/dae.service"},
+		{"scope", "app.slice/test.scope", "app.slice/test.scope/daemon", "memory cpu", true, false, "app.slice/test.scope"},
+		{"enable-failure", "app.slice/dae.service", "app.slice/dae.service/daemon", "memory", false, false, ""},
+		{"service-without-memory", "app.slice/dae.service", "app.slice/dae.service/daemon", "cpu", false, true, ""},
+		{"scope-without-memory", "app.slice/test.scope", "app.slice/test.scope/daemon", "", false, true, ""},
+		{"missing-subgroup", "app.slice/dae.service", "app.slice/dae.service", "memory", true, true, ""},
+		{"nested-service", "app.slice/outer.service/inner.service", "app.slice/outer.service/inner.service/daemon", "memory", true, false, "app.slice/outer.service/inner.service"},
+		{"slice", "app.slice", "app.slice/daemon", "memory", true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			current, unit := filepath.Join(root, tc.current), filepath.Join(root, tc.unit)
 			if err := os.MkdirAll(current, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(unit, "cgroup.controllers"), []byte(tc.controllers), 0600); err != nil {
 				t.Fatal(err)
 			}
 			for path := current; ; path = filepath.Dir(path) {
@@ -126,7 +187,7 @@ func TestPoolParentDelegationBoundary(t *testing.T) {
 			}
 			got, err := poolParent(root, current)
 			if tc.want == "" {
-				if err == nil || got != "" {
+				if err == nil || got != "" || errors.Is(err, ErrUnavailable) != tc.unavailable {
 					t.Fatalf("escaped delegation boundary: %q, %v", got, err)
 				}
 			} else if err != nil || got != filepath.Join(root, tc.want) {
