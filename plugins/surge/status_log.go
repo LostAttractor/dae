@@ -11,6 +11,12 @@ func logModuleStatus(status surgeapi.SurgeStatus, logger *log.Entry, instanceID 
 	if logger == nil {
 		return
 	}
+	for _, runtime := range status.Runtimes {
+		if n := runtime.NodeJS; n != nil && n.CgroupUnavailableReason != "" {
+			logger.WithFields(log.Fields{"plugin_instance": instanceID, "reason": n.CgroupUnavailableReason}).
+				Warn("Preparing Surge Node.js workers with degraded memory limits: only V8 old space is capped")
+		}
+	}
 	for _, module := range status.Modules {
 		logger.WithFields(log.Fields{
 			"plugin_instance": instanceID, "module": module.Name,

@@ -35,11 +35,12 @@ func (b *runtimeBackend) status() surgeapi.SurgeRuntimeStatus {
 		IdleReaped: s.IdleReaped, Discarded: s.Discarded,
 		RSSBytes: s.RSSBytes, PSSBytes: s.PSSBytes,
 		MemorySampledWorkers: s.MemorySampledWorkers, MemorySampledAt: s.MemorySampledAt,
-		IdleTimeoutSeconds:     s.IdleTimeout.Seconds(),
-		CgroupMemoryBytes:      s.CgroupMemoryBytes,
-		CgroupMemoryPeakBytes:  s.CgroupMemoryPeakBytes,
-		CgroupMemoryLimitBytes: s.CgroupMemoryLimitBytes,
-		CgroupOOMKills:         s.CgroupOOMKills,
-		CgroupSampledAt:        s.CgroupSampledAt,
+		IdleTimeoutSeconds:      s.IdleTimeout.Seconds(),
+		CgroupMemoryBytes:       s.CgroupMemoryBytes,
+		CgroupMemoryPeakBytes:   s.CgroupMemoryPeakBytes,
+		CgroupMemoryLimitBytes:  s.CgroupMemoryLimitBytes,
+		CgroupOOMKills:          s.CgroupOOMKills,
+		CgroupSampledAt:         s.CgroupSampledAt,
+		CgroupUnavailableReason: s.CgroupUnavailableReason,
 	}}
 }

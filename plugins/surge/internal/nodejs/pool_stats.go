@@ -29,6 +29,7 @@ type Stats struct {
 	CgroupMemoryBytes, CgroupMemoryPeakBytes, CgroupMemoryLimitBytes uint64
 	CgroupOOMKills                                                   uint64
 	CgroupSampledAt                                                  time.Time
+	CgroupUnavailableReason                                          string
 }
 
 type memorySample struct {
@@ -44,7 +45,7 @@ func (p *Pool) Stats() Stats {
 	if p.closed && p.group != nil && p.group.Deleted() {
 		stats.CgroupMemoryBytes = 0
 	}
-	if stats.CgroupSampledAt.IsZero() {
+	if p.group != nil && p.groupErr == nil && stats.CgroupSampledAt.IsZero() {
 		stats.CgroupMemoryLimitBytes = uint64(p.poolMemory)
 	}
 	stats.Active, stats.Idle, stats.Limit = len(p.workers)-len(p.idle), len(p.idle), cap(p.slots)

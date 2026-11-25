@@ -53,7 +53,9 @@ func renderSurgeRuntimesTheme(runtimes []surgeapi.SurgeRuntimeStatus, theme clit
 		if n.CgroupOOMKills > 0 {
 			oomPart = theme.Error(oomPart)
 		}
-		if n.CgroupSampledAt.IsZero() {
+		if n.CgroupUnavailableReason != "" {
+			lines = append(lines, theme.Dim("Cgroup")+"   "+theme.Warn("Degraded: only V8 old space is capped"))
+		} else if n.CgroupSampledAt.IsZero() {
 			if n.CgroupMemoryLimitBytes > 0 {
 				lines = append(lines, fmt.Sprintf("%s   sample unavailable (limit %.1f MiB)", theme.Dim("Cgroup"), float64(n.CgroupMemoryLimitBytes)/(1<<20)))
 			} else {

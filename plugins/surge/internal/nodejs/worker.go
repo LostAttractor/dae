@@ -40,10 +40,22 @@ func (l *workerLog) Write(data []byte) (int, error) {
 
 // Called with the pool lock held; the group is created with the first worker.
 func (p *Pool) startWorker() (*worker, error) {
-	if p.group == nil {
+	w := &worker{maxFrame: uint32(min(p.memoryLimit*6+65536, 256<<20))}
+	process, err := p.startProcess(w)
+	if err != nil {
+		return nil, err
+	}
+	w.Process = process
+	return w, nil
+}
+
+func (p *Pool) startProcess(w *worker) (*processgroup.Process, error) {
+	if p.group == nil && p.stats.CgroupUnavailableReason == "" {
 		group, err := processgroup.NewPool("nodejs", p.poolMemory)
 		p.group = group
-		if err != nil {
+		if group == nil && errors.Is(err, processgroup.ErrUnavailable) {
+			p.stats.CgroupUnavailableReason = err.Error()
+		} else if err != nil {
 			if group != nil {
 				// A partially created group is retained only for final cleanup.
 				p.groupErr = err
@@ -51,20 +63,30 @@ func (p *Pool) startWorker() (*worker, error) {
 			return nil, err
 		}
 	}
-	limit := min(p.memoryLimit*6+65536, 256<<20)
-	cmd := exec.Command(p.path, "--permission", "--no-addons", "--max-old-space-size="+strconv.FormatInt(p.memoryLimit>>20, 10), "-e", workerSource, strconv.FormatInt(limit, 10))
+	if p.group != nil {
+		process, err := p.group.Start(p.workerCommand(w), p.workerMemory)
+		if !errors.Is(err, processgroup.ErrPlacementUnsupported) || p.stats.Started != 0 {
+			return process, err
+		}
+		// The first launch probes atomic placement. Retire the empty pool before retrying.
+		if cleanupErr := p.group.Delete(); cleanupErr != nil {
+			p.groupErr = errors.Join(err, cleanupErr)
+			return nil, p.groupErr
+		}
+		p.group = nil
+		p.stats.CgroupUnavailableReason = err.Error()
+	}
+	return processgroup.StartProcess(p.workerCommand(w))
+}
+
+func (p *Pool) workerCommand(w *worker) *exec.Cmd {
+	cmd := exec.Command(p.path, "--permission", "--no-addons", "--max-old-space-size="+strconv.FormatInt(p.memoryLimit>>20, 10), "-e", workerSource, strconv.FormatUint(uint64(w.maxFrame), 10))
 	cmd.Env = []string{"LANG=C.UTF-8"}
 	if zone, ok := os.LookupEnv("TZ"); ok {
 		cmd.Env = append(cmd.Env, "TZ="+zone)
 	}
-	w := &worker{maxFrame: uint32(limit)}
 	cmd.Stderr = &w.stderr
-	process, err := p.group.Start(cmd, p.workerMemory)
-	if err != nil {
-		return nil, err
-	}
-	w.Process = process
-	return w, nil
+	return cmd
 }
 
 type command struct {

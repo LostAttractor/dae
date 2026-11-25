@@ -105,6 +105,59 @@ func TestPoolPrewarmsWithoutRunningBootstrap(t *testing.T) {
 	}
 }
 
+func TestPoolMemoryMode(t *testing.T) {
+	p := testPool(t, 64<<20)
+	if err := p.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mode := "v8"
+	s := p.Stats()
+	if p.group != nil {
+		mode = "cgroup"
+		if s.CgroupUnavailableReason != "" || s.CgroupMemoryLimitBytes == 0 {
+			t.Fatalf("incorrect limits in cgroup mode: %+v", s)
+		}
+	}
+	if want := os.Getenv("DAE_TEST_NODE_MEMORY_MODE"); want != "" && mode != want {
+		t.Fatalf("Node memory mode = %s, want %s (reason: %s)", mode, want, s.CgroupUnavailableReason)
+	}
+	if mode == "cgroup" {
+		return
+	}
+	if s.CgroupUnavailableReason == "" || s.CgroupMemoryLimitBytes != 0 || !s.CgroupSampledAt.IsZero() {
+		t.Fatalf("incorrect limits in fallback mode: %+v", s)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	vm, err := p.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(vm.Close)
+	w := vm.worker
+	if w.Group != nil {
+		t.Fatal("fallback worker unexpectedly created a dedicated cgroup")
+	}
+	if !slices.Contains(w.Cmd.Args, "--max-old-space-size=64") {
+		t.Fatal("fallback worker lost its V8 heap limit")
+	}
+	if err := vm.SetInputJSON([]byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Eval(`for (;;) {}`); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fallback worker did not honor its execution deadline: %v", err)
+	}
+	vm.Close()
+	if w.Cmd.ProcessState == nil {
+		t.Fatal("fallback worker was not reaped")
+	}
+	next := acquire(t, p)
+	if err := next.Eval(`if (2 + 2 !== 4) throw Error("unexpected result")`); err != nil || next.worker == w {
+		t.Fatalf("replacement failed after cancellation: %v", err)
+	}
+}
+
 func testPool(t *testing.T, memory int64) *Pool {
 	t.Helper()
 	p, err := NewPool(t.Context(), "", memory, 1, "delete globalThis.__daeHost; delete globalThis.__daeInput;")
@@ -277,6 +330,9 @@ func TestPoolCleanupFailureRecovery(t *testing.T) {
 				}
 			})
 			healthy := acquire(t, p)
+			if p.Stats().CgroupUnavailableReason != "" {
+				t.Skip("requires a delegated memory cgroup")
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			vm, err := p.Acquire(ctx)
@@ -422,10 +478,12 @@ func TestPoolCloseJoinsVMCancelAndMonitor(t *testing.T) {
 		}
 	}
 	waitDone(t, p.monitorDone)
-	if !p.group.Deleted() {
+	if p.group != nil && !p.group.Deleted() {
 		t.Fatal("close returned before deleting the parent group")
 	}
-	if s := p.Stats(); s.Active != 0 || s.Idle != 0 || s.CgroupMemoryBytes != 0 || s.CgroupSampledAt.IsZero() {
+	s := p.Stats()
+	sampled := !s.CgroupSampledAt.IsZero()
+	if s.Active != 0 || s.Idle != 0 || s.CgroupMemoryBytes != 0 || sampled != (p.group != nil) {
 		t.Fatalf("final pool sample: %+v", s)
 	}
 }

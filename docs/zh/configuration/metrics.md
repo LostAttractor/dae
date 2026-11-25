@@ -161,7 +161,7 @@ UDP 准入与排队关键机制：
 | `surge_nodejs_worker_retirements_total` | Counter | `reason`：`idle` 或 `failed`（含取消）。 |
 | `surge_nodejs_cgroup_memory_bytes` | Gauge | 缓存的进程池 `memory.current`（含内核计账，不等同于 RSS/PSS）。 |
 | `surge_nodejs_cgroup_memory_peak_bytes` | Gauge | 内核记录的进程池 `memory.peak`。 |
-| `surge_nodejs_cgroup_memory_limit_bytes` | Gauge | 进程池的 `memory.max`。 |
+| `surge_nodejs_cgroup_memory_limit_bytes` | Gauge | 进程池的 `memory.max`，继承 dae 的 cgroup 时为 `0`。 |
 | `surge_nodejs_cgroup_oom_kills_total` | Counter | 进程池及工作进程的内核 `memory.events` `oom_kill` 计数（包含祖先组或宿主机 OOM 受害者，不等同于工作进程超限或回收次数）。 |
 | `surge_nodejs_cgroup_sample_timestamp_seconds` | Gauge | 最近一次成功的 cgroup 采样时间戳，不可用时为 `0`。 |
 | `surge_nodejs_idle_timeout_seconds` | Gauge | 多余空闲工作进程的回收超时时间。 |
@@ -173,7 +173,7 @@ UDP 准入与排队关键机制：
 ### Node.js 进程池与内存说明
 
 - **工作进程生命周期**：Node.js 指标仅在 Node.js 构建中提供（QuickJS 只上报 `surge_runtime_info`）。每个活动进程服务单次调用（等待宿主 HTTP 或定时器时仍算活动）。含脚本的实例在准备阶段预热 1 个进程（计入启动次数）并按需扩容；无脚本实例不创建进程。维护任务每 5 秒检查一次，回收空闲满 60 秒的多余进程，始终保留最近归还的 1 个空闲进程（绝不回收执行中的租约）。预检使用一次性进程池，不计入启动或回收；实例关闭也不计为回收。
-- **内存采样**：后台每 5 秒读取一次 Linux `smaps_rollup`，metrics 与状态查询直接返回缓存值。请将 `surge_nodejs_memory_sampled_workers` 与 `active + idle` 进程总数对比，并结合采样时间判断时效。新建或不可读进程会被排除（采样数为 `0` 不代表运行中的进程零内存占用）。RSS/PSS 的覆盖范围大于 `memory_limit` 所限制的 V8 老生代堆。
+- **内存采样**：后台每 5 秒读取一次 Linux `smaps_rollup`，metrics 与状态查询直接返回缓存值。请将 `surge_nodejs_memory_sampled_workers` 与 `active + idle` 进程总数对比，并结合采样时间判断时效。新建或不可读进程会被排除（采样数为 `0` 不代表运行中的进程零内存占用）。RSS/PSS 的覆盖范围大于 `memory_limit` 所限制的 V8 老生代堆。如果进程池继承 dae 的 cgroup，专用 cgroup 指标值均为零，RSS/PSS 仍继续采样。
 - **展示位置**：`dae plugins surge status` 和 `dae plugins status --verbose` 展示同一底层统计的进程池计数、内存汇总、覆盖率和样本年龄。`dae status` 与 `dae status --recent` 保持核心视图简洁；`/api/status`、`dae status --json` 及插件 JSON 命令会在各 Surge 报告的 `runtimes` 字段中包含完整数值。
 
 ### 脚本、定时任务与规则语义

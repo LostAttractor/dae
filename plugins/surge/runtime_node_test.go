@@ -5,6 +5,7 @@
 package surge
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -167,12 +168,17 @@ request=type=http-request,pattern=.,script-path=request.js
 	}
 	conf := configured.Config.(Config)
 	logger := log.New()
-	logger.SetOutput(io.Discard)
+	var startupLog bytes.Buffer
+	logger.SetOutput(&startupLog)
 	e, err := buildEngine(t.Context(), "node", conf, []*Module{m}, plugin.RuntimeServices{BodyMemory: testBodyMemory, Logger: log.NewEntry(logger)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Close() })
+	nodeStatus := e.Status().Runtimes[0].NodeJS
+	if warned := strings.Contains(startupLog.String(), "only V8 old space is capped"); warned != (nodeStatus.CgroupUnavailableReason != "") {
+		t.Fatalf("startup log disagrees with Node runtime status: status=%+v log=%q", nodeStatus, startupLog.String())
+	}
 	owner := pluginhost.Adopt("node", "surge", e, modulePlan(e.options.HTTPPolicies, e.options.Modules))
 	handler := e.Wrap(plugin.Flow{Host: "example.test", Port: 443}, func(*plugin.Exchange) (*plugin.Response, error) {
 		t.Fatal("synthetic response reached upstream")

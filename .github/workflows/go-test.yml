@@ -241,7 +241,19 @@ jobs:
             env "PATH=$PATH" "HOME=$HOME" "CC=$CLANG" \
             "CLANG=$CLANG" "STRIP=$STRIP" "LLVM_OBJDUMP=$LLVM_OBJDUMP" \
             "SURGE_RUNTIME=$SURGE_RUNTIME" "PLUGINS_CONFIG=$PLUGINS_CONFIG" \
-            GOWORK=off make -o web-assets test "TEST_ARGS=${test_args[*]}"
+            GOWORK=off DAE_TEST_NODE_MEMORY_MODE=cgroup make -o web-assets test "TEST_ARGS=${test_args[*]}"
+
+      - name: Test Node.js workers with V8-only memory limits
+        if: matrix.surge-runtime == 'nodejs' && matrix.plugins == 'example'
+        run: |
+          test_workers() {
+            sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
+              --working-directory="$PWD" "$@" \
+              env "PATH=$PATH" "HOME=$HOME" GOWORK=off DAE_TEST_NODE_MEMORY_MODE=v8 \
+              go test -count=1 -tags=surge_nodejs ./plugins/surge/internal/nodejs
+          }
+          test_workers -p Delegate=no
+          test_workers -p Delegate=memory -p DelegateSubgroup=daemon -p 'SystemCallFilter=~clone3:ENOSYS'
 
       - name: Test pinned QuickJS binding
         if: matrix.surge-runtime == 'quickjs' && matrix.plugins == 'example'

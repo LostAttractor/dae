@@ -70,7 +70,7 @@ plugins {
 
 ### 执行预算与资源上限
 
-每次脚本调用均在独立上下文中运行。JavaScript 堆限制不等于进程 RSS 上限（Node.js worker 另有 cgroup 限制，`jq` 有独立 worker 内存限制）。
+每次脚本调用均在独立上下文中运行。JavaScript 堆限制只覆盖堆分配。Node.js worker 在可用时另有 cgroup 限额。`jq` worker 使用独立的 cgroup 限额。
 
 | 资源项 | 上限 |
 | --- | --- |
@@ -104,18 +104,20 @@ plugins {
 - **性能权衡**：扩容和替换时的冷启动、正文跨进程复制及同步宿主调用会带来额外开销。V8 对计算密集脚本有优势，但短脚本不一定更快，且内存占用通常高于 QuickJS。
 - **API 一致性与安全边界**：与 QuickJS 共用同一套 Surge API、存储、定时器、Go HTTP 客户端、出站策略和正文预算；`$environment['dae-runtime']` 返回 `quickjs` 或 `nodejs`。Node.js 后端屏蔽 `process`、`require`、原生模块、文件和直接网络 API，且不继承 `NODE_OPTIONS`/`NODE_PATH`。虽使用独立上下文和 Node 权限模式，但 [node:vm 不构成安全沙箱](https://nodejs.org/api/vm.html)，请仅加载可信脚本。
 
-#### cgroup v2 内存限制与 systemd 配置
+#### cgroup v2 内存限制
 
-Node.js 预热要求可写且已委派 `memory` 控制器的 cgroup v2；委派不足时直接加载失败，绝不降级为无限额运行。
+Node.js 优先使用可写且已委派 `memory` 控制器的 cgroup v2。缺少可用的内存控制器，或内核无法将首个 worker 启动到其 cgroup 中（`clone3` 返回 `ENOSYS`）时，worker 继承 dae 的 cgroup，并继续使用 V8 老生代上限。此模式下 dae 不设 worker 或进程池级别的内存和 swap 上限，`ArrayBuffer` 等分配可能使进程占用超过 `memory_limit`。启动告警与 JSON 状态中的 `cgroup_unavailable_reason` 说明降级原因。`dae plugins surge status` 和 `dae plugins status --verbose` 展示实际生效的限制。含 `jq` 规则的模块仍需要 cgroup 委派。
 
-| 范围 | 内存上限 | Swap 上限 |
+| 范围 | 内存上限 | Swap 上限（内核提供 `memory.swap.max` 时） |
 | --- | --- | --- |
 | 单个 worker | `memory.max = 2 × memory_limit + 64 MiB` | `memory.swap.max = 0` |
 | 实例父池 | `单 worker 上限 × (max_concurrent_scripts + 1)` | `0` |
 
+内核没有 swap 支持时，worker 和池的 RAM 硬限额依然生效。降级模式下，超时和关闭会终止 worker 的进程组，包括 `node_path` 包装器派生并留在该组的子进程。包装器可以用 `exec node` 启动 Node，使 RSS/PSS 直接采样 Node 进程。
+
 - **计账口径**：父池多出的 1 份余量用于吸收退出进程尚未释放的内核计账，避免槽位复用被迫等待。限额涵盖 V8 堆、ArrayBuffer、原生分配和计入 cgroup 的内核内存（不等同于 RSS/PSS，也不含 dae 宿主桥接缓冲；固定运行时余量需按目标 Node 版本与负载校准）。各实例（包括重载期间并存的新旧代际）各自拥有独立父池额度。
-- **systemd 与其他进程管理器**：仓库提供的 systemd unit 已配置 `Delegate=memory` 与 `DelegateSubgroup=daemon`（需要 **systemd 254+**），自定义服务同样需配置这两项。Node 和 `jq` 的资源组始终留在所属服务内部，不会越过 service、scope 或 slice 边界，因此服务的 `MemoryMax` 依然约束 dae、全部 worker 及重载重叠期。其他进程管理器需预先将 dae 置于叶子组并提供启用 `memory` 控制器的可写父组，dae 不会主动迁移宿主进程。
-- **生命周期与 OOM**：worker 创建时直接进入对应 cgroup；回收时终止组内进程、等待退出并删除 cgroup。若清理失败，进程池保留所有权并在后台重试，期间暂停接单，清理完成后恢复（已进入最终关闭的池不恢复）。内核 OOM kill 会作为明确的脚本执行错误返回（可能由 worker、祖先组限额或整机内存压力触发），故障进程及其后代回收后才会重建替代进程。
+- **委派**：要启用 worker 和进程池限额，可将 dae 启动在叶子组中，父组需已委派、可写，并为子组开启 `memory`。仓库提供的 systemd unit 使用 `Delegate=memory` 和 `DelegateSubgroup=daemon`（需要 **systemd 254+**）。OpenWrt 的 procd 等进程管理器也可由启动脚本准备同样的 cgroup 布局。worker 留在所属服务的 cgroup 内，服务内存上限仍覆盖 dae、所有 worker 及重载重叠期。
+- **有委派时的生命周期与 OOM**：worker 创建时直接进入独立 worker cgroup；回收时终止组内进程、等待退出并删除 cgroup。若清理失败，进程池保留所有权并在后台重试，期间暂停接单，清理完成后恢复（已进入最终关闭的池不恢复）。内核 OOM kill 会作为明确的脚本执行错误返回（可能由 worker、祖先组限额或整机内存压力触发），故障进程及其后代回收后才会重建替代进程。
 - **状态与指标**：`dae plugins surge status` 和 `dae plugins status --verbose` 展示进程池忙闲数、容量、启动/复用/回收/失败计数、RSS/PSS 以及 cgroup 当前/峰值/上限/OOM 次数与采样年龄。内存每 5 秒后台采样并缓存，与 Prometheus（`dae_plugin_surge_nodejs_*`，见[指标说明（英文）](../../en/configuration/metrics.md#surge)）共用；查询只读缓存。未采样不代表零占用，PSS 比直接加总 RSS 更能反映池内存。启动探测使用独立临时池不计入业务计数，准备期保留的预热进程计入业务启动，实例关闭不计入失败或空闲回收。
 
 ### 持久存储

@@ -161,7 +161,7 @@ All plugin metrics below omit the **`dae_plugin_`** prefix. Histograms expose `_
 | `surge_nodejs_worker_retirements_total` | Counter | `reason`: `idle`, `failed` (includes cancellation). |
 | `surge_nodejs_cgroup_memory_bytes` | Gauge | Cached pool `memory.current` (includes kernel charges; differs from RSS/PSS). |
 | `surge_nodejs_cgroup_memory_peak_bytes` | Gauge | Kernel pool `memory.peak`. |
-| `surge_nodejs_cgroup_memory_limit_bytes` | Gauge | Pool `memory.max`. |
+| `surge_nodejs_cgroup_memory_limit_bytes` | Gauge | Pool `memory.max`, or `0` when the worker pool inherits dae's cgroup. |
 | `surge_nodejs_cgroup_oom_kills_total` | Counter | Kernel `memory.events` `oom_kill` count for the pool and workers (includes ancestor/host OOM kills; does not equal worker-limit violations or retirements). |
 | `surge_nodejs_cgroup_sample_timestamp_seconds` | Gauge | Last successful cgroup sample timestamp, or `0` when unavailable. |
 | `surge_nodejs_idle_timeout_seconds` | Gauge | Idle timeout for reclaiming excess workers. |
@@ -173,7 +173,7 @@ All plugin metrics below omit the **`dae_plugin_`** prefix. Histograms expose `_
 ### Node.js pool and memory notes
 
 - **Worker lifecycle**: Node.js metrics appear only in Node.js builds (QuickJS reports `surge_runtime_info` only). Each active worker serves one invocation, including while awaiting host HTTP or timers. Instances with scripts prewarm one worker during preparation (counted as a start) and scale on demand; instances without scripts spawn no workers. Every 5 seconds, maintenance reclaims excess workers idle for 60 seconds while keeping the most recently returned idle worker warm (active leases are never reclaimed). Preflight probes use disposable pools and are excluded from starts/retirements; instance shutdown is also not a retirement.
-- **Memory sampling**: A background task reads Linux `smaps_rollup` every 5 seconds; scrapes and status APIs serve cached values. Compare `surge_nodejs_memory_sampled_workers` against `active + idle` workers and check `surge_nodejs_memory_sample_timestamp_seconds` for freshness. New or unreadable workers are omitted (`0` sampled workers does not imply `0` memory use). RSS and PSS cover more than the V8 old-generation heap bounded by `memory_limit`.
+- **Memory sampling**: A background task reads Linux `smaps_rollup` every 5 seconds; scrapes and status APIs serve cached values. Compare `surge_nodejs_memory_sampled_workers` against `active + idle` workers and check `surge_nodejs_memory_sample_timestamp_seconds` for freshness. New or unreadable workers are omitted (`0` sampled workers does not imply `0` memory use). RSS and PSS cover more than the V8 old-generation heap bounded by `memory_limit`. When the pool inherits dae's cgroup, its dedicated cgroup metrics are all zero and RSS/PSS sampling continues.
 - **Where values appear**: `dae plugins surge status` and `dae plugins status --verbose` render these same pool and memory metrics. `dae status` and `dae status --recent` keep core output concise, while `/api/status`, `dae status --json`, and plugin JSON commands include them under each Surge report's `runtimes` field.
 
 ### Script, cron, and rule semantics

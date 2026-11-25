@@ -51,6 +51,10 @@ func TestRuntimeMemoryCoverage(t *testing.T) {
 	if got := renderSurgeRuntimesTheme(runtimes, clitable.PlainTheme(0)); !strings.Contains(got, "1/2 workers") || !strings.Contains(got, "PSS 40.0 MiB") {
 		t.Fatalf("partial memory sample lost coverage: %s", got)
 	}
+	n.CgroupUnavailableReason = "no delegated memory controller"
+	if got := renderSurgeRuntimesTheme(runtimes, clitable.PlainTheme(0)); !strings.Contains(got, "Degraded: only V8 old space is capped") || strings.Contains(got, "sample unavailable") {
+		t.Fatalf("missing degraded memory limits: %s", got)
+	}
 }
 
 func TestRuntimeQuickJSWrapAndZeroCgroupLimit(t *testing.T) {

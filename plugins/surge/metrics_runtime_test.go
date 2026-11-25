@@ -82,14 +82,21 @@ func TestRuntimeMetricsAndStatus(t *testing.T) {
 			}
 			continue
 		}
-		if n.CgroupSampledAt.IsZero() || n.CgroupMemoryBytes == 0 || n.CgroupMemoryPeakBytes == 0 {
+		var sampledAt float64
+		if n.CgroupUnavailableReason != "" {
+			if !n.CgroupSampledAt.IsZero() || n.CgroupMemoryLimitBytes != 0 || n.CgroupMemoryBytes != 0 || n.CgroupMemoryPeakBytes != 0 || n.CgroupOOMKills != 0 {
+				t.Fatalf("unexpected cgroup sample in fallback mode: %+v", n)
+			}
+		} else if n.CgroupSampledAt.IsZero() || n.CgroupMemoryBytes == 0 || n.CgroupMemoryPeakBytes == 0 {
 			t.Fatalf("missing cgroup sample: %+v", n)
+		} else {
+			sampledAt = float64(n.CgroupSampledAt.UnixNano()) / 1e9
 		}
 		for name, want := range map[string]float64{
 			"surge_nodejs_cgroup_memory_bytes":             float64(n.CgroupMemoryBytes),
 			"surge_nodejs_cgroup_memory_peak_bytes":        float64(n.CgroupMemoryPeakBytes),
 			"surge_nodejs_cgroup_memory_limit_bytes":       float64(n.CgroupMemoryLimitBytes),
-			"surge_nodejs_cgroup_sample_timestamp_seconds": float64(n.CgroupSampledAt.UnixNano()) / 1e9,
+			"surge_nodejs_cgroup_sample_timestamp_seconds": sampledAt,
 		} {
 			if got := surgeSampleMetric(t, families, name, nil).GetGauge().GetValue(); got != want {
 				t.Errorf("%s=%v status=%v", name, got, want)

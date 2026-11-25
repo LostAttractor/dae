@@ -17,7 +17,7 @@ make config-parser-check
 
 - **迭代提速**：日常修改先单测受影响的 Go 包；需要跨包快速回归时运行 `make test TEST_ARGS=-short` 跳过耗时的 Linux TCP 定时测试。改动直连 TCP、重传或 socket 选项时须跑完整 `make test`（零窗口回归需要真实连接跨过旧的 30 秒超时）。除非需要强制重跑，否则不加 `-count=1` 以复用 Go 缓存。
 - **测试边界**：`make test` 覆盖核心、`pkg/outbound`、配置解析器及全部自有插件组合（含协议库与宿主依赖方向检查）；`make client-test` 检查无 CGO 的 API/CLI 边界。普通 Go 测试不替代需要 root 的 `make ebpf-test`。
-- **Surge delegated cgroup v2 memory**：Surge worker 测试需要 delegated cgroup v2 memory（`-short` 不免除此要求）。普通终端未委派时，通过临时 systemd 单元以当前用户运行（退出后自动回收，不修改现有服务；测 Node 后端在末尾追加 `SURGE_RUNTIME=nodejs`）：
+- **Surge 内存限制测试**：`jq` worker 和验证 Node.js cgroup 内存限制的测试需要可写且已委派 `memory` 控制器的 cgroup v2（`-short` 不免除此要求）。普通终端未委派时，通过临时 systemd 单元以当前用户运行（退出后自动回收，不修改现有服务；测 Node 后端在末尾追加 `SURGE_RUNTIME=nodejs`）：
 
 ```sh
 sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
@@ -123,9 +123,9 @@ dae benchmark mitm
 | `anytls` | 在已建流上发送 16 KiB PSH 数据帧，或解析并分发该帧，再从流中读出正文。 |
 | `hysteria2`、`tuic` | 将 4 KiB UDP 正文按固定的 1,200 B 上限分成四片，或解析并重组这四片。 |
 | `juicity` | 在已建立的 UDP-over-stream 路径上编解码地址、长度和 4 KiB 正文。 |
-| `mitm` | 改写并校验 256 KiB 文本响应，行名标出实际使用的 Surge 运行时（`quickjs` 或 `nodejs`）。Node.js 构建要求 PATH 中有 Node，并为 worker 委派 memory cgroup。插件警告写入 stderr。 |
+| `mitm` | 改写并校验 256 KiB 文本响应，行名标出实际使用的 Surge 运行时（`quickjs` 或 `nodejs`）。Node.js 构建要求 `PATH` 中有 Node。没有可用的 cgroup v2 `memory` 委派时，测试使用 V8 老生代上限，并在 stderr 报告降级。 |
 
-每行给出预热后三轮实测的中位数和范围，按有效载荷换算为十进制 Mbit/s。默认每轮在一秒内发起操作，计时直到最后一笔完成。根据可用 CPU，默认最多四路并发。`--parallel 1` 可测单流。跨设备时应比较同一行并固定构建和参数。数字不含套接字 I/O、内核 splice、外层 TLS、QUIC 或可选的 WebSocket、mux 等封装。要观察负载下的排队、流控和各层交互，请运行下面的端到端基准。端到端的稳态吞吐采样从建连后开始。
+每行给出预热后三轮实测的中位数和范围，按有效载荷换算为十进制 Mbit/s。默认每轮在一秒内发起操作，计时直到最后一笔完成。根据可用 CPU，默认最多四路并发。`--parallel 1` 可测单流。跨设备时应比较同一行，并固定构建、参数和 Node.js 内存限制模式。数字不含套接字 I/O、内核 splice、外层 TLS、QUIC 或可选的 WebSocket、mux 等封装。要观察负载下的排队、流控和各层交互，请运行下面的端到端基准。端到端的稳态吞吐采样从建连后开始。
 
 ### 回环出站和 MITM 协议基准
 
@@ -139,7 +139,7 @@ GOWORK=off go test -p=1 -tags=no_webui -run '^$' \
 ```
 
 - **出站**默认测 direct TCP/UDP 和 Shadowsocks 2022 TCP。TCP 每轮经用户态转发发送 1 MiB 并校验回显，UDP 每轮经出站关联发送 1200 B 并校验回包地址和内容，吞吐计入两个方向。`BenchmarkSmuxTCPRelayBulk` 另测 smux + Shadowsocks 2022 的 4 MiB 单向上传和下载，CPU-ms/GiB 包含进程内对端。
-- **HTTPS 正文改写**使用相同的 256 KiB 未压缩响应分别测 HTTP/1.1、HTTP/2 和 HTTP/3，两段都验证协议和 TLS。HTTP/1.1 使用连接池，HTTP/2 和 HTTP/3 在同一连接上并行传输多个流。Surge 脚本改写首尾字节，客户端校验完整正文。默认使用 QuickJS，在委派了 memory 控制器的 cgroup 中用 `-tags=no_webui,surge_nodejs` 测 Node.js。
+- **HTTPS 正文改写**使用相同的 256 KiB 未压缩响应分别测 HTTP/1.1、HTTP/2 和 HTTP/3，两段都验证协议和 TLS。HTTP/1.1 使用连接池，HTTP/2 和 HTTP/3 在同一连接上并行传输多个流。Surge 脚本改写首尾字节，客户端校验完整正文。默认使用 QuickJS。用 `-tags=no_webui,surge_nodejs` 测 Node.js，对比时保持内存限制模式一致。
 - **gRPC** 经双段 TLS 和 HTTP/2 调用真实的服务端流式 RPC。插件标记请求，客户端校验 32 条有序的 1 KiB 消息、成功状态和结尾的 trailer。
 
 `-p=1` 让各包依次运行。快速核对协议时可用 `-benchtime=1x -count=1`。比较性能时固定操作数、后端、工具链和 CPU 集合，在同一台空闲机器上交替运行两个版本，再用 `benchstat before.txt after.txt` 对比。MITM 基准在 `-cpu=4` 时最多四路并发，`-cpu=1` 时串行。`ns/op` 是总耗时除以完成数，`B/op` 只统计 Go 分配。
@@ -332,7 +332,7 @@ SUDO="sudo -n" OUT=/tmp/qexp-ab scripts/tests/queueing/matrix.sh /tmp/before.tes
 | --- | --- | --- |
 | 协议与生命周期 | 无 root | 不同/同 ELF `TestSelfExec`（PID/starttime 恒定、新 heap、FD 白名单、子进程回收）、sealed memfd、信号屏障、撤销 PID 豁免后再回收、虚拟时间生命周期预算、快照 FD 一次性移交 |
 | Registry 与 settings 恢复 | 无 root | 单写者最终状态恢复与新规则投影、未启用持久化关闭不写回、投影失败保 staging、最终 settings 读取及坏配置拒绝 |
-| Surge 惰性存储（QuickJS & Node） | 无 root（Node 需 cgroup v2 委派） | 构造/无存储脚本/`Close` 不读盘不建文件、首次访问前共享、外部原子替换、坏 JSON/FIFO 失败与修复重试、跨进程合并 |
+| Surge 惰性存储（QuickJS & Node） | 无 root | 构造/无存储脚本/`Close` 不读盘不建文件、首次访问前共享、外部原子替换、坏 JSON/FIFO 失败与修复重试、跨进程合并 |
 | systemd exec 原语 | root（无 BPF） | 唯一命名临时 `Type=simple`/`Type=notify`（`NotifyAccess=main / Restart=no / KillMode=control-group`）单元：MainPID/starttime 恒定、代际证据、RELOADING → READY、正常 stop、`Result=signal`（退出自动清理） |
 | 端到端业务热替换 | root | 隔离 PID/网络/挂载命名空间、私有 `/run` 与 bpffs，详见下文 |
 
@@ -344,7 +344,7 @@ go test -race ./internal/daemon ./internal/handoff
 go test -race -tags=netgo,osusergo,trace ./control \
   -run '^TestReplacement(OpensFinalSettings|RejectsInvalidInitialSettings|RestoresFinalRegistry|RegistryCloseBeforePersistence|RegistryProjectionFailureKeepsStaged|RegistryRejectsClosedPlane)$' -count=1
 
-# 3. Surge 惰性存储（测 Node 后端加 -tags=surge_nodejs，保持 CGO_ENABLED=1 并沿用前文临时 cgroup 单元）
+# 3. Surge 惰性存储（测 Node 后端加 -tags=surge_nodejs，保持 CGO_ENABLED=1）
 CGO_ENABLED=1 go test -race ./plugins/surge \
   -run '^(TestRuntimeStore|TestRuntimePersistentStore|TestRuntimeRetiredStoreIsReleased|TestConfiguredStore)' -count=1
 

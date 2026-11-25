@@ -26,6 +26,8 @@ Copy `plugins.cfg.example` to a local `plugins.cfg` and uncomment optional first
 | Documentation checks | `pnpm install --frozen-lockfile && pnpm run test-doc-tools && pnpm run markdown-lint && pnpm run check-broken-link` | Run from repo root; commit manifest and lockfile together on dependency changes |
 | Frontend tests | `make -C web test` | During iteration, [select checks for the affected behavior](../../../web/README.md#browser-checks) |
 
+The full Go suite needs delegated cgroup v2 memory for Surge `jq` and Node.js resource-limit tests. See the [temporary service procedure (Chinese)](../../zh/development/testing-and-performance.md#go-与解析器测试).
+
 Test affected Go packages first during iteration, and omit `-count=1` unless you need a fresh run so Go can reuse cached passing results. See:
 
 - [Build guide](../user-guide/build-by-yourself.md) for parser generation, third-party forks, and external plugin workspaces.
@@ -58,9 +60,9 @@ With no argument the command runs every profile. Each row has a fixed payload si
 | `anytls` | Send 16 KiB in established PSH frames, or parse and dispatch the frame to a stream and read the payload. |
 | `hysteria2`, `tuic` | Fragment a 4 KiB UDP payload with a fixed 1,200-byte carrier limit, or parse and reassemble the four fragments. |
 | `juicity` | Encode or decode the address, length and 4 KiB payload on an established UDP-over-stream path. |
-| `mitm` | Rewrite and verify a 256 KiB text response. The row names the active Surge runtime (`quickjs` or `nodejs`). Node.js builds require Node on PATH and a delegated memory cgroup. Plugin warnings go to stderr. |
+| `mitm` | Rewrite and verify a 256 KiB text response. The row names the active Surge runtime (`quickjs` or `nodejs`). Node.js builds require Node on `PATH`. When no usable cgroup v2 `memory` delegation is available, the benchmark uses the V8 old-generation limit and reports the fallback on stderr. |
 
-Each row reports the median and range of three timed samples after warm-up, in decimal Mbit/s of processed payload. By default each sample starts operations for one second and includes the time to finish outstanding work. Up to four flows run concurrently, depending on the available CPUs. Use `--parallel 1` for a single flow. Compare the same row, build and flags across devices. The figures exclude socket I/O, kernel splice, outer TLS and QUIC, and optional wrappers such as WebSocket or mux. Use the end-to-end benchmarks below to investigate queueing, flow control and interactions between layers under load. Their steady-state throughput samples follow connection setup.
+Each row reports the median and range of three timed samples after warm-up, in decimal Mbit/s of processed payload. By default each sample starts operations for one second and includes the time to finish outstanding work. Up to four flows run concurrently, depending on the available CPUs. Use `--parallel 1` for a single flow. Compare the same row, build and flags across devices, and keep the Node.js memory limit mode fixed. The figures exclude socket I/O, kernel splice, outer TLS and QUIC, and optional wrappers such as WebSocket or mux. Use the end-to-end benchmarks below to investigate queueing, flow control and interactions between layers under load. Their steady-state throughput samples follow connection setup.
 
 ### Loopback outbound and MITM protocol benchmarks
 
@@ -74,7 +76,7 @@ GOWORK=off go test -p=1 -tags=no_webui -run '^$' \
 ```
 
 - **Outbound** covers direct TCP/UDP and Shadowsocks 2022 TCP by default. Each TCP iteration sends and verifies a 1 MiB echo through the userspace relay. UDP checks the source address and payload of a 1200-byte echo through the outbound association. Throughput counts both directions. `BenchmarkSmuxTCPRelayBulk` separately measures 4 MiB one-way uploads and downloads over smux + Shadowsocks 2022. CPU-ms/GiB includes the in-process peer.
-- **HTTPS body rewrite** uses the same 256 KiB uncompressed response for HTTP/1.1, HTTP/2 and HTTP/3. Both legs verify the protocol and TLS. HTTP/1.1 pools connections, while HTTP/2 and HTTP/3 multiplex streams. A Surge script changes the first and last bytes, and the client checks every byte. The default backend is QuickJS. In a cgroup with delegated memory, use `-tags=no_webui,surge_nodejs` for Node.js.
+- **HTTPS body rewrite** uses the same 256 KiB uncompressed response for HTTP/1.1, HTTP/2 and HTTP/3. Both legs verify the protocol and TLS. HTTP/1.1 pools connections, while HTTP/2 and HTTP/3 multiplex streams. A Surge script changes the first and last bytes, and the client checks every byte. The default backend is QuickJS. Use `-tags=no_webui,surge_nodejs` for Node.js and keep its memory limit mode fixed across comparisons.
 - **gRPC** runs a server-streaming RPC over two HTTP/2 TLS legs. The plugin marks the request, and the client checks 32 ordered 1 KiB messages, successful completion and the final trailer.
 
 `-p=1` runs the packages sequentially. Use `-benchtime=1x -count=1` for a protocol smoke test. For A/B measurements fix the operation count, backend, toolchain and CPU set, alternate revisions on an idle machine and compare their output with `benchstat before.txt after.txt`. The MITM benchmarks run up to four requests concurrently with `-cpu=4` and serially with `-cpu=1`. Parallel `ns/op` is elapsed time divided by completed operations. `B/op` counts Go allocations in bytes.
@@ -174,7 +176,7 @@ Process replacement is a restart with fail-closed protection, not an atomic or l
 | --- | --- | --- |
 | Handoff & daemon lifecycle | Different/same-ELF self-exec, stable PID/starttime, fresh heap, FD whitelist & CLOEXEC, sealed memfd checks, stop-signal barrier, multi-thread child reaping, PID-exemption revocation before reaping, virtual-time lifecycle budget | None |
 | Registry & settings recovery | Single-writer final Registry append/compaction/projection without baseline rebuild, no write-back on early close, staging retention on projection error, final settings preservation and corrupt-settings rejection | None |
-| Surge lazy store | Lazy load/creation skipped through construct/non-store scripts/`Close`, pre-access sharing, atomic replace, bad JSON/FIFO failure & repair, cross-process merge, flock/gate deadlines (Node.js requires delegated cgroup v2 memory; see [temporary-unit procedure (Chinese)](../../zh/development/testing-and-performance.md)) | None (Node.js needs cgroup v2 delegation) |
+| Surge lazy store | Lazy load/creation skipped through construct/non-store scripts/`Close`, pre-access sharing, atomic replace, bad JSON/FIFO failure & repair, cross-process merge, flock/gate deadlines | None |
 | Systemd exec primitive | Transient `Type=simple` / `Type=notify` (`NotifyAccess=main`, `Restart=no`, `KillMode=control-group`) units: stable MainPID/starttime, preserved env/args, child reaping, `RELOADING` → `READY`, normal stop, `Result=signal` on SIGKILL | Root (no BPF) |
 | End-to-end replacement | Full isolated replacement with private WAN veth + upstream HTTP subscription server (see below) | Root |
 

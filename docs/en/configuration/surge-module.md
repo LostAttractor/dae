@@ -70,7 +70,7 @@ Key path, caching, and security rules:
 
 ### Execution budgets and limits
 
-Each script invocation runs in an independent context. JavaScript heap limits are not process RSS limits (Node.js workers also have cgroup limits, and `jq` has its own worker memory limits).
+Each script invocation runs in an independent context. JavaScript heap limits cover heap allocations. Node.js workers also use cgroup limits when available. The `jq` workers have their own cgroup limits.
 
 | Resource | Limit |
 | --- | --- |
@@ -104,18 +104,20 @@ plugins {
 - **Performance tradeoff**: Cold starts, cross-process body copies, and synchronous host calls add overhead. V8 helps CPU-heavy scripts, but short scripts may not be faster, and Node.js workers typically use more memory than QuickJS.
 - **API parity and security**: Shares the same Surge APIs, storage, timers, Go HTTP client, outbound policies, and body budgets as QuickJS; `$environment['dae-runtime']` reports `quickjs` or `nodejs`. Node.js workers hide `process`, `require`, native modules, files, and direct network APIs, and ignore `NODE_OPTIONS` and `NODE_PATH`. They use isolated contexts and Node's permission model, but [node:vm is not a security sandbox](https://nodejs.org/api/vm.html) — load only trusted scripts.
 
-#### cgroup v2 memory limits and systemd setup
+#### cgroup v2 memory limits
 
-Node.js prewarming requires a writable cgroup v2 hierarchy with the `memory` controller delegated. Insufficient delegation fails loading rather than falling back to unlimited execution.
+Node.js uses a writable delegated cgroup v2 `memory` controller when available. When the memory controller is unavailable or the kernel cannot start the first worker in its cgroup (`clone3` returns `ENOSYS`), workers inherit dae's cgroup and keep the V8 old-generation limit. In this mode dae applies no worker or pool memory and swap caps, so allocations such as `ArrayBuffer` can increase process memory beyond `memory_limit`. The startup warning and the JSON status field `cgroup_unavailable_reason` explain the fallback. `dae plugins surge status` and `dae plugins status --verbose` show the active limit. Modules with `jq` rules still require cgroup delegation.
 
-| Scope | Memory limit | Swap limit |
+| Scope | Memory limit | Swap limit (when the kernel exposes `memory.swap.max`) |
 | --- | --- | --- |
 | Per worker | `memory.max = 2 × memory_limit + 64 MiB` | `memory.swap.max = 0` |
 | Instance parent pool | `worker_limit × (max_concurrent_scripts + 1)` | `0` |
 
+A kernel without swap support still enforces both RAM limits. In V8-only mode, timeout and shutdown terminate the worker's process group, including children started by a `node_path` wrapper that remain in that group. A wrapper can use `exec node` so that RSS/PSS samples measure Node directly.
+
 - **Accounting**: The extra worker allowance on the parent pool absorbs delayed kernel accounting for exiting processes so slot reuse does not stall. Limits cover V8 heaps, ArrayBuffers, native allocations, and charged kernel memory (not equivalent to RSS/PSS, and excluding dae host bridge buffers; fixed headroom may need calibration for your Node version and workload). Each instance — including old and new generations overlapping during reload — has its own parent pool budget.
-- **systemd and other supervisors**: The repository's systemd unit sets `Delegate=memory` and `DelegateSubgroup=daemon` (requires **systemd 254+**); custom units must set both. Node and `jq` cgroups stay inside their owning service and never cross service, scope, or slice boundaries, so the service's `MemoryMax` still bounds dae, all workers, and reload overlaps. Other process managers must place dae in a leaf group under a writable parent with `memory` enabled; dae does not move its host process.
-- **Process lifecycle and OOM**: Workers join their cgroup at creation. Retirement kills the group, waits for exit, and deletes the group. If cleanup fails, the pool retains ownership, retries in the background, and pauses new work until cleanup finishes (unless shutting down). A kernel OOM kill returns an explicit script error (it may stem from the worker limit, an ancestor limit, or host-wide memory pressure); a replacement spawns after reclamation.
+- **Delegation**: To enable worker and pool caps, place dae in a leaf under a writable delegated parent with `memory` enabled for children. The bundled systemd unit does this with `Delegate=memory` and `DelegateSubgroup=daemon` (**systemd 254+**). With other supervisors, such as OpenWrt's procd, the launcher can prepare the same cgroup layout. Workers stay within the service's cgroup, and its memory limit covers dae, all workers, and reload overlaps.
+- **Process lifecycle and OOM with delegation**: Workers join their worker cgroup at creation. Retirement kills the group, waits for exit, and deletes the group. If cleanup fails, the pool retains ownership, retries in the background, and pauses new work until cleanup finishes (unless shutting down). A kernel OOM kill returns an explicit script error (it may stem from the worker limit, an ancestor limit, or host-wide memory pressure); a replacement spawns after reclamation.
 - **Metrics and status**: `dae plugins surge status` and `dae plugins status --verbose` report busy/idle pool counts, capacity, start/reuse/reclaim/failure counts, RSS/PSS, and cgroup current/peak/limit/OOM-kill stats with sample age. Memory is sampled in the background every 5 seconds into a cache shared with Prometheus (`dae_plugin_surge_nodejs_*`; see [metrics reference](metrics.md#surge)); queries read the cache only. Unsampled processes do not mean zero usage; PSS is better than summed RSS for pool memory. Startup probes use a separate disposable pool excluded from operational counts; the retained prewarmed worker counts as an operational start, and shutdown does not count as failure or idle reclamation.
 
 ### Persistent storage

@@ -159,13 +159,15 @@ func TestPoolFailureCounters(t *testing.T) {
 	if _, err := p.Acquire(t.Context()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected missing runtime, got %v", err)
 	}
-	entries, err := os.ReadDir(p.group.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			t.Fatal("failed spawn retained child group", entry.Name())
+	if p.group != nil {
+		entries, err := os.ReadDir(p.group.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				t.Fatal("failed spawn retained child group", entry.Name())
+			}
 		}
 	}
 	p.path = path

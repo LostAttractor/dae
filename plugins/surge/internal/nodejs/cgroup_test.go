@@ -25,6 +25,12 @@ func TestCgroupExternalMemoryAndRecovery(t *testing.T) {
 	}
 	t.Cleanup(func() { closePool(t, p) })
 	healthy := acquire(t, p)
+	if p.Stats().CgroupUnavailableReason != "" {
+		t.Skip("requires a delegated memory cgroup")
+	}
+	if healthy.worker.Group == nil {
+		t.Fatal("first worker lacks a cgroup")
+	}
 	if err := healthy.Eval(`globalThis.retained=new Uint8Array(52*1024*1024); retained.fill(1);`); err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +38,9 @@ func TestCgroupExternalMemoryAndRecovery(t *testing.T) {
 	w := vm.worker
 	for name, want := range map[string]string{"memory.max": strconv.FormatInt(p.workerMemory, 10), "memory.swap.max": "0", "memory.oom.group": "1"} {
 		data, err := os.ReadFile(filepath.Join(w.Group.Path, name))
+		if name == "memory.swap.max" && errors.Is(err, os.ErrNotExist) {
+			continue // Kernels without a swap controller still enforce memory.max.
+		}
 		if err != nil || strings.TrimSpace(string(data)) != want {
 			t.Fatalf("%s=%q err=%v", name, data, err)
 		}

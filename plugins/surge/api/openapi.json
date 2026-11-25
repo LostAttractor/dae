@@ -535,7 +535,8 @@
             "type": "integer"
           },
           "cgroup_memory_limit_bytes": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Effective pool memory.max, or zero when dae has no pool cgroup."
           },
           "cgroup_oom_kills": {
             "type": "integer"
@@ -543,6 +544,10 @@
           "cgroup_sampled_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "cgroup_unavailable_reason": {
+            "type": "string",
+            "description": "Present when Node.js workers run with only the V8 old-space limit because a delegated memory cgroup is unavailable."
           }
         },
         "required": [
