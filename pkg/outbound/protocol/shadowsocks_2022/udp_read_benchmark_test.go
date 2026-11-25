@@ -39,23 +39,28 @@ func BenchmarkUDPReadFrom(b *testing.B) {
 					}
 					raw := new(repeatingUDPResponses)
 					c := NewUdpConn(raw, conf, block, block, [][]byte{key}, key)
-					body := binary.BigEndian.AppendUint64([]byte{1}, uint64(time.Now().Unix()))
+					body := make([]byte, 9)
+					body[0] = HeaderTypeServerStream
 					body = append(body, c.sessionID[:]...)
 					body = append(body, 0, 0, 1, 127, 0, 0, 1, 0, 53)
 					body = append(body, bytes.Repeat([]byte("x"), size)...)
-					for i := range 256 {
-						server := [8]byte{byte(i%sessions + 1)}
-						header := binary.BigEndian.AppendUint64(server[:], uint64(i/sessions))
-						wire := make([]byte, 16, 16+len(body)+conf.TagLen)
-						block.Encrypt(wire, header)
-						wire = peerCipher(b, key, server[:]).Seal(wire, header[4:], body, nil)
-						raw.packets = append(raw.packets, wire)
-					}
+					raw.packets = make([][]byte, 256)
+					refresh := refreshBenchmarkResponses(b, func() {
+						binary.BigEndian.PutUint64(body[1:9], uint64(time.Now().Unix()))
+						for i := range raw.packets {
+							server := [8]byte{byte(i%sessions + 1)}
+							header := binary.BigEndian.AppendUint64(server[:], uint64(i/sessions))
+							wire := make([]byte, 16, 16+len(body)+conf.TagLen)
+							block.Encrypt(wire, header)
+							raw.packets[i] = peerCipher(b, key, server[:]).Seal(wire, header[4:], body, nil)
+						}
+					})
 					out := make([]byte, size)
 					b.ReportAllocs()
 					b.SetBytes(int64(size))
 					for b.Loop() {
 						if raw.next == 0 {
+							refresh()
 							for i := range c.serverSessions {
 								c.serverSessions[i].initialized = false
 								c.serverSessions[i].latest = 0

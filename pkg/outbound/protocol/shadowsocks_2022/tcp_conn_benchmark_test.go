@@ -7,9 +7,27 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/dae/pkg/outbound/ciphers"
 )
+
+// Regenerate timestamped ciphertext outside the sample before its replay window expires.
+func refreshBenchmarkResponses(b *testing.B, build func()) func() {
+	build()
+	generated := time.Now()
+	return func() {
+		if time.Since(generated) < ciphers.TimestampTolerance/2 {
+			return
+		}
+		b.StopTimer()
+		build()
+		generated = time.Now()
+		b.StartTimer()
+	}
+}
 
 func responseStream(t testing.TB, key, requestSalt, payload []byte, frames int) []byte {
 	t.Helper()
@@ -34,7 +52,10 @@ func BenchmarkTCPReadFrames(b *testing.B) {
 			b.Run(fmt.Sprintf("loopback=%t/bytes=%d", loopback, size), func(b *testing.B) {
 				key := bytes.Repeat([]byte{0x11}, 16)
 				payload := bytes.Repeat([]byte("x"), size)
-				wire := responseStream(b, key, bytes.Repeat([]byte{0x22}, len(key)), payload, 64)
+				var wire atomic.Pointer[[]byte]
+				refresh := refreshBenchmarkResponses(b, func() {
+					wire.Store(new(responseStream(b, key, bytes.Repeat([]byte{0x22}, len(key)), payload, 64)))
+				})
 				var listener net.Listener
 				var server sync.WaitGroup
 				if loopback {
@@ -49,7 +70,7 @@ func BenchmarkTCPReadFrames(b *testing.B) {
 							if err != nil {
 								return
 							}
-							_, err = conn.Write(wire)
+							_, err = conn.Write(*wire.Load())
 							if err == nil {
 								// Closing with the client's request unread would reset the stream.
 								err = conn.(*net.TCPConn).CloseWrite()
@@ -70,7 +91,8 @@ func BenchmarkTCPReadFrames(b *testing.B) {
 				b.ReportAllocs()
 				b.SetBytes(int64(len(buf)))
 				for b.Loop() {
-					raw := &memoryConn{reader: bytes.NewReader(wire)}
+					refresh()
+					raw := &memoryConn{reader: bytes.NewReader(*wire.Load())}
 					var carrier net.Conn = raw
 					if loopback {
 						var err error
