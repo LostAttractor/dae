@@ -36,6 +36,7 @@ type Config struct {
 	MaxBodySize          int64          `plugin:"max_body_size"`
 	MaxConcurrentScripts int            `plugin:"max_concurrent_scripts"`
 	HTTPPolicies         []string       `plugin:"http_policies"`
+	AllowInsecure        bool           `plugin:"allow_insecure"`
 }
 
 const (
@@ -69,6 +70,7 @@ func ParseConfig(section *config_parser.Section) (Config, error) {
 		"max_body_size":          &c.MaxBodySize,
 		"max_concurrent_scripts": &c.MaxConcurrentScripts,
 		"http_policies":          &c.HTTPPolicies,
+		"allow_insecure":         &c.AllowInsecure,
 	}
 	if compiledJSRuntime == "nodejs" {
 		fields["node_path"] = &c.NodePath

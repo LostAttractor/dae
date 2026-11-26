@@ -1,13 +1,13 @@
 package surge
 
 import (
-	"github.com/daeuniverse/dae/component/plugin"
 	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	log "github.com/sirupsen/logrus"
 )
@@ -137,13 +137,14 @@ type DNSResult struct {
 }
 
 type RuntimeOptions struct {
-	NodePath    string
-	NodeWorkers int
-	MemoryLimit int64
-	Timeout     time.Duration
-	StorePath   string
-	GeoIP       plugin.GeoIPService
-	Logger      *log.Entry
+	NodePath      string
+	NodeWorkers   int
+	MemoryLimit   int64
+	Timeout       time.Duration
+	StorePath     string
+	AllowInsecure bool
+	GeoIP         plugin.GeoIPService
+	Logger        *log.Entry
 }
 
 // The engine transfers body ownership to the exchange before releasing results.

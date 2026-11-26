@@ -4,6 +4,7 @@ package surge
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/daeuniverse/dae/component/mitm"
+	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	log "github.com/sirupsen/logrus"
 )
@@ -773,5 +777,141 @@ func TestGeoIPHostCallsUseExecutionContext(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type policyAndInsecureTransport struct {
+	secure   http.RoundTripper
+	insecure http.RoundTripper
+	policies []string
+	used     []string
+}
+
+func (t *policyAndInsecureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.used = append(t.used, "secure")
+	return t.secure.RoundTrip(r)
+}
+
+func (t *policyAndInsecureTransport) RoundTripPolicy(r *http.Request, policy string) (*http.Response, error) {
+	t.policies = append(t.policies, policy)
+	if plugin.HTTPInsecure(r.Context()) {
+		t.used = append(t.used, "policy+insecure")
+		return t.insecure.RoundTrip(r)
+	}
+	t.used = append(t.used, "policy+secure")
+	return t.secure.RoundTrip(r)
+}
+
+func (t *policyAndInsecureTransport) RoundTripInsecure(r *http.Request) (*http.Response, error) {
+	t.used = append(t.used, "insecure")
+	return t.insecure.RoundTrip(r)
+}
+
+func TestConfigAllowInsecureAndRuntimeHTTPInsecure(t *testing.T) {
+	sections, err := config_parser.Parse(`surge { module { 'file:m.sgmodule' } }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := ParseConfig(sections[0])
+	if err != nil || conf.AllowInsecure {
+		t.Fatalf("default allow_insecure: %+v %v", conf, err)
+	}
+	sections, err = config_parser.Parse(`surge { module { 'file:m.sgmodule' } allow_insecure: true }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err = ParseConfig(sections[0])
+	if err != nil || !conf.AllowInsecure {
+		t.Fatalf("allow_insecure true: %+v %v", conf, err)
+	}
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "self-signed-ok")
+	}))
+	defer server.Close()
+
+	secureTransport := http.DefaultTransport.(*http.Transport).Clone()
+	defer secureTransport.CloseIdleConnections()
+	insecureTransport := secureTransport.Clone()
+	insecureTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	defer insecureTransport.CloseIdleConnections()
+
+	tr := &policyAndInsecureTransport{secure: secureTransport, insecure: insecureTransport}
+	client := &http.Client{Transport: tr}
+
+	// Disabled instance rejects insecure: true immediately.
+	rDisabled := testRuntime(t, RuntimeOptions{AllowInsecure: false})
+	_, err = rDisabled.Run(t.Context(), fmt.Sprintf(`
+		let rejected = false;
+		try { $httpClient.get({url: %q, insecure: true}, () => {}); }
+		catch (e) { rejected = e instanceof TypeError; }
+		if (!rejected) throw Error("insecure accepted while disabled");
+		$done();
+	`, server.URL), Invocation{HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enabled instance allows insecure: true (standalone and composed with policy) while keeping default strict.
+	rEnabled := testRuntime(t, RuntimeOptions{AllowInsecure: true})
+	_, err = rEnabled.Run(t.Context(), fmt.Sprintf(`
+		const url = %q;
+		const call = opts => new Promise(resolve => $httpClient.get({url, ...opts}, (error, resp, data) => resolve({error, resp, data})));
+		(async () => {
+			const strict = await call({});
+			if (!strict.error) throw Error("default call skipped TLS verification");
+			const direct = await call({insecure: true});
+			if (direct.error || direct.data !== "self-signed-ok") throw Error("insecure call failed: " + direct.error);
+			const policied = await call({insecure: true, policy: "proxy"});
+			if (policied.error || policied.data !== "self-signed-ok") throw Error("policy+insecure failed: " + policied.error);
+			$done();
+		})();
+	`, server.URL), Invocation{HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tr.policies, []string{"proxy"}) || !reflect.DeepEqual(tr.used, []string{"secure", "insecure", "policy+insecure"}) {
+		t.Fatalf("unexpected transport calls: policies=%v used=%v", tr.policies, tr.used)
+	}
+
+	// Plain client lacking plugin.InsecureTransport fails loudly.
+	plainClient := &http.Client{Transport: secureTransport}
+	_, err = rEnabled.Run(t.Context(), fmt.Sprintf(`
+		$httpClient.get({url: %q, insecure: true}, (error) => {
+			if (typeof error !== "string" || !error.includes("does not support insecure TLS")) {
+				throw Error("expected unsupported insecure error, got: " + error);
+			}
+			$done();
+		});
+	`, server.URL), Invocation{HTTPClient: plainClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// End-to-end integration with real mitm.Host.RoutedHTTPClient (strict verification vs insecure: true).
+	_, _, dial := integrationUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "mitm-self-signed-ok")
+	}))
+	host, err := mitm.New(mitm.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	routedClient, closeRouted := host.RoutedHTTPClient(testUpstream(dial))
+	defer closeRouted()
+	_, err = rEnabled.Run(t.Context(), `
+		const call = opts => new Promise(resolve => $httpClient.get({url: "https://example.com/check", ...opts}, (error, resp, data) => resolve({error, resp, data})));
+		(async () => {
+			const strict = await call({});
+			if (!strict.error) throw Error("strict call accepted untrusted cert");
+			const insecure = await call({insecure: true});
+			if (insecure.error || insecure.data !== "mitm-self-signed-ok") throw Error("mitm insecure failed: " + insecure.error);
+			const strictAgain = await call({});
+			if (!strictAgain.error) throw Error("insecure connection leaked into strict pool");
+			$done();
+		})().catch(e => { setTimeout(() => { throw e; }, 0); });
+	`, Invocation{HTTPClient: routedClient})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

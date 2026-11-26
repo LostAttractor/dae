@@ -93,20 +93,21 @@ func (r *Runtime) Close() error {
 }
 
 type invocationJSON struct {
-	Domain      string            `json:"domain"`
-	CronExp     string            `json:"cronexp"`
-	Trigger     string            `json:"trigger,omitempty"`
-	Request     *messageJSON      `json:"request,omitempty"`
-	Response    *messageJSON      `json:"response,omitempty"`
-	Name        string            `json:"name"`
-	Type        string            `json:"type"`
-	Argument    string            `json:"argument"`
-	ArgumentSet bool              `json:"argumentSet"`
-	Binary      bool              `json:"binary"`
-	FullHeaders bool              `json:"fullHeaders"`
-	StartTime   float64           `json:"startTime"`
-	SessionID   string            `json:"sessionID"`
-	Environment map[string]string `json:"environment"`
+	Domain        string            `json:"domain"`
+	CronExp       string            `json:"cronexp"`
+	Trigger       string            `json:"trigger,omitempty"`
+	Request       *messageJSON      `json:"request,omitempty"`
+	Response      *messageJSON      `json:"response,omitempty"`
+	Name          string            `json:"name"`
+	Type          string            `json:"type"`
+	Argument      string            `json:"argument"`
+	ArgumentSet   bool              `json:"argumentSet"`
+	Binary        bool              `json:"binary"`
+	FullHeaders   bool              `json:"fullHeaders"`
+	StartTime     float64           `json:"startTime"`
+	SessionID     string            `json:"sessionID"`
+	Environment   map[string]string `json:"environment"`
+	AllowInsecure bool              `json:"allowInsecure"`
 }
 
 type messageJSON struct {
@@ -197,7 +198,7 @@ func (r *Runtime) Run(parent context.Context, source string, in Invocation) (res
 		ArgumentSet: in.ArgumentSet || in.Argument != "",
 		Binary:      in.BinaryBodyMode, FullHeaders: in.FullHeaderMode,
 		StartTime: float64(started.UnixMilli()) / 1000, SessionID: sessionID,
-		Environment: r.environment,
+		Environment: r.environment, AllowInsecure: r.opts.AllowInsecure,
 	}, jsontext.AllowInvalidUTF8(true))
 	if err != nil {
 		return nil, err

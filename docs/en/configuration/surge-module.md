@@ -65,6 +65,7 @@ Key path, caching, and security rules:
 | `max_body_size` | `33554432` | Body buffering limit in bytes; scripts can lower it further |
 | `max_concurrent_scripts` | `16` | Shared concurrency slots for rule matching, rewrites, scripts, and diagnostics |
 | `http_policies` | Empty | Comma-separated outbound groups to preload for script HTTP requests (e.g., `proxy,api`); adds no capture or routing rules |
+| `allow_insecure` | `false` | Allows script `$httpClient` requests with `insecure: true` to skip upstream TLS certificate verification (uses isolated connection pools; does not weaken MITM forwarding, `fetch`, or module downloads) |
 | `isolate_lan` | `true` | Isolates LAN script state by trusted MAC by default; overridable per module or script. Local execution always uses the local partition |
 | `store` | `true` | Persists `$persistentStore` to disk; `false` keeps it in instance memory only. Filename is chosen automatically |
 
@@ -334,7 +335,7 @@ domain(httpbin.org) && l4proto(udp) && dport(443) -> block
 
 `$httpClient` and basic `fetch` share host routing, normal TLS verification, and the shared body budget:
 
-- **Outbound `policy`**: Accepts `DIRECT`, `REJECT`, or any loaded dae outbound group. Preload groups used only by scripts via `http_policies: proxy,api` (groups unreferenced by routing are not loaded otherwise). `policy` overrides only the outbound (keeping destination rules, client identity, and mark across redirects); unknown or unavailable groups fail. `policy-descriptor` and `insecure: true` return errors (`insecure: false` keeps normal TLS checks).
+- **Outbound `policy` and `allow_insecure`**: `policy` accepts `DIRECT`, `REJECT`, or any loaded dae outbound group. Preload groups used only by scripts via `http_policies: proxy,api` (groups unreferenced by routing are not loaded otherwise). `policy` overrides only the outbound (keeping destination rules, client identity, and mark across redirects); unknown or unavailable groups fail. `policy-descriptor` returns an error. `$httpClient` `insecure: true` fails by default and is allowed only when `allow_insecure: true` is configured on the instance; it uses isolated TLS connection pools (composable with `policy`) so unverified connections never contaminate verified pools, and does not weaken MITM forwarding, `fetch`, or module downloads (`insecure: false` or omitted always verifies TLS).
 - **Downgrade protection**: Automatic redirects reject HTTPS-to-HTTP downgrades at every hop (including HTTP → HTTPS → HTTP), reporting an error to the callback or Promise. Cross-domain redirects, direct HTTP requests, and HTTP-to-HTTPS upgrades are allowed. `auto-redirect: false` and `redirect: "manual"` return the raw 30x response.
 - **`fetch` support**: Provides `Headers`, `Request`, `Response`, `text()` / `json()` / `arrayBuffer()` / `bytes()`, cloning, `bodyUsed`, `AbortController`, and `AbortSignal.abort()` / `timeout()` (canceling only that request). Responses are fully buffered; `timeout` (seconds) can tighten the remaining script budget (defaults to remaining budget). Cookies are not sent unless `credentials: "include"` (uses current script's CookieJar); `redirect: "manual"` returns 30x and `"error"` refuses redirects. No streaming bodies, `Blob`/`FormData`, CORS, or cache/origin controls; unsupported options fail.
 

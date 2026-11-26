@@ -223,9 +223,10 @@ func buildEngine(ctx context.Context, instanceID string, conf Config, modules []
 		runtime, err = NewRuntime(ctx, RuntimeOptions{
 			NodePath: conf.NodePath, NodeWorkers: conf.MaxConcurrentScripts,
 			MemoryLimit: conf.MemoryLimit, Timeout: conf.ScriptTimeout,
-			StorePath: storePath,
-			GeoIP:     services.GeoIP,
-			Logger:    services.Logger,
+			StorePath:     storePath,
+			AllowInsecure: conf.AllowInsecure,
+			GeoIP:         services.GeoIP,
+			Logger:        services.Logger,
 		})
 		if err != nil {
 			return nil, err

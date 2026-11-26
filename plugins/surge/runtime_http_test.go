@@ -239,7 +239,7 @@ func TestScriptHTTPDecodingErrorsReleaseMemory(t *testing.T) {
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Encoding": {encoding}}, Body: body}, nil
 				})}
 				budget := membuffer.NewBudget(test.budget)
-				message, memory, err := scriptHTTP(t.Context(), client, `{"url":"https://example.com/","method":"GET"}`, test.maxBody, budget)
+				message, memory, err := scriptHTTP(t.Context(), client, `{"url":"https://example.com/","method":"GET"}`, test.maxBody, budget, false)
 				memory.Close()
 				if err == nil || test.wantError != nil && !errors.Is(err, test.wantError) || message != "" {
 					t.Fatalf("error=%v want=%v message=%q", err, test.wantError, message)
@@ -321,7 +321,7 @@ func TestScriptHTTPContextAfterWireEOF(t *testing.T) {
 					timeout, want = 0.01, context.DeadlineExceeded
 				}
 				budget := membuffer.NewBudget(1 << 20)
-				message, memory, err := scriptHTTP(ctx, client, fmt.Sprintf(`{"url":"https://example.com/","method":"GET","timeout":%g}`, timeout), 32<<10, budget)
+				message, memory, err := scriptHTTP(ctx, client, fmt.Sprintf(`{"url":"https://example.com/","method":"GET","timeout":%g}`, timeout), 32<<10, budget, false)
 				memory.Close()
 				if !errors.Is(err, want) || message != "" {
 					t.Fatalf("expired request returned message=%q error=%v, want %v", message, err, want)
@@ -376,7 +376,7 @@ func TestRuntimeHTTPNULTextBodyLimit(t *testing.T) {
 		})}
 		// 16 MiB shared budget is strictly smaller than the 24 MiB 6x JSON-escaped size.
 		budget := membuffer.NewBudget(16 << 20)
-		event, memory, err := scriptHTTP(t.Context(), client, `{"url":"https://example.com/nul","method":"GET"}`, bodyLimit, budget)
+		event, memory, err := scriptHTTP(t.Context(), client, `{"url":"https://example.com/nul","method":"GET"}`, bodyLimit, budget, false)
 		memory.Close()
 		if err != nil {
 			t.Fatalf("4 MiB NUL response failed under 8 MiB limit: %v", err)
@@ -387,7 +387,7 @@ func TestRuntimeHTTPNULTextBodyLimit(t *testing.T) {
 		if budget.Status().Used != 0 {
 			t.Fatalf("leaked budget: %+v", budget.Status())
 		}
-		event, memory, err = scriptHTTP(t.Context(), client, `{"url":"https://example.com/over","method":"GET"}`, bodyLimit, budget)
+		event, memory, err = scriptHTTP(t.Context(), client, `{"url":"https://example.com/over","method":"GET"}`, bodyLimit, budget, false)
 		memory.Close()
 		if !errors.Is(err, membuffer.ErrTooLarge) || event != "" {
 			t.Fatalf("over-limit body: eventLen=%d err=%v, want %v", len(event), err, membuffer.ErrTooLarge)

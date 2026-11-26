@@ -522,8 +522,9 @@
     if (options.policy !== undefined && typeof options.policy !== "string") throw new TypeError("policy must be a string");
     if (options["policy-descriptor"] !== undefined) throw new TypeError("policy-descriptor is not supported");
     if (options.insecure !== undefined && typeof options.insecure !== "boolean") throw new TypeError("insecure must be a boolean");
-    if (options.insecure) throw new TypeError("insecure is not supported");
+    if (options.insecure && !input.allowInsecure) throw new TypeError("insecure is not supported unless allow_insecure is enabled");
     payload.policy = options.policy;
+    payload.insecure = !!options.insecure;
     payload["binary-mode"] = !!options["binary-mode"];
     for (const key of ["auto-redirect", "auto-cookie", "full-header-mode"]) {
       if (options[key] !== undefined && typeof options[key] !== "boolean") throw new TypeError(key + " must be a boolean");

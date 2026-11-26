@@ -65,6 +65,7 @@ plugins {
 | `max_body_size` | `33554432` | 正文缓冲上限（字节）；脚本可进一步缩小 |
 | `max_concurrent_scripts` | `16` | 规则匹配、改写、脚本和诊断共用的并发名额 |
 | `http_policies` | 空 | 预加载供脚本主动请求使用的出站组（逗号分隔，如 `proxy,api`）；不增加捕获或路由规则 |
+| `allow_insecure` | `false` | 是否允许脚本 `$httpClient` 携带 `insecure: true` 跳过上游 TLS 证书校验（使用独立连接池，不影响 MITM 转发、`fetch` 或模块下载的 TLS 校验） |
 | `isolate_lan` | `true` | 默认按可信 MAC 隔离 LAN 脚本状态；可按模块或脚本覆盖。本机始终使用本机分区 |
 | `store` | `true` | 是否持久化 `$persistentStore`；`false` 仅保存在实例内存中，文件名自动确定 |
 
@@ -334,7 +335,7 @@ domain(httpbin.org) && l4proto(udp) && dport(443) -> block
 
 `$httpClient` 和基础 `fetch` 共用宿主路由、正常 TLS 校验与共享正文预算：
 
-- **出站 `policy`**：可填 `DIRECT`、`REJECT` 或已加载的 dae 出站组。仅脚本使用的组须在实例中写 `http_policies: proxy,api` 预加载（未被路由引用的组默认不加载）。`policy` 只覆写该主动请求的出站（保留目的地址规则、客户端身份和 mark，并在重定向时沿用）；未知或不可用组报错。`policy-descriptor` 和 `insecure: true` 明确报错，`insecure: false` 保持正常 TLS 校验。
+- **出站 `policy` 与 `allow_insecure`**：`policy` 可填 `DIRECT`、`REJECT` 或已加载的 dae 出站组。仅脚本使用的组须在实例中写 `http_policies: proxy,api` 预加载（未被路由引用的组默认不加载）。`policy` 只覆写该主动请求的出站（保留目的地址规则、客户端身份和 mark，并在重定向时沿用）；未知或不可用组报错。`policy-descriptor` 明确报错。`$httpClient` 的 `insecure: true` 默认报错，仅在实例配置 `allow_insecure: true` 时允许跳过该次请求的 TLS 校验，并使用独立的 TLS 连接池（可与 `policy` 组合），不污染正常校验连接池，也不影响 MITM 上游转发、`fetch` 或模块下载；`insecure: false` 或省略始终正常校验 TLS。
 - **重定向防降级**：自动重定向逐跳禁止 HTTPS 降级到 HTTP（包括 HTTP → HTTPS → HTTP），拒绝时通过回调或 Promise 报错。跨域重定向、直连 HTTP 和 HTTP 升 HTTPS 均放行；`auto-redirect: false` 与 `redirect: "manual"` 返回原始 30x 响应。
 - **`fetch` 能力**：支持 `Headers`、`Request`、`Response`、`text()` / `json()` / `arrayBuffer()` / `bytes()`、复制、`bodyUsed`、`AbortController` 和 `AbortSignal.abort()` / `timeout()`（只取消对应请求）。响应完整缓冲后交付；`timeout`（秒）可进一步收紧脚本剩余预算（默认用剩余预算）。默认不带 Cookie，`credentials: "include"` 使用本次脚本的 CookieJar；`redirect: "manual"` 返回 30x，`"error"` 拒绝跟随。不支持流式正文、`Blob`/`FormData`、CORS 或缓存/来源控制，不支持的选项会报错。
 

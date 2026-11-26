@@ -33,6 +33,7 @@ type scriptHTTPOptions struct {
 	FullHeaders  bool        `json:"full-header-mode"`
 	BinaryMode   bool        `json:"binary-mode"`
 	Policy       string      `json:"policy"`
+	Insecure     bool        `json:"insecure"`
 	Fetch        bool        `json:"fetch"`
 }
 
@@ -71,7 +72,7 @@ func (s *scriptExecution) startHTTP(id int, spec string) error {
 	s.httpCancels[id] = cancel
 	s.httpWorkers.Go(func() {
 		defer cancel()
-		data, memory, err := scriptHTTPWithJar(ctx, s.client, s.cookieJar, spec, min(s.runtime.opts.MemoryLimit/4, 32<<20), s.bodyMemory)
+		data, memory, err := scriptHTTPWithJar(ctx, s.client, s.cookieJar, spec, min(s.runtime.opts.MemoryLimit/4, 32<<20), s.bodyMemory, s.runtime.opts.AllowInsecure)
 		if err != nil {
 			failure, _ := jsonv2.Marshal(scriptHTTPErrorJSON{Error: err.Error()}, jsontext.AllowInvalidUTF8(true))
 			data = string(failure)
@@ -85,11 +86,11 @@ func (s *scriptExecution) startHTTP(id int, spec string) error {
 	return nil
 }
 
-func scriptHTTP(ctx context.Context, client *http.Client, spec string, maxBody int64, budget *membuffer.Budget) (string, membuffer.Reservation, error) {
-	return scriptHTTPWithJar(ctx, client, nil, spec, maxBody, budget)
+func scriptHTTP(ctx context.Context, client *http.Client, spec string, maxBody int64, budget *membuffer.Budget, allowInsecure bool) (string, membuffer.Reservation, error) {
+	return scriptHTTPWithJar(ctx, client, nil, spec, maxBody, budget, allowInsecure)
 }
 
-func scriptHTTPWithJar(ctx context.Context, client *http.Client, getJar func() http.CookieJar, spec string, maxBody int64, budget *membuffer.Budget) (string, membuffer.Reservation, error) {
+func scriptHTTPWithJar(ctx context.Context, client *http.Client, getJar func() http.CookieJar, spec string, maxBody int64, budget *membuffer.Budget, allowInsecure bool) (string, membuffer.Reservation, error) {
 	options := scriptHTTPOptions{AutoRedirect: true, AutoCookie: true}
 	if err := jsonv2.Unmarshal(unsafeBytes(spec), &options, jsontext.AllowInvalidUTF8(true)); err != nil {
 		return "", membuffer.Reservation{}, err
@@ -133,6 +134,15 @@ func scriptHTTPWithJar(ctx context.Context, client *http.Client, getJar func() h
 			return "", membuffer.Reservation{}, errors.New("HTTP client does not support policy selection")
 		}
 		transport = plugin.PolicyRoundTripper(transport, options.Policy)
+	}
+	if options.Insecure {
+		if !allowInsecure {
+			return "", membuffer.Reservation{}, errors.New("insecure HTTP requests require allow_insecure: true")
+		}
+		transport, err = plugin.InsecureRoundTripper(transport)
+		if err != nil {
+			return "", membuffer.Reservation{}, fmt.Errorf("HTTP client does not support insecure TLS: %w", err)
+		}
 	}
 	requestClient.Transport = transport
 	if !options.AutoCookie {
