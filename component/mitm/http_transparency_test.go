@@ -33,7 +33,7 @@ func passthroughClients(t testing.TB, downstream, upstream string, handler http.
 		transport := h.http3Transport(func(context.Context, string) (net.PacketConn, net.Addr, error) {
 			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 			return conn, peer, err
-		})
+		}, false)
 		t.Cleanup(func() { _ = transport.Close() })
 		intercepted, _, _ = http3TestClient(t, h, roots, "example.com", peer)
 		return &http.Client{Transport: transport, Timeout: 3 * time.Second}, intercepted
@@ -49,7 +49,7 @@ func passthroughClients(t testing.TB, downstream, upstream string, handler http.
 	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, backend.Listener.Addr().String())
 	}
-	transport := h.httpTransport(dial)
+	transport := h.httpTransport(dial, false)
 	t.Cleanup(transport.CloseIdleConnections)
 	intercepted, _ = tcpDrainClient(t, h, roots, downstream, testUpstream(dial))
 	if downstream == "h1" {

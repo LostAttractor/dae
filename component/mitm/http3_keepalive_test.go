@@ -83,7 +83,7 @@ func TestHTTP3IdleConnectionLifetime(t *testing.T) {
 	transport := host.http3Transport(func(context.Context, string) (net.PacketConn, net.Addr, error) {
 		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		return conn, peer, err
-	})
+	}, false)
 	defer transport.Close()
 	transport.IdleConnTimeout = 100 * time.Millisecond
 	transport.QUICConfig.KeepAlivePeriod = 50 * time.Millisecond
@@ -150,7 +150,7 @@ func TestHTTP3RejectedConnectionsBecomeIdle(t *testing.T) {
 	transport := host.http3Transport(func(context.Context, string) (net.PacketConn, net.Addr, error) {
 		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		return conn, peer, err
-	})
+	}, false)
 	defer transport.Close()
 	transport.IdleConnTimeout = 100 * time.Millisecond
 	transport.QUICConfig.KeepAlivePeriod = 50 * time.Millisecond

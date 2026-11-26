@@ -57,11 +57,11 @@ func TestPlannedTransportConcurrentResponseCleanup(t *testing.T) {
 				var closes atomic.Int32
 				pool := &routePool{refs: 2, used: 1} // Cache and an active response.
 				p := &plannedTransport{
-					pools: map[string]*routePool{"active": pool},
+					pools: map[routePoolKey]*routePool{{key: "active"}: pool},
 					owned: map[*routePool]func(){pool: func() { closes.Add(1) }},
 				}
 				if evicted {
-					delete(p.pools, "active")
+					delete(p.pools, routePoolKey{key: "active"})
 					if closePool := p.releaseLocked(pool); closePool != nil {
 						t.Fatal("eviction closed an active response")
 					}

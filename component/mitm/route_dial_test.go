@@ -143,7 +143,7 @@ func TestHTTP3PreparedConnectionSurvivesPoolEviction(t *testing.T) {
 	host := testHost(t, Options{UpstreamTLSConfig: &tls.Config{RootCAs: roots}})
 	transport := host.plannedTransport(func(*http.Request) (UpstreamPlan, error) { return first, nil }, true)
 	defer transport.close()
-	firstPool, err := transport.acquire(first)
+	firstPool, err := transport.acquire(first, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,13 +161,13 @@ func TestHTTP3PreparedConnectionSurvivesPoolEviction(t *testing.T) {
 		for i := range 33 {
 			churn := fallback
 			churn.Key = fmt.Sprintf("other-%d", i)
-			pool, err := transport.acquire(churn)
+			pool, err := transport.acquire(churn, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			transport.release(pool)
 		}
-		replacement, acquireErr := transport.acquire(fallback)
+		replacement, acquireErr := transport.acquire(fallback, false)
 		if acquireErr != nil {
 			t.Fatal(acquireErr)
 		}
@@ -215,7 +215,7 @@ func TestRouteEmptyFallbackPoolRediscoversBeforeSending(t *testing.T) {
 		return UpstreamPlan{Key: "IPv6", Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unreachable") }, Next: func(context.Context) (UpstreamPlan, error) { return fallback, nil }}, nil
 	}, false)
 	defer transport.close()
-	empty, err := transport.acquire(fallback)
+	empty, err := transport.acquire(fallback, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestRouteRedialsWhenPreparedConnectionIsTaken(t *testing.T) {
 		// Another waiter on the selected pool consumes the raced connection.
 		transport.mu.Lock()
 		var taken []*connectedRoute
-		if pool := transport.pools["IPv4"]; pool != nil {
+		if pool := transport.pools[routePoolKey{key: "IPv4"}]; pool != nil {
 			taken, pool.prepared = pool.prepared, nil
 		}
 		transport.mu.Unlock()
@@ -335,11 +335,11 @@ func TestPreparedRouteCleanup(t *testing.T) {
 			first := UpstreamPlan{Key: "IPv6", Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unreachable") }, Next: func(context.Context) (UpstreamPlan, error) { return fallback, nil }}
 			transport := new(Host).plannedTransport(nil, false)
 			defer transport.close()
-			initial, err := transport.acquire(first)
+			initial, err := transport.acquire(first, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			selection := newRouteDial(t.Context(), first, nil)
+			selection := newRouteDial(t.Context(), first, false, nil)
 			_, err = selection.connect(t.Context(), transport, initial, func(ctx context.Context, pool *routePool) (*connectedRoute, error) {
 				c, err := pool.plan.Dial(ctx, "tcp", "example.com:80")
 				return &connectedRoute{pool: pool, stream: c}, err
@@ -373,7 +373,7 @@ func TestHTTP3EvictedDialCancellation(t *testing.T) {
 		return UpstreamPlan{}, io.EOF
 	}}
 	transport := new(Host).plannedTransport(func(*http.Request) (UpstreamPlan, error) { return first, nil }, true)
-	pool, err := transport.acquire(first)
+	pool, err := transport.acquire(first, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestHTTP3EvictedDialCancellation(t *testing.T) {
 	for i := range 33 {
 		plan := first
 		plan.Key = fmt.Sprintf("other-%d", i)
-		other, err := transport.acquire(plan)
+		other, err := transport.acquire(plan, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -446,15 +446,15 @@ func TestRouteCacheMissExcludesReplacedPool(t *testing.T) {
 		// Each selection finds a new pool without connections under the key.
 		transport.mu.Lock()
 		var closeOld func()
-		if old := transport.pools["IPv4"]; old != nil {
-			delete(transport.pools, "IPv4")
+		if old := transport.pools[routePoolKey{key: "IPv4"}]; old != nil {
+			delete(transport.pools, routePoolKey{key: "IPv4"})
 			closeOld = transport.releaseLocked(old)
 		}
 		transport.mu.Unlock()
 		if closeOld != nil {
 			closeOld()
 		}
-		pool, err := transport.acquire(UpstreamPlan{Key: "IPv4", Dial: dial})
+		pool, err := transport.acquire(UpstreamPlan{Key: "IPv4", Dial: dial}, false)
 		if err == nil {
 			transport.release(pool)
 		}

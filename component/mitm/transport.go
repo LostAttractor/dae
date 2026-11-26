@@ -14,7 +14,21 @@ import (
 	"github.com/daeuniverse/quic-go/http3"
 )
 
-func (h *Host) httpTransport(dial DialContext) *http.Transport {
+func (h *Host) upstreamTLSConfig(insecure bool) *tls.Config {
+	if h.options.UpstreamTLSConfig == nil {
+		if !insecure {
+			return nil
+		}
+		return &tls.Config{InsecureSkipVerify: true}
+	}
+	cfg := h.options.UpstreamTLSConfig.Clone()
+	if insecure {
+		cfg.InsecureSkipVerify = true
+	}
+	return cfg
+}
+
+func (h *Host) httpTransport(dial DialContext, insecure bool) *http.Transport {
 	if dial != nil {
 		connect := dial
 		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -34,18 +48,17 @@ func (h *Host) httpTransport(dial DialContext) *http.Transport {
 		IdleConnTimeout:        90 * time.Second,
 		MaxIdleConnsPerHost:    8,
 		MaxResponseHeaderBytes: 1 << 20,
-	}
-	if h.options.UpstreamTLSConfig != nil {
-		transport.TLSClientConfig = h.options.UpstreamTLSConfig.Clone()
+		TLSClientConfig:        h.upstreamTLSConfig(insecure),
 	}
 	return transport
 }
 
-func (h *Host) http3Transport(dial DialPacketContext) *http3Upstream {
+func (h *Host) http3Transport(dial DialPacketContext, insecure bool) *http3Upstream {
 	transport := &http3.Transport{
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 1 << 20,
 		IdleConnTimeout:        90 * time.Second,
+		TLSClientConfig:        h.upstreamTLSConfig(insecure),
 		QUICConfig: &quic.Config{
 			HandshakeIdleTimeout: 10 * time.Second,
 			MaxIdleTimeout:       90 * time.Second,
@@ -54,9 +67,6 @@ func (h *Host) http3Transport(dial DialPacketContext) *http3Upstream {
 			KeepAlivePeriod:    10 * time.Second,
 			MaxIncomingStreams: -1,
 		},
-	}
-	if h.options.UpstreamTLSConfig != nil {
-		transport.TLSClientConfig = h.options.UpstreamTLSConfig.Clone()
 	}
 	closeCtx, cancel := context.WithCancel(context.Background())
 	upstream := &http3Upstream{

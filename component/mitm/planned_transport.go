@@ -59,6 +59,11 @@ func planUpstream(planner UpstreamPlanner, request *http.Request, packet bool) (
 	return plan, nil
 }
 
+type routePoolKey struct {
+	key      string
+	insecure bool
+}
+
 type plannedTransport struct {
 	host   *Host
 	packet bool
@@ -66,13 +71,19 @@ type plannedTransport struct {
 	mu     sync.Mutex
 	closed bool
 	serial uint64
-	pools  map[string]*routePool
+	pools  map[routePoolKey]*routePool
 	owned  map[*routePool]func()
 }
+
+var (
+	_ plugin.PolicyTransport   = (*plannedTransport)(nil)
+	_ plugin.InsecureTransport = (*plannedTransport)(nil)
+)
 
 type routePool struct {
 	transport   http.RoundTripper
 	plan        UpstreamPlan
+	insecure    bool
 	prepared    []*connectedRoute // Guarded by plannedTransport.mu.
 	connectQUIC func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error)
 	used        uint64
@@ -80,11 +91,15 @@ type routePool struct {
 	refs int
 }
 
+func (p *routePool) poolKey() routePoolKey {
+	return routePoolKey{key: p.plan.Key, insecure: p.insecure}
+}
+
 func (h *Host) plannedTransport(plan UpstreamPlanner, packet bool) *plannedTransport {
 	return &plannedTransport{
 		host: h, packet: packet,
 		plan:  func(r *http.Request) (UpstreamPlan, error) { return planUpstream(plan, r, packet) },
-		pools: make(map[string]*routePool), owned: make(map[*routePool]func()),
+		pools: make(map[routePoolKey]*routePool), owned: make(map[*routePool]func()),
 	}
 }
 
@@ -103,33 +118,41 @@ func NewRoutedHTTPClient(plan UpstreamPlanner) (*http.Client, func()) {
 }
 
 func (p *plannedTransport) RoundTripPolicy(request *http.Request, policy string) (*http.Response, error) {
-	return p.RoundTrip(request.WithContext(plugin.WithHTTPPolicy(request.Context(), policy)))
+	return p.roundTripLoop(request.WithContext(plugin.WithHTTPPolicy(request.Context(), policy)), plugin.HTTPInsecure(request.Context()))
+}
+
+func (p *plannedTransport) RoundTripInsecure(request *http.Request) (*http.Response, error) {
+	return p.roundTripLoop(request, true)
 }
 
 func (p *plannedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	var exclude map[string]bool
+	return p.roundTripLoop(request, false)
+}
+
+func (p *plannedTransport) roundTripLoop(request *http.Request, insecure bool) (*http.Response, error) {
+	var exclude map[routePoolKey]bool
 	for {
-		response, missed, err := p.roundTrip(request, exclude)
-		if missed == "" {
+		response, missed, err := p.roundTrip(request, insecure, exclude)
+		if missed.key == "" {
 			return response, err
 		}
 		// A cached route can be busy or expire between selection and use.
 		// Rediscover all candidates, without selecting that key's pool again.
 		// Only such cache selections miss, so each key misses at most once.
 		if exclude == nil {
-			exclude = make(map[string]bool)
+			exclude = make(map[routePoolKey]bool)
 		}
 		exclude[missed] = true
 	}
 }
 
-func (p *plannedTransport) roundTrip(request *http.Request, exclude map[string]bool) (*http.Response, string, error) {
+func (p *plannedTransport) roundTrip(request *http.Request, insecure bool, exclude map[routePoolKey]bool) (*http.Response, routePoolKey, error) {
 	plan, err := p.plan(request)
 	if err != nil {
 		if request.Body != nil {
 			_ = request.Body.Close()
 		}
-		return nil, "", err
+		return nil, routePoolKey{}, err
 	}
 	if plan.Close != nil {
 		defer plan.Close()
@@ -144,16 +167,16 @@ func (p *plannedTransport) roundTrip(request *http.Request, exclude map[string]b
 	}()
 	var selection *routeDial
 	if plan.Next != nil {
-		selection = newRouteDial(request.Context(), plan, exclude)
+		selection = newRouteDial(request.Context(), plan, insecure, exclude)
 		defer selection.close(p)
 		request = request.WithContext(context.WithValue(request.Context(), routeDialKey{}, selection))
 	}
-	pool, err = p.acquire(plan)
+	pool, err = p.acquire(plan, insecure)
 	if err != nil {
 		if request.Body != nil {
 			_ = request.Body.Close()
 		}
-		return nil, "", err
+		return nil, routePoolKey{}, err
 	}
 	cachedOnly := false
 	for {
@@ -186,16 +209,16 @@ func (p *plannedTransport) roundTrip(request *http.Request, exclude map[string]b
 			} else {
 				response.Body = wrapped
 			}
-			return response, "", nil
+			return response, routePoolKey{}, nil
 		}
 		if miss {
-			return nil, pool.plan.Key, nil
+			return nil, pool.poolKey(), nil
 		}
 		if !retry {
 			if p.packet {
 				err = markHTTP3ConnectionFailure(err, err)
 			}
-			return response, "", err
+			return response, routePoolKey{}, err
 		}
 		next := changed.pool
 		if next.plan.Check != nil {
@@ -204,11 +227,11 @@ func (p *plannedTransport) roundTrip(request *http.Request, exclude map[string]b
 					body.commit()
 					_ = body.Close()
 				}
-				return nil, "", err
+				return nil, routePoolKey{}, err
 			}
 		}
 		if !p.retain(next) {
-			return nil, next.plan.Key, nil
+			return nil, next.poolKey(), nil
 		}
 		p.release(pool)
 		pool = next
@@ -276,25 +299,26 @@ func (b *routeAttemptBody) Close() error {
 // acquire owns planning and cache lookup. A successful acquisition transfers
 // request-body closure to the underlying transport and leases its pool until
 // the response finishes (or RoundTrip fails).
-func (p *plannedTransport) acquire(plan UpstreamPlan) (*routePool, error) {
+func (p *plannedTransport) acquire(plan UpstreamPlan, insecure bool) (*routePool, error) {
 	if plan.Check != nil {
 		if err := plan.Check(); err != nil {
 			return nil, err
 		}
 	}
+	poolKey := routePoolKey{key: plan.Key, insecure: insecure}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, net.ErrClosed
 	}
 	p.serial++
-	pool := p.pools[plan.Key]
+	pool := p.pools[poolKey]
 	var closeEvicted func()
 	if pool == nil {
 		// Retired pools remain owned until their active response bodies finish.
 		// In particular, evicting an HTTP/3 pool must not abort other streams.
 		if len(p.pools) >= 32 {
-			var oldestKey string
+			var oldestKey routePoolKey
 			oldest := p.serial
 			for key, entry := range p.pools {
 				if entry.used < oldest {
@@ -306,7 +330,7 @@ func (p *plannedTransport) acquire(plan UpstreamPlan) (*routePool, error) {
 			closeEvicted = p.releaseLocked(entry)
 		}
 		plan.Next, plan.Close = nil, nil
-		pool = &routePool{refs: 1, plan: plan} // Cache reference.
+		pool = &routePool{refs: 1, plan: plan, insecure: insecure} // Cache reference.
 		var closePool func()
 		if p.packet {
 			dial := plan.DialPacket
@@ -316,7 +340,7 @@ func (p *plannedTransport) acquire(plan UpstreamPlan) (*routePool, error) {
 					err = &upstreamDialError{err}
 				}
 				return conn, peer, err
-			})
+			}, insecure)
 			pool.connectQUIC = transport.Dial
 			transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
 				conn, err := p.dialQUIC(ctx, pool, address, tlsConfig, config)
@@ -333,10 +357,10 @@ func (p *plannedTransport) acquire(plan UpstreamPlan) (*routePool, error) {
 					err = &upstreamDialError{err}
 				}
 				return conn, err
-			})
+			}, insecure)
 			pool.transport, closePool = transport, transport.CloseIdleConnections
 		}
-		p.pools[plan.Key] = pool
+		p.pools[poolKey] = pool
 		p.owned[pool] = closePool
 	}
 	pool.used, pool.refs = p.serial, pool.refs+1

@@ -251,7 +251,7 @@ func TestHTTP3UpstreamRequestCancellation(t *testing.T) {
 			transport := host.http3Transport(func(context.Context, string) (net.PacketConn, net.Addr, error) {
 				conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 				return conn, upstream, err
-			})
+			}, false)
 			defer transport.Close()
 			ctx := t.Context()
 			if delayedHeaders {
@@ -297,7 +297,7 @@ func TestHTTP3SlowUploadAndEarlyResponse(t *testing.T) {
 			transport := host.http3Transport(func(context.Context, string) (net.PacketConn, net.Addr, error) {
 				conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 				return conn, upstream, err
-			})
+			}, false)
 			defer transport.Close()
 			reader, writer := io.Pipe()
 			defer reader.Close()
@@ -357,7 +357,7 @@ func TestHTTP3UpstreamPreservesPacketDialerSemantics(t *testing.T) {
 	host := testHost(t, Options{UpstreamTLSConfig: &tls.Config{RootCAs: roots}})
 	transport := host.http3Transport(func(context.Context, string) (net.PacketConn, net.Addr, error) {
 		return packets, peer, nil
-	})
+	}, false)
 	defer transport.Close()
 	req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
 	resp, err := (&http.Client{Transport: transport, Timeout: 3 * time.Second}).Do(req)

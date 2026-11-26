@@ -50,17 +50,18 @@ func (r *connectedRoute) close() {
 // Selection owns a pool reference until RoundTrip has acquired its own. The
 // pool owns prepared connections; any waiter may consume one exactly once.
 type routeDial struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	first   UpstreamPlan
-	exclude map[string]bool // Plan keys whose cache-only attempt missed.
-	result  *connectedRoute
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	first    UpstreamPlan
+	insecure bool
+	exclude  map[routePoolKey]bool // Plan keys whose cache-only attempt missed.
+	result   *connectedRoute
 }
 
-func newRouteDial(ctx context.Context, first UpstreamPlan, exclude map[string]bool) *routeDial {
+func newRouteDial(ctx context.Context, first UpstreamPlan, insecure bool, exclude map[routePoolKey]bool) *routeDial {
 	ctx, cancel := context.WithCancel(ctx)
-	return &routeDial{ctx: ctx, cancel: cancel, first: first, exclude: exclude}
+	return &routeDial{ctx: ctx, cancel: cancel, first: first, insecure: insecure, exclude: exclude}
 }
 
 func (d *routeDial) close(p *plannedTransport) {
@@ -117,9 +118,10 @@ func (d *routeDial) connect(parent context.Context, p *plannedTransport, current
 					return nil, err
 				}
 			}
+			poolKey := routePoolKey{key: plan.Key, insecure: d.insecure}
 			p.mu.Lock()
-			cached := p.pools[plan.Key]
-			if cached != nil && cached != current && !d.exclude[plan.Key] {
+			cached := p.pools[poolKey]
+			if cached != nil && cached != current && !d.exclude[poolKey] {
 				cached.refs++
 			} else {
 				cached = nil
@@ -128,7 +130,7 @@ func (d *routeDial) connect(parent context.Context, p *plannedTransport, current
 			if cached != nil {
 				return &connectedRoute{pool: cached}, nil
 			}
-			pool, err := p.acquire(plan)
+			pool, err := p.acquire(plan, d.insecure)
 			if err != nil {
 				return nil, err
 			}

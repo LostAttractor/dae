@@ -28,7 +28,7 @@ func TestHTTP3UpstreamCloseAfterStreamReset(t *testing.T) {
 	transport := host.http3Transport(func(ctx context.Context, _ string) (net.PacketConn, net.Addr, error) {
 		conn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 		return conn, peer, err
-	})
+	}, false)
 	connections := make(chan *quic.Conn, 2)
 	dial := transport.Dial
 	transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
@@ -89,7 +89,7 @@ func TestHTTP3UpstreamCloseDuringDial(t *testing.T) {
 		// Model an outbound that has just opened its socket as Close cancels
 		// the dial. The late resource must still be released before Close returns.
 		return packets, packets.LocalAddr(), nil
-	})
+	}, false)
 	t.Cleanup(func() { _ = transport.Close() })
 	requestDone := make(chan error, 1)
 	go func() {
