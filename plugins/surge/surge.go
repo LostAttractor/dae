@@ -36,6 +36,177 @@ type EngineOptions struct {
 	Logger               *log.Entry
 }
 
+type connHeaderRewrite struct {
+	module string
+	index  int
+	rule   *HeaderRewrite
+}
+
+type connBodyRewrite struct {
+	module string
+	index  int
+	rule   *BodyRewrite
+}
+
+type connScript struct {
+	module *Module
+	script *Script
+}
+
+type connRules struct {
+	reqBodies  []connBodyRewrite
+	respBodies []connBodyRewrite
+}
+
+const (
+	hasReqHeaders uint8 = 1 << iota
+	hasRespHeaders
+	hasURLRewrites
+	hasMapLocals
+	hasReqBodies
+	hasRespBodies
+	hasReqScripts
+	hasRespScripts
+)
+
+type moduleRuleIndex struct {
+	module      *Module
+	reqHeaders  []connHeaderRewrite
+	respHeaders []connHeaderRewrite
+	bodyRules   connRules
+	reqScripts  []connScript
+	respScripts []connScript
+	flags       uint8
+}
+
+var (
+	emptyConnRules   connRules
+	emptyModuleRules = []*moduleRuleIndex{}
+)
+
+func buildModuleRuleIndex(m *Module) *moduleRuleIndex {
+	idx := &moduleRuleIndex{module: m}
+	for i := range m.HeaderRewrites {
+		rule := &m.HeaderRewrites[i]
+		entry := connHeaderRewrite{module: m.Name, index: i + 1, rule: rule}
+		if rule.Type == "http-request" {
+			idx.reqHeaders = append(idx.reqHeaders, entry)
+		} else if rule.Type == "http-response" {
+			idx.respHeaders = append(idx.respHeaders, entry)
+		}
+	}
+	for i := range m.BodyRewrites {
+		rule := &m.BodyRewrites[i]
+		entry := connBodyRewrite{module: m.Name, index: i + 1, rule: rule}
+		if rule.Type == "http-request" {
+			idx.bodyRules.reqBodies = append(idx.bodyRules.reqBodies, entry)
+		} else if rule.Type == "http-response" {
+			idx.bodyRules.respBodies = append(idx.bodyRules.respBodies, entry)
+		}
+	}
+	for i := range m.Scripts {
+		s := &m.Scripts[i]
+		if s.Type == "http-request" {
+			idx.reqScripts = append(idx.reqScripts, connScript{module: m, script: s})
+		} else if s.Type == "http-response" {
+			idx.respScripts = append(idx.respScripts, connScript{module: m, script: s})
+		}
+	}
+	if len(idx.reqHeaders) != 0 {
+		idx.flags |= hasReqHeaders
+	}
+	if len(idx.respHeaders) != 0 {
+		idx.flags |= hasRespHeaders
+	}
+	if len(idx.bodyRules.reqBodies) != 0 {
+		idx.flags |= hasReqBodies
+	}
+	if len(idx.bodyRules.respBodies) != 0 {
+		idx.flags |= hasRespBodies
+	}
+	if len(idx.reqScripts) != 0 {
+		idx.flags |= hasReqScripts
+	}
+	if len(idx.respScripts) != 0 {
+		idx.flags |= hasRespScripts
+	}
+	return idx
+}
+
+func buildModuleRuleIndexes(modules []*Module) []*moduleRuleIndex {
+	if len(modules) == 0 {
+		return nil
+	}
+	indexes := make([]*moduleRuleIndex, len(modules))
+	for i, m := range modules {
+		indexes[i] = buildModuleRuleIndex(m)
+	}
+	return indexes
+}
+
+func moduleRuleFlags(indexes []*moduleRuleIndex) uint8 {
+	var flags uint8
+	for _, idx := range indexes {
+		flags |= idx.flags
+		if len(idx.module.URLRewrites) != 0 {
+			flags |= hasURLRewrites
+		}
+		if len(idx.module.MapLocals) != 0 {
+			flags |= hasMapLocals
+		}
+	}
+	return flags
+}
+
+func (e *Engine) activeModuleRules() ([]*moduleRuleIndex, uint8) {
+	if e.conn != nil {
+		return e.conn, e.connFlags
+	}
+	indexes := buildModuleRuleIndexes(e.options.Modules)
+	return indexes, moduleRuleFlags(indexes)
+}
+
+func (e *Engine) activeConnRules() *connRules {
+	if e.conn != nil {
+		var single *moduleRuleIndex
+		count := 0
+		for _, idx := range e.conn {
+			if len(idx.bodyRules.reqBodies) != 0 || len(idx.bodyRules.respBodies) != 0 {
+				single = idx
+				count++
+			}
+		}
+		if count == 0 {
+			return &emptyConnRules
+		}
+		if count == 1 {
+			return &single.bodyRules
+		}
+		combined := &connRules{}
+		for _, idx := range e.conn {
+			combined.reqBodies = append(combined.reqBodies, idx.bodyRules.reqBodies...)
+			combined.respBodies = append(combined.respBodies, idx.bodyRules.respBodies...)
+		}
+		return combined
+	}
+	if len(e.options.Modules) == 0 {
+		return &emptyConnRules
+	}
+	r := &connRules{}
+	for _, m := range e.options.Modules {
+		for i := range m.BodyRewrites {
+			rule := &m.BodyRewrites[i]
+			entry := connBodyRewrite{module: m.Name, index: i + 1, rule: rule}
+			if rule.Type == "http-request" {
+				r.reqBodies = append(r.reqBodies, entry)
+			} else if rule.Type == "http-response" {
+				r.respBodies = append(r.respBodies, entry)
+			}
+		}
+	}
+	return r
+}
+
 // Engine applies module rules to intercepted traffic and runs background script tasks.
 // Client selection and outbound routing are supplied by the host.
 // Engines must be initialized with NewEngine.
@@ -43,6 +214,9 @@ type Engine struct {
 	options        EngineOptions
 	slots          chan struct{}
 	releaseSlot    func()
+	moduleRules    []*moduleRuleIndex
+	conn           []*moduleRuleIndex
+	connFlags      uint8
 	dnsIndex       *dnsHostIndex
 	metrics        *engineMetrics
 	tasks          *taskRunner
@@ -112,6 +286,7 @@ func newEngine(ctx context.Context, o EngineOptions) (_ *Engine, err error) {
 			break
 		}
 	}
+	e.moduleRules = buildModuleRuleIndexes(e.options.Modules)
 	e.dnsIndex = buildDNSHostIndex(e.options.Modules)
 	e.resourceStatus = new(atomic.Pointer[resourceStatus])
 	e.commitResources(e.options.Modules)
@@ -160,15 +335,67 @@ func prepareBodyRewrites(parent context.Context, modules []*Module, pool *jq.Poo
 
 // forConnection fixes HTTP processing to modules that allow the intercepted
 // destination. Rewrites cannot activate a different module by changing URL or
-// Host. The connection shares the engine's runtime and concurrency limit.
+// Host. The connection shares the engine's runtime, concurrency limit, and
+// prebuilt immutable per-module rule indices.
 func (e *Engine) forConnection(host string, port uint16) *Engine {
 	scoped := *e
-	scoped.options.Modules = nil
-	for _, module := range e.options.Modules {
-		if module.matchConnection(host, port) {
-			scoped.options.Modules = append(scoped.options.Modules, module)
+	source := e.moduleRules
+	if len(source) != len(e.options.Modules) {
+		source = buildModuleRuleIndexes(e.options.Modules)
+	}
+	n := len(source)
+	if n == 0 {
+		scoped.options.Modules = nil
+		scoped.conn = emptyModuleRules
+		scoped.connFlags = 0
+		return &scoped
+	}
+	var (
+		first, last = -1, -1
+		contiguous  = true
+		flags       uint8
+		matchedMods []*Module
+		matchedIdx  []*moduleRuleIndex
+	)
+	for i, idx := range source {
+		m := idx.module
+		if !m.matchConnection(host, port) {
+			continue
+		}
+		flags |= idx.flags
+		if len(m.URLRewrites) != 0 {
+			flags |= hasURLRewrites
+		}
+		if len(m.MapLocals) != 0 {
+			flags |= hasMapLocals
+		}
+		if first < 0 {
+			first, last = i, i
+		} else if contiguous && i == last+1 {
+			last = i
+		} else {
+			if contiguous {
+				contiguous = false
+				matchedMods = make([]*Module, 0, n)
+				matchedMods = append(matchedMods, e.options.Modules[first:last+1]...)
+				matchedIdx = make([]*moduleRuleIndex, 0, n)
+				matchedIdx = append(matchedIdx, source[first:last+1]...)
+			}
+			matchedMods = append(matchedMods, m)
+			matchedIdx = append(matchedIdx, idx)
 		}
 	}
+	if first < 0 {
+		scoped.options.Modules = nil
+		scoped.conn = emptyModuleRules
+	} else if contiguous {
+		scoped.options.Modules = e.options.Modules[first : last+1 : last+1]
+		scoped.conn = source[first : last+1 : last+1]
+	} else {
+		scoped.options.Modules = matchedMods
+		scoped.conn = matchedIdx
+	}
+	scoped.connFlags = flags
 	return &scoped
 }
 

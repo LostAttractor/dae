@@ -5,6 +5,8 @@ package surge
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -101,6 +103,104 @@ DOMAIN-SET:set.list = 192.0.2.3
 		if len(msg.Answer) != 1 || msg.Answer[0].(*dns.A).A.String() != tc.want {
 			t.Fatalf("query %s got %v, want %s", tc.query, msg.Answer, tc.want)
 		}
+	}
+}
+
+func TestForConnectionPreservesModuleOrderAndFirstMatch(t *testing.T) {
+	m1, err := Parse(`[MITM]
+hostname = api.example.com
+[Header Rewrite]
+http-request ^https://api\.example\.com/ header-add X-Order m1
+[URL Rewrite]
+^https://api\.example\.com/dup https://api.example.com/from-m1 302
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := Parse(`[MITM]
+hostname = other.example.com
+[Header Rewrite]
+http-request ^https://api\.example\.com/ header-add X-Order m2
+[URL Rewrite]
+^https://api\.example\.com/dup https://api.example.com/from-m2 302
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3, err := Parse(`[MITM]
+hostname = *.example.com
+[Header Rewrite]
+http-request ^https://api\.example\.com/ header-add X-Order m3
+[URL Rewrite]
+^https://api\.example\.com/dup https://api.example.com/from-m3 302
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEngine(t, EngineOptions{Modules: []*Module{m1, m2, m3}})
+	// Engine preparation copies modules to attach scopes; compare prepared pointers.
+	m1, m3 = e.options.Modules[0], e.options.Modules[2]
+
+	// Non-contiguous subset (m1 and m3 match; m2 does not).
+	scoped := e.forConnection("api.example.com", 443)
+	if len(scoped.options.Modules) != 2 || scoped.options.Modules[0] != m1 || scoped.options.Modules[1] != m3 {
+		t.Fatalf("matched modules = %v, want [m1 m3]", scoped.options.Modules)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://api.example.com/dup", nil)
+	pr := plugin.NewRequest(req, e.options.BodyMemory)
+	defer pr.Body().Close()
+	resp, err := scoped.processRequest(&plugin.Exchange{Request: pr})
+	if err != nil || resp == nil {
+		t.Fatalf("processRequest: resp=%v err=%v", resp, err)
+	}
+	defer resp.Close()
+	if got := pr.Head.Header.Values("X-Order"); !slices.Equal(got, []string{"m1", "m3"}) {
+		t.Fatalf("header rewrite order = %v, want [m1 m3]", got)
+	}
+	if got := resp.Head.Header.Get("Location"); got != "https://api.example.com/from-m1" {
+		t.Fatalf("URL rewrite first-match = %q, want from-m1", got)
+	}
+
+	// Single matched module (m3 only) reuses prebuilt slice.
+	scopedOnlyM3 := e.forConnection("sub.example.com", 443)
+	if len(scopedOnlyM3.options.Modules) != 1 || scopedOnlyM3.options.Modules[0] != m3 {
+		t.Fatalf("matched modules for sub = %v, want [m3]", scopedOnlyM3.options.Modules)
+	}
+	// No matched module.
+	scopedNone := e.forConnection("unmatched.org", 443)
+	if len(scopedNone.options.Modules) != 0 || len(scopedNone.conn) != 0 {
+		t.Fatalf("matched modules for unmatched = %v, want empty", scopedNone.options.Modules)
+	}
+}
+
+func BenchmarkForConnectionHeaderRewrites1024(b *testing.B) {
+	var mod strings.Builder
+	mod.WriteString("[MITM]\nhostname = api.example.com\n[Header Rewrite]\n")
+	for i := range 512 {
+		fmt.Fprintf(&mod, "http-request ^https://api\\.example\\.com/v%d/ header-add X-H%d yes\n", i, i)
+		fmt.Fprintf(&mod, "http-response ^https://api\\.example\\.com/v%d/ header-add X-R%d yes\n", i, i)
+	}
+	m, err := Parse(mod.String(), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	budget := membuffer.NewBudget(64 << 20)
+	e, err := NewEngine(EngineOptions{
+		Modules: []*Module{m}, BodyMemory: budget,
+		MaxBodySize: 1 << 20, MaxConcurrentScripts: 4, ScriptTimeout: time.Second,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+
+	b.ReportAllocs()
+	var sink *Engine
+	for b.Loop() {
+		sink = e.forConnection("api.example.com", 443)
+	}
+	if sink == nil || len(sink.conn) != 1 {
+		b.Fatalf("unexpected scoped engine: %+v", sink)
 	}
 }
 
