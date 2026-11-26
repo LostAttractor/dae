@@ -9,7 +9,6 @@ import (
 
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	"github.com/daeuniverse/dae/plugins/surge/internal/jq"
-	"github.com/dlclark/regexp2"
 )
 
 // BodyRewrite applies a jq filter or consecutive text replacements before scripts.
@@ -17,14 +16,14 @@ import (
 type BodyRewrite struct {
 	Type         string
 	Pattern      string
-	pattern      *regexp2.Regexp
+	pattern      compiledPattern
 	expression   string
 	jq           *jq.Pool
 	replacements []bodyReplacement
 }
 
 func (r BodyRewrite) Match(ctx context.Context, rawURL string) bool {
-	return matchPattern(ctx, r.pattern, rawURL)
+	return matchCompiled(ctx, r.pattern, rawURL)
 }
 
 func parseBodyRewrite(line string, warnings *[]string) (*BodyRewrite, error) {
@@ -45,7 +44,7 @@ func parseBodyRewrite(line string, warnings *[]string) (*BodyRewrite, error) {
 		return nil, fmt.Errorf("Body Rewrite requires a URL pattern and a jq expression or regex/replacement pairs")
 	}
 	rule := &BodyRewrite{Type: kind, Pattern: fields[1]}
-	rule.pattern, err = compilePattern(rule.Pattern)
+	rule.pattern, err = compileMatcher(rule.Pattern)
 	if err != nil {
 		return nil, fmt.Errorf("Body Rewrite URL pattern: %w", err)
 	}

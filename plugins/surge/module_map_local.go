@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/pkg/membuffer"
-	"github.com/dlclark/regexp2"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -24,11 +23,11 @@ type MapLocal struct {
 	Status                  int
 	Header                  http.Header
 	Body                    []byte
-	pattern                 *regexp2.Regexp
+	pattern                 compiledPattern
 }
 
 func (r MapLocal) Match(ctx context.Context, rawURL string) bool {
-	return matchPattern(ctx, r.pattern, rawURL)
+	return matchCompiled(ctx, r.pattern, rawURL)
 }
 
 func parseMapLocal(line string, warnings *[]string) (*MapLocal, error) {
@@ -41,7 +40,7 @@ func parseMapLocal(line string, warnings *[]string) (*MapLocal, error) {
 		return nil, err
 	}
 	r := &MapLocal{Pattern: line[:end], DataType: "file", Status: http.StatusOK, Header: make(http.Header)}
-	if r.pattern, err = compilePattern(r.Pattern); err != nil {
+	if r.pattern, err = compileMatcher(r.Pattern); err != nil {
 		return nil, err
 	}
 	for key, value := range params {

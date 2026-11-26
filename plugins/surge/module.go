@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/dlclark/regexp2"
+	"github.com/dlclark/regexp2/syntax"
 	"github.com/robfig/cron/v3"
 )
 
@@ -60,43 +60,53 @@ type Script struct {
 	Timeout                                     time.Duration // Zero inherits the engine's default.
 	UpdateInterval                              time.Duration
 	Debug                                       bool
-	pattern                                     *regexp2.Regexp
+	pattern                                     compiledPattern
 	schedule                                    cron.Schedule
 }
 
 func (s Script) Match(ctx context.Context, rawURL string) bool {
-	return matchPattern(ctx, s.pattern, rawURL)
+	return matchCompiled(ctx, s.pattern, rawURL)
 }
 
 type URLRewrite struct {
 	Pattern, Replacement, Type string
-	pattern                    *regexp2.Regexp
+	pattern                    compiledPattern
+	replacer                   *syntax.ReplacerData
 }
 
 func (r URLRewrite) Match(ctx context.Context, rawURL string) bool {
-	return matchPattern(ctx, r.pattern, rawURL)
+	return matchCompiled(ctx, r.pattern, rawURL)
 }
 
 // Rewrite substitutes the first match, preserving the unmatched URL suffix.
 func (r URLRewrite) Rewrite(ctx context.Context, rawURL string) (string, error) {
-	if r.pattern == nil {
+	return r.rewriteWith(ctx, regexBudgetFor(ctx), rawURL)
+}
+
+func (r URLRewrite) rewriteWith(ctx context.Context, budget *regexBudget, rawURL string) (string, error) {
+	if r.pattern.re2 == nil {
 		return rawURL, fmt.Errorf("URL rewrite is not compiled")
 	}
-	return replacePattern(ctx, r.pattern, rawURL, r.Replacement, 1)
+	return replacePatternCompiled(ctx, budget, r.pattern.re2, r.replacer, rawURL, r.Replacement, 1)
 }
 
 type HeaderRewrite struct {
 	Type, Pattern, Action, Field, Value, Replacement string
-	pattern, valuePattern                            *regexp2.Regexp
+	pattern, valuePattern                            compiledPattern
+	replacer                                         *syntax.ReplacerData
 }
 
 func (r HeaderRewrite) Match(ctx context.Context, rawURL string) bool {
-	return matchPattern(ctx, r.pattern, rawURL)
+	return matchCompiled(ctx, r.pattern, rawURL)
 }
 
 // Apply modifies a header after the caller has matched the direction and URL.
 // header-replace, like Surge, only changes an already present header field.
 func (r HeaderRewrite) Apply(ctx context.Context, header http.Header) error {
+	return r.applyWith(ctx, regexBudgetFor(ctx), header)
+}
+
+func (r HeaderRewrite) applyWith(ctx context.Context, budget *regexBudget, header http.Header) error {
 	field := http.CanonicalHeaderKey(r.Field)
 	switch r.Action {
 	case "header-add":
@@ -108,12 +118,12 @@ func (r HeaderRewrite) Apply(ctx context.Context, header http.Header) error {
 			header.Set(field, r.Value)
 		}
 	case "header-replace-regex":
-		if r.valuePattern == nil {
+		if r.valuePattern.re2 == nil {
 			return fmt.Errorf("header rewrite is not compiled")
 		}
 		values := slices.Clone(header[field])
 		for i, value := range values {
-			replaced, err := replacePattern(ctx, r.valuePattern, value, r.Replacement, -1)
+			replaced, err := replacePatternCompiled(ctx, budget, r.valuePattern.re2, r.replacer, value, r.Replacement, -1)
 			if err != nil {
 				return err
 			}

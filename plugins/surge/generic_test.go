@@ -26,7 +26,7 @@ disabled=type=generic,enable=false,script-path=missing.js`)
 		t.Fatalf("unexpected generic declarations: %+v", m)
 	}
 	for _, script := range m.TaskScripts {
-		if script.Type != "generic" || script.schedule != nil || script.CronExp != "" || script.pattern != nil {
+		if script.Type != "generic" || script.schedule != nil || script.CronExp != "" || script.pattern.valid() {
 			t.Fatalf("generic acquired type-specific requirements: %+v", script)
 		}
 	}

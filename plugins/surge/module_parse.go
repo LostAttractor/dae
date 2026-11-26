@@ -198,7 +198,7 @@ func parseScript(line string, warnings, ignored *[]string) (*Script, error) {
 		if s.Pattern == "" {
 			return nil, fmt.Errorf("script %q requires pattern", s.Name)
 		}
-		s.pattern, err = compilePattern(s.Pattern)
+		s.pattern, err = compileMatcher(s.Pattern)
 		if err != nil {
 			return nil, fmt.Errorf("script %q pattern: %w", s.Name, err)
 		}
@@ -408,7 +408,11 @@ func parseURLRewrite(line string, warnings *[]string) (*URLRewrite, error) {
 		*warnings = append(*warnings, fmt.Sprintf("unsupported URL Rewrite type %q is ignored", r.Type))
 		return nil, nil
 	}
-	r.pattern, err = compilePattern(r.Pattern)
+	r.pattern, err = compileRewriteMatcher(r.Pattern)
+	if err != nil {
+		return nil, err
+	}
+	r.replacer, err = compileReplacer(r.pattern.re2, r.Replacement)
 	return r, err
 }
 
@@ -447,7 +451,10 @@ func parseHeaderRewrite(line string, warnings *[]string) (*HeaderRewrite, error)
 			return nil, fmt.Errorf("header-replace-regex requires a value pattern and replacement")
 		}
 		r.Value, r.Replacement = fields[3], fields[4]
-		if r.valuePattern, err = compilePattern(r.Value); err != nil {
+		if r.valuePattern, err = compileRewriteMatcher(r.Value); err != nil {
+			return nil, err
+		}
+		if r.replacer, err = compileReplacer(r.valuePattern.re2, r.Replacement); err != nil {
 			return nil, err
 		}
 	default:
@@ -457,7 +464,7 @@ func parseHeaderRewrite(line string, warnings *[]string) (*HeaderRewrite, error)
 	if !httpguts.ValidHeaderFieldValue(r.Value) || !httpguts.ValidHeaderFieldValue(r.Replacement) {
 		return nil, fmt.Errorf("invalid header replacement value")
 	}
-	r.pattern, err = compilePattern(r.Pattern)
+	r.pattern, err = compileMatcher(r.Pattern)
 	return r, err
 }
 
@@ -499,7 +506,7 @@ func rewriteFields(source string) ([]string, error) {
 func (m *Module) regexRules() int {
 	n := len(m.Scripts) + len(m.URLRewrites) + len(m.HeaderRewrites) + len(m.MapLocals) + len(m.BodyRewrites)
 	for _, rule := range m.HeaderRewrites {
-		if rule.valuePattern != nil {
+		if rule.valuePattern.valid() {
 			n++
 		}
 	}

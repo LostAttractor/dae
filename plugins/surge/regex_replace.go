@@ -13,18 +13,32 @@ import (
 
 const maxRegexReplacementBytes = 1 << 20
 
-// URL/header replacement keeps regexp2's capture and special-token semantics,
-// including sparse groups and Unicode indices, with bounded output storage.
-func replacePattern(ctx context.Context, pattern *regexp2.Regexp, value, replacement string, count int) (string, error) {
+func compileReplacer(pattern *regexp2.Regexp, replacement string) (*syntax.ReplacerData, error) {
 	numbers := pattern.GetGroupNumbers()
-	caps, names := make(map[int]int), make(map[string]int)
+	caps, names := make(map[int]int, len(numbers)), make(map[string]int, len(numbers))
 	for i, number := range numbers {
 		caps[number] = i
 		names[pattern.GroupNameFromNumber(number)] = number
 	}
-	data, err := syntax.NewReplacerData(replacement, caps, len(numbers), names, syntax.ECMAScript)
-	if err != nil {
-		return "", err
+	return syntax.NewReplacerData(replacement, caps, len(numbers), names, syntax.ECMAScript)
+}
+
+// URL/header replacement keeps regexp2's capture and special-token semantics,
+// including sparse groups and Unicode indices, with bounded output storage.
+func replacePattern(ctx context.Context, pattern *regexp2.Regexp, value, replacement string, count int) (string, error) {
+	return replacePatternCompiled(ctx, regexBudgetFor(ctx), pattern, nil, value, replacement, count)
+}
+
+func replacePatternCompiled(ctx context.Context, budget *regexBudget, pattern *regexp2.Regexp, data *syntax.ReplacerData, value, replacement string, count int) (string, error) {
+	if data == nil {
+		var err error
+		data, err = compileReplacer(pattern, replacement)
+		if err != nil {
+			return "", err
+		}
+	}
+	if budget == nil {
+		budget = regexBudgetFor(ctx)
 	}
 	text := []rune(value)
 	var out strings.Builder
@@ -37,7 +51,7 @@ func replacePattern(ctx context.Context, pattern *regexp2.Regexp, value, replace
 	}
 	end := 0
 	matched := false
-	for match, err := range regexBudgetFor(ctx).matches(ctx, pattern, text, count) {
+	for match, err := range budget.matches(ctx, pattern, text, count) {
 		if err != nil {
 			return "", err
 		}
