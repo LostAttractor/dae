@@ -5,7 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +19,20 @@ import (
 	"golang.org/x/net/html/atom"
 	"golang.org/x/net/idna"
 )
+
+type urlPartsJSON struct {
+	Href     string `json:"href"`
+	Protocol string `json:"protocol"`
+	Host     string `json:"host"`
+	Hostname string `json:"hostname"`
+	Port     string `json:"port"`
+	Pathname string `json:"pathname"`
+	Search   string `json:"search"`
+	Hash     string `json:"hash"`
+	Origin   string `json:"origin"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
 
 // URL support covers the network URL operations used by Surge scripts. Parsing
 // and resolving are delegated to Go; scripts cannot use URL objects to gain any
@@ -116,12 +130,31 @@ func runtimeURL(operation, raw, key, value string) (string, error) {
 		hostname = "[" + hostname + "]"
 	}
 	password, _ := u.User.Password()
-	data, err := json.Marshal(map[string]string{
-		"href": u.String(), "protocol": u.Scheme + ":", "host": u.Host, "hostname": hostname,
-		"port": u.Port(), "pathname": u.EscapedPath(), "search": search, "hash": fragment, "origin": origin,
-		"username": u.User.Username(), "password": password,
+	data, err := jsonv2.Marshal(urlPartsJSON{
+		Href: u.String(), Protocol: u.Scheme + ":", Host: u.Host, Hostname: hostname,
+		Port: u.Port(), Pathname: u.EscapedPath(), Search: search, Hash: fragment, Origin: origin,
+		Username: u.User.Username(), Password: password,
 	})
 	return string(data), err
+}
+
+func runtimeUngzipBytes(ctx context.Context, data []byte, limit int64) ([]byte, error) {
+	if int64(len(data)) > limit {
+		return nil, errors.New("$utils.ungzip input exceeds body limit")
+	}
+	zr, err := gzip.NewReader(fileio.NewContextReader(ctx, bytes.NewReader(data)))
+	if err != nil {
+		return nil, fmt.Errorf("$utils.ungzip: %w", err)
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(fileio.NewContextReader(ctx, zr), limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("$utils.ungzip: %w", err)
+	}
+	if int64(len(out)) > limit {
+		return nil, errors.New("$utils.ungzip output exceeds body limit")
+	}
+	return out, nil
 }
 
 func runtimeUngzip(ctx context.Context, encoded string, limit int64) (string, error) {
@@ -132,17 +165,9 @@ func runtimeUngzip(ctx context.Context, encoded string, limit int64) (string, er
 	if err != nil {
 		return "", err
 	}
-	zr, err := gzip.NewReader(fileio.NewContextReader(ctx, bytes.NewReader(data)))
+	out, err := runtimeUngzipBytes(ctx, data, limit)
 	if err != nil {
-		return "", fmt.Errorf("$utils.ungzip: %w", err)
-	}
-	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(fileio.NewContextReader(ctx, zr), limit+1))
-	if err != nil {
-		return "", fmt.Errorf("$utils.ungzip: %w", err)
-	}
-	if int64(len(out)) > limit {
-		return "", errors.New("$utils.ungzip output exceeds body limit")
+		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(out), nil
 }

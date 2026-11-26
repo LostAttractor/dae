@@ -41,6 +41,24 @@ func TestRuntimeWebCompatibilityAPIs(t *testing.T) {
 	}
 }
 
+func TestRuntimeCaseInsensitiveHeaderAfterDefineProperty(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	result, err := r.Run(t.Context(), `
+		const headers = $request.headers;
+		if (headers['x-existing'] !== 'old') throw Error('case-insensitive lookup failed');
+		Object.defineProperty(headers, 'X-New', {value: 'new', enumerable: true, configurable: true});
+		if (headers['x-new'] !== 'new' || !Object.hasOwn(headers, 'x-new')) throw Error('new header missing');
+		$done({headers});
+	`, Invocation{Request: &Message{Headers: http.Header{"X-Existing": {"old"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Close()
+	if got := result.Headers.Get("X-New"); got != "new" {
+		t.Fatalf("X-New = %q, want new", got)
+	}
+}
+
 func TestRuntimeWebResourceLimits(t *testing.T) {
 	data := gzipFixture(t, bytes.Repeat([]byte("x"), 8192))
 	_, err := runtimeUngzip(context.Background(), base64.StdEncoding.EncodeToString(data), 1024)
@@ -111,6 +129,8 @@ live.delete("a"); live.append("c", "3");
 assert(iterator.next().value.join() === "c,3");
 const unicode = new URLSearchParams({x:"\uD800"});
 assert(unicode.toString() === "x=%EF%BF%BD");
+const fromString = new URLSearchParams("q=\uD800&\uDC00=pair");
+assert(fromString.get("q") === "\uFFFD" && fromString.get("\uFFFD") === "pair");
 assert(new URLSearchParams(null).size === 0);
 $done();`, Invocation{})
 	if err != nil {

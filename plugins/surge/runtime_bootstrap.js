@@ -7,56 +7,155 @@
   // encoding avoids building one temporary JS string for every three bytes.
   const toBase64 = Function.prototype.call.bind(Uint8Array.prototype.toBase64);
   const decodeBase64 = Uint8Array.fromBase64;
+  const hasOwn = Object.prototype.hasOwnProperty;
   const jsonParse = JSON.parse;
   const jsonStringify = JSON.stringify;
+  const b64SpaceRe = /[\t\n\f\r ]/g;
+  const b64PadRe = /={1,2}$/;
+  const b64InvalidRe = /[^A-Za-z0-9+/]/;
+  const badStoreKeyRe = /[\\/\0]/;
+
   function fromBase64(text) {
-    text = String(text).replace(/[\t\n\f\r ]/g, "");
-    if (text.length % 4 === 0) text = text.replace(/={1,2}$/, "");
-    if (text.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(text)) throw new TypeError("Invalid base64");
+    text = String(text).replace(b64SpaceRe, "");
+    if (text.length % 4 === 0) text = text.replace(b64PadRe, "");
+    if (text.length % 4 === 1 || b64InvalidRe.test(text)) throw new TypeError("Invalid base64");
     return decodeBase64(text);
   }
   function bytes(value) {
+    if (value instanceof Uint8Array) return value;
     if (value instanceof ArrayBuffer) return new Uint8Array(value);
     if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     throw new TypeError("Expected an ArrayBuffer or typed array");
   }
   globalThis.atob = text => {
-    const data = fromBase64(text), chunks = [];
-    for (let i = 0; i < data.length; i += 4096) chunks.push(String.fromCharCode(...data.subarray(i, i + 4096)));
+    const data = fromBase64(text), len = data.length;
+    if (len <= 8192) return String.fromCharCode.apply(null, data);
+    const chunks = [];
+    for (let i = 0; i < len; i += 8192) chunks.push(String.fromCharCode.apply(null, data.subarray(i, i + 8192)));
     return chunks.join("");
   };
   globalThis.btoa = text => {
     text = String(text);
-    const data = new Uint8Array(text.length);
-    for (let i = 0; i < text.length; i++) {
+    const len = text.length;
+    const data = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
       const n = text.charCodeAt(i);
       if (n > 255) throw new TypeError("btoa only accepts Latin-1 data");
       data[i] = n;
     }
     return toBase64(data);
   };
+
+  function encodeUTF8Into(str, dest) {
+    const len = str.length, destLen = dest.length;
+    let read = 0, written = 0;
+    while (read < len && written < destLen) {
+      let c = str.charCodeAt(read);
+      if (c < 0x80) {
+        dest[written++] = c;
+        read++;
+      } else if (c < 0x800) {
+        if (written + 2 > destLen) break;
+        dest[written++] = 0xc0 | (c >> 6);
+        dest[written++] = 0x80 | (c & 0x3f);
+        read++;
+      } else if (c >= 0xd800 && c <= 0xdbff) {
+        if (read + 1 < len) {
+          const low = str.charCodeAt(read + 1);
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            if (written + 4 > destLen) break;
+            const cp = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+            dest[written++] = 0xf0 | (cp >> 18);
+            dest[written++] = 0x80 | ((cp >> 12) & 0x3f);
+            dest[written++] = 0x80 | ((cp >> 6) & 0x3f);
+            dest[written++] = 0x80 | (cp & 0x3f);
+            read += 2;
+            continue;
+          }
+        }
+        if (written + 3 > destLen) break;
+        dest[written++] = 0xef;
+        dest[written++] = 0xbf;
+        dest[written++] = 0xbd;
+        read++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        if (written + 3 > destLen) break;
+        dest[written++] = 0xef;
+        dest[written++] = 0xbf;
+        dest[written++] = 0xbd;
+        read++;
+      } else {
+        if (written + 3 > destLen) break;
+        dest[written++] = 0xe0 | (c >> 12);
+        dest[written++] = 0x80 | ((c >> 6) & 0x3f);
+        dest[written++] = 0x80 | (c & 0x3f);
+        read++;
+      }
+    }
+    return { read, written };
+  }
+
+  function encodeUTF8(str) {
+    const len = str.length;
+    if (len === 0) return new Uint8Array(0);
+    const out = new Uint8Array(len);
+    let i = 0;
+    for (; i < len; i++) {
+      const c = str.charCodeAt(i);
+      if (c >= 0x80) break;
+      out[i] = c;
+    }
+    if (i === len) return out;
+    const wide = new Uint8Array(i + (len - i) * 3);
+    if (i > 0) wide.set(out.subarray(0, i));
+    let written = i;
+    while (i < len) {
+      const c = str.charCodeAt(i);
+      if (c < 0x80) {
+        wide[written++] = c;
+        i++;
+      } else if (c < 0x800) {
+        wide[written++] = 0xc0 | (c >> 6);
+        wide[written++] = 0x80 | (c & 0x3f);
+        i++;
+      } else if (c >= 0xd800 && c <= 0xdbff) {
+        if (i + 1 < len) {
+          const low = str.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            const cp = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+            wide[written++] = 0xf0 | (cp >> 18);
+            wide[written++] = 0x80 | ((cp >> 12) & 0x3f);
+            wide[written++] = 0x80 | ((cp >> 6) & 0x3f);
+            wide[written++] = 0x80 | (cp & 0x3f);
+            i += 2;
+            continue;
+          }
+        }
+        wide[written++] = 0xef;
+        wide[written++] = 0xbf;
+        wide[written++] = 0xbd;
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        wide[written++] = 0xef;
+        wide[written++] = 0xbf;
+        wide[written++] = 0xbd;
+        i++;
+      } else {
+        wide[written++] = 0xe0 | (c >> 12);
+        wide[written++] = 0x80 | ((c >> 6) & 0x3f);
+        wide[written++] = 0x80 | (c & 0x3f);
+        i++;
+      }
+    }
+    return written === wide.length ? wide : wide.slice(0, written);
+  }
+
   globalThis.TextEncoder = class TextEncoder {
     get encoding() { return "utf-8"; }
-    encode(text = "") { return fromBase64(host("encode", String(text))); }
+    encode(text = "") { return encodeUTF8(String(text)); }
     encodeInto(text, dest) {
       if (!(dest instanceof Uint8Array)) throw new TypeError("Expected Uint8Array");
-      let read = 0, written = 0;
-      // Write complete code points directly. Encoding each character through
-      // the host bridge would require an IPC round trip per character on Node.
-      for (const char of String(text)) {
-        let code = char.codePointAt(0);
-        if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
-        const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
-        if (written + size > dest.length) break;
-        if (size === 1) dest[written++] = code;
-        else {
-          dest[written++] = (size === 2 ? 0xc0 : size === 3 ? 0xe0 : 0xf0) | (code >> (6 * (size - 1)));
-          for (let shift = 6 * (size - 2); shift >= 0; shift -= 6)
-            dest[written++] = 0x80 | ((code >> shift) & 0x3f);
-        }
-        read += char.length;
-      }
-      return { read, written };
+      return encodeUTF8Into(String(text), dest);
     }
   };
   globalThis.TextDecoder = class TextDecoder {
@@ -70,6 +169,45 @@
       return host("decode", toBase64(bytes(data)), this.fatal ? "fatal" : "", this.ignoreBOM ? "keep-bom" : "");
     }
   };
+  function headerObject(value) {
+    const target = value ?? {};
+    let index = null;
+    const ensureIndex = () => {
+      if (index === null) {
+        index = new Map();
+        for (const k of Object.keys(target)) index.set(k.toLowerCase(), k);
+      }
+      return index;
+    };
+    const keyFor = (object, key) => {
+      if (typeof key !== "string") return key;
+      if (hasOwn.call(object, key)) return key;
+      return ensureIndex().get(key.toLowerCase()) ?? key;
+    };
+    return new Proxy(target, {
+      get: (object, key) => Reflect.get(object, keyFor(object, key)),
+      has: (object, key) => Reflect.has(object, keyFor(object, key)),
+      set: (object, key, data) => {
+        const actual = keyFor(object, key);
+        const ok = Reflect.set(object, actual, data);
+        if (ok && index !== null && typeof actual === "string") index.set(actual.toLowerCase(), actual);
+        return ok;
+      },
+      deleteProperty: (object, key) => {
+        const actual = keyFor(object, key);
+        const ok = Reflect.deleteProperty(object, actual);
+        if (ok && index !== null && typeof actual === "string") index.delete(actual.toLowerCase());
+        return ok;
+      },
+      defineProperty: (object, key, descriptor) => {
+        const ok = Reflect.defineProperty(object, key, descriptor);
+        if (ok) index = null;
+        return ok;
+      },
+      getOwnPropertyDescriptor: (object, key) => Reflect.getOwnPropertyDescriptor(object, keyFor(object, key))
+    });
+  }
+
   // Keep trailers and legacy h2_trailers synchronized on a shared slot so
   // legacy reassignments ($response.h2_trailers = ...) propagate to trailers.
   function attachTrailers(target, fullHeaders) {
@@ -85,7 +223,7 @@
     if (!value) return undefined;
     value.headers = input.fullHeaders ? value.headers : headerObject(value.headers);
     attachTrailers(value, input.fullHeaders);
-    if (Object.prototype.hasOwnProperty.call(value, "bodyBase64")) {
+    if (hasOwn.call(value, "bodyBase64")) {
       // Go's JSON encoder already produces padded, standard base64.
       value.body = input.binary ? decodeBase64(value.bodyBase64) : host("decode", value.bodyBase64, "", "");
       delete value.bodyBase64;
@@ -102,7 +240,7 @@
   globalThis.$environment = input.environment;
   function storeKey(key) {
     if (key === undefined) return input.storeKey;
-    if (typeof key !== "string" || !key || /[\\/\0]/.test(key)) throw new TypeError("Store key must be a plain name");
+    if (typeof key !== "string" || !key || badStoreKeyRe.test(key)) throw new TypeError("Store key must be a plain name");
     return key;
   }
   globalThis.$persistentStore = {
@@ -209,28 +347,23 @@
     const result = host("ungzip", toBase64(bytes(data)));
     return result === null ? null : fromBase64(result);
   } };
-  function headerObject(value) {
-    const keyFor = (object, key) => typeof key === "string"
-      ? Object.keys(object).find(name => name.toLowerCase() === key.toLowerCase()) ?? key : key;
-    return new Proxy(value ?? {}, {
-      get: (object, key) => Reflect.get(object, keyFor(object, key)),
-      has: (object, key) => Reflect.has(object, keyFor(object, key)),
-      set: (object, key, data) => Reflect.set(object, keyFor(object, key), data),
-      deleteProperty: (object, key) => Reflect.deleteProperty(object, keyFor(object, key)),
-      getOwnPropertyDescriptor: (object, key) => Reflect.getOwnPropertyDescriptor(object, keyFor(object, key))
-    });
-  }
   function headers(value) {
     if (value == null) return undefined;
     const out = Object.create(null);
-    const entries = Array.isArray(value) ? value.map(item => {
-      if (!item || typeof item.field !== "string" || typeof item.value !== "string")
-        throw new TypeError("Header array requires {field, value} strings");
-      return [item.field, item.value];
-    }) : Object.entries(value).map(([key, val]) => [key,
-      Array.isArray(val) ? val.join(key.toLowerCase() === "cookie" ? "; " : ", ") : String(val)]);
-    for (const [key, val] of entries) {
-      (out[key.toLowerCase()] ??= []).push(val);
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        if (!item || typeof item.field !== "string" || typeof item.value !== "string")
+          throw new TypeError("Header array requires {field, value} strings");
+        const k = item.field.toLowerCase();
+        (out[k] ??= []).push(item.value);
+      }
+      return out;
+    }
+    for (const [key, val] of Object.entries(value)) {
+      const k = key.toLowerCase();
+      const s = Array.isArray(val) ? val.join(k === "cookie" ? "; " : ", ") : String(val);
+      (out[k] ??= []).push(s);
     }
     return out;
   }
@@ -245,7 +378,7 @@
     if (value.status != null) out.status = value.status;
     if (value.abort != null) out.abort = !!value.abort;
     if (value.response != null) out.response = normalize(value.response);
-    if (Object.prototype.hasOwnProperty.call(value, "body") && value.body != null) {
+    if (hasOwn.call(value, "body") && value.body != null) {
       if (typeof value.body === "string") out.body = value.body;
       else out.bodyBase64 = toBase64(bytes(value.body));
     }

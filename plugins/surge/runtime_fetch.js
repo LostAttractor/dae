@@ -1,6 +1,14 @@
 // Buffered Fetch APIs share $httpClient's routing, deadlines and resource limits.
 globalThis.__daeInstallFetch = function (sendHTTP) {
   "use strict";
+  const headerNameRe = /^[!#$%&'*+.^_`|~0-9a-z-]+$/;
+  const headerTrimRe = /^[\t ]+|[\t ]+$/g;
+  const headerInvalidRe = /[\0\r\n\u0100-\uffff]/;
+  const methodRe = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+  const statusTextRe = /[^\t\x20-\x7e\x80-\xff]/;
+  const textEncoder = new TextEncoder();
+  const textDecoder = new TextDecoder();
+
   function readonly(target, names) {
     for (const name of names) Object.defineProperty(target, name, {writable: false, configurable: false});
   }
@@ -53,12 +61,12 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
   function checkMutable(headers) { if (immutableHeaders.has(headers)) throw new TypeError("Headers are immutable"); }
   function headerName(value) {
     value = String(value).toLowerCase();
-    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(value)) throw new TypeError("Invalid header name");
+    if (!headerNameRe.test(value)) throw new TypeError("Invalid header name");
     return value;
   }
   function headerValue(value) {
-    value = String(value).replace(/^[\t ]+|[\t ]+$/g, "");
-    if (/[\0\r\n\u0100-\uffff]/.test(value)) throw new TypeError("Invalid header value");
+    value = String(value).replace(headerTrimRe, "");
+    if (headerInvalidRe.test(value)) throw new TypeError("Invalid header value");
     return value;
   }
   class Headers {
@@ -104,7 +112,7 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
     else if (value != null) {
       if (value instanceof URLSearchParams) type = "application/x-www-form-urlencoded;charset=UTF-8";
       else type = "text/plain;charset=UTF-8";
-      data = new TextEncoder().encode(`${value}`.toWellFormed());
+      data = textEncoder.encode(`${value}`.toWellFormed());
     }
     if (type && !headers.has("content-type")) headers.set("content-type", type);
     bodies.set(target, {data, used: false});
@@ -123,7 +131,7 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
     get bodyUsed() { return bodies.get(this).used; }
     async arrayBuffer() { return (consume(this) ?? new Uint8Array()).slice().buffer; }
     async bytes() { return new Uint8Array(await this.arrayBuffer()); }
-    async text() { return new TextDecoder().decode(consume(this) ?? new Uint8Array()); }
+    async text() { return textDecoder.decode(consume(this) ?? new Uint8Array()); }
     async json() { return JSON.parse(await this.text()); }
   }
   class Request extends Body {
@@ -138,7 +146,7 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
       this.url = url.href;
       this.method = `${init.method ?? source?.method ?? "GET"}`;
       const upperMethod = this.method.toUpperCase();
-      if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(this.method) || ["CONNECT", "TRACE", "TRACK"].includes(upperMethod))
+      if (!methodRe.test(this.method) || ["CONNECT", "TRACE", "TRACK"].includes(upperMethod))
         throw new TypeError("Invalid fetch method");
       if (["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"].includes(upperMethod)) this.method = upperMethod;
       this.headers = new Headers(init.headers ?? source?.headers);
@@ -170,7 +178,7 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
       if (!Number.isInteger(this.status) || this.status < 200 || this.status > 599) throw new RangeError("Invalid response status");
       if (body !== null && [204, 205, 304].includes(this.status)) throw new TypeError("Response status cannot have a body");
       this.statusText = String(init.statusText ?? "");
-      if (/[^\t\x20-\x7e\x80-\xff]/.test(this.statusText)) throw new TypeError("Invalid status text");
+      if (statusTextRe.test(this.statusText)) throw new TypeError("Invalid status text");
       this.headers = new Headers(init.headers);
       responseMetadata.set(this, {url: "", redirected: false, type: "default"});
       initBody(this, body, this.headers);
@@ -194,7 +202,7 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
       return new Response(body, {...init, headers});
     }
   }
-  globalThis.fetch = async (input, init) => {
+  const fetchFn = async (input, init) => {
     const request = new Request(input, init);
     request.signal.throwIfAborted();
     return new Promise((resolve, reject) => {
@@ -231,5 +239,5 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
       }); } catch (error) { finish(reject, error); }
     });
   };
-  Object.assign(globalThis, {Headers, Request, Response, AbortController, AbortSignal});
+  Object.assign(globalThis, {fetch: fetchFn, Headers, Request, Response, AbortController, AbortSignal});
 };
