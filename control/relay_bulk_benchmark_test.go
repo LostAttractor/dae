@@ -48,8 +48,15 @@ func BenchmarkSmuxTCPRelayBulk(b *testing.B) {
 		b.Run(direction, func(b *testing.B) {
 			carrier, proxySocket := relayTestTCPPair(b)
 			left, client := relayTestTCPPair(b)
-			_ = client.SetDeadline(time.Time{})
-			_ = proxySocket.SetDeadline(time.Time{})
+			setDeadlines := func() {
+				deadline := time.Now().Add(netproxy.DialTimeout)
+				for _, socket := range []*net.TCPConn{carrier, proxySocket, left, client} {
+					if err := socket.SetDeadline(deadline); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			setDeadlines()
 			psk := bytes.Repeat([]byte{7}, ss2022test.KeySize)
 			counted := &bulkCarrier{Conn: carrier}
 			proxy, err := shadowsocks_2022.NewDialer(tcpTestDialer{conn: counted}, protocol.Header{
@@ -117,7 +124,10 @@ func BenchmarkSmuxTCPRelayBulk(b *testing.B) {
 			defer close(send)
 			go func() {
 				for range send {
-					_, err := sender.Write(payload)
+					n, err := sender.Write(payload)
+					if err == nil && n != len(payload) {
+						err = io.ErrShortWrite
+					}
 					sent <- err
 				}
 			}()
@@ -129,6 +139,7 @@ func BenchmarkSmuxTCPRelayBulk(b *testing.B) {
 			}
 			reads, writes := counted.reads.Load(), counted.writes.Load()
 			for b.Loop() {
+				setDeadlines()
 				send <- struct{}{}
 				if _, err := io.ReadFull(receiver, got); err != nil {
 					b.Fatal(err)
@@ -142,9 +153,10 @@ func BenchmarkSmuxTCPRelayBulk(b *testing.B) {
 			}
 			user := after.Utime.Nano() - before.Utime.Nano()
 			system := after.Stime.Nano() - before.Stime.Nano()
-			b.ReportMetric(float64(user+system)*float64(1<<30)/1e6/float64(b.N*size), "CPU-ms/GiB")
+			b.ReportMetric(float64(user+system)*float64(1<<30)/1e6/(float64(b.N)*size), "CPU-ms/GiB")
 			b.ReportMetric(float64(counted.reads.Load()-reads)/float64(b.N), "carrier-read/op")
 			b.ReportMetric(float64(counted.writes.Load()-writes)/float64(b.N), "carrier-write/op")
+			setDeadlines()
 			if err := finish(); err != nil {
 				b.Fatal(err)
 			}
