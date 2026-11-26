@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -191,6 +192,45 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 			return nil, nil
 		}
 		return value, nil
+	case "geoip":
+		if s.runtime.opts.GeoIP == nil {
+			return nil, nil
+		}
+		addr, err := netip.ParseAddr(strings.TrimSpace(arg(1)))
+		if err != nil {
+			return nil, nil
+		}
+		code := s.runtime.opts.GeoIP.LookupCountry(s.ctx, addr)
+		if err := s.ctx.Err(); code == "" || err != nil {
+			return nil, err
+		}
+		return code, nil
+	case "ipasn":
+		if s.runtime.opts.GeoIP == nil {
+			return nil, nil
+		}
+		addr, err := netip.ParseAddr(strings.TrimSpace(arg(1)))
+		if err != nil {
+			return nil, nil
+		}
+		asn, _ := s.runtime.opts.GeoIP.LookupASN(s.ctx, addr)
+		if err := s.ctx.Err(); asn == 0 || err != nil {
+			return nil, err
+		}
+		return strconv.FormatUint(uint64(asn), 10), nil
+	case "ipaso":
+		if s.runtime.opts.GeoIP == nil {
+			return nil, nil
+		}
+		addr, err := netip.ParseAddr(strings.TrimSpace(arg(1)))
+		if err != nil {
+			return nil, nil
+		}
+		_, org := s.runtime.opts.GeoIP.LookupASN(s.ctx, addr)
+		if err := s.ctx.Err(); org == "" || err != nil {
+			return nil, err
+		}
+		return org, nil
 	case "crypto":
 		return runtimeCrypto(s.ctx, arg(1), arg(2), arg(3), arg(4), min(s.runtime.opts.MemoryLimit/4, 32<<20))
 	case "dom":

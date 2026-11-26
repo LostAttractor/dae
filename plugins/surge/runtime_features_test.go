@@ -3,10 +3,13 @@
 package surge
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -648,6 +651,63 @@ cronjob=type=cron,cronexp="* * * * *",script-path=cron.js`)
 	})
 }
 
+type stubGeoIPRecord struct {
+	country string
+	asn     uint32
+	org     string
+}
+
+type stubGeoIPService struct {
+	records map[netip.Addr]stubGeoIPRecord
+}
+
+func (s stubGeoIPService) LookupCountry(_ context.Context, addr netip.Addr) string {
+	return strings.ToUpper(s.records[addr.Unmap()].country)
+}
+
+func (s stubGeoIPService) LookupASN(_ context.Context, addr netip.Addr) (uint32, string) {
+	rec := s.records[addr.Unmap()]
+	return rec.asn, rec.org
+}
+
+func TestRuntimeUtilsGeoIP(t *testing.T) {
+	geo := stubGeoIPService{records: map[netip.Addr]stubGeoIPRecord{
+		netip.MustParseAddr("1.1.1.1"):              {country: "us", asn: 13335, org: "Cloudflare, Inc."},
+		netip.MustParseAddr("2606:4700:4700::1111"): {country: "AU", asn: 13335, org: "Cloudflare, Inc."},
+	}}
+	r := testRuntime(t, RuntimeOptions{GeoIP: geo})
+	_, err := r.Run(t.Context(), `
+		if ($utils.geoip("1.1.1.1") !== "US") throw Error("v4 country: " + $utils.geoip("1.1.1.1"));
+		if ($utils.ipasn("1.1.1.1") !== 13335 || typeof $utils.ipasn("1.1.1.1") !== "number") throw Error("v4 asn");
+		if ($utils.ipaso("1.1.1.1") !== "Cloudflare, Inc.") throw Error("v4 aso");
+
+		if ($utils.geoip("2606:4700:4700::1111") !== "AU") throw Error("v6 country");
+		if ($utils.ipasn("::ffff:1.1.1.1") !== 13335) throw Error("v4-mapped v6 asn");
+		if ($utils.ipaso(" 1.1.1.1 ") !== "Cloudflare, Inc.") throw Error("trimmed ip aso");
+
+		for (const bad of ["192.168.1.1", "not-an-ip", "", null, undefined, 123, {}]) {
+			if ($utils.geoip(bad) !== null) throw Error("geoip non-null for " + String(bad));
+			if ($utils.ipasn(bad) !== null) throw Error("ipasn non-null for " + String(bad));
+			if ($utils.ipaso(bad) !== null) throw Error("ipaso non-null for " + String(bad));
+		}
+		$done();
+	`, Invocation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nilRuntime := testRuntime(t, RuntimeOptions{})
+	_, err = nilRuntime.Run(t.Context(), `
+		if ($utils.geoip("1.1.1.1") !== null || $utils.ipasn("1.1.1.1") !== null || $utils.ipaso("1.1.1.1") !== null) {
+			throw Error("nil GeoIPService returned non-null");
+		}
+		$done();
+	`, Invocation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRuntimeLazyFeatureLoading(t *testing.T) {
 	r := testRuntime(t, RuntimeOptions{})
 	_, err := r.Run(t.Context(), `
@@ -675,5 +735,43 @@ func TestRuntimeLazyFeatureLoading(t *testing.T) {
 	`, Invocation{})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+type blockingGeoIPService struct{ started chan struct{} }
+
+func (s blockingGeoIPService) LookupCountry(ctx context.Context, _ netip.Addr) string {
+	close(s.started)
+	<-ctx.Done()
+	return ""
+}
+
+func (s blockingGeoIPService) LookupASN(ctx context.Context, addr netip.Addr) (uint32, string) {
+	return 0, s.LookupCountry(ctx, addr)
+}
+
+func TestGeoIPHostCallsUseExecutionContext(t *testing.T) {
+	for _, method := range []string{"geoip", "ipasn", "ipaso"} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				started := make(chan struct{})
+				execution := scriptExecution{
+					ctx:     ctx,
+					runtime: &Runtime{opts: RuntimeOptions{GeoIP: blockingGeoIPService{started: started}}},
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := execution.hostCall([]string{method, "1.1.1.1"})
+					done <- err
+				}()
+				<-started
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("host call returned %v, want context.Canceled", err)
+				}
+			})
+		})
 	}
 }

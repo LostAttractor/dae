@@ -224,6 +224,7 @@ func buildEngine(ctx context.Context, instanceID string, conf Config, modules []
 			NodePath: conf.NodePath, NodeWorkers: conf.MaxConcurrentScripts,
 			MemoryLimit: conf.MemoryLimit, Timeout: conf.ScriptTimeout,
 			StorePath: storePath,
+			GeoIP:     services.GeoIP,
 			Logger:    services.Logger,
 		})
 		if err != nil {
@@ -236,13 +237,18 @@ func buildEngine(ctx context.Context, instanceID string, conf Config, modules []
 		}
 	}
 	engine, err := newEngine(ctx, EngineOptions{
-		InstanceID: instanceID,
-		Modules:    modules, Runtime: runtime, Devices: services.Devices, IsolateLAN: conf.IsolateLAN,
-		HTTPPolicies: conf.HTTPPolicies,
-		HTTPClient:   services.HTTPClient,
-		BodyMemory:   services.BodyMemory,
-		MaxBodySize:  conf.MaxBodySize, MaxConcurrentScripts: conf.MaxConcurrentScripts,
-		ScriptTimeout: conf.ScriptTimeout, Logger: services.Logger,
+		InstanceID:           instanceID,
+		Modules:              modules,
+		Runtime:              runtime,
+		Devices:              services.Devices,
+		IsolateLAN:           conf.IsolateLAN,
+		HTTPPolicies:         conf.HTTPPolicies,
+		HTTPClient:           services.HTTPClient,
+		BodyMemory:           services.BodyMemory,
+		MaxBodySize:          conf.MaxBodySize,
+		MaxConcurrentScripts: conf.MaxConcurrentScripts,
+		ScriptTimeout:        conf.ScriptTimeout,
+		Logger:               services.Logger,
 	})
 	if err != nil {
 		return nil, errors.Join(err, runtime.Close())

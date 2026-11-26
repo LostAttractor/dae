@@ -362,7 +362,14 @@
       if (hostBin) return hostBin(raw, "ungzip");
       const result = host("ungzip", toBase64(raw));
       return result === null ? null : decodeBase64(result);
-    }
+    },
+    geoip: ip => typeof ip === "string" ? host("geoip", ip) : null,
+    ipasn: ip => {
+      if (typeof ip !== "string") return null;
+      const result = host("ipasn", ip);
+      return result === null ? null : Number(result);
+    },
+    ipaso: ip => typeof ip === "string" ? host("ipaso", ip) : null
   };
 
   function headers(value) {

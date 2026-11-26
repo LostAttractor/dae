@@ -1,6 +1,7 @@
 package surge
 
 import (
+	"github.com/daeuniverse/dae/component/plugin"
 	"maps"
 	"net/http"
 	"slices"
@@ -141,6 +142,7 @@ type RuntimeOptions struct {
 	MemoryLimit int64
 	Timeout     time.Duration
 	StorePath   string
+	GeoIP       plugin.GeoIPService
 	Logger      *log.Entry
 }
 
