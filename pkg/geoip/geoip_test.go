@@ -3,10 +3,41 @@
 package geoip
 
 import (
+	"context"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/daeuniverse/dae/pkg/geodata"
+	"google.golang.org/protobuf/proto"
 )
+
+func writeTestGeoIPDat(t testing.TB, dir, name string, entries []*geodata.GeoIP, nonCanonical bool) string {
+	t.Helper()
+	raw, err := proto.Marshal(&geodata.GeoIPList{Entry: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonCanonical {
+		// Prepend a valid unknown varint field (field 2 = 1) to exercise unknown-field skipping.
+		raw = append([]byte{0x10, 0x01}, raw...)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func mustCIDR(s string) *geodata.CIDR {
+	p := netip.MustParsePrefix(s)
+	return &geodata.CIDR{
+		Ip:     p.Addr().AsSlice(),
+		Prefix: uint32(p.Bits()),
+	}
+}
 
 func TestISOAlpha2Integrity(t *testing.T) {
 	if len(isoAlpha2Codes) != 500 {
@@ -120,4 +151,45 @@ func BenchmarkOffsetCacheParallelEvict(b *testing.B) {
 			i++
 		}
 	})
+}
+
+func buildBenchGeoIPDat(b *testing.B) string {
+	b.Helper()
+	dir := b.TempDir()
+	countries := []string{"US", "CN", "JP", "DE", "GB", "SG", "AU", "FR"}
+	entries := make([]*geodata.GeoIP, 0, len(countries)+2)
+	for i, cc := range countries {
+		cidrs := make([]*geodata.CIDR, 0, 512)
+		for j := range 512 {
+			cidrs = append(cidrs, &geodata.CIDR{
+				Ip:     []byte{byte(i*32 + (j >> 4)), byte(j & 15), 0, 0},
+				Prefix: 16,
+			})
+		}
+		entries = append(entries, &geodata.GeoIP{CountryCode: cc, Cidr: cidrs})
+	}
+	// Include realistic non-ISO vendor entries that should be skipped in O(1).
+	for _, vendor := range []string{"CLOUDFLARE", "GOOGLE"} {
+		cidrs := make([]*geodata.CIDR, 0, 512)
+		for j := range 512 {
+			cidrs = append(cidrs, &geodata.CIDR{
+				Ip:     []byte{byte(10 + (j >> 8)), byte(j & 255), 0, 0},
+				Prefix: 16,
+			})
+		}
+		entries = append(entries, &geodata.GeoIP{CountryCode: vendor, Cidr: cidrs})
+	}
+	return writeTestGeoIPDat(b, dir, "geoip.dat", entries, false)
+}
+
+func BenchmarkDatLoad(b *testing.B) {
+	datPath := buildBenchGeoIPDat(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		db, err := loadGeoIPDat(context.Background(), datPath)
+		if err != nil || db == nil {
+			b.Fatalf("loadGeoIPDat: %v", err)
+		}
+	}
 }
