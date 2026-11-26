@@ -70,10 +70,21 @@
       return host("decode", toBase64(bytes(data)), this.fatal ? "fatal" : "", this.ignoreBOM ? "keep-bom" : "");
     }
   };
+  // Keep trailers and legacy h2_trailers synchronized on a shared slot so
+  // legacy reassignments ($response.h2_trailers = ...) propagate to trailers.
+  function attachTrailers(target, fullHeaders) {
+    if (target.trailers == null) return;
+    let slot = fullHeaders ? target.trailers : headerObject(target.trailers);
+    Object.defineProperties(target, {
+      trailers: { enumerable: true, configurable: true, get() { return slot; }, set(v) { slot = v; } },
+      h2_trailers: { enumerable: true, configurable: true, get() { return slot; }, set(v) { slot = v; } }
+    });
+  }
+
   function message(value) {
     if (!value) return undefined;
     value.headers = input.fullHeaders ? value.headers : headerObject(value.headers);
-    if (value.h2_trailers != null && !input.fullHeaders) value.h2_trailers = headerObject(value.h2_trailers);
+    attachTrailers(value, input.fullHeaders);
     if (Object.prototype.hasOwnProperty.call(value, "bodyBase64")) {
       // Go's JSON encoder already produces padded, standard base64.
       value.body = input.binary ? decodeBase64(value.bodyBase64) : host("decode", value.bodyBase64, "", "");
@@ -229,7 +240,8 @@
     const out = {};
     if (value.url != null) out.url = String(value.url);
     if (value.headers != null) out.headers = headers(value.headers);
-    if (value.h2_trailers != null) out.h2_trailers = headers(value.h2_trailers);
+    if (value.trailers != null) out.trailers = headers(value.trailers);
+    else if (value.h2_trailers != null) out.trailers = headers(value.h2_trailers);
     if (value.status != null) out.status = value.status;
     if (value.abort != null) out.abort = !!value.abort;
     if (value.response != null) out.response = normalize(value.response);
@@ -314,9 +326,11 @@
     const id = registerCallback(event => {
       const body = event.bodyBase64 == null ? null : options["binary-mode"]
         ? fromBase64(event.bodyBase64) : host("decode", event.bodyBase64, "", "");
-      if (event.response && !options["full-header-mode"]) {
-        event.response.headers = headerObject(event.response.headers);
-        if (event.response.h2_trailers != null) event.response.h2_trailers = headerObject(event.response.h2_trailers);
+      if (event.response) {
+        if (!options["full-header-mode"]) {
+          event.response.headers = headerObject(event.response.headers);
+        }
+        attachTrailers(event.response, options["full-header-mode"]);
       }
       callback(event.error || null, event.response || null, body);
     }, "http", JSON.stringify(payload));

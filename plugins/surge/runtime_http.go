@@ -136,8 +136,8 @@ func scriptHTTPResponse(ctx context.Context, req *http.Request, resp *http.Respo
 		"status": resp.StatusCode, "statusText": statusText,
 		"headers": runtimeHeaders(resp.Header, fullHeaders), "url": responseURL, "redirected": redirected,
 	}
-	if len(resp.Trailer) > 0 {
-		message["h2_trailers"] = runtimeHeaders(resp.Trailer, fullHeaders)
+	if trailers := runtimeTrailers(resp.Trailer, fullHeaders); trailers != nil {
+		message["trailers"] = trailers
 	}
 	// []byte is serialized as base64 by JSON without a separately retained
 	// base64 string. Charge the event until Dispatch consumes it or cancellation.

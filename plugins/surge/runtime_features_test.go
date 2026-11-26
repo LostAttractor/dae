@@ -3,12 +3,168 @@
 package surge
 
 import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 )
+
+func TestRuntimeTrailersAndH2TrailersCompat(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	upstream := http.Header{"Grpc-Status": {"7"}, "X-Trace": {"a", "b"}}
+
+	t.Run("default mode read and precedence", func(t *testing.T) {
+		res, err := r.Run(t.Context(), `
+			if ($response.trailers["grpc-status"] !== "7") throw Error("missing standard trailers");
+			if ($response.h2_trailers["grpc-status"] !== "7") throw Error("missing legacy h2_trailers");
+			if ($response.trailers["x-trace"] !== "a, b") throw Error("joined trailer mismatch");
+			$done({trailers: {"X-Std": "1"}, h2_trailers: {"X-Legacy": "2"}});
+		`, Invocation{ScriptType: "http-response", Response: &Message{Status: 200, Trailers: upstream}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Trailers.Get("X-Std") != "1" || res.Trailers.Get("X-Legacy") != "" {
+			t.Fatalf("trailers precedence failed: %v", res.Trailers)
+		}
+	})
+
+	t.Run("legacy h2_trailers write still works", func(t *testing.T) {
+		res, err := r.Run(t.Context(), `$done({h2_trailers: {"X-Legacy": "ok"}});`, Invocation{ScriptType: "http-response"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Trailers.Get("X-Legacy") != "ok" {
+			t.Fatalf("legacy h2_trailers write failed: %v", res.Trailers)
+		}
+	})
+
+	t.Run("legacy h2_trailers reassignment syncs with trailers", func(t *testing.T) {
+		res, err := r.Run(t.Context(), `
+			if ($response.h2_trailers["grpc-status"] !== "13") throw Error("missing upstream trailer");
+			$response.h2_trailers = {"Grpc-Status": "0"};
+			if ($response.trailers["Grpc-Status"] !== "0") throw Error("trailers alias not synced");
+			$done($response);
+		`, Invocation{ScriptType: "http-response", Response: &Message{Status: 200, Trailers: http.Header{"Grpc-Status": {"13"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Trailers.Get("Grpc-Status") != "0" {
+			t.Fatalf("reassigned h2_trailers lost: %v", res.Trailers)
+		}
+
+		cleared, err := r.Run(t.Context(), `
+			$response.h2_trailers = {};
+			$done($response);
+		`, Invocation{ScriptType: "http-response", Response: &Message{Status: 200, Trailers: http.Header{"Grpc-Status": {"13"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cleared.Trailers == nil || len(cleared.Trailers) != 0 {
+			t.Fatalf("cleared h2_trailers did not clear trailers: %#v", cleared.Trailers)
+		}
+	})
+
+	t.Run("full header mode trailers array", func(t *testing.T) {
+		res, err := r.Run(t.Context(), `
+			if (!Array.isArray($response.trailers) || !Array.isArray($response.h2_trailers)) throw Error("expected array trailers");
+			if ($response.trailers.length !== 3) throw Error("unexpected trailer count: " + $response.trailers.length);
+			$done({trailers: [...$response.trailers, {field: "X-Added", value: "yes"}]});
+		`, Invocation{ScriptType: "http-response", FullHeaderMode: true, Response: &Message{Status: 200, Trailers: upstream}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Trailers.Get("X-Added") != "yes" || !reflect.DeepEqual(res.Trailers.Values("X-Trace"), []string{"a", "b"}) {
+			t.Fatalf("full-header-mode trailers roundtrip failed: %v", res.Trailers)
+		}
+	})
+
+	t.Run("empty trailers vs omitted", func(t *testing.T) {
+		for _, script := range []string{`$done({trailers: {}});`, `$done({trailers: []});`, `$done({h2_trailers: {}});`} {
+			res, err := r.Run(t.Context(), script, Invocation{ScriptType: "http-response"})
+			if err != nil {
+				t.Fatalf("%s: %v", script, err)
+			}
+			if res.Trailers == nil || len(res.Trailers) != 0 {
+				t.Fatalf("%s: got %#v, want non-nil empty header map", script, res.Trailers)
+			}
+		}
+		res, err := r.Run(t.Context(), `$done({});`, Invocation{ScriptType: "http-response"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Trailers != nil {
+			t.Fatalf("omitted trailers should be nil, got %#v", res.Trailers)
+		}
+	})
+
+	t.Run("synthetic response trailers", func(t *testing.T) {
+		res, err := r.Run(t.Context(), `
+			$done({response: {status: 200, body: "ok", trailers: {"Grpc-Status": "0"}, h2_trailers: {"Grpc-Status": "9"}}});
+		`, Invocation{ScriptType: "http-request"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Response == nil || res.Response.Trailers.Get("Grpc-Status") != "0" {
+			t.Fatalf("synthetic response trailers failed: %#v", res.Response)
+		}
+	})
+}
+
+func TestRuntimeHTTPTrailers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/unsent":
+			w.Header().Set("Trailer", "X-Never-Sent")
+			_, _ = io.WriteString(w, "empty-trailers")
+		case "/partial":
+			w.Header().Set("Trailer", "X-Never-Sent, X-Sent")
+			_, _ = io.WriteString(w, "partial-trailers")
+			w.Header().Set("X-Sent", "yes")
+		default:
+			w.Header().Set("Trailer", "Grpc-Status, X-Multi")
+			_, _ = io.WriteString(w, "payload")
+			w.Header().Set("Grpc-Status", "0")
+			w.Header().Add("X-Multi", "first")
+			w.Header().Add("X-Multi", "second")
+		}
+	}))
+	defer server.Close()
+
+	r := testRuntime(t, RuntimeOptions{})
+	_, err := r.Run(t.Context(), fmt.Sprintf(`
+		const base = %q;
+		const call = (path, opts = {}) => new Promise((resolve, reject) => $httpClient.get({url: base + path, ...opts}, (e, resp, data) => e ? reject(Error(e)) : resolve({resp, data})));
+		(async () => {
+			const a = await call("/");
+			if (a.data !== "payload") throw Error("body mismatch");
+			if (a.resp.trailers["grpc-status"] !== "0") throw Error("missing response.trailers");
+			if (a.resp.h2_trailers["grpc-status"] !== "0") throw Error("missing response.h2_trailers");
+			if (a.resp.trailers["x-multi"] !== "first, second") throw Error("multi trailer mismatch: " + a.resp.trailers["x-multi"]);
+			a.resp.h2_trailers = {"X-Updated": "1"};
+			if (a.resp.trailers["X-Updated"] !== "1") throw Error("httpClient h2_trailers alias not synced");
+			const b = await call("/", {"full-header-mode": true});
+			if (!Array.isArray(b.resp.trailers) || !Array.isArray(b.resp.h2_trailers)) throw Error("full-header-mode trailers not array");
+			const multi = b.resp.trailers.filter(h => h.field.toLowerCase() === "x-multi").map(h => h.value);
+			if (multi.join("|") !== "first|second") throw Error("full-header-mode values lost: " + multi.join("|"));
+			const unsent = await call("/unsent");
+			if ("trailers" in unsent.resp || "h2_trailers" in unsent.resp) throw Error("unsent Trailer header exposed");
+			const unsentFull = await call("/unsent", {"full-header-mode": true});
+			if ("trailers" in unsentFull.resp || "h2_trailers" in unsentFull.resp) throw Error("unsent full-header-mode Trailer exposed");
+			const partial = await call("/partial");
+			if (partial.resp.trailers["x-sent"] !== "yes" || "x-never-sent" in partial.resp.trailers) throw Error("unpopulated trailer leaked");
+			$done();
+		})().catch(e => { setTimeout(() => { throw e; }, 0); });
+	`, server.URL), Invocation{HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestRuntimePersistentStoreJSONSerialization(t *testing.T) {
 	r := testRuntime(t, RuntimeOptions{})

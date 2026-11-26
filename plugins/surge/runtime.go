@@ -180,8 +180,22 @@ func runtimeMessage(m *Message, fullHeaders bool) any {
 	if len(m.Body) != 0 {
 		v["bodyBase64"] = m.Body // JSON encodes byte slices as base64.
 	}
-	if m.Trailers != nil {
-		v["h2_trailers"] = runtimeHeaders(m.Trailers, fullHeaders)
+	if trailers := runtimeTrailers(m.Trailers, fullHeaders); trailers != nil {
+		v["trailers"] = trailers
 	}
 	return v
+}
+
+func populatedTrailers(trailers http.Header) http.Header {
+	var out http.Header
+	for k, values := range trailers {
+		if len(values) == 0 {
+			continue
+		}
+		if out == nil {
+			out = make(http.Header, len(trailers))
+		}
+		out[k] = values
+	}
+	return out
 }

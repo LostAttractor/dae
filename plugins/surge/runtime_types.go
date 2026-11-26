@@ -21,6 +21,11 @@ type Message struct {
 	Status          int
 }
 
+type runtimeHeaderField struct {
+	Field string `json:"field"`
+	Value string `json:"value"`
+}
+
 func messageHeaders(header http.Header) map[string]string {
 	result := make(map[string]string, len(header))
 	for key, values := range header {
@@ -38,15 +43,53 @@ func runtimeHeaders(header http.Header, full bool) any {
 	if !full {
 		return messageHeaders(header)
 	}
-	type field struct {
-		Field string `json:"field"`
-		Value string `json:"value"`
-	}
-	fields := make([]field, 0, len(header))
+	fields := make([]runtimeHeaderField, 0, len(header))
 	for _, name := range slices.Sorted(maps.Keys(header)) {
 		for _, value := range header[name] {
-			fields = append(fields, field{name, value})
+			fields = append(fields, runtimeHeaderField{name, value})
 		}
+	}
+	return fields
+}
+
+// runtimeTrailers encodes only populated trailer fields directly without
+// allocating an intermediate http.Header map. Returns nil if none are populated.
+func runtimeTrailers(trailers http.Header, full bool) any {
+	if len(trailers) == 0 {
+		return nil
+	}
+	if !full {
+		var result map[string]string
+		for key, values := range trailers {
+			if len(values) == 0 {
+				continue
+			}
+			if result == nil {
+				result = make(map[string]string, len(trailers))
+			}
+			separator := ", "
+			if strings.EqualFold(key, "Cookie") {
+				separator = "; "
+			}
+			result[key] = strings.Join(values, separator)
+		}
+		if len(result) == 0 {
+			return nil
+		}
+		return result
+	}
+	var fields []runtimeHeaderField
+	for _, name := range slices.Sorted(maps.Keys(trailers)) {
+		values := trailers[name]
+		if len(values) == 0 {
+			continue
+		}
+		for _, value := range values {
+			fields = append(fields, runtimeHeaderField{name, value})
+		}
+	}
+	if len(fields) == 0 {
+		return nil
 	}
 	return fields
 }

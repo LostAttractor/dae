@@ -18,17 +18,21 @@ import (
 func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *Result, err error) {
 	var raw struct {
 		DNSResult
-		URL      *string         `json:"url"`
-		Headers  http.Header     `json:"headers"`
-		Trailers http.Header     `json:"h2_trailers"`
-		Body     *string         `json:"body"`
-		Binary   *string         `json:"bodyBase64"`
-		Status   *int            `json:"status"`
-		Response json.RawMessage `json:"response"`
-		Abort    bool            `json:"abort"`
+		URL        *string         `json:"url"`
+		Headers    http.Header     `json:"headers"`
+		Trailers   http.Header     `json:"trailers"`
+		H2Trailers http.Header     `json:"h2_trailers"`
+		Body       *string         `json:"body"`
+		Binary     *string         `json:"bodyBase64"`
+		Status     *int            `json:"status"`
+		Response   json.RawMessage `json:"response"`
+		Abort      bool            `json:"abort"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("invalid $done result: %w", err)
+	}
+	if raw.Trailers == nil {
+		raw.Trailers = raw.H2Trailers
 	}
 	for _, header := range []http.Header{raw.Headers, raw.Trailers} {
 		for name, values := range header {
