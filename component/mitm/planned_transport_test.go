@@ -68,7 +68,7 @@ func TestPlannedTransportConcurrentResponseCleanup(t *testing.T) {
 				}
 				// net/http permits Body.Close concurrently with Body.Read. An
 				// empty body lets both reach the pool release at the same time.
-				body := &plannedResponseBody{ReadCloser: http.NoBody, release: sync.OnceFunc(func() { p.release(pool) })}
+				body := &plannedResponseBody{ReadCloser: http.NoBody, transport: p, pool: pool}
 				start := make(chan struct{})
 				var done sync.WaitGroup
 				for _, finish := range []func(){p.close, p.close, func() { _, _ = body.Read(make([]byte, 1)) }, func() { _ = body.Close() }} {
@@ -186,7 +186,9 @@ func TestPlannedTransportPreservesUpgradeBody(t *testing.T) {
 
 func TestUpgradeReadEOFRetainsPool(t *testing.T) {
 	releases := 0
-	body := &plannedReadWriteBody{plannedResponseBody: &plannedResponseBody{ReadCloser: io.NopCloser(strings.NewReader("tail")), release: sync.OnceFunc(func() { releases++ })}, Writer: io.Discard}
+	pool := &routePool{refs: 1}
+	p := &plannedTransport{owned: map[*routePool]func(){pool: func() { releases++ }}}
+	body := &plannedReadWriteBody{plannedResponseBody: &plannedResponseBody{ReadCloser: io.NopCloser(strings.NewReader("tail")), transport: p, pool: pool}, Writer: io.Discard}
 	data, err := io.ReadAll(body)
 	if err != nil || string(data) != "tail" || releases != 0 {
 		t.Fatalf("read=%q err=%v releases=%d", data, err, releases)

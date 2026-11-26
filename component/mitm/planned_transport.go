@@ -203,7 +203,7 @@ func (p *plannedTransport) roundTrip(request *http.Request, insecure bool, exclu
 		if err == nil {
 			responsePool := pool
 			pool = nil // Transfer the lease to the response body.
-			wrapped := &plannedResponseBody{ReadCloser: response.Body, release: sync.OnceFunc(func() { p.release(responsePool) })}
+			wrapped := &plannedResponseBody{ReadCloser: response.Body, transport: p, pool: responsePool}
 			if writer, ok := response.Body.(io.Writer); ok {
 				response.Body = &plannedReadWriteBody{plannedResponseBody: wrapped, Writer: writer}
 			} else {
@@ -429,7 +429,15 @@ func (p *plannedTransport) close() {
 
 type plannedResponseBody struct {
 	io.ReadCloser
-	release func() // OnceFunc shared by Read and Close.
+	transport *plannedTransport
+	pool      *routePool
+	released  atomic.Bool
+}
+
+func (b *plannedResponseBody) release() {
+	if b.released.CompareAndSwap(false, true) {
+		b.transport.release(b.pool)
+	}
 }
 
 type plannedReadWriteBody struct {
