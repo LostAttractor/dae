@@ -115,14 +115,16 @@ type Invocation struct {
 
 // Result distinguishes an omitted body from replacing the body with empty data.
 type Result struct {
-	DNS      DNSResult
-	URL      *string
-	Headers  http.Header
-	Trailers http.Header
-	Body     *membuffer.View
-	Status   int
-	Response *Result
-	Abort    bool
+	DNS             DNSResult
+	URL             *string
+	Headers         http.Header
+	Trailers        http.Header
+	Body            *membuffer.View
+	Status          int
+	Response        *Result
+	Abort           bool
+	Output          string
+	OutputTruncated bool
 }
 
 type DNSResult struct {

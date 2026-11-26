@@ -50,3 +50,49 @@ func TestSurgeUsesInstanceReports(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderSurgeTaskOutputs(t *testing.T) {
+	instances := []api.PluginInstanceStatus{
+		{
+			ID:      "main",
+			Type:    "surge",
+			Enabled: true,
+			Details: json.RawMessage(`{
+				"enabled": true,
+				"modules": [{
+					"name": "tools",
+					"state": "loaded",
+					"tasks": [{
+						"name": "check",
+						"scope": "local",
+						"type": "generic",
+						"timeout_seconds": 5,
+						"state": "ready",
+						"last_finished_at": "2026-11-26T12:00:00Z",
+						"last_duration_ms": 12,
+						"last_result": "success",
+						"last_trigger": "http-api",
+						"last_output": "line1\n\u001b[31mline2",
+						"last_output_truncated": true,
+						"runs": 1,
+						"failures": 0,
+						"skipped": 0
+					}]
+				}]
+			}`),
+		},
+	}
+	report, err := Surge(instances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := RenderSurge(report, false)
+	for _, want := range []string{"Surge task outputs", "main/tools/check", "[local]", "[truncated]", "line1", "line2"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing %q in:\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "\x1b[31m") {
+		t.Errorf("terminal escape leaked into rendered output: %q", output)
+	}
+}

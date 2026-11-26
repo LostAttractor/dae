@@ -228,6 +228,39 @@ func renderSurgeTheme(status surgeapi.SurgeStatus, verbose bool, theme clitable.
 			taskTitle = fmt.Sprintf("Surge tasks (%s)", terminaltext.Line(singleTaskInst))
 		}
 		sections = append(sections, theme.Section(taskTitle)+"\n"+theme.AdaptiveTable(taskCols, taskRows))
+
+		var outputs strings.Builder
+		for _, item := range allJobs {
+			if item.job.LastOutput == "" {
+				continue
+			}
+			if outputs.Len() > 0 {
+				outputs.WriteByte('\n')
+			}
+			identity := item.job.Name
+			if item.module != "" {
+				identity = item.module + "/" + identity
+			}
+			if item.instance != "" {
+				identity = item.instance + "/" + identity
+			}
+			scope := fmt.Sprintf("[%s]", surgeScopeLabel(item.job.Scope, item.job.MAC))
+			fmt.Fprintf(&outputs, "\n%s  %s %s",
+				theme.Dim(surgeTimestamp(item.job.LastFinishedAt)),
+				theme.Bold(strings.ReplaceAll(notificationDisplayText(identity), "\n", " ")),
+				theme.Dim(scope),
+			)
+			if item.job.LastOutputTruncated {
+				outputs.WriteString(" " + theme.Warn("[truncated]"))
+			}
+			fmt.Fprintf(&outputs, "\n  %s %s",
+				theme.Dim("Output:"),
+				strings.ReplaceAll(notificationDisplayText(item.job.LastOutput), "\n", "\n    "),
+			)
+		}
+		if outputs.Len() > 0 {
+			sections = append(sections, theme.Section("Surge task outputs")+outputs.String())
+		}
 	}
 
 	if len(errors) > 0 {

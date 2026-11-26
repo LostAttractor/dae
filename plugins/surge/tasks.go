@@ -291,7 +291,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		c.queue = nil
 		c.mu.Unlock()
 		for _, run := range pending {
-			e.finishTask(run, false, context.Canceled)
+			e.finishTask(run, false, "", false, context.Canceled)
 		}
 		c.running.Wait()
 		c.mu.Lock()
@@ -372,7 +372,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		c.mu.Unlock()
 		for _, run := range expired {
-			e.finishTask(run, false, context.DeadlineExceeded)
+			e.finishTask(run, false, "", false, context.DeadlineExceeded)
 		}
 		var timer *time.Timer
 		var timerC <-chan time.Time
@@ -492,8 +492,10 @@ func (e *Engine) runTask(run *taskRun) {
 	ctx, cancel := context.WithDeadline(e.tasks.ctx, run.started.Add(e.scriptTimeout(run.job.script)))
 	defer cancel()
 	executed := false
+	var output string
+	var outputTruncated bool
 	var err error
-	defer func() { e.finishTask(run, executed, err) }()
+	defer func() { e.finishTask(run, executed, output, outputTruncated, err) }()
 	if err = ctx.Err(); err != nil {
 		return
 	}
@@ -516,10 +518,13 @@ func (e *Engine) runTask(run *taskRun) {
 	result, err := e.runInvocation(ctx, run.job.module, run.job.script, Invocation{
 		Trigger: run.trigger, HTTPClient: e.tasks.client, Scope: run.scope,
 	})
+	if err == nil && result != nil && run.job.script.Type == "generic" {
+		output, outputTruncated = result.Output, result.OutputTruncated
+	}
 	result.Close()
 }
 
-func (e *Engine) finishTask(run *taskRun, executed bool, err error) {
+func (e *Engine) finishTask(run *taskRun, executed bool, output string, outputTruncated bool, err error) {
 	finished := time.Now()
 	result, reason := "success", ""
 	if err != nil {
@@ -537,6 +542,11 @@ func (e *Engine) finishTask(run *taskRun, executed bool, err error) {
 	device.status.State = c.idleState(run.job)
 	device.status.LastFinishedAt, device.status.LastDurationMS = finished, finished.Sub(run.started).Milliseconds()
 	device.status.LastResult, device.status.LastError = result, reason
+	if result == "success" {
+		device.status.LastOutput, device.status.LastOutputTruncated = output, outputTruncated
+	} else {
+		device.status.LastOutput, device.status.LastOutputTruncated = "", false
+	}
 	if result == "failed" {
 		device.status.Failures++
 	} else if result == "skipped" {
@@ -591,6 +601,7 @@ func (e *Engine) startTask(job *scriptTask, scope ScriptScope, now time.Time, tr
 	target.status.State, target.status.LastStartedAt = "waiting", now
 	target.status.LastFinishedAt, target.status.LastDurationMS = time.Time{}, 0
 	target.status.LastResult, target.status.LastError = "", ""
+	target.status.LastOutput, target.status.LastOutputTruncated = "", false
 	target.status.LastTrigger = cmp.Or(trigger, "cron")
 	target.status.Runs++
 	e.tasks.queue = append(e.tasks.queue, &taskRun{job: job, target: target, scope: scope, started: now, trigger: trigger})

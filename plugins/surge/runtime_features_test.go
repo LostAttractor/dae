@@ -10,8 +10,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -544,6 +547,105 @@ func TestRuntimeWebCrypto(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestRuntimeGenericDoneOutput(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	cases := []struct {
+		name      string
+		script    string
+		want      string
+		truncated bool
+	}{
+		{"string", `$done("hello\nworld");`, "hello\nworld", false},
+		{"object", `$done({ok: true, count: 3});`, `{"ok":true,"count":3}`, false},
+		{"array", `$done([1, "two", false]);`, `[1,"two",false]`, false},
+		{"number", `$done(42);`, "42", false},
+		{"undefined", `$done();`, "", false},
+		{"circular", `const a = {}; a.self = a; $done(a);`, "", false},
+		{"truncated", `$done("界".repeat(2000));`, strings.Repeat("界", maxTaskOutputBytes/3), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := r.Run(t.Context(), tc.script, Invocation{ScriptType: "generic"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Output != tc.want || res.OutputTruncated != tc.truncated {
+				t.Fatalf("output=(%q, trunc=%t), want (%q, trunc=%t)", res.Output, res.OutputTruncated, tc.want, tc.truncated)
+			}
+			if !utf8.ValidString(res.Output) || len(res.Output) > maxTaskOutputBytes {
+				t.Fatalf("invalid or oversized output: len=%d valid=%t", len(res.Output), utf8.ValidString(res.Output))
+			}
+		})
+	}
+	res, err := r.Run(t.Context(), `$done({ignored: true});`, Invocation{ScriptType: "cron"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output != "" || res.OutputTruncated {
+		t.Fatalf("cron surfaced output: %+v", res)
+	}
+}
+
+func TestGenericDoneOutputStatusAndTruncation(t *testing.T) {
+	runtimeFakeClockTest(t, func(t *testing.T) {
+		m := cronModule(t, `[Script]
+str=type=generic,script-path=str.js
+obj=type=generic,script-path=obj.js
+big=type=generic,script-path=big.js
+empty=type=generic,script-path=empty.js
+fail=type=generic,script-path=fail.js
+cronjob=type=cron,cronexp="* * * * *",script-path=cron.js`)
+		m.Name = "tools"
+		e := cronTestEngine(t, m, map[string]string{
+			"str":     `$done("hello\nworld");`,
+			"obj":     `$done({ok: true, count: 3});`,
+			"big":     `$done("界".repeat(2000));`,
+			"empty":   `$done();`,
+			"fail":    `if ($persistentStore.read("fail")) throw Error("boom"); $done({ok: true});`,
+			"cronjob": `$done({ignored: true});`,
+		}, 2)
+		host := startCronTestHost(t, e, http.DefaultClient)
+
+		runAndWait := func(script string, index int) surgeapi.ScriptTaskStatus {
+			t.Helper()
+			accepted, err := triggerTestScript(t.Context(), host, "test", surgeapi.ScriptRunRequest{Script: script})
+			if err != nil {
+				t.Fatalf("trigger %s: %v", script, err)
+			}
+			if accepted.Status.LastOutput != "" || accepted.Status.LastOutputTruncated {
+				t.Fatalf("acceptance snapshot leaked previous output: %+v", accepted.Status)
+			}
+			synctest.Wait()
+			return cronStatus(t, e, index)
+		}
+
+		if st := runAndWait("str", 0); st.LastOutput != "hello\nworld" || st.LastOutputTruncated {
+			t.Fatalf("string output = %+v", st)
+		}
+		if st := runAndWait("obj", 1); st.LastOutput != `{"ok":true,"count":3}` || st.LastOutputTruncated {
+			t.Fatalf("object output = %+v", st)
+		}
+		if st := runAndWait("big", 2); len(st.LastOutput) > maxTaskOutputBytes || !utf8.ValidString(st.LastOutput) || !st.LastOutputTruncated {
+			t.Fatalf("truncated output = len=%d valid=%t trunc=%t", len(st.LastOutput), utf8.ValidString(st.LastOutput), st.LastOutputTruncated)
+		}
+		if st := runAndWait("empty", 3); st.LastOutput != "" || st.LastOutputTruncated {
+			t.Fatalf("empty output = %+v", st)
+		}
+		if st := runAndWait("fail", 4); st.LastOutput != `{"ok":true}` {
+			t.Fatalf("initial success output = %+v", st)
+		}
+		if !e.options.Runtime.data.write(t.Context(), testLocalScope, "fail", "1", false) {
+			t.Fatal("store write failed")
+		}
+		if st := runAndWait("fail", 4); st.LastResult != "failed" || st.LastOutput != "" || st.LastOutputTruncated {
+			t.Fatalf("failed run kept stale output: %+v", st)
+		}
+		if st := runAndWait("cronjob", 5); st.LastResult != "success" || st.LastOutput != "" || st.LastOutputTruncated {
+			t.Fatalf("cron task surfaced output: %+v", st)
+		}
+	})
 }
 
 func TestRuntimeLazyFeatureLoading(t *testing.T) {

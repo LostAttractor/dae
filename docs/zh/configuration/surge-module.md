@@ -363,7 +363,7 @@ domain(httpbin.org) && l4proto(udp) && dport(443) -> block
   - `WARN`（JSON `warnings`）：解析、加载和缓存回退警告数（完整告警印在表下，不含 TLS 与脚本运行日志）。
   - `TASK`：`cron` 与 `generic` 定义数（计入 `SCR`/`scripts`，不因多执行域重复计数；全零列省略，单个零值以 `·` 显示）。
 - **`Surge tasks` 表**（`./dae plugins status -v` 与 JSON `details.modules[].tasks` 同口径）：按有效执行域合并显示，每个脚本始终有首行 `local`，开启隔离时后跟按 MAC 排序的 `device MAC …` 行。`SCOPE` 显式区分 `local`、`device` 与 `unknown`（空 MAC 不能推断本机，`unknown` 不可执行；JSON 每行含 `scope: "local"|"device"`，仅 device 带 `mac`）。`SCHEDULE`、`STATE`、`NEXT RUN`、`LAST RUN` 展示类型、表达式、时区、超时、状态、下次运行及最近尝试（`last_trigger` 为 `cron` 或 `http-api`，未运行显示 `-`）。
-- **状态与结果**：状态含 `unavailable`（LAN 查询失败）、`pending`、`ready`（空闲 `generic`）、`scheduled`、`waiting`（排共享名额）、`running`、`unscheduled`（如 2 月 31 日）和 `stopped`。`last_result` 为 `success`（仅代表正常调用 `$done`，不保证业务成功）、`failed` 或 `skipped`（重叠、设备吊销或执行前查询失败；JS 未运行也会在指标中记为 skipped）。`last_error` 只返回分类（`timeout`、`canceled`、`error`、`device_disabled`、`device_query_failed`，详情见日志）。
+- **状态、结果与输出**：状态含 `unavailable`（LAN 查询失败）、`pending`、`ready`（空闲 `generic`）、`scheduled`、`waiting`（排共享名额）、`running`、`unscheduled`（如 2 月 31 日）和 `stopped`。`last_result` 为 `success`（仅代表正常调用 `$done`，不保证业务成功）、`failed` 或 `skipped`（重叠、设备吊销或执行前查询失败；JS 未运行也会在指标中记为 skipped）。`last_error` 只返回分类（`timeout`、`canceled`、`error`、`device_disabled`、`device_query_failed`，详情见日志）。`generic` 脚本成功调用 `$done(value)` 产出的字符串或 JSON 序列化文本以最多 4096 UTF-8 字节保留在 `last_output`（超长截断置 `last_output_truncated: true`），并在 `dae plugins surge status` 与 `dae plugins status -v` 的 `Surge task outputs` 段安全展示（剥离终端控制字符并保留换行）；`cron` 不记录输出，新运行开始、失败、跳过或重载重建插件实例时清空（重载复用未变实例时保留）。
 - **LAN 发现周期**：在插件启动、定时到期和指定 MAC 手动触发时刷新（自动发现异步且最多 1 个在途，本机任务不等待；`status`/`list` 只读快照不做 I/O；设备执行前复核资格）。发现失败不阻断本机，也不沿用旧 LAN 目标派发：已知空闲设备行显示 `unavailable/device_query_failed`（无设备行时进模块 Warnings），运行中任务保持真实状态。单个任务资格复核因自身超时或取消结束时，仅该任务记 `failed/timeout` 或 `failed/canceled`，不影响其他设备；取消手动准入和停机不计为发现失败。恢复后清除告警且保留执行历史；正常快照确认移除且无在途任务的设备会从列表删除。全部脚本关闭隔离时不查询 LAN 目标。
 
 ### 日志级别、脚本参数与追踪事件
@@ -461,7 +461,7 @@ $done();
 
 在 `module` 段加入 `tools: 'file:modules/tools.sgmodule'`，重载后执行 `dae plugins surge run demo.tool --instance surge --module tools` 即可在本机运行。
 
-- **运行时**：每次独立 VM，注入 `$script.type = "generic"`、`$trigger = "http-api"` 与 `$argument`，须调用 `$done()`（返回值忽略，不调用则等超时）。
+- **运行时**：每次独立 VM，注入 `$script.type = "generic"`、`$trigger = "http-api"` 与 `$argument`，须调用 `$done()`（不调用则等超时）。成功结束时，传给 `$done(value)` 的字符串或可 `JSON.stringify` 序列化值会以最多 4096 UTF-8 字节记录在任务状态的 `last_output` 中（按字符边界截断并置 `last_output_truncated: true`），可在 `/api/status` 及 `dae plugins surge status` / `dae plugins status -v` 的 `Surge task outputs` 段查看；`undefined` 或不可序列化值不记录输出，重载复用未变插件实例时保留，新运行开始、失败、跳过或实例重建时清空。`scripts/run` 接口仍异步返回 `202`，不等待脚本输出。
 - **共用后台机制**：与 `cron` 共用执行器、有效执行域存储与通知、daemon 路由 HTTP 客户端及 `max_concurrent_scripts`（超时含排队）。同任务同域忙碌时拒绝重复触发。激活后本机状态为空闲 `ready`（不依赖 MITM、CA 或设备服务）；隔离设备须满足当前 MITM 资格。实例重建或停止时取消并等待清理（重载复用未变实例时保留状态）；纯 generic 模块无需 MITM hostname 或捕获规则。
 
 ## 手动触发

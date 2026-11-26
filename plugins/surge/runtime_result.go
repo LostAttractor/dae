@@ -16,6 +16,8 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
+const maxTaskOutputBytes = 4096
+
 func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (*Result, error) {
 	return decodeScriptResultWithBinary(data, nil, "", budget, limit)
 }
@@ -32,6 +34,7 @@ func decodeScriptResultWithBinary(data, bin []byte, binTarget string, budget *me
 		Status     *int           `json:"status"`
 		Response   jsontext.Value `json:"response"`
 		Abort      bool           `json:"abort"`
+		Output     *string        `json:"output"`
 	}
 	if err := jsonv2.Unmarshal(data, &raw,
 		jsontext.AllowInvalidUTF8(true),
@@ -47,6 +50,9 @@ func decodeScriptResultWithBinary(data, bin []byte, binTarget string, budget *me
 	canonicalizeHeaders(raw.Headers)
 	canonicalizeHeaders(trailers)
 	r := &Result{DNS: raw.DNSResult, URL: raw.URL, Headers: raw.Headers, Trailers: trailers, Abort: raw.Abort}
+	if raw.Output != nil {
+		r.Output, r.OutputTruncated = truncateScriptText(*raw.Output, maxTaskOutputBytes)
+	}
 	defer func() {
 		if err != nil {
 			r.Close()

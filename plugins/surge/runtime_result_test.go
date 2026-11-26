@@ -265,7 +265,15 @@ func TestRuntimeJSONBoundaryLoneSurrogates(t *testing.T) {
 			t.Fatalf("nested response body = %#v", result.Response)
 		}
 	})
-
+	t.Run("generic output", func(t *testing.T) {
+		result, err := r.Run(t.Context(), `$done("😀".slice(0, 1));`, Invocation{ScriptType: "generic"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Output != "\ufffd" {
+			t.Fatalf("output = %q, want %q", result.Output, "\ufffd")
+		}
+	})
 }
 
 func TestRuntimeJSONBoundaryDNSCaseInsensitiveFields(t *testing.T) {

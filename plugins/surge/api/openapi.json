@@ -398,6 +398,14 @@
             "type": "string",
             "description": "Stable failure or skip category, such as timeout, canceled, error, http_client_unavailable, device_disabled or device_query_failed. No raw script exceptions or response bodies."
           },
+          "last_output": {
+            "type": "string",
+            "description": "Serialized $done(value) output from the latest successful generic task run, capped at 4096 UTF-8 bytes."
+          },
+          "last_output_truncated": {
+            "type": "boolean",
+            "description": "True when last_output was shortened to its 4096-byte limit."
+          },
           "runs": {
             "type": "integer",
             "minimum": 0

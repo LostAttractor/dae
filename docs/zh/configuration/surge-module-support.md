@@ -11,7 +11,7 @@
 | 来源与参数 | `file`、HTTP(S)、全局资源缓存、相对依赖、名称与描述；`#!arguments` 默认值、中文名、空值、原文替换与交互配置（回车继承默认值，显式输入才覆盖） |
 | HTTP 脚本 | `http-request`、`http-response`；`pattern`、`argument`、`timeout`、`requires-body`、`binary-body-mode`、`full-header-mode`、`max-size`、`enable`；每方向仅执行首个匹配的启用脚本 |
 | 定时脚本 | `cron`：5/6 字段 `cronexp`、daemon 本地时区、`$cronexp`；每次本机执行 1 次，开启隔离时另对已启用 MITM 的 LAN 设备每 MAC 执行 1 次（关闭隔离仅本机 1 次）；同执行域共享存储，实例共享名额，后台 HTTP 走 daemon 路由；`status` 按执行域与 MAC 展示计划与最近状态 |
-| 手动脚本 | `generic`（省略 `type` 时的默认值）：CLI/API 按名触发，省略 `--mac` 恒在本机执行，开启隔离可用 `--mac` 指定已启用 MITM 的设备；注入 `$trigger=http-api`；与 `cron` 共用后台执行、有效执行域存储/通知、状态与名额；`list` 列出两类任务 |
+| 手动脚本 | `generic`（省略 `type` 时的默认值）：CLI/API 按名触发，省略 `--mac` 恒在本机执行，开启隔离可用 `--mac` 指定已启用 MITM 的设备；注入 `$trigger=http-api`；与 `cron` 共用后台执行、有效执行域存储/通知、状态与名额；`$done(value)` 产出有界 `last_output` / `last_output_truncated` 供 `status` 与 CLI 展示；`list` 列出两类任务 |
 | 静态重写 | Header `add`/`del`/`replace`/`replace-regex`；URL `header`/`302`/`307`/`reject`；Map Local `file`/`text`/`base64`/`tiny-gif`、自定义头与状态码；请求/响应正则与 `jq` Body Rewrite |
 | 脚本数据 | `$request`、`$response`、`$done`；数字 `status`、字符串或 `Uint8Array` `body`、修改/合成响应/`abort`；保留目标脚本使用的 `h2_trailers` |
 | 运行时 | `console`、`Promise`、`async`/`await`、定时器、`$persistentStore`、`$httpClient` 7 种方法、`$utils.ungzip`；`$notification.post` 写日志并保留于 `status` 近期通知；UTF-8 编解码、Base64、基础 `fetch`/`Headers`/`Request`/`Response`、有限 URL/DOM API |
@@ -32,7 +32,7 @@
 | 模块作用域 | `hostname` 按模块独立合并；无 `hostname` 的模块执行路由与 IP 目标重写，无需 CA。增删、排序、改参须重载，无模块管理 UI/API |
 | 其他脚本类型与参数 | 不支持 `rule`/`event`；声明须含名称，省略 `type` 默认 `generic`；DNS 脚本由 `[Host]` 引用且无需 HTTP pattern。远程脚本按 `script-update-interval` 检查（默认 86400 秒，`0` 关闭）；`debug=true` 每次执行前重读本地脚本（无 Surge 请求备注界面）。`img-url`/`wake-system` 忽略（仅 `trace` 记录）；`enable=false` 不加载也不执行；未知参数告警，已支持参数非法值报错 |
 | `cron` 边界 | 按 daemon 本地时区，支持通配、列表、范围、步长与英文月/星期名（星期 0–6）；不支持 `TZ`/`CRON_TZ`、`@every` 或系统唤醒。显式启用 MAC 不要求在线，`all`/IP/CIDR 仅覆盖宿主已知 LAN 设备；本机不依赖 LAN 目标、设备服务、MITM 或 CA，LAN 查询失败不阻断本机。同执行域同任务等待/运行时定时触发跳过、手动触发报冲突；启动不补跑，休眠/延迟恢复每到期任务至多触发一次。重载复用未变插件实例时保留历史与计数，实例重建时重置；`success` 仅表示运行时完成，不保证业务成功 |
-| `generic` 边界 | 无自动触发，仅运行已加载命名脚本，不支持任意源码 evaluate 或界面上下文。忽略 `$done` 返回值（仍须调用 `$done`）；每次独立 VM，超时含排队。同执行域同任务忙碌时冲突；始终有本机行，不自动选唯一 LAN 设备；关闭隔离传入 MAC 返回 400，设备发现不可用返回 503，禁用设备返回 409；重载/停止取消并等待清理，计数重置 |
+| `generic` 边界 | 无自动触发，仅运行已加载命名脚本，不支持任意源码 evaluate 或界面上下文。每次独立 VM，超时含排队。须调用 `$done`；成功时 `$done(value)` 的字符串或 `JSON.stringify` 序列化结果保留在任务状态 `last_output`（上限 4096 UTF-8 字节，按字符边界截断并置 `last_output_truncated: true`），`undefined` 或不可序列化值不记录输出，重载复用未变插件实例时保留，新运行开始、失败、跳过或实例重建时清空，触发接口仍异步返回 `202`。同执行域同任务忙碌时冲突；始终有本机行，不自动选唯一 LAN 设备；关闭隔离传入 MAC 返回 400，设备发现不可用返回 503，禁用设备返回 409；实例重建或停止时取消并等待清理，计数与输出随之重置 |
 | JS 引擎 | `auto`/`jsc`/`webview` 均使用编译时选定的 QuickJS 或 Node.js（`webview` 会提示）；无真实 WebView/JSC；Node.js 使用 V8 JIT |
 | URL/Host 匹配 | 脚本 `pattern` 匹配当前 URL 及替换为 Host/SNI 后的 URL，仍按声明顺序首个命中，且限于连接已准入的模块，不扩大捕获或作用域。URL Rewrite 仅 HTTP(S)，非法目标返回 502；无 `{{{GATEWAY_ADDRESS}}}` |
 | Body Rewrite | `http-request`/`http-response` 顺序执行正则替换对（支持捕获组与多行锚点，仅处理有效 UTF-8）；`-jq` 处理 JSON（`gojq` 不保证覆盖 Surge 全部 jq 扩展；无效表达式跳过，非 JSON/空输出/失败保留前一步正文）。`chunked` 与 `Expect` 请求跳过正文重写 |
@@ -73,6 +73,7 @@
 | 项目 | 上限与说明 |
 | --- | --- |
 | console / 通知单条日志 | 4096 UTF-8 字节（截断日志带 `truncated=true`） |
+| `generic` 脚本 `$done` 输出（`last_output`） | 4096 UTF-8 字节（按字符边界截断并置 `last_output_truncated: true`） |
 | 近期通知内存保留 | 每执行域每脚本最多 50 条，并共享每实例 1 MiB 保守 JSON 预算（含 scope/MAC 字节；超限先淘汰最长分组最旧条，相同时淘汰最旧条），见[近期通知](surge-module.md#近期通知) |
 | HTTP 叠加编码 | 最多 4 层非 `identity` 编码；不支持编码、超层或损坏正文会跳过依赖正文的脚本并转发原文（请求正文超限仍返回 413） |
 | 脚本 HTTP 并发 | 20 并发，不设累计次数上限 |

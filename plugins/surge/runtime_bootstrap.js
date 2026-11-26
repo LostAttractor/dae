@@ -414,12 +414,24 @@
     }
     return out;
   }
+  function encodeGenericDone(value) {
+    if (value === undefined) return {};
+    if (typeof value === "string") return { output: value };
+    try {
+      const encoded = jsonStringify(value);
+      return typeof encoded === "string" ? { output: encoded } : {};
+    } catch (_) {
+      return {};
+    }
+  }
   let completed = false;
   globalThis.$done = value => {
     if (completed) return;
     const stringify = JSON.stringify;
-    if (input.type === "cron" || input.type === "generic") {
+    if (input.type === "cron") {
       host("done", "{}");
+    } else if (input.type === "generic") {
+      host("done", stringify(encodeGenericDone(value)));
     } else if (input.type === "dns") {
       host("done", stringify(value ?? {}));
     } else if (
