@@ -23,6 +23,7 @@ import (
 
 type Pool struct {
 	path, bootstrap string
+	features        map[string]string
 	memoryLimit     int64
 	workerMemory    int64
 	poolMemory      int64
@@ -46,6 +47,12 @@ type Pool struct {
 // NewPool validates settings and resolves the executable without starting any
 // processes. Warm initializes one reusable worker during preparation or preflight.
 func NewPool(ctx context.Context, path string, memoryLimit int64, size int, bootstrap string) (*Pool, error) {
+	return NewPoolWithFeatures(ctx, path, memoryLimit, size, bootstrap, nil)
+}
+
+// NewPoolWithFeatures initializes a worker pool with a core bootstrap script
+// and optional lazily-loaded feature scripts precompiled once per worker.
+func NewPoolWithFeatures(ctx context.Context, path string, memoryLimit int64, size int, bootstrap string, features map[string]string) (*Pool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -63,7 +70,7 @@ func NewPool(ctx context.Context, path string, memoryLimit int64, size int, boot
 	workerMemory := 2*memoryLimit + (64 << 20)
 	// Leave one worker budget for delayed kernel charges from retired processes.
 	p := &Pool{
-		path: resolved, bootstrap: bootstrap,
+		path: resolved, bootstrap: bootstrap, features: maps.Clone(features),
 		memoryLimit: memoryLimit, workerMemory: workerMemory,
 		poolMemory: workerMemory * int64(size+1),
 		slots:      make(chan struct{}, size), done: make(chan struct{}),
@@ -165,13 +172,13 @@ func (p *Pool) Acquire(ctx context.Context) (*VM, error) {
 		go p.monitor()
 	}
 	p.mu.Unlock()
-	vm := &VM{pool: p, worker: w, ctx: ctx, interrupted: make(chan struct{})}
+	vm := &VM{pool: p, worker: w, ctx: ctx, interrupted: make(chan struct{}), contextReset: true}
 	vm.stop = context.AfterFunc(ctx, func() {
 		p.closeWorker(w)
 		close(vm.interrupted)
 	})
 	if fresh {
-		if err := vm.command(command{Op: "init", Text: p.bootstrap}); err != nil {
+		if err := vm.command(command{Op: "init", Text: p.bootstrap, Features: p.features}); err != nil {
 			vm.Close()
 			return nil, err
 		}

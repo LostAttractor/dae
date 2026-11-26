@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -548,10 +549,16 @@ func TestPoolCommandSizeLimit(t *testing.T) {
 	p := testPool(t, 16<<20)
 	vm := acquire(t, p)
 	oversized := strings.Repeat("x", (16<<20)+1)
+	const source = "42"
+	if err := vm.Run(RunOptions{Source: source, InputJSON: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	clock := vm.worker.scriptClock
 	for _, operation := range []struct {
 		name string
 		run  func() error
 	}{
+		{"cached run", func() error { return vm.Run(RunOptions{Source: source, InputJSON: []byte(oversized)}) }},
 		{"input", func() error { return vm.SetInputJSON([]byte(oversized)) }},
 		{"script", func() error { return vm.Eval(oversized) }},
 		{"event", func() error { return vm.Dispatch(1, oversized) }},
@@ -559,6 +566,9 @@ func TestPoolCommandSizeLimit(t *testing.T) {
 		t.Run(operation.name, func(t *testing.T) {
 			if err := operation.run(); err == nil || !strings.Contains(err.Error(), "exceeds memory limit") {
 				t.Fatalf("oversized %s: %v", operation.name, err)
+			}
+			if vm.worker.scriptClock != clock {
+				t.Fatal("rejected command changed the script cache order")
 			}
 			if err := vm.Eval("42"); err != nil {
 				t.Fatalf("rejected input corrupted the worker: %v", err)
@@ -600,5 +610,91 @@ if (!caught) throw Error("host error is not realm local");
 	}
 	if err := vm.Eval(`throw new Error("test error");`); err == nil || !strings.Contains(err.Error(), "test error") {
 		t.Fatalf("lost JS error: %v", err)
+	}
+}
+
+func TestPoolWriteBufCappedAfterLargePayload(t *testing.T) {
+	p, err := NewPool(t.Context(), "", 64<<20, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closePool(t, p) })
+
+	runSmall := func(expectedWorker *worker) *worker {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		vm, err := p.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vm.Close()
+		if expectedWorker != nil && vm.worker != expectedWorker {
+			t.Fatal("worker was not reused")
+		}
+		w := vm.worker
+		if err := vm.Run(RunOptions{
+			InputJSON: []byte(`{"text":"small"}`),
+			Source:    `if (__daeInput.text !== "small") throw Error("bad small input");`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if cap(w.writeBuf) > coalesceWriteThreshold {
+			t.Fatalf("small request grew writeBuf cap to %d (limit %d)", cap(w.writeBuf), coalesceWriteThreshold)
+		}
+		return w
+	}
+
+	w := runSmall(nil)
+	runtime.GC()
+	runtime.GC()
+	var baseline runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+
+	// Run a 24 MiB text payload on the same worker inside a closure so the
+	// caller's temporary input slice becomes eligible for GC afterward.
+	func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		vm, err := p.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vm.Close()
+		if vm.worker != w {
+			t.Fatal("worker was not reused for 24 MiB payload")
+		}
+		const payloadSize = 24 << 20
+		prefix := `{"text":"`
+		suffix := `"}`
+		input := make([]byte, len(prefix)+payloadSize+len(suffix))
+		copy(input, prefix)
+		for i := len(prefix); i < len(prefix)+payloadSize; i++ {
+			input[i] = 'a'
+		}
+		copy(input[len(prefix)+payloadSize:], suffix)
+		if err := vm.Run(RunOptions{
+			InputJSON: input,
+			Source:    `if (__daeInput.text.length !== 24 * 1024 * 1024) throw Error("bad large input length: " + __daeInput.text.length);`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if cap(w.writeBuf) > coalesceWriteThreshold {
+			t.Fatalf("24 MiB payload grew writeBuf cap to %d (limit %d)", cap(w.writeBuf), coalesceWriteThreshold)
+		}
+	}()
+
+	// Run another small request on the same worker and verify heap drops back.
+	runSmall(w)
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	if cap(w.writeBuf) > coalesceWriteThreshold {
+		t.Fatalf("writeBuf cap after small request = %d, want <= %d", cap(w.writeBuf), coalesceWriteThreshold)
+	}
+	if after.HeapAlloc > baseline.HeapAlloc+(8<<20) {
+		t.Fatalf("Go heap retained large payload after GC: baseline=%d after=%d (delta=%d)",
+			baseline.HeapAlloc, after.HeapAlloc, int64(after.HeapAlloc)-int64(baseline.HeapAlloc))
 	}
 }
