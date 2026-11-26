@@ -1059,6 +1059,42 @@ func BenchmarkOffsetCacheParallelEvict(b *testing.B) {
 	})
 }
 
+func buildBenchCityMMDB(b *testing.B, count int) string {
+	b.Helper()
+	networks := make([]testNet, count)
+	for i := range networks {
+		networks[i] = testNet{fmt.Sprintf("%d.%d.0.0/16", (i>>8)&255, i&255), i % 32}
+	}
+	countries := []string{"US", "CN", "JP", "DE", "GB", "SG", "AU", "FR"}
+	records := make([][]byte, 32)
+	for i := range records {
+		cc := countries[i%len(countries)]
+		records[i] = mmdbMap(
+			"country", mmdbMap("iso_code", mmdbStr(cc), "names", mmdbMap("en", mmdbStr("Country-"+cc))),
+			"continent", mmdbMap("code", mmdbStr("NA")),
+			"city", mmdbMap("names", mmdbMap("en", mmdbStr(fmt.Sprintf("City-%d", i)))),
+			"location", mmdbMap("latitude", mmdbFloat64(37.0+float64(i)*0.1), "longitude", mmdbFloat64(-122.0)),
+		)
+	}
+	return writeTestMMDB(b, b.TempDir(), "GeoLite2-City.mmdb", "GeoLite2-City", 4, networks, records...)
+}
+
+func buildBenchASNMMDB(b *testing.B, count int) string {
+	b.Helper()
+	networks := make([]testNet, count)
+	for i := range networks {
+		networks[i] = testNet{fmt.Sprintf("%d.%d.0.0/16", (i>>8)&255, i&255), i % 32}
+	}
+	records := make([][]byte, 32)
+	for i := range records {
+		records[i] = mmdbMap(
+			"autonomous_system_number", mmdbUint(10000+i),
+			"autonomous_system_organization", mmdbStr(fmt.Sprintf("Example ISP %d", i)),
+		)
+	}
+	return writeTestMMDB(b, b.TempDir(), "GeoLite2-ASN.mmdb", "GeoLite2-ASN", 4, networks, records...)
+}
+
 func buildBenchGeoIPDat(b *testing.B) string {
 	b.Helper()
 	dir := b.TempDir()
@@ -1088,6 +1124,58 @@ func buildBenchGeoIPDat(b *testing.B) string {
 	return writeTestGeoIPDat(b, dir, "geoip.dat", entries, false)
 }
 
+func BenchmarkLookupCountry(b *testing.B) {
+	cityPath := buildBenchCityMMDB(b, 4096)
+	asnPath := buildBenchASNMMDB(b, 4096)
+	engine, err := Open(Config{PrimaryMMDB: cityPath, ASNMMDB: asnPath, DisableDiscovery: true, DisableFallback: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer engine.Close()
+
+	ips := make([]netip.Addr, 256)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{byte(i >> 4), byte(i & 15), 1, 1})
+		_ = engine.LookupCountry(ips[i])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink string
+	for i := 0; b.Loop(); i++ {
+		sink = engine.LookupCountry(ips[i&255])
+	}
+	if sink == "" {
+		b.Fatal("unexpected miss")
+	}
+}
+
+func BenchmarkLookupASN(b *testing.B) {
+	cityPath := buildBenchCityMMDB(b, 4096)
+	asnPath := buildBenchASNMMDB(b, 4096)
+	engine, err := Open(Config{PrimaryMMDB: cityPath, ASNMMDB: asnPath, DisableDiscovery: true, DisableFallback: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer engine.Close()
+
+	ips := make([]netip.Addr, 256)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{byte(i >> 4), byte(i & 15), 1, 1})
+		_, _ = engine.LookupASN(ips[i])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink uint32
+	for i := 0; b.Loop(); i++ {
+		sink, _ = engine.LookupASN(ips[i&255])
+	}
+	if sink == 0 {
+		b.Fatal("unexpected miss")
+	}
+}
+
 func BenchmarkDatLoad(b *testing.B) {
 	datPath := buildBenchGeoIPDat(b)
 	b.ReportAllocs()
@@ -1097,5 +1185,101 @@ func BenchmarkDatLoad(b *testing.B) {
 		if err != nil || db == nil {
 			b.Fatalf("loadGeoIPDat: %v", err)
 		}
+	}
+}
+
+func BenchmarkEngineLookupMMDBHit(b *testing.B) {
+	path := buildBenchCityMMDB(b, 4096)
+	engine, err := Open(Config{PrimaryMMDB: path, DisableDiscovery: true, DisableFallback: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer engine.Close()
+
+	ips := make([]netip.Addr, 256)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{byte(i >> 4), byte(i & 15), 1, 1})
+		_ = engine.Lookup(ips[i]) // warm offset cache
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink GeoInfo
+	for i := 0; b.Loop(); i++ {
+		sink = engine.Lookup(ips[i&255])
+	}
+	if !sink.Found() {
+		b.Fatal("unexpected miss")
+	}
+}
+
+func BenchmarkEngineLookupMMDBParallel(b *testing.B) {
+	path := buildBenchCityMMDB(b, 4096)
+	engine, err := Open(Config{PrimaryMMDB: path, DisableDiscovery: true, DisableFallback: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer engine.Close()
+
+	ips := make([]netip.Addr, 256)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{byte(i >> 4), byte(i & 15), 1, 1})
+		_ = engine.LookupCountry(ips[i])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var i int
+		for pb.Next() {
+			if engine.LookupCountry(ips[i&255]) == "" {
+				b.Error("unexpected miss")
+			}
+			i++
+		}
+	})
+}
+
+func BenchmarkEngineLookupMMDBDecodeMiss(b *testing.B) {
+	path := buildBenchCityMMDB(b, 4096)
+	handle, err := openMMDB(b.Context(), path, DefaultOffsetCacheSize)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer handle.close()
+	handle.cache = nil // force decode on every lookup
+
+	ip := netip.MustParseAddr("1.2.3.4")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		info, ok := handle.lookup(ip)
+		if !ok || info.CountryCode == "" {
+			b.Fatal("unexpected miss")
+		}
+	}
+}
+
+func BenchmarkEngineLookupGeoIPDat(b *testing.B) {
+	datPath := buildBenchGeoIPDat(b)
+	engine, err := Open(Config{GeoIPDat: datPath, DisableDiscovery: true, SyncFallback: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer engine.Close()
+
+	ips := make([]netip.Addr, 256)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{byte(i), 1, 2, 3})
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink string
+	for i := 0; b.Loop(); i++ {
+		sink = engine.LookupCountry(ips[i&255])
+	}
+	if sink == "" {
+		b.Fatal("unexpected miss")
 	}
 }
