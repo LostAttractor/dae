@@ -257,6 +257,13 @@ type DeviceService interface {
 	MITMEnabled(context.Context) ([][6]byte, error)
 }
 
+// GeoIPService provides concurrency-safe runtime IP geolocation and ASN lookups.
+// A canceled context stops the caller from waiting for database initialization.
+type GeoIPService interface {
+	LookupCountry(ctx context.Context, addr netip.Addr) string
+	LookupASN(ctx context.Context, addr netip.Addr) (uint32, string)
+}
+
 // RuntimeServices is provided by the host when constructing a live plugin instance.
 // Logger is non-nil and includes plugin_instance. HTTPClient is the daemon's
 // long-lived routed client for background Worker runs.
@@ -273,6 +280,7 @@ type RuntimeServices struct {
 	SharedStates SharedStates
 	Interfaces   InterfaceMonitor
 	Devices      DeviceService
+	GeoIP        GeoIPService
 	Metrics      prometheus.Registerer
 }
 
