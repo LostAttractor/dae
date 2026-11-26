@@ -319,13 +319,18 @@
     if (options.insecure !== undefined && typeof options.insecure !== "boolean") throw new TypeError("insecure must be a boolean");
     if (options.insecure) throw new TypeError("insecure is not supported");
     payload.policy = options.policy;
+    payload["binary-mode"] = !!options["binary-mode"];
     for (const key of ["auto-redirect", "auto-cookie", "full-header-mode"]) {
       if (options[key] !== undefined && typeof options[key] !== "boolean") throw new TypeError(key + " must be a boolean");
       payload[key] = options[key];
     }
     const id = registerCallback(event => {
-      const body = event.bodyBase64 == null ? null : options["binary-mode"]
-        ? fromBase64(event.bodyBase64) : host("decode", event.bodyBase64, "", "");
+      let body = null;
+      if (event.body !== undefined) {
+        body = event.body;
+      } else if (event.bodyBase64 != null) {
+        body = options["binary-mode"] ? decodeBase64(event.bodyBase64) : host("decode", event.bodyBase64, "", "");
+      }
       if (event.response) {
         if (!options["full-header-mode"]) {
           event.response.headers = headerObject(event.response.headers);

@@ -11,11 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/cookiejar"
 	"time"
 
 	"github.com/daeuniverse/dae/pkg/membuffer"
-	"golang.org/x/net/publicsuffix"
 )
 
 //go:embed runtime_bootstrap.js
@@ -107,21 +105,11 @@ func (r *Runtime) Run(parent context.Context, source string, in Invocation) (res
 	if err != nil {
 		return nil, err
 	}
-	client := in.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	// Cookie state belongs to this invocation, never to another intercepted client.
-	sessionClient := *client
-	sessionClient.Jar, _ = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	execution := &scriptExecution{
-		runtime: r, ctx: ctx, client: &sessionClient, timeout: timeout,
+		runtime: r, ctx: ctx, client: in.HTTPClient, timeout: timeout,
 		sessionID:  sessionID,
 		moduleName: in.ModuleName, scriptName: in.ScriptName, scriptType: in.ScriptType,
 		bodyMemory: in.BodyMemory, bodyLimit: in.BodyLimit, scope: in.Scope,
-		httpCancels: make(map[int]context.CancelFunc),
-		dom:         newRuntimeDOM(ctx, min(r.opts.MemoryLimit/4, 8<<20)),
-		events:      make(chan runtimeEvent),
 	}
 	defer func() {
 		contextErr := ctx.Err()

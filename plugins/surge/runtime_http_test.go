@@ -357,3 +357,43 @@ func TestRuntimeHTTPCompressedResponseTimeout(t *testing.T) {
 		t.Fatalf("body closed=%t, budget=%+v", body.closed, r.budget.Status())
 	}
 }
+
+func TestRuntimeHTTPNULTextBodyLimit(t *testing.T) {
+	const (
+		bodyLimit = 8 << 20
+		nulSize   = 4 << 20
+	)
+	nulPayload := make([]byte, nulSize)
+	oversizedPayload := make([]byte, bodyLimit+1)
+
+	t.Run("scriptHTTP direct 8MiB limit and budget", func(t *testing.T) {
+		client := &http.Client{Transport: runtimeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			data := nulPayload
+			if req.URL.Path == "/over" {
+				data = oversizedPayload
+			}
+			return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(bytes.NewReader(data))}, nil
+		})}
+		// 16 MiB shared budget is strictly smaller than the 24 MiB 6x JSON-escaped size.
+		budget := membuffer.NewBudget(16 << 20)
+		event, memory, err := scriptHTTP(t.Context(), client, `{"url":"https://example.com/nul","method":"GET"}`, bodyLimit, budget)
+		memory.Close()
+		if err != nil {
+			t.Fatalf("4 MiB NUL response failed under 8 MiB limit: %v", err)
+		}
+		if !strings.Contains(event, `"bodyBase64"`) {
+			t.Fatalf("expected base64 transfer for 4 MiB NUL text body, got len=%d", len(event))
+		}
+		if budget.Status().Used != 0 {
+			t.Fatalf("leaked budget: %+v", budget.Status())
+		}
+		event, memory, err = scriptHTTP(t.Context(), client, `{"url":"https://example.com/over","method":"GET"}`, bodyLimit, budget)
+		memory.Close()
+		if !errors.Is(err, membuffer.ErrTooLarge) || event != "" {
+			t.Fatalf("over-limit body: eventLen=%d err=%v, want %v", len(event), err, membuffer.ErrTooLarge)
+		}
+		if budget.Status().Used != 0 {
+			t.Fatalf("leaked budget after rejection: %+v", budget.Status())
+		}
+	})
+}

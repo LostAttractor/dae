@@ -5,15 +5,17 @@ package surge
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/net/publicsuffix"
 	"net/http"
+	"net/http/cookiejar"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
@@ -28,6 +30,8 @@ type scriptExecution struct {
 	runtime                            *Runtime
 	ctx                                context.Context
 	client                             *http.Client
+	jarOnce                            sync.Once
+	jar                                http.CookieJar
 	timeout                            time.Duration
 	dom                                *runtimeDOM
 	events                             chan runtimeEvent
@@ -57,6 +61,37 @@ type runtimeTimer struct {
 }
 
 const maxScriptLogText = 4096
+
+func unsafeBytes(s string) []byte {
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
+func decodeUTF8Bytes(data []byte, fatal, keepBOM bool) (string, error) {
+	text := string(data)
+	if !utf8.Valid(data) {
+		if fatal {
+			return "", errors.New("invalid UTF-8 data")
+		}
+		// Web decoding replaces each ill-formed subsequence separately.
+		// ToValidUTF8 collapses adjacent invalid bytes into one replacement.
+		var err error
+		text, err = unicode.UTF8.NewDecoder().String(text)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !keepBOM {
+		text = strings.TrimPrefix(text, "\ufeff")
+	}
+	return text, nil
+}
+
+func (s *scriptExecution) cookieJar() http.CookieJar {
+	s.jarOnce.Do(func() {
+		s.jar, _ = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	})
+	return s.jar
+}
 
 func (s *scriptExecution) log(level log.Level, parts ...string) {
 	if s.runtime.opts.Logger == nil || !s.runtime.opts.Logger.Logger.IsLevelEnabled(level) {
@@ -106,10 +141,13 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 		}
 		return value, nil
 	case "dom":
+		if s.dom == nil {
+			s.dom = newRuntimeDOM(s.ctx, min(s.runtime.opts.MemoryLimit/4, 8<<20))
+		}
 		return s.dom.call(arg(1), arg(2), arg(3))
 	case "done":
 		if s.result == nil {
-			result, err := decodeScriptResult([]byte(arg(1)), s.bodyMemory, s.bodyLimit)
+			result, err := decodeScriptResult(unsafeBytes(arg(1)), s.bodyMemory, s.bodyLimit)
 			if err != nil {
 				s.bodyError = err
 				return nil, err
@@ -136,28 +174,13 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 	case "write":
 		return s.runtime.data.write(s.ctx, s.scope, arg(1), arg(2), arg(3) == "delete"), nil
 	case "encode":
-		return base64.StdEncoding.EncodeToString([]byte(arg(1))), nil
+		return base64.StdEncoding.EncodeToString(unsafeBytes(arg(1))), nil
 	case "decode":
 		data, err := base64.StdEncoding.DecodeString(arg(1))
 		if err != nil {
 			return nil, err
 		}
-		text := string(data)
-		if !utf8.Valid(data) {
-			if arg(2) == "fatal" {
-				return nil, errors.New("invalid UTF-8 data")
-			}
-			// Web decoding replaces each ill-formed subsequence separately.
-			// ToValidUTF8 collapses adjacent invalid bytes into one replacement.
-			text, err = unicode.UTF8.NewDecoder().String(text)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if arg(3) != "keep-bom" {
-			text = strings.TrimPrefix(text, "\ufeff")
-		}
-		return text, nil
+		return decodeUTF8Bytes(data, arg(2) == "fatal", arg(3) == "keep-bom")
 	case "timer":
 		if len(s.timers) >= 64 {
 			return nil, errors.New("too many pending script timers")
@@ -192,27 +215,8 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 		}
 		return nil, nil
 	case "http":
-		if len(s.httpCancels) >= 20 {
-			return nil, errors.New("script HTTP request limit exceeded")
-		}
 		id, _ := strconv.Atoi(arg(1))
-		spec := arg(2)
-		ctx, cancel := context.WithCancel(s.ctx)
-		s.httpCancels[id] = cancel
-		s.httpWorkers.Go(func() {
-			defer cancel()
-			data, memory, err := scriptHTTP(ctx, s.client, spec, min(s.runtime.opts.MemoryLimit/4, 32<<20), s.bodyMemory)
-			if err != nil {
-				failure, _ := json.Marshal(map[string]any{"error": err.Error()})
-				data = string(failure)
-			}
-			select {
-			case s.events <- runtimeEvent{id: id, data: data, memory: memory}:
-			case <-s.ctx.Done():
-				memory.Close()
-			}
-		})
-		return nil, nil
+		return nil, s.startHTTP(id, arg(2))
 	default:
 		return nil, errors.New("unknown script host operation")
 	}
