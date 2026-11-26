@@ -25,6 +25,8 @@ func (g GeoInfo) Found() bool {
 }
 
 // Config configures which GeoIP/ASN databases an Engine opens or discovers.
+// Publish MMDB updates by atomically replacing the file, then reload. An
+// active mapping still reads its original inode until the Engine releases it.
 type Config struct {
 	// PrimaryMMDB is an explicit path to a Country, City, or simple GeoIP MMDB.
 	// If empty and discovery is enabled (with a non-nil LocationFinder), common

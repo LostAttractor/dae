@@ -3,6 +3,7 @@
 package geoip
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -54,7 +55,10 @@ func dbTypeMayContainASN(dbType string) bool {
 	}
 }
 
-func openMMDB(path string, cacheSize int) (*mmdbHandle, error) {
+func openMMDB(ctx context.Context, path string, cacheSize int) (*mmdbHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, info, err := fileio.OpenRegular(path)
 	if err != nil {
 		return nil, fmt.Errorf("geoip: open mmdb %q: %w", path, err)
@@ -78,7 +82,7 @@ func openMMDB(path string, cacheSize int) (*mmdbHandle, error) {
 	data, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ, unix.MAP_SHARED)
 	if err != nil {
 		if errors.Is(err, unix.ENODEV) {
-			data, err = io.ReadAll(f)
+			data, err = io.ReadAll(fileio.NewContextReader(ctx, f))
 			if err != nil {
 				return nil, fmt.Errorf("geoip: read mmdb %q: %w", path, err)
 			}

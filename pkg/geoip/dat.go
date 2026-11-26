@@ -110,7 +110,12 @@ func decodeGeoIPEntry(ctx context.Context, entryBytes []byte, trie *ipTrie, code
 		hasCIDR      bool
 	)
 	rem := entryBytes
-	for len(rem) > 0 {
+	for i := 0; len(rem) > 0; i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		num, typ, n := protowire.ConsumeTag(rem)
 		if n < 0 {
 			return protowire.ParseError(n)
