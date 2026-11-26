@@ -31,6 +31,52 @@ type testInterfaceMonitor struct{ id int }
 
 func (*testInterfaceMonitor) NewScope() plugin.InterfaceScope { return nil }
 
+type testGeoIPService struct{ id int }
+
+func (*testGeoIPService) LookupCountry(context.Context, netip.Addr) string       { return "" }
+func (*testGeoIPService) LookupASN(context.Context, netip.Addr) (uint32, string) { return 0, "" }
+
+func TestPreparationReusesOnlyTheSameGeoIPService(t *testing.T) {
+	var received []plugin.GeoIPService
+	definition := plugin.Definition{Configure: func(plugin.Spec) (plugin.Configured, error) {
+		return plugin.Configured{
+			Build: func(_ context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				received = append(received, services.GeoIP)
+				return new(interfaceSourcePlugin), nil
+			},
+		}, nil
+	}}
+	configuration, err := Configure(map[string]plugin.Definition{"fixture": definition}, []plugin.Spec{{ID: "a", Type: "fixture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstService, secondService := &testGeoIPService{id: 1}, &testGeoIPService{id: 2}
+	var previous *Instance
+	for i, service := range []plugin.GeoIPService{nil, nil, firstService, firstService, secondService, nil} {
+		var old []*Instance
+		if previous != nil {
+			old = []*Instance{previous}
+		}
+		prepared, err := configuration.Prepare(t.Context(), plugin.ResourceServices{}, plugin.RuntimeServices{GeoIP: service}, old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := prepared[0].Instance
+		wantReuse := i == 1 || i == 3
+		if (next == previous) != wantReuse {
+			t.Fatalf("step %d reuse = %v, want %v", i, next == previous, wantReuse)
+		}
+		if previous != nil {
+			previous.Release()
+		}
+		previous = next
+	}
+	previous.Release()
+	if len(received) != 4 || received[1] != firstService || received[2] != secondService {
+		t.Fatalf("factory geoip services = %v", received)
+	}
+}
+
 func TestPreparationReusesOnlyTheSameDeviceService(t *testing.T) {
 	var received []plugin.DeviceService
 	definition := plugin.Definition{Configure: func(plugin.Spec) (plugin.Configured, error) {

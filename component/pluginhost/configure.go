@@ -36,6 +36,7 @@ type instanceInput struct {
 	bodyMemory   *membuffer.Budget
 	sharedStates plugin.SharedStates
 	devices      plugin.DeviceService
+	geoIP        plugin.GeoIPService
 }
 
 func sameService(a, b any) bool {
@@ -277,6 +278,7 @@ func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.
 			bodyMemory:   services.BodyMemory,
 			sharedStates: services.SharedStates,
 			devices:      services.Devices,
+			geoIP:        services.GeoIP,
 		}
 		if existing := old[spec.ID]; existing != nil && existing.Type == spec.Type &&
 			sameService(existing.input.interfaces, input.interfaces) &&
@@ -284,6 +286,7 @@ func (p *PreparedResources) BuildInstances(ctx context.Context, services plugin.
 			existing.input.httpClient == input.httpClient &&
 			sameService(existing.input.sharedStates, input.sharedStates) &&
 			sameService(existing.input.devices, input.devices) &&
+			sameService(existing.input.geoIP, input.geoIP) &&
 			existing.input.baseDir == input.baseDir &&
 			existing.input.dataDir == input.dataDir &&
 			existing.input.resources == input.resources &&
