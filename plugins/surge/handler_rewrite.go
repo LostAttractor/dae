@@ -327,8 +327,8 @@ func (e *Engine) processResponse(request *plugin.Request, client *http.Client, r
 		message.Body = body.Bytes()
 	}
 	// net/http populates trailers after the response body reaches EOF.
-	if len(r.Trailer) != 0 {
-		message.Trailers = r.Trailer
+	if editBody && len(r.Trailer) > 0 {
+		message.Trailers = populatedTrailers(r.Trailer)
 	}
 	execution.start(ctx)
 	result, err := e.runInvocation(ctx, module, s, Invocation{Request: requestMessage(r.Request, urlInput.raw), Response: message, HTTPClient: client})
@@ -361,11 +361,13 @@ func (e *Engine) processResponse(request *plugin.Request, client *http.Client, r
 		execution.outcome = "success"
 	}
 	if result.Trailers != nil {
-		trailers, err := resultTrailers(result.Trailers)
+		trailers, err := validateResultTrailersInPlace(result.Trailers)
 		if err != nil {
 			return err
 		}
-		r.Trailer = trailers
+		if err := response.SetTrailers(trailers); err != nil {
+			return err
+		}
 		execution.outcome = "success"
 	}
 	if editBody && result.Body != nil {
@@ -534,6 +536,19 @@ func validateResultHeadersInPlace(values http.Header) (http.Header, error) {
 
 func resultTrailers(values http.Header) (http.Header, error) {
 	headers, err := resultHeaders(values)
+	if err != nil {
+		return nil, err
+	}
+	for key := range headers {
+		if !httpguts.ValidTrailerHeader(key) {
+			return nil, fmt.Errorf("invalid script trailer %q", key)
+		}
+	}
+	return headers, nil
+}
+
+func validateResultTrailersInPlace(values http.Header) (http.Header, error) {
+	headers, err := validateResultHeadersInPlace(values)
 	if err != nil {
 		return nil, err
 	}

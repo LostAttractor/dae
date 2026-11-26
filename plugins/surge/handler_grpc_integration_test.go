@@ -111,3 +111,105 @@ func TestScriptTrailersRejectFraming(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyIntegrationStreamingResponseTrailerOverrides(t *testing.T) {
+	cases := []struct {
+		name         string
+		script       string
+		wantTrailers map[string]string
+		forbidKeys   []string
+	}{
+		{
+			name:         "unset",
+			script:       `$done({});`,
+			wantTrailers: map[string]string{"X-Upstream": "upstream-val", "Grpc-Status": "7"},
+		},
+		{
+			name:         "clear-object",
+			script:       `$done({trailers:{}});`,
+			wantTrailers: map[string]string{},
+			forbidKeys:   []string{"X-Upstream", "Grpc-Status"},
+		},
+		{
+			name:         "clear-array",
+			script:       `$done({trailers:[]});`,
+			wantTrailers: map[string]string{},
+			forbidKeys:   []string{"X-Upstream", "Grpc-Status"},
+		},
+		{
+			name:         "replace",
+			script:       `$done({trailers:{"X-Script":"replaced","Grpc-Status":"0"}});`,
+			wantTrailers: map[string]string{"X-Script": "replaced", "Grpc-Status": "0"},
+			forbidKeys:   []string{"X-Upstream"},
+		},
+	}
+
+	for _, h2 := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("http2=%t/%s", h2, tc.name), func(t *testing.T) {
+				releaseChunk2 := make(chan struct{})
+				_, trust, dial := integrationUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/plain")
+					w.Header().Set("Trailer", "X-Upstream, Grpc-Status")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("chunk-1:"))
+					w.(http.Flusher).Flush()
+					select {
+					case <-releaseChunk2:
+					case <-r.Context().Done():
+						return
+					}
+					_, _ = w.Write([]byte("chunk-2"))
+					w.Header().Set("X-Upstream", "upstream-val")
+					w.Header().Set("Grpc-Status", "7")
+				}))
+				engine, roots := integrationEngine(t, map[string]string{
+					"http-response": tc.script,
+				}, trust)
+				engine.options.Modules[0].Scripts[0].RequiresBody = false
+				client := integrationClient(t, engine, roots, dial, h2)
+
+				resp, err := client.Get("https://example.com/stream")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+
+				// Verify genuine streaming: chunk 1 must arrive BEFORE upstream reaches EOF.
+				first := make([]byte, len("chunk-1:"))
+				if _, err := io.ReadFull(resp.Body, first); err != nil {
+					close(releaseChunk2)
+					t.Fatalf("failed to read first streamed chunk before EOF: %v", err)
+				}
+				if string(first) != "chunk-1:" {
+					close(releaseChunk2)
+					t.Fatalf("first chunk = %q, want %q", first, "chunk-1:")
+				}
+
+				// Now allow upstream to send chunk 2 + trailers + EOF.
+				close(releaseChunk2)
+				rest, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("read remainder: %v", err)
+				}
+				if string(rest) != "chunk-2" {
+					t.Fatalf("second chunk = %q, want %q", rest, "chunk-2")
+				}
+
+				if len(resp.Trailer) != len(tc.wantTrailers) {
+					t.Fatalf("resp.Trailer = %v, want %v", resp.Trailer, tc.wantTrailers)
+				}
+				for k, want := range tc.wantTrailers {
+					if got := resp.Trailer.Get(k); got != want {
+						t.Fatalf("trailer %s = %q, want %q (all=%v)", k, got, want, resp.Trailer)
+					}
+				}
+				for _, forbid := range tc.forbidKeys {
+					if got := resp.Trailer.Get(forbid); got != "" {
+						t.Fatalf("forbidden upstream trailer %s leaked: %q (all=%v)", forbid, got, resp.Trailer)
+					}
+				}
+			})
+		}
+	}
+}

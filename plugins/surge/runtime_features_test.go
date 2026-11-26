@@ -176,6 +176,131 @@ func TestRuntimeHTTPTrailers(t *testing.T) {
 	}
 }
 
+func TestProxyResponseTrailersRequiresBodyAndClear(t *testing.T) {
+	t.Run("hidden when requires-body is false", func(t *testing.T) {
+		engine := testProxyEngine(t, "[Script]\na=type=http-response,pattern=.,script-path=a.js", `
+			if ("trailers" in $response || "h2_trailers" in $response) throw Error("trailers exposed without requires-body");
+			$done({headers: {...$response.headers, "X-Script-Verified": "ok"}});
+		`)
+		resp := plugin.NewResponse(&http.Response{
+			Request:    httptest.NewRequest(http.MethodGet, "https://example.com/", nil),
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Trailer": {"X-Upstream"}},
+			Trailer:    http.Header{"X-Upstream": {"keep"}},
+			Body:       io.NopCloser(strings.NewReader("hello")),
+		}, engine.options.BodyMemory)
+		defer resp.Close()
+		if err := testProcessResponse(engine, resp, http.DefaultClient); err != nil {
+			t.Fatal(err)
+		}
+		wire := takeTestResponse(t, resp)
+		if wire.Header.Get("X-Script-Verified") != "ok" {
+			t.Fatalf("script assertions did not pass: missing X-Script-Verified header (%v)", wire.Header)
+		}
+		if wire.Trailer.Get("X-Upstream") != "keep" {
+			t.Fatalf("omitted trailers modified upstream trailers: %v", wire.Trailer)
+		}
+	})
+
+	t.Run("hidden on 206 partial or unpopulated Trailer keys", func(t *testing.T) {
+		engine := testProxyEngine(t, "[Script]\na=type=http-response,pattern=.,requires-body=true,script-path=a.js", `
+			if ("trailers" in $response || "h2_trailers" in $response) throw Error("unpopulated trailers exposed");
+			$done({headers: {...$response.headers, "X-Script-Verified": "ok"}});
+		`)
+		for _, tc := range []struct {
+			name    string
+			status  int
+			trailer http.Header
+		}{
+			{"206-partial", http.StatusPartialContent, http.Header{"X-Range": {"val"}}},
+			{"nil-trailer-values", http.StatusOK, http.Header{"X-Announced": nil}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resp := plugin.NewResponse(&http.Response{
+					Request:    httptest.NewRequest(http.MethodGet, "https://example.com/", nil),
+					StatusCode: tc.status,
+					Header:     http.Header{"Trailer": {"X-Announced"}},
+					Trailer:    tc.trailer,
+					Body:       io.NopCloser(strings.NewReader("hello")),
+				}, engine.options.BodyMemory)
+				defer resp.Close()
+				if err := testProcessResponse(engine, resp, http.DefaultClient); err != nil {
+					t.Fatal(err)
+				}
+				wire := takeTestResponse(t, resp)
+				if wire.Header.Get("X-Script-Verified") != "ok" {
+					t.Fatalf("%s: script assertions did not pass: missing X-Script-Verified header (%v)", tc.name, wire.Header)
+				}
+			})
+		}
+	})
+
+	for _, clearExpr := range []string{`{}`, `[]`} {
+		t.Run("explicit empty clears upstream/"+clearExpr, func(t *testing.T) {
+			engine := testProxyEngine(t, "[Script]\na=type=http-response,pattern=.,requires-body=true,script-path=a.js", fmt.Sprintf(`
+				if ($response.trailers["x-upstream"] !== "drop-me") throw Error("missing upstream trailer");
+				$done({trailers: %s});
+			`, clearExpr))
+			resp := plugin.NewResponse(&http.Response{
+				Request:    httptest.NewRequest(http.MethodGet, "https://example.com/", nil),
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Trailer": {"X-Upstream"}},
+				Trailer:    http.Header{"X-Upstream": {"drop-me"}},
+				Body:       io.NopCloser(strings.NewReader("hello")),
+			}, engine.options.BodyMemory)
+			defer resp.Close()
+			if err := testProcessResponse(engine, resp, http.DefaultClient); err != nil {
+				t.Fatal(err)
+			}
+			wire := takeTestResponse(t, resp)
+			if len(wire.Trailer) != 0 || wire.Header.Get("Trailer") != "" {
+				t.Fatalf("empty trailers did not clear upstream trailers: trailer=%v header=%v", wire.Trailer, wire.Header)
+			}
+		})
+	}
+
+	t.Run("integration h1 and h2 standard trailers clear and replace", func(t *testing.T) {
+		for _, h2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("http2=%t", h2), func(t *testing.T) {
+				_, trust, dial := integrationUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/grpc")
+					w.Header().Set("Trailer", "Grpc-Status")
+					_, _ = io.WriteString(w, "orig")
+					w.Header().Set("Grpc-Status", "7")
+				}))
+				engine, roots := integrationEngine(t, map[string]string{
+					"http-response": `
+						if ($response.trailers["grpc-status"] !== "7") throw Error("missing upstream trailers");
+						if ($request.url.endsWith("/clear")) $done({body: "cleared", trailers: {}});
+						else $done({body: "replaced", trailers: {"grpc-status": "0", "x-note": "ok"}});
+					`,
+				}, trust)
+				client := integrationClient(t, engine, roots, dial, h2)
+
+				resp, err := client.Get("https://example.com/clear")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || string(body) != "cleared" || len(resp.Trailer) != 0 {
+					t.Fatalf("clear trailers failed: body=%q trailer=%v err=%v", body, resp.Trailer, err)
+				}
+
+				resp, err = client.Get("https://example.com/replace")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || string(body) != "replaced" || resp.Trailer.Get("Grpc-Status") != "0" || resp.Trailer.Get("X-Note") != "ok" {
+					t.Fatalf("replace trailers failed: body=%q trailer=%v err=%v", body, resp.Trailer, err)
+				}
+			})
+		}
+	})
+}
+
 func TestRuntimePersistentStoreJSONSerialization(t *testing.T) {
 	r := testRuntime(t, RuntimeOptions{})
 	_, err := r.Run(t.Context(), `
