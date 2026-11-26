@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/daeuniverse/dae/plugins/surge/internal/processgroup"
 )
 
@@ -39,7 +40,7 @@ type Pool struct {
 	monitorDone     chan struct{}
 	idleTimeout     time.Duration
 	sampleInterval  time.Duration
-	stats           Stats
+	stats           surgeapi.NodeJSRuntimeStatus
 }
 
 // NewPool validates settings and resolves the executable without starting any
@@ -145,7 +146,7 @@ func (p *Pool) Acquire(ctx context.Context) (*VM, error) {
 	fresh := len(p.idle) == 0
 	if !fresh {
 		w = p.idle[len(p.idle)-1]
-		p.idle = p.idle[:len(p.idle)-1]
+		p.idle = slices.Delete(p.idle, len(p.idle)-1, len(p.idle))
 		p.stats.Reused++
 	} else {
 		var err error
@@ -231,8 +232,5 @@ func (p *Pool) close() error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.group != nil && p.group.Deleted() {
-		p.stats.CgroupMemoryBytes = 0
-	}
 	return errors.Join(p.cleanupErr, err)
 }

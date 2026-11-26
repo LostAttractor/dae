@@ -167,7 +167,7 @@ All plugin metrics below omit the **`dae_plugin_`** prefix. Histograms expose `_
 | `surge_nodejs_idle_timeout_seconds` | Gauge | Idle timeout for reclaiming excess workers. |
 | `surge_nodejs_rss_bytes` | Gauge | Sum of sampled worker RSS (shared pages may be counted multiple times). |
 | `surge_nodejs_pss_bytes` | Gauge | Sum of sampled worker PSS (shared pages split proportionally). |
-| `surge_nodejs_memory_sampled_workers` | Gauge | Workers currently included in the RSS/PSS sums. |
+| `surge_nodejs_memory_sampled_workers` | Gauge | Active and idle workers included in the RSS/PSS sums. |
 | `surge_nodejs_memory_sample_timestamp_seconds` | Gauge | Oldest sample timestamp included in the sums, or `0` if none. |
 
 ### Node.js pool and memory notes

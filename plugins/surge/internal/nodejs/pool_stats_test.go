@@ -12,10 +12,11 @@ import (
 	"testing"
 	"time"
 
+	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	"github.com/daeuniverse/dae/plugins/surge/internal/processgroup"
 )
 
-func waitPoolStats(t *testing.T, p *Pool, ready func(Stats) bool) Stats {
+func waitPoolStats(t *testing.T, p *Pool, ready func(surgeapi.NodeJSRuntimeStatus) bool) surgeapi.NodeJSRuntimeStatus {
 	t.Helper()
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
@@ -47,7 +48,7 @@ func TestPoolReapsOnlyExcessIdleWorkers(t *testing.T) {
 	retired, warm := first.worker, second.worker
 	first.Close()
 	second.Close()
-	stats := waitPoolStats(t, p, func(s Stats) bool { return s.IdleReaped == 1 && s.MemorySampledWorkers == 2 })
+	stats := waitPoolStats(t, p, func(s surgeapi.NodeJSRuntimeStatus) bool { return s.IdleReaped == 1 && s.MemorySampledWorkers == 2 })
 	if stats.Active != 1 || stats.Idle != 1 || stats.Started != 3 || stats.Discarded != 0 || stats.RSSBytes == 0 || stats.PSSBytes == 0 || stats.PSSBytes > stats.RSSBytes {
 		t.Fatalf("invalid pool/memory accounting: %+v", stats)
 	}
@@ -63,7 +64,7 @@ func TestPoolReapsOnlyExcessIdleWorkers(t *testing.T) {
 	}
 	next.Close()
 	active.Close()
-	stats = waitPoolStats(t, p, func(s Stats) bool { return s.IdleReaped == 2 && s.MemorySampledWorkers == 1 })
+	stats = waitPoolStats(t, p, func(s surgeapi.NodeJSRuntimeStatus) bool { return s.IdleReaped == 2 && s.MemorySampledWorkers == 1 })
 	if stats.Active != 0 || stats.Idle != 1 || stats.Reused != 1 {
 		t.Fatalf("pool did not shrink to one reusable worker: %+v", stats)
 	}
@@ -86,6 +87,10 @@ func TestPoolIdleRetirementKeepsCapacity(t *testing.T) {
 	t.Cleanup(func() { closePool(t, p) })
 	p.idleTimeout, p.sampleInterval = time.Hour, time.Hour
 	first, second, warm := acquire(t, p), acquire(t, p), acquire(t, p)
+	p.maintain(time.Now())
+	if s := p.Stats(); s.MemorySampledWorkers != 3 {
+		t.Fatalf("expected memory samples for all workers: %+v", s)
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
@@ -104,8 +109,8 @@ func TestPoolIdleRetirementKeepsCapacity(t *testing.T) {
 		close(maintained)
 	}()
 	waitDone(t, entered)
-	if s := p.Stats(); s.Active != 0 || s.Idle != 1 || s.Started != 3 {
-		t.Fatalf("retiring workers counted as active: %+v", s)
+	if s := p.Stats(); s.Active != 0 || s.Idle != 1 || s.Started != 3 || s.MemorySampledWorkers != 1 {
+		t.Fatalf("retiring workers included in live counts or memory samples: %+v", s)
 	}
 	next := acquire(t, p)
 	results := make(chan *VM, 2)
@@ -117,7 +122,7 @@ func TestPoolIdleRetirementKeepsCapacity(t *testing.T) {
 			errors <- err
 		}()
 	}
-	waitPoolStats(t, p, func(s Stats) bool { return len(p.slots) == 3 })
+	waitPoolStats(t, p, func(s surgeapi.NodeJSRuntimeStatus) bool { return len(p.slots) == 3 })
 	if s := p.Stats(); s.Started != 3 || s.Active != 1 {
 		t.Fatalf("replacement started before retirement: %+v", s)
 	}
@@ -215,7 +220,7 @@ func TestPoolCloseRetainsMemoryUntilGroupDeleted(t *testing.T) {
 	if err := os.RemoveAll(path); err != nil {
 		t.Fatal(err)
 	}
-	waitPoolStats(t, p, func(s Stats) bool { return s.CgroupMemoryBytes == 0 })
+	waitPoolStats(t, p, func(s surgeapi.NodeJSRuntimeStatus) bool { return s.CgroupMemoryBytes == 0 })
 	if !p.group.Deleted() {
 		t.Fatal("current memory cleared before root deletion was confirmed")
 	}

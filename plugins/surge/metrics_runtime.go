@@ -31,7 +31,7 @@ func newRuntimeMetrics(r *Runtime) *runtimeMetrics {
 		retired:         desc("nodejs_worker_retirements_total", "Workers retired after idle timeout or failed/canceled execution; excludes probes and shutdown.", "reason"),
 		rss:             desc("nodejs_rss_bytes", "Sum of cached worker RSS samples; shared pages may be counted more than once."),
 		pss:             desc("nodejs_pss_bytes", "Sum of cached worker PSS samples, proportionally accounting for shared pages."),
-		sampledWorkers:  desc("nodejs_memory_sampled_workers", "Current workers included in cached RSS/PSS sums."),
+		sampledWorkers:  desc("nodejs_memory_sampled_workers", "Active and idle workers included in cached RSS/PSS sums."),
 		sampledAt:       desc("nodejs_memory_sample_timestamp_seconds", "Oldest memory sample included in the sums, or zero if none."),
 		idleTimeout:     desc("nodejs_idle_timeout_seconds", "Idle timeout for excess workers; one idle worker is kept warm."),
 	}

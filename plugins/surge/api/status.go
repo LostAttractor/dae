@@ -24,7 +24,7 @@ type SurgeRuntimeStatus struct {
 }
 
 // NodeJSRuntimeStatus contains pool-lifetime counters and cached process memory.
-// Memory sums cover MemorySampledWorkers; MemorySampledAt is the oldest included
+// Memory sums cover sampled active and idle workers. MemorySampledAt is the oldest included
 // sample. A missing sample is not evidence of zero memory usage.
 type NodeJSRuntimeStatus struct {
 	Active                  int       `json:"active"`

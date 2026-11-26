@@ -167,7 +167,7 @@ UDP 准入与排队关键机制：
 | `surge_nodejs_idle_timeout_seconds` | Gauge | 多余空闲工作进程的回收超时时间。 |
 | `surge_nodejs_rss_bytes` | Gauge | 已采样工作进程的 RSS 之和（共享页可能重复计入）。 |
 | `surge_nodejs_pss_bytes` | Gauge | 已采样工作进程的 PSS 之和（共享页按比例分摊）。 |
-| `surge_nodejs_memory_sampled_workers` | Gauge | 当前纳入 RSS/PSS 汇总的工作进程数。 |
+| `surge_nodejs_memory_sampled_workers` | Gauge | 活跃和空闲进程中，已纳入 RSS/PSS 汇总的进程数。 |
 | `surge_nodejs_memory_sample_timestamp_seconds` | Gauge | 汇总中最旧样本的时间戳，无样本时为 `0`。 |
 
 ### Node.js 进程池与内存说明
