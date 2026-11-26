@@ -435,7 +435,7 @@ domain(geosite:category-games) -> game_proxy(skip_while_noalive: true)
 
 ## Bridge member interface matching
 
-`interface(name)` matches both the capture interface and the ingress bridge member recorded by kernel bridge netfilter (`physinif`). With `global.lan_interface: br-lan` and bridge ports `lan` and `direct`:
+With `global.lan_interface: br-lan`, `interface(name)` can match the bridge itself or the port where a packet entered it. For example, `lan` and `direct` can have different routes:
 
 ```text
 routing {
@@ -446,7 +446,8 @@ routing {
 ```
 
 - `interface(br-lan)` matches traffic from either member; multiple values match any listed interface; `!interface(lan,direct)` requires neither capture nor member interface to match. An unresolved interface never matches index `0`.
-- **Kernel requirements**: Needs `CONFIG_BRIDGE_NETFILTER`, the `br_netfilter` module, and protocol sysctls such as `net.bridge.bridge-nf-call-iptables=1` (IPv4) and `net.bridge.bridge-nf-call-ip6tables=1` (IPv6) (plus corresponding settings for VLANs). dae only reads existing metadata and does not toggle these sysctls. Without `physinif`, only the capture interface matches.
+- With a single LAN bridge `br-lan`, rules that name only `br-lan` use the capture interface directly. dae activates a system-wide eBPF receive observer if any bound LAN bridge has an `interface(name)` rule naming a different interface. This includes names of ports that may appear later. You can leave `br_netfilter` unloaded and keep your bridge firewall settings. The observer identifies ports for captures on the bridge master. Captures on a VLAN interface such as `br-lan.100` fall outside its scope.
+- dae prefers the port recorded by bridge netfilter when available. With generic `xdp.frags` on the bridge, the kernel can replace the packet buffer before classification. dae follows this replacement when the corresponding tracing hooks are available. Replaced buffers can still use netfilter metadata on kernels without those hooks. When neither source identifies the port, `interface(name)` compares only the capture interface.
 - **Retention**: Member identity persists across UDP caching and userspace rerouting. Policy `interface {}` bindings still match only the capture interface; use `interface(name)` inside the selected policy for bridge members.
 
 ## Flow controls in policy-local `rules {}`

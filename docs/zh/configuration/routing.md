@@ -431,7 +431,7 @@ domain(geosite:category-games) -> game_proxy(skip_while_noalive: true)
 
 ## Bridge 成员接口匹配
 
-`interface(name)` 同时匹配捕获接口和内核 bridge netfilter 记录的入口成员接口（`physinif`）。例如 `global.lan_interface: br-lan` 下挂 `lan` 和 `direct` 两个口时：
+将 `global.lan_interface` 设为 `br-lan` 后，`interface(name)` 可以匹配网桥本身，也可以匹配报文进入网桥时经过的成员接口。例如，成员接口 `lan` 和 `direct` 可以分别使用不同路由：
 
 ```text
 routing {
@@ -442,7 +442,8 @@ routing {
 ```
 
 - `interface(br-lan)` 匹配两个成员的流量；多值条件匹配任一名称即可；`!interface(lan,direct)` 要求捕获接口和入口成员都不匹配。未解析出的接口绝不会以索引 `0` 命中。
-- **内核前提**：依赖 `CONFIG_BRIDGE_NETFILTER`、`br_netfilter` 模块及对应协议开关，如 `net.bridge.bridge-nf-call-iptables=1`（IPv4）和 `net.bridge.bridge-nf-call-ip6tables=1`（IPv6）（VLAN 等封装也需对应设置）。dae 只读现有元数据，不自动修改 sysctl。缺少 `physinif` 时只匹配捕获接口。
+- 只有一个 LAN 网桥 `br-lan` 时，只引用 `br-lan` 的规则直接按捕获接口匹配。如果生效的 `interface(name)` 规则引用了与某个已绑定 LAN 网桥不同的接口名，dae 才会挂载系统级 eBPF 收包观察程序。尚未出现的成员接口名也会启用观察，以支持热插拔。可以保持 `br_netfilter` 未加载，并沿用现有的网桥防火墙配置。该程序为网桥主接口上捕获的报文识别入口成员。直接绑定 `br-lan.100` 等 VLAN 接口时，这条路径不适用。
+- 如果 bridge netfilter 已记录入口成员，dae 优先采用该值。在网桥上运行 generic `xdp.frags` 时，内核可能在分类前更换报文缓冲区。dae 会跟踪这次替换。如果内核缺少对应的可选挂载点，被替换的报文仍可使用 netfilter 元数据。两个来源都无法确定成员时，`interface(name)` 只比较捕获接口。
 - **传递行为**：成员身份会保留到 UDP 缓存和用户态重路由中。策略的 `interface {}` 绑定仍按捕获接口选策略，成员区分请在策略内用 `interface(name)`。
 
 ## policy 内 `rules {}` 的流量控制

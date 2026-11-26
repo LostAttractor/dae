@@ -4,6 +4,8 @@ package control
 
 import (
 	"errors"
+	"io"
+	"path"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -102,11 +104,134 @@ type persistentTestLink struct {
 	link.Link
 	closed, unpinned int
 	unpinErr         error
+	update           func(*ebpf.Program) error
 }
 
 func (l *persistentTestLink) Close() error              { l.closed++; return nil }
 func (l *persistentTestLink) Unpin() error              { l.unpinned++; return l.unpinErr }
 func (l *persistentTestLink) Info() (*link.Info, error) { return &link.Info{}, nil }
+
+func (l *persistentTestLink) Update(p *ebpf.Program) error {
+	if l.update == nil {
+		return errors.New("unexpected test link update")
+	}
+	return l.update(p)
+}
+
+func TestReloadUpdatesClassifiersBeforeReleasingBridgeObserver(t *testing.T) {
+	scope := new(network.InterfaceManager).NewScope()
+	observer := new(persistentTestLink)
+	k := &kernelLinks{bridgeObserver: observer}
+	old, next := new(bpfObjects), new(bpfObjects)
+	old.LanIngressL2, old.TproxyWanIngressL2 = new(ebpf.Program), new(ebpf.Program)
+	next.LanIngressL2, next.TproxyWanIngressL2 = new(ebpf.Program), new(ebpf.Program)
+
+	removed := new(persistentTestLink)
+	k.ownHostTCXLink(hostTCXLink{linkIndex: 7, role: hostTCXLanIngress, program: old.LanIngressL2, link: removed, close: removed.Close})
+	updated := false
+	wan := &persistentTestLink{update: func(p *ebpf.Program) error {
+		if observer.closed != 0 || p != next.TproxyWanIngressL2 {
+			t.Error("surviving classifier switched after losing its bridge observer or to the wrong program")
+		}
+		updated = true
+		return nil
+	}}
+	k.ownHostTCXLink(hostTCXLink{linkIndex: 8, role: hostTCXWanIngress, program: old.TproxyWanIngressL2, link: wan, close: wan.Close})
+	plane := &ControlPlane{core: &controlPlaneCore{bpf: &BPFState{bpfObjects: next}, kernelLinks: k, ifmgr: scope,
+		hostBinder: &hostBinder{kernelLinks: k, closed: t.Context(), ifmgr: scope}}}
+	previous := &ControlPlane{core: &controlPlaneCore{bpf: &BPFState{bpfObjects: old}}}
+
+	k.beginRebind()
+	plane.lanInterface = []string{"["}
+	if err := plane.bindHostInterfaces(previous); !errors.Is(err, path.ErrBadPattern) || updated || removed.closed != 0 || observer.closed != 0 {
+		t.Fatalf("failed LAN preparation touched live attachments: update=%t removed=%d observer=%d err=%v", updated, removed.closed, observer.closed, err)
+	}
+	plane.lanInterface = nil
+	// WAN discovery may retain a link without refreshing its program.
+	k.useHostTCXLink(8, hostTCXWanIngress)
+	if err := plane.bindHostInterfaces(previous); err != nil {
+		t.Fatal(err)
+	}
+	if !updated || removed.closed != 1 || observer.closed != 1 {
+		t.Fatalf("after reload: update=%t removed=%d observer=%d", updated, removed.closed, observer.closed)
+	}
+}
+
+func TestBridgeObserverLifecycle(t *testing.T) {
+	k := new(kernelLinks)
+	matcher := &RoutingMatcher{interfaceRulePatches: []routingInterfaceRulePatch{{ifname: "lan0"}}}
+	binder := &hostBinder{kernelLinks: k, routingMatcher: matcher}
+	var links []*persistentTestLink
+	attempts := 0
+	attach := func() (io.Closer, error) {
+		attempts++
+		if attempts <= 2 {
+			return nil, errors.New("tracepoint unavailable")
+		}
+		l := new(persistentTestLink)
+		links = append(links, l)
+		return l, nil
+	}
+	bridge := &netlink.Bridge{Index: 7, Name: "br0"}
+	dummy := &netlink.Dummy{Index: 7, Name: "lan0"}
+	probe := func(dev netlink.Link) {
+		if binder.needsBridgeObserver(dev) {
+			k.setBridgeObserver(attach)
+		} else {
+			k.setBridgeObserver(nil)
+		}
+	}
+	probe(dummy)
+	if attempts != 0 {
+		t.Fatal("ordinary LAN started a bridge observer")
+	}
+	probe(bridge)
+	if !k.bridgeObserverWarned || k.bridgeObserver != nil {
+		t.Fatal("failed optional observer retained ownership")
+	}
+	probe(bridge)
+	probe(bridge)
+	if attempts != 1 {
+		t.Fatal("reconciliation retried a failed observer")
+	}
+	probe(dummy)
+	probe(bridge)
+	if attempts != 2 {
+		t.Fatal("new bridge demand did not retry the observer")
+	}
+	k.beginRebind()
+	probe(bridge)
+	k.beginRebind()
+	probe(bridge)
+	if attempts != 3 || links[0].closed != 0 {
+		t.Fatal("reload replaced the existing observer")
+	}
+	k.frozen = true
+	k.setBridgeObserver(nil)
+	if links[0].closed != 0 {
+		t.Fatal("frozen replacement lost the predecessor's observer")
+	}
+	k.frozen = false
+	binder.routingMatcher = nil
+	probe(bridge)
+	if links[0].closed != 1 || k.bridgeObserver != nil {
+		t.Fatal("removing interface predicates retained the observer on an unchanged bridge")
+	}
+	binder.routingMatcher = matcher
+	probe(bridge)
+	probe(dummy)
+	if links[1].closed != 1 || k.bridgeObserver != nil {
+		t.Fatal("ordinary LAN reusing a bridge ifindex retained its observer")
+	}
+	k.preparing = true
+	probe(bridge)
+	if err := k.Close(true); err != nil || len(links) != 3 || links[2].closed != 1 {
+		t.Fatalf("private replacement cleanup: links=%v err=%v", links, err)
+	}
+	if err := k.Close(true); err != nil || links[2].closed != 1 {
+		t.Fatal("observer cleanup was not idempotent")
+	}
+}
 
 func TestThawedLinkRetriesUnpin(t *testing.T) {
 	busy := errors.New("temporary unpin failure")

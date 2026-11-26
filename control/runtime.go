@@ -199,6 +199,7 @@ func (r *Runtime) waitForRetirement(ctx context.Context) error {
 
 func (r *Runtime) retainMaps(b *bpfObjects) error {
 	for name, m := range map[string]*ebpf.Map{
+		"bridge_rx_map":         b.BridgeRxMap,
 		"socket_owner_map":      b.SocketOwnerMap,
 		"daemon_identity_map":   b.DaemonIdentityMap,
 		"replacement_pid_map":   b.ReplacementPidMap,
@@ -306,15 +307,10 @@ func (r *Runtime) Publish(c *ControlPlane, abort bool) (err error) {
 		return err
 	}
 	defer releaseWorkers()
-	if old != nil {
-		if err := r.kernelLinks.updatePrograms(old.core.bpf.bpfObjects, c.core.bpf.bpfObjects); err != nil {
-			return err
-		}
-	}
 	if err := exports.Apply(); err != nil {
 		return err
 	}
-	if err := c.activateLinks(); err != nil {
+	if err := c.activateLinks(old); err != nil {
 		return err
 	}
 	r.mu.Lock()

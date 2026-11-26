@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/pkg/config_parser"
+	"github.com/vishvananda/netlink"
 )
 
 func TestRoutingInterfaceBridgeMember(t *testing.T) {
@@ -47,6 +49,52 @@ func TestRoutingInterfaceBridgeMember(t *testing.T) {
 			}
 			if err != nil || outbound != want || mark != wantMark {
 				t.Fatalf("route: outbound=%d mark=%d err=%v, want=%d/%d", outbound, mark, err, want, wantMark)
+			}
+		})
+	}
+}
+
+func TestBridgeObserverCompiledPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, config          string
+		want, plugin, onlyBr0 bool
+	}{
+		{name: "no predicate", config: "dport(443) -> block\nfallback: direct"},
+		{name: "bridge only", config: "interface(br0) -> block\nfallback: direct", want: true, onlyBr0: true},
+		{name: "negated bridge only", config: "!interface(br0) -> block\nfallback: direct", want: true, onlyBr0: true},
+		{name: "bridge and future member", config: "interface(br0,absent0) -> block\nfallback: direct", want: true},
+		{name: "unresolved interface", config: "!interface(absent0) -> block\nfallback: direct", want: true},
+		{name: "destination", config: "rules { interface(lan0) -> dnat(198.51.100.20) }\nfallback: direct", want: true},
+		{name: "bound policy", config: "policy { other { interface(lan0) -> block\nfallback: direct } }\ninterface { br0: other }\nfallback: direct", want: true},
+		{name: "binding only", config: "policy { other { fallback: block } }\ninterface { br0: other }\nfallback: direct"},
+		{name: "unused fragments", config: "rule_set { unused { interface(lan0) -> block } }\nfallback: direct"},
+		{name: "late plugin route", config: "fallback: direct", plugin: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := parseStructuredTestConfig(t, tc.config)
+			rules := preparedRules{routing: &conf.Routing}
+			if tc.plugin {
+				late := parseStructuredTestConfig(t, "interface(lan0) -> block\nfallback: direct")
+				rules.lateRoutes = []*config_parser.RoutingRule{late.Routing.Policies[0].Statements[0].Rule}
+			}
+			matcher, _ := routingMatcherForTest(t, rules)
+			spec, err := prepareRoutingSpec(t.Context(), matcher)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var enabled uint8
+			if err := spec.Variables[bpfVarBridgeRxEnabled].Get(&enabled); err != nil {
+				t.Fatal(err)
+			}
+			if enabled > 1 || matcher.hasInterfacePredicates() != tc.want || (enabled == 1) != tc.want {
+				t.Fatalf("compiled interface predicate=%v, kernel observation=%d, want %v", matcher.hasInterfacePredicates(), enabled, tc.want)
+			}
+			binder := hostBinder{routingMatcher: matcher}
+			for _, name := range []string{"br0", "br1"} {
+				want := tc.want && !(name == "br0" && tc.onlyBr0)
+				if got := binder.needsBridgeObserver(&netlink.Bridge{Name: name}); got != want {
+					t.Errorf("observer on %s = %v, want %v", name, got, want)
+				}
 			}
 		})
 	}

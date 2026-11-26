@@ -255,7 +255,7 @@ func TestPublishKeepsMITMInstancesWithRoutingGeneration(t *testing.T) {
 				t.Cleanup(func() { _ = scope.Close() })
 				plane.core = &controlPlaneCore{kernelLinks: &runtime.kernelLinks,
 					bpf: &BPFState{bpfObjects: new(bpfObjects), Runtime: runtime}, domainRegistry: registry,
-					closed: closed, close: cancel, ifmgr: scope, hostBinder: &hostBinder{kernelLinks: &runtime.kernelLinks}}
+					closed: closed, close: cancel, ifmgr: scope, hostBinder: &hostBinder{kernelLinks: &runtime.kernelLinks, closed: closed, ifmgr: scope}}
 				plane.planeTraffic = newPlaneTraffic(plane.ctx, &runtime.tcpConnections, runtime.udpEndpoints)
 				plane.dnsRelay = newDNSRelay()
 				plane.cleanups.add(plane.dnsRelay.Close)

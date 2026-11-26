@@ -66,7 +66,7 @@ func (c *ControlPlane) PrepareKernel() error {
 	return nil
 }
 
-func (c *ControlPlane) activateLinks() error {
+func (c *ControlPlane) activateLinks(old *ControlPlane) error {
 	started := time.Now()
 	core := c.core
 	core.lifecycleMu.Lock()
@@ -88,11 +88,8 @@ func (c *ControlPlane) activateLinks() error {
 		return fmt.Errorf("bindDaens: %w", err)
 	}
 	core.beginRebind()
-	if err := c.bindHostInterfaces(); err != nil {
+	if err := c.bindHostInterfaces(old); err != nil {
 		return err
-	}
-	if err := core.finishRebind(); err != nil {
-		return fmt.Errorf("retire removed interface attachments: %w", err)
 	}
 	for _, g := range c.outbounds {
 		g.EnableSelectionTolerance()

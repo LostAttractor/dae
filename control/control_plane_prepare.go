@@ -185,6 +185,9 @@ func prepareRoutingSpec(ctx context.Context, routing *RoutingMatcher) (*ebpf.Col
 	if err != nil || routing == nil {
 		return spec, err
 	}
+	if err := spec.Variables[bpfVarBridgeRxEnabled].Set(routing.hasInterfacePredicates()); err != nil {
+		return nil, fmt.Errorf("configure bridge port observation: %w", err)
+	}
 	if err := routing.specializeRouting(ctx, spec); err != nil {
 		return nil, fmt.Errorf("generate eBPF routing: %w", err)
 	}

@@ -98,6 +98,9 @@ func TestRuntimeKernelGenerationIsolationAndLinkUpdate(t *testing.T) {
 	cookie, snapshot := captureDNS(old)
 	for range 3 {
 		next := load()
+		if mapID(old.BridgeRxMap) != mapID(next.BridgeRxMap) {
+			t.Fatal("reload disconnected the classifiers from the bridge observer")
+		}
 		plane := &ControlPlane{core: &controlPlaneCore{bpf: &BPFState{bpfObjects: old, Runtime: r}}}
 		source := netip.MustParseAddrPort("192.0.2.1:45000")
 		unbind, err := plane.bindUDPSource(source, &routingResult{})

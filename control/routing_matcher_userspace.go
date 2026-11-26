@@ -39,6 +39,10 @@ type RoutingMatcher struct {
 	inactiveRules     []routingRuleMetadata
 }
 
+func (m *RoutingMatcher) hasInterfacePredicates() bool {
+	return m != nil && len(m.interfaceRulePatches) != 0
+}
+
 // match executes the same bytecode as kern/routing.h. Captures preserve userspace routing decisions.
 func (m *RoutingMatcher) match(p routingInput) (consts.OutboundIndex, uint32, bool, error) {
 	m.rulesMu.RLock()

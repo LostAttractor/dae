@@ -4,6 +4,7 @@ package control
 
 import (
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"sync"
@@ -29,6 +30,10 @@ type kernelLinks struct {
 	privatePins  bool // private generation; canonical pins stay borrowed until ConfirmReady
 	preparing    bool // host topology stays frozen until final readiness
 	prepareErr   error
+
+	bridgeObserver       io.Closer
+	bridgeObserverTried  bool
+	bridgeObserverWarned bool
 }
 
 func (k *kernelLinks) ownHostTCXLink(owned hostTCXLink) bool {
@@ -97,6 +102,7 @@ func (k *kernelLinks) beginRebind() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.generation++
+	k.bridgeObserverTried = false
 }
 
 func (k *kernelLinks) useHostTCXLink(index int, role hostTCXRole) bool {
@@ -215,6 +221,10 @@ func (k *kernelLinks) Close(retainPins bool) error {
 	err = errors.Join(err, closeBpfLinks(k.netnsLinks))
 	err = errors.Join(err, closeBpfLinks(k.pidLinks))
 	k.netnsLinks, k.pidLinks = nil, nil
+	if k.bridgeObserver != nil {
+		err = errors.Join(err, k.bridgeObserver.Close())
+		k.bridgeObserver = nil
+	}
 	if k.exitLink != nil {
 		err = errors.Join(err, k.exitLink.Close())
 		k.exitLink = nil

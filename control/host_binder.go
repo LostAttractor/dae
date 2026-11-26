@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	ciliumLink "github.com/cilium/ebpf/link"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/network"
+	"github.com/daeuniverse/dae/internal/bridgeorigin"
 	log "github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -25,11 +27,12 @@ import (
 // Shutdown cancels closed and joins interface callbacks before BPF is released.
 type hostBinder struct {
 	*kernelLinks
-	mu          sync.Mutex
-	bpf         *BPFState
-	ifmgr       *network.InterfaceScope
-	closed      context.Context
-	wanBindings map[int]*wanBinding
+	mu             sync.Mutex
+	bpf            *BPFState
+	routingMatcher *RoutingMatcher
+	ifmgr          *network.InterfaceScope
+	closed         context.Context
+	wanBindings    map[int]*wanBinding
 }
 
 // quiesce joins attachment work after the owner cancels closed and stops
@@ -372,6 +375,56 @@ func (c *hostBinder) prepareAndBindLanLink(link netlink.Link, autoConfigKernelPa
 	return c.bindLanLink(link)
 }
 
+func (c *hostBinder) needsBridgeObserver(dev netlink.Link) bool {
+	name := dev.Attrs().Name
+	return name != hostLinkName && dev.Type() == "bridge" && c.routingMatcher != nil &&
+		slices.ContainsFunc(c.routingMatcher.interfaceRulePatches, func(p routingInterfaceRulePatch) bool {
+			// The capture ifindex already matches the bridge itself. Any other
+			// name can become a member after startup.
+			return p.ifname != name
+		})
+}
+
+// Return the matching LAN links and retire their observer when the last bridge
+// disappears. A hotplug bind must not race an older topology snapshot.
+func (c *hostBinder) pruneBridgeObserver(patterns []string) []netlink.Link {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	links := c.ifmgr.MatchingLinks(patterns)
+	if c.closed.Err() == nil && !slices.ContainsFunc(links, c.needsBridgeObserver) {
+		c.setBridgeObserver(nil)
+	}
+	return links
+}
+
+func (k *kernelLinks) setBridgeObserver(attach func() (io.Closer, error)) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.frozen || k.transferred {
+		return
+	}
+	if attach == nil {
+		k.bridgeObserverTried = false
+		if k.bridgeObserver != nil {
+			if err := k.bridgeObserver.Close(); err != nil {
+				log.WithError(err).Warn("Could not close bridge port observer")
+			}
+			k.bridgeObserver = nil
+		}
+	} else if k.bridgeObserver == nil && !k.bridgeObserverTried {
+		k.bridgeObserverTried = true
+		observer, err := attach()
+		if err != nil {
+			if !k.bridgeObserverWarned {
+				log.WithError(err).Warn("Bridge port observation unavailable; using existing bridge netfilter metadata when present")
+				k.bridgeObserverWarned = true
+			}
+			return
+		}
+		k.bridgeObserver = observer
+	}
+}
+
 func (c *hostBinder) bindLanLink(linkSnapshot netlink.Link) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -391,6 +444,9 @@ func (c *hostBinder) bindLanLink(linkSnapshot netlink.Link) error {
 	}
 	if err := CheckSendRedirects(ifname); err != nil {
 		return err
+	}
+	if c.needsBridgeObserver(link) {
+		c.setBridgeObserver(func() (io.Closer, error) { return bridgeorigin.Attach(c.bpf.BridgeRxMap) })
 	}
 	if err := c.migrateHostTCXPrograms(link,
 		c.program(hostTCXLanIngress, link),

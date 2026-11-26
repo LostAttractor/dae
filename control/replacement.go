@@ -399,7 +399,7 @@ func (r *Runtime) stageReplacementLocked(c *ControlPlane) error {
 			}
 		}
 	}
-	if err := c.activateLinks(); err != nil {
+	if err := c.activateLinks(nil); err != nil {
 		return err
 	}
 	r.mu.Lock()

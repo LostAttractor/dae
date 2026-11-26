@@ -26,8 +26,9 @@ func splitWanInterfaces(ifnames []string) (manual []string, auto bool) {
 	return manual, auto
 }
 
-func (c *ControlPlane) bindHostInterfaces() error {
+func (c *ControlPlane) bindHostInterfaces(old *ControlPlane) error {
 	core := c.core
+	core.hostBinder.routingMatcher = c.routingMatcher
 	core.ifmgr.SetResetCallback(core.hostBinder.resetHostTCXLinks)
 	hostEnabled := len(c.lanInterface) > 0 || len(c.wanInterface) > 0 || c.autoWan
 	if hostEnabled {
@@ -67,6 +68,16 @@ func (c *ControlPlane) bindHostInterfaces() error {
 			return fmt.Errorf("WAN attachments are not ready for replacement")
 		}
 	}
+	if err := core.finishRebind(); err != nil {
+		return fmt.Errorf("retire removed interface attachments: %w", err)
+	}
+	// Keep the old observer until all surviving classifiers use the new rules.
+	if old != nil {
+		if err := core.updatePrograms(old.core.bpf.bpfObjects, core.bpf.bpfObjects); err != nil {
+			return err
+		}
+	}
+	core.hostBinder.pruneBridgeObserver(c.lanInterface)
 	if hostEnabled {
 		c.hostReconcileDone = make(chan struct{})
 		go c.runHostReconciler()
@@ -135,7 +146,7 @@ func (c *ControlPlane) reconcileLan() bool {
 	if c.ctx.Err() != nil || len(c.lanInterface) == 0 {
 		return false
 	}
-	links := c.core.ifmgr.MatchingLinks(c.lanInterface)
+	links := c.core.hostBinder.pruneBridgeObserver(c.lanInterface)
 	return reconcileLanLinks(links, func(link netlink.Link) error {
 		return c.core.hostBinder.prepareAndBindLanLink(link, c.autoConfigKernelParameter)
 	})
