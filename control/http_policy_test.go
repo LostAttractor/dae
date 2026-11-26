@@ -128,3 +128,96 @@ func TestHTTPPolicyDoesNotFallBackFromUnavailableGroup(t *testing.T) {
 		t.Fatalf("unavailable policy fell back to another outbound: %+v, %v", option, err)
 	}
 }
+
+func TestWorkerTransportInsecureAndPolicyComposition(t *testing.T) {
+	newDial := func(outbound string) func(context.Context, string, string) (net.Conn, error) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, outbound+":"+r.URL.Path)
+		}))
+		t.Cleanup(server.Close)
+		return func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+		}
+	}
+	dial, proxyDial := newDial("direct"), newDial("proxy")
+	var proxyDials atomic.Int32
+	plane, _, _ := newHTTPRequestRouteTest(t, "", mitmRoutingPlugin("untrusted.example"), dial)
+	plane.outbounds[0] = downloadTestGroup(t, "direct", dial)
+	plane.outbounds[2] = downloadTestGroup(t, "proxy", func(ctx context.Context, network, address string) (net.Conn, error) {
+		proxyDials.Add(1)
+		return proxyDial(ctx, network, address)
+	})
+
+	rt := NewRuntime()
+	t.Cleanup(func() { _ = rt.Close() })
+	rt.mu.Lock()
+	rt.current = plane
+	rt.mu.Unlock()
+
+	client, closeClient := rt.NewWorkerClient()
+	defer closeClient()
+
+	newReq := func(path string) *http.Request {
+		req, err := http.NewRequestWithContext(t.Context(), "GET", "https://192.0.2.20"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	// Verified request must fail against self-signed TLS server, even if ctx
+	// carries raw WithHTTPInsecure(ctx, true) without InsecureRoundTripper.
+	if resp, err := client.Do(newReq("/verified-1")); err == nil {
+		resp.Body.Close()
+		t.Fatal("verified worker request succeeded against untrusted certificate")
+	}
+	rawInsecureReq := newReq("/verified-ctx-insecure")
+	rawInsecureReq = rawInsecureReq.WithContext(plugin.WithHTTPInsecure(rawInsecureReq.Context(), true))
+	if resp, err := client.Do(rawInsecureReq); err == nil {
+		resp.Body.Close()
+		t.Fatal("worker RoundTrip honored raw WithHTTPInsecure context")
+	}
+	if resp, err := plugin.PolicyRoundTripper(client.Transport, "proxy").RoundTrip(rawInsecureReq); err == nil {
+		resp.Body.Close()
+		t.Fatal("worker PolicyRoundTripper without InsecureRoundTripper honored raw WithHTTPInsecure context")
+	}
+
+	// Insecure + policy (both orders) must succeed via the selected policy.
+	composedA, err := plugin.InsecureRoundTripper(plugin.PolicyRoundTripper(client.Transport, "proxy"))
+	if err != nil {
+		t.Fatalf("Insecure(Policy): %v", err)
+	}
+	resp, err := composedA.RoundTrip(newReq("/a"))
+	if err != nil {
+		t.Fatalf("Insecure(Policy).RoundTrip: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(body) != "proxy:/a" {
+		t.Fatalf("Insecure(Policy) body = %q, err = %v", body, err)
+	}
+
+	insecureRT, err := plugin.InsecureRoundTripper(client.Transport)
+	if err != nil {
+		t.Fatalf("InsecureRoundTripper: %v", err)
+	}
+	resp, err = plugin.PolicyRoundTripper(insecureRT, "proxy").RoundTrip(newReq("/b"))
+	if err != nil {
+		t.Fatalf("Policy(Insecure).RoundTrip: %v", err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(body) != "proxy:/b" {
+		t.Fatalf("Policy(Insecure) body = %q, err = %v", body, err)
+	}
+
+	// The same proxy policy must use a verified connection after warming the insecure pool.
+	before := proxyDials.Load()
+	if resp, err := plugin.PolicyRoundTripper(client.Transport, "proxy").RoundTrip(newReq("/verified-2")); err == nil {
+		resp.Body.Close()
+		t.Fatal("verified worker request reused insecure pool")
+	}
+	if proxyDials.Load() <= before {
+		t.Fatal("verified worker request did not dial the proxy")
+	}
+}

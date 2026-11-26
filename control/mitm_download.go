@@ -4,6 +4,8 @@ package control
 
 import (
 	"context"
+	"errors"
+	"iter"
 	"net"
 	"net/http"
 	"net/netip"
@@ -13,7 +15,6 @@ import (
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/happyeyeballs"
-	"iter"
 )
 
 func newMITMClient(c *ControlPlane, timeout time.Duration) (*http.Client, func()) {
@@ -75,8 +76,17 @@ type workerTransport struct {
 	next    http.RoundTripper
 }
 
+var (
+	_ plugin.PolicyTransport   = (*workerTransport)(nil)
+	_ plugin.InsecureTransport = (*workerTransport)(nil)
+)
+
 func (t *workerTransport) RoundTripPolicy(request *http.Request, policy string) (*http.Response, error) {
-	return t.RoundTrip(request.WithContext(plugin.WithHTTPPolicy(request.Context(), policy)))
+	return t.roundTrip(request.WithContext(plugin.WithHTTPPolicy(request.Context(), policy)), plugin.HTTPInsecure(request.Context()))
+}
+
+func (t *workerTransport) RoundTripInsecure(request *http.Request) (*http.Response, error) {
+	return t.roundTrip(request, true)
 }
 
 // admitWorkerPlane shares the retirement lock; callers must release workerRoundTrips when done.
@@ -91,6 +101,10 @@ func (r *Runtime) admitWorkerPlane() *ControlPlane {
 }
 
 func (t *workerTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return t.roundTrip(request, false)
+}
+
+func (t *workerTransport) roundTrip(request *http.Request, insecure bool) (*http.Response, error) {
 	plane := t.runtime.admitWorkerPlane()
 	if plane == nil {
 		if request.Body != nil {
@@ -105,6 +119,16 @@ func (t *workerTransport) RoundTrip(request *http.Request) (*http.Response, erro
 	// response owns its transport connection and its existing resource leases.
 	defer plane.workerRoundTrips.Done()
 	request = request.WithContext(context.WithValue(request.Context(), workerPlaneKey{}, plane))
+	if insecure {
+		transport, ok := t.next.(plugin.InsecureTransport)
+		if !ok {
+			if request.Body != nil {
+				_ = request.Body.Close()
+			}
+			return nil, errors.ErrUnsupported
+		}
+		return transport.RoundTripInsecure(request)
+	}
 	return t.next.RoundTrip(request)
 }
 
