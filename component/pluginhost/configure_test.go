@@ -385,9 +385,7 @@ func TestInstanceActivateDrainForHandoffAndCallbackCleanup(t *testing.T) {
 				defer releaseNext()
 				releaseTemp()
 				releaseTemp() // Idempotent.
-				if !cancelOldFirst {
-					cancelOld()
-				}
+				cancelOld()
 				w.checkOwners(t, inst, 1)
 				cancelNext()
 				w.checkOwners(t, inst, 0)
