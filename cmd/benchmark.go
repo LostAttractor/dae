@@ -97,8 +97,10 @@ func newBenchmarkCommand(surge plugin.Definition) *cobra.Command {
 					continue
 				}
 				if len(args) == 0 && work.profile == "mitm" && surge.Configure == nil {
-					_, err := fmt.Fprintln(out, "mitm skipped (Surge is not compiled into this build)")
-					return err
+					if _, err := fmt.Fprintln(out, "mitm skipped (Surge is not compiled into this build)"); err != nil {
+						return err
+					}
+					continue
 				}
 				for i, stage := range []string{work.upload, work.download} {
 					if stage == "" {
