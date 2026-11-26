@@ -110,8 +110,77 @@
     }
   };
 
+  function formatError(value) {
+    try {
+      const name = value.name != null ? String(value.name) : "Error";
+      const msg = value.message != null ? String(value.message) : "";
+      const head = msg ? name + ": " + msg : name;
+      if (typeof value.stack === "string" && value.stack) {
+        return value.stack.startsWith(head) ? value.stack : head + "\n" + value.stack;
+      }
+      return head;
+    } catch (_) {
+      return "[Error]";
+    }
+  }
+  function safeStringify(value) {
+    const ancestors = [];
+    function serialize(v) {
+      if (v === null) return null;
+      const t = typeof v;
+      if (t === "boolean" || t === "string") return v;
+      if (t === "number") return Number.isFinite(v) ? v : null;
+      if (t === "bigint") return v.toString() + "n";
+      if (t === "symbol") return v.toString();
+      if (t === "function") return v.name ? "[Function: " + v.name + "]" : "[Function]";
+      if (t === "undefined") return undefined;
+      if (v instanceof Error) return formatError(v);
+      if (ancestors.includes(v)) return "[Circular]";
+      ancestors.push(v);
+      try {
+        if (typeof v.toJSON === "function") {
+          const converted = v.toJSON();
+          if (converted !== v) return serialize(converted);
+        }
+        if (Array.isArray(v)) {
+          return v.map(item => {
+            const out = serialize(item);
+            return out === undefined ? null : out;
+          });
+        }
+        const out = Object.create(null);
+        for (const key of Object.keys(v)) {
+          let prop;
+          try { prop = v[key]; }
+          catch (e) { prop = "[Thrown: " + formatError(e) + "]"; }
+          const encoded = serialize(prop);
+          if (encoded !== undefined) out[key] = encoded;
+        }
+        return out;
+      } finally {
+        ancestors.pop();
+      }
+    }
+    try {
+      const out = jsonStringify(serialize(value));
+      if (typeof out === "string") return out;
+    } catch (_) {}
+    try { return String(value); }
+    catch (_) { return Object.prototype.toString.call(value); }
+  }
+  function formatLogValue(v) {
+    if (typeof v === "string") return v;
+    if (v === undefined) return "undefined";
+    if (v === null) return "null";
+    if (typeof v === "boolean" || typeof v === "number") return String(v);
+    if (typeof v === "bigint") return v.toString() + "n";
+    if (typeof v === "symbol") return v.toString();
+    if (typeof v === "function") return v.name ? "[Function: " + v.name + "]" : "[Function]";
+    if (v instanceof Error) return formatError(v);
+    return safeStringify(v);
+  }
   function log(level, ...args) {
-    host("log", level, args.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" "));
+    host("log", level, args.map(formatLogValue).join(" "));
   }
   globalThis.console = {
     log: (...args) => log("info", ...args),
@@ -121,7 +190,7 @@
     debug: (...args) => log("debug", ...args)
   };
   globalThis.$notification = { post: (title, subtitle, body) => {
-    const values = [title, subtitle, body].map(v => typeof v === "string" ? v : JSON.stringify(v) ?? "");
+    const values = [title, subtitle, body].map(v => v === undefined ? "" : formatLogValue(v));
     host("notify", ...values);
   } };
   globalThis.$utils = { ungzip: data => {
