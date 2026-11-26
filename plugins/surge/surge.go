@@ -43,6 +43,7 @@ type Engine struct {
 	options        EngineOptions
 	slots          chan struct{}
 	releaseSlot    func()
+	dnsIndex       *dnsHostIndex
 	metrics        *engineMetrics
 	tasks          *taskRunner
 	dnsCache       *dnsScriptCache
@@ -111,6 +112,7 @@ func newEngine(ctx context.Context, o EngineOptions) (_ *Engine, err error) {
 			break
 		}
 	}
+	e.dnsIndex = buildDNSHostIndex(e.options.Modules)
 	e.resourceStatus = new(atomic.Pointer[resourceStatus])
 	e.commitResources(e.options.Modules)
 	e.tasks, err = newTaskRunner(e)

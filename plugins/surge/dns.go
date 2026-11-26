@@ -17,10 +17,13 @@ import (
 
 func (e *Engine) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
 	return func(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+		if e.dnsIndex != nil && e.dnsIndex.empty {
+			return next(ctx, request)
+		}
 		if !hostDNSPacket(request.DNSPacket) {
 			return next(ctx, request)
 		}
-		return e.resolveHost(ctx, request, next, make(map[string]bool))
+		return e.resolveHost(ctx, request, next, nil)
 	}
 }
 
@@ -29,14 +32,24 @@ func hostDNSPacket(packet plugin.DNSPacket) bool {
 	return packet.Replayable() && question.Qclass == dns.ClassINET
 }
 
-func (e *Engine) findDNSHost(name string) (*Module, *HostEntry) {
+func (e *Engine) findDNSHostTarget(name string) *dnsHostTarget {
+	if e.dnsIndex != nil {
+		return e.dnsIndex.find(name)
+	}
 	for _, module := range e.options.Modules {
 		for i := range module.DNSHosts {
 			host := &module.DNSHosts[i]
-			if host.Match(name) {
-				return module, host
+			if host.matchNormalized(name) {
+				return &dnsHostTarget{module: module, host: host}
 			}
 		}
+	}
+	return nil
+}
+
+func (e *Engine) findDNSHost(name string) (*Module, *HostEntry) {
+	if target := e.findDNSHostTarget(normalizeDNSHost(name)); target != nil {
+		return target.module, target.host
 	}
 	return nil, nil
 }
@@ -66,15 +79,15 @@ func (e *Engine) UseDNSAddress(name string) (use, applicable bool) {
 
 func (e *Engine) resolveHost(ctx context.Context, request *plugin.DNSExchange, next plugin.DNSHandler, seen map[string]bool) (*plugin.DNSResponse, error) {
 	q, _ := request.Question()
-	name := dns.CanonicalName(q.Name)
-	if seen[name] || len(seen) >= 16 {
-		return nil, fmt.Errorf("Host alias loop or depth limit at %s", name)
+	name := normalizeDNSHost(q.Name)
+	if seen != nil && (seen[name] || len(seen) >= 16) {
+		return nil, fmt.Errorf("Host alias loop or depth limit at %s.", name)
 	}
-	seen[name] = true
-	module, host := e.findDNSHost(name)
-	if host == nil {
+	target := e.findDNSHostTarget(name)
+	if target == nil {
 		return next(ctx, request)
 	}
+	module, host := target.module, target.host
 	e.metrics.match("dns_host")
 	if len(host.Addresses) > 0 {
 		return hostAddressResponse(request, host.Addresses, 60), nil
@@ -88,6 +101,10 @@ func (e *Engine) resolveHost(ctx context.Context, request *plugin.DNSExchange, n
 			response.DNSPacket = plugin.DNSMessage(message)
 			return response, nil
 		}
+		if seen == nil {
+			seen = make(map[string]bool, 4)
+		}
+		seen[name] = true
 		alias := request.Copy()
 		query := request.MessageCopy()
 		aliasQuery := query.Copy()
@@ -118,9 +135,9 @@ func (e *Engine) resolveHost(ctx context.Context, request *plugin.DNSExchange, n
 		return response, nil
 	}
 	if host.Script != "" {
-		return e.runDNSScript(ctx, module, host.Script, request, next)
+		return e.runDNSScript(ctx, module, target.script, host.Script, request, next)
 	}
-	return resolveHostServers(ctx, request, host.Servers, next)
+	return resolveHostServersPreparsed(ctx, request, host.Servers, target.plainServers, target.serverStrings, next)
 }
 
 func hostAddressResponse(request *plugin.DNSExchange, addresses []netip.Addr, ttl uint32) *plugin.DNSResponse {
@@ -139,6 +156,10 @@ func hostAddressResponse(request *plugin.DNSExchange, addresses []netip.Addr, tt
 }
 
 func resolveHostServers(ctx context.Context, request *plugin.DNSExchange, servers []string, next plugin.DNSHandler) (*plugin.DNSResponse, error) {
+	return resolveHostServersPreparsed(ctx, request, servers, nil, nil, next)
+}
+
+func resolveHostServersPreparsed(ctx context.Context, request *plugin.DNSExchange, servers []string, plainServers []netip.AddrPort, serverStrings []string, next plugin.DNSHandler) (*plugin.DNSResponse, error) {
 	if len(servers) > 16 {
 		return nil, errors.New("Host permits at most 16 DNS servers")
 	}
@@ -167,8 +188,13 @@ func resolveHostServers(ctx context.Context, request *plugin.DNSExchange, server
 		}
 		// A plain per-domain server assignment just redirects the intercepted
 		// request. More advanced transports are provided by the resolver plugin.
-		target, err := netip.ParseAddrPort(plugin.NormalizeDNSServer(servers[0]))
-		if err == nil {
+		if len(plainServers) == 1 {
+			redirected := request.Copy()
+			redirected.Destination = plainServers[0]
+			redirected.ServerAssigned = true
+			return next(ctx, redirected)
+		}
+		if target, err := netip.ParseAddrPort(plugin.NormalizeDNSServer(servers[0])); err == nil {
 			redirected := request.Copy()
 			redirected.Destination = target
 			redirected.ServerAssigned = true
@@ -177,6 +203,9 @@ func resolveHostServers(ctx context.Context, request *plugin.DNSExchange, server
 	}
 	if !request.HasResolver() {
 		if len(servers) > 1 {
+			if len(plainServers) == len(servers) {
+				return resolvePlainDNSServers(ctx, request, plainServers, serverStrings, next)
+			}
 			targets := make([]netip.AddrPort, 0, len(servers))
 			for _, server := range servers {
 				target, err := netip.ParseAddrPort(plugin.NormalizeDNSServer(server))
@@ -185,17 +214,20 @@ func resolveHostServers(ctx context.Context, request *plugin.DNSExchange, server
 				}
 				targets = append(targets, target)
 			}
-			return resolvePlainDNSServers(ctx, request, targets, next)
+			return resolvePlainDNSServers(ctx, request, targets, nil, next)
 		}
 		return nil, fmt.Errorf("Host server assignment requires a DNS resolver plugin")
 	}
 	return request.Resolve(ctx, servers)
 }
 
-func resolvePlainDNSServers(ctx context.Context, request *plugin.DNSExchange, targets []netip.AddrPort, next plugin.DNSHandler) (*plugin.DNSResponse, error) {
-	servers := make([]string, len(targets))
-	for i, target := range targets {
-		servers[i] = target.String()
+func resolvePlainDNSServers(ctx context.Context, request *plugin.DNSExchange, targets []netip.AddrPort, serverStrings []string, next plugin.DNSHandler) (*plugin.DNSResponse, error) {
+	servers := serverStrings
+	if len(servers) != len(targets) {
+		servers = make([]string, len(targets))
+		for i, target := range targets {
+			servers[i] = target.String()
+		}
 	}
 	return plugin.RaceDNSServers(ctx, request, servers, func(ctx context.Context, query *plugin.DNSExchange, server string) (*plugin.DNSResponse, error) {
 		target, err := netip.ParseAddrPort(server)
@@ -239,15 +271,16 @@ func resolveSystemDNS(ctx context.Context, request *plugin.DNSExchange) (*plugin
 	return &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(message), ReceivedAt: time.Now(), Origin: "surge:system"}, nil
 }
 
-func (e *Engine) runDNSScript(ctx context.Context, module *Module, name string, request *plugin.DNSExchange, next plugin.DNSHandler) (_ *plugin.DNSResponse, err error) {
+func (e *Engine) runDNSScript(ctx context.Context, module *Module, script *Script, name string, request *plugin.DNSExchange, next plugin.DNSHandler) (_ *plugin.DNSResponse, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var script *Script
-	for i := range module.Scripts {
-		if module.Scripts[i].Name == name && module.Scripts[i].Type == "dns" {
-			script = &module.Scripts[i]
-			break
+	if script == nil {
+		for i := range module.Scripts {
+			if module.Scripts[i].Name == name && module.Scripts[i].Type == "dns" {
+				script = &module.Scripts[i]
+				break
+			}
 		}
 	}
 	if script == nil {
@@ -330,7 +363,7 @@ func (e *Engine) runDNSScript(ctx context.Context, module *Module, name string, 
 		}
 		execution.outcome = "success"
 		execution.finish(nil)
-		return resolveHostServers(ctx, request, value.Servers, next)
+		return resolveHostServersPreparsed(ctx, request, value.Servers, nil, nil, next)
 	}
 	if len(value.Addresses) > 256 {
 		return nil, fmt.Errorf("DNS script returned more than 256 addresses")
