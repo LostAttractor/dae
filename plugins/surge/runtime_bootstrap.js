@@ -7,6 +7,7 @@
   // encoding avoids building one temporary JS string for every three bytes.
   const toBase64 = Function.prototype.call.bind(Uint8Array.prototype.toBase64);
   const decodeBase64 = Uint8Array.fromBase64;
+  const jsonStringify = JSON.stringify;
   function fromBase64(text) {
     text = String(text).replace(/[\t\n\f\r ]/g, "");
     if (text.length % 4 === 0) text = text.replace(/={1,2}$/, "");
@@ -95,10 +96,20 @@
   globalThis.$persistentStore = {
     read: key => host("read", storeKey(key)),
     write: (value, key) => {
-      if (value !== null && typeof value !== "string") throw new TypeError("Store value must be a string or null");
-      return host("write", storeKey(key), value === null ? "" : value, value === null ? "delete" : "");
+      const k = storeKey(key);
+      if (value === null) return host("write", k, "", "delete");
+      let encoded;
+      if (typeof value === "string") {
+        encoded = value;
+      } else {
+        try { encoded = jsonStringify(value); }
+        catch (_) { return false; }
+        if (typeof encoded !== "string") return false;
+      }
+      return host("write", k, encoded, "");
     }
   };
+
   function log(level, ...args) {
     host("log", level, args.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" "));
   }

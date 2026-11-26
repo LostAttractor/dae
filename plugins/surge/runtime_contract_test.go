@@ -72,10 +72,16 @@ func TestRuntimeStoreDefaultKeyUsesResolvedScriptPath(t *testing.T) {
 		}
 	}
 	_, err = r.Run(t.Context(), `
-      for (const value of [1, {}, undefined, true]) {
-        let rejected = false; try { $persistentStore.write(value, "key"); } catch (e) { rejected = e instanceof TypeError; }
-        if (!rejected) throw Error("non-string value accepted");
+      for (const [value, want] of [[1, "1"], [{a: 1}, '{"a":1}'], [true, "true"], [[1, "x"], '[1,"x"]']]) {
+        if (!$persistentStore.write(value, "key")) throw Error("json-serializable value rejected: " + String(value));
+        if ($persistentStore.read("key") !== want) throw Error("unexpected serialized value: " + $persistentStore.read("key"));
       }
+      const circular = {};
+      circular.self = circular;
+      for (const value of [undefined, () => {}, Symbol("s"), circular, 1n]) {
+        if ($persistentStore.write(value, "key") !== false) throw Error("non-serializable value accepted");
+      }
+      if ($persistentStore.read("key") !== '[1,"x"]') throw Error("failed write mutated existing key");
       for (const key of ["", "a/b", "a\\b"]) {
         let rejected = false; try { $persistentStore.write("x", key); } catch (e) { rejected = e instanceof TypeError; }
         if (!rejected) throw Error("non-plain key accepted");
