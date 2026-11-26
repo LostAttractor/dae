@@ -11,20 +11,35 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
+var noopRelease = func() {}
+
+func (e *Engine) slotReleaser() func() {
+	if e.releaseSlot != nil {
+		return e.releaseSlot
+	}
+	return func() { <-e.slots }
+}
+
 func (e *Engine) acquire(ctx context.Context, kind string) (func(), error) {
 	if slot, _ := ctx.Value(executionSlotKey{}).(*httpExecutionSlot); slot != nil && slot.slots == e.slots && slot.release != nil {
-		return func() {}, nil
+		return noopRelease, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	defer func(started time.Time) {
-		e.metrics.wait.WithLabelValues(kind).Observe(time.Since(started).Seconds())
-	}(time.Now())
 	select {
 	case e.slots <- struct{}{}:
-		return func() { <-e.slots }, nil
+		e.metrics.observeWait(kind, 0)
+		return e.slotReleaser(), nil
+	default:
+	}
+	started := time.Now()
+	select {
+	case e.slots <- struct{}{}:
+		e.metrics.observeWait(kind, time.Since(started).Seconds())
+		return e.slotReleaser(), nil
 	case <-ctx.Done():
+		e.metrics.observeWait(kind, time.Since(started).Seconds())
 		return nil, ctx.Err()
 	}
 }
@@ -40,7 +55,7 @@ func (e *Engine) scriptTimeout(s *Script) time.Duration {
 // source refresh behavior. Callers supply only their event-specific input.
 func (e *Engine) runInvocation(ctx context.Context, module *Module, script *Script, invocation Invocation) (*Result, error) {
 	defer func(started time.Time) {
-		e.metrics.duration.WithLabelValues(script.Type).Observe(time.Since(started).Seconds())
+		e.metrics.observeDuration(script.Type, time.Since(started).Seconds())
 	}(time.Now())
 	if script.Type == "http-request" || script.Type == "http-response" {
 		invocation.Scope = e.requestScope(ctx, script)

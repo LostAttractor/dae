@@ -42,6 +42,7 @@ type EngineOptions struct {
 type Engine struct {
 	options        EngineOptions
 	slots          chan struct{}
+	releaseSlot    func()
 	metrics        *engineMetrics
 	tasks          *taskRunner
 	dnsCache       *dnsScriptCache
@@ -90,6 +91,7 @@ func newEngine(ctx context.Context, o EngineOptions) (_ *Engine, err error) {
 		return nil, errors.New("surge: body memory budget is required")
 	}
 	e := &Engine{options: o, slots: make(chan struct{}, o.MaxConcurrentScripts), dnsCache: newDNSScriptCache()}
+	e.releaseSlot = func() { <-e.slots }
 	defer func() {
 		if err != nil && e.releaseJQ != nil {
 			err = errors.Join(err, e.releaseJQ())
