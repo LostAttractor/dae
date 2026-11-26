@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/plugin"
-	"github.com/daeuniverse/dae/control"
 	"github.com/daeuniverse/dae/internal/devicebench"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/vless/encryption"
 	"github.com/spf13/cobra"
@@ -28,7 +27,7 @@ type deviceWorkload struct {
 
 func deviceWorkloads(ctx context.Context) []deviceWorkload {
 	relay := func(profile string, down bool) (devicebench.Operation, func(), error) {
-		return control.NewBenchmarkStream(ctx, profile == "ss2022", down)
+		return devicebench.NewRelayStream(ctx, profile == "ss2022", down)
 	}
 	stream := func(profile string, down bool) (devicebench.Operation, func(), error) {
 		return devicebench.NewProxyStream(ctx, profile, down)

@@ -14,6 +14,15 @@ const (
 	relayBufferLarge = 32 << 10
 )
 
+// BenchmarkCopy forwards a finite input through the production userspace relay
+// and returns the payload bytes accepted by the supplied writer.
+func BenchmarkCopy(dst io.Writer, src io.Reader) (int64, error) {
+	var transferred int64
+	sink := &trafficWriter{Writer: dst, add: func(n uint64) { transferred += int64(n) }}
+	err := copyRelay(relayBufferLarge, sink, src)
+	return transferred, err
+}
+
 // copyRelay keeps quiet directions small and grows for sustained full reads.
 // Sustained small reads return the large buffer before the next blocking read.
 // It does not change deadlines or wait to fill a buffer before forwarding data.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package control
+package devicebench
 
 import (
 	"context"
@@ -9,14 +9,14 @@ import (
 	"testing"
 )
 
-func TestBenchmarkStream(t *testing.T) {
+func TestRelayStream(t *testing.T) {
 	for _, mode := range []struct {
 		name      string
 		encrypted bool
 		download  bool
 	}{{"relay", false, false}, {"encrypt", true, false}, {"decrypt", true, true}} {
 		t.Run(mode.name, func(t *testing.T) {
-			run, closeStream, err := NewBenchmarkStream(t.Context(), mode.encrypted, mode.download)
+			run, closeStream, err := NewRelayStream(t.Context(), mode.encrypted, mode.download)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -28,7 +28,7 @@ func TestBenchmarkStream(t *testing.T) {
 				t.Fatalf("canceled operation copied %d bytes, %v", n, err)
 			}
 			for range 3 {
-				if n, err := run(t.Context()); err != nil || n != benchmarkStreamBlockSize {
+				if n, err := run(t.Context()); err != nil || n != relayPayloadSize {
 					t.Fatalf("operation copied %d bytes, %v", n, err)
 				}
 			}
