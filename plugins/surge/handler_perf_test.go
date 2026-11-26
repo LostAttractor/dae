@@ -4,6 +4,7 @@ package surge
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -103,6 +104,66 @@ DOMAIN-SET:set.list = 192.0.2.3
 		if len(msg.Answer) != 1 || msg.Answer[0].(*dns.A).A.String() != tc.want {
 			t.Fatalf("query %s got %v, want %s", tc.query, msg.Answer, tc.want)
 		}
+	}
+}
+
+func BenchmarkHTTPRewriteNoMatch(b *testing.B) {
+	var mod strings.Builder
+	mod.WriteString("[MITM]\nhostname = api.example.com\n[Header Rewrite]\n")
+	for i := range 10 {
+		fmt.Fprintf(&mod, "http-request ^https://api\\.example\\.com/v%d/ header-add X-H%d yes\n", i, i)
+		fmt.Fprintf(&mod, "http-response ^https://api\\.example\\.com/v%d/ header-add X-R%d yes\n", i, i)
+	}
+	mod.WriteString("[URL Rewrite]\n")
+	for i := range 10 {
+		fmt.Fprintf(&mod, "^https://api\\.example\\.com/old%d/(.*) https://api.example.com/new%d/$1 302\n", i, i)
+	}
+	mod.WriteString("[Map Local]\n")
+	for i := range 5 {
+		fmt.Fprintf(&mod, "^https://api\\.example\\.com/static%d/ data-type=text data=ok\n", i)
+	}
+	mod.WriteString("[Script]\n")
+	for i := range 10 {
+		fmt.Fprintf(&mod, "req%d = type=http-request,pattern=^https://api\\.example\\.com/script%d/,script-path=a.js\n", i, i)
+		fmt.Fprintf(&mod, "resp%d = type=http-response,pattern=^https://api\\.example\\.com/script%d/,script-path=a.js\n", i, i)
+	}
+	m, err := Parse(mod.String(), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rt, err := NewRuntime(b.Context(), RuntimeOptions{Timeout: time.Second})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer rt.Close()
+	budget := membuffer.NewBudget(64 << 20)
+	e, err := NewEngine(EngineOptions{
+		Modules: []*Module{m}, Runtime: rt, BodyMemory: budget,
+		MaxBodySize: 1 << 20, MaxConcurrentScripts: 4, ScriptTimeout: time.Second,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+	scoped := e.forConnection("api.example.com", 443)
+	tlsState := &tls.ConnectionState{ServerName: "api.example.com"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "https://api.example.com/unmatched/path?page=1", nil)
+		req.TLS = tlsState
+		pr := plugin.NewRequest(req, budget)
+		ex := &plugin.Exchange{Request: pr}
+		if _, err := scoped.processRequest(ex); err != nil {
+			b.Fatal(err)
+		}
+		resp := &http.Response{Request: pr.Head, StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}
+		pResp := plugin.NewResponse(resp, budget)
+		if err := scoped.processResponse(pr, ex.Client, pResp); err != nil {
+			b.Fatal(err)
+		}
+		_ = pResp.Close()
+		_ = pr.Body().Close()
 	}
 }
 

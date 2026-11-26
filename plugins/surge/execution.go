@@ -91,16 +91,16 @@ type httpExecutionSlot struct {
 	release func()
 }
 
-func (e *Engine) beginHTTPProcessing(req *plugin.Request, kind string) (func(*error), error) {
+func (e *Engine) beginHTTPProcessing(req *plugin.Request, kind string) (*regexBudget, func(*error), error) {
 	r := req.Head
-	ctx := withRegexBudget(r.Context())
+	ctx, budget := withRegexBudgetHandle(r.Context())
 	release, err := e.acquire(ctx, kind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	slot := &httpExecutionSlot{slots: e.slots, kind: kind, release: release}
 	req.WithContext(context.WithValue(ctx, executionSlotKey{}, slot))
-	return func(result *error) {
+	return budget, func(result *error) {
 		defer func() {
 			if slot.release != nil {
 				slot.release()
@@ -108,7 +108,12 @@ func (e *Engine) beginHTTPProcessing(req *plugin.Request, kind string) (func(*er
 			}
 		}()
 		defer func() { req.WithContext(ctx) }()
-		if budgetErr := regexBudgetError(r.Context()); budgetErr != nil {
+		if budgetErr := r.Context().Err(); budgetErr != nil {
+			e.metrics.skip(kind, traceErrorReason(budgetErr))
+			*result = budgetErr
+			return
+		}
+		if budgetErr := budget.currentErr(); budgetErr != nil {
 			e.metrics.skip(kind, traceErrorReason(budgetErr))
 			*result = budgetErr
 		}

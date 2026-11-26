@@ -169,9 +169,21 @@ func mapLocalParameters(source string) (map[string]string, error) {
 }
 
 func (e *Engine) mapLocal(r *http.Request) (*http.Response, error) {
-	for _, m := range e.options.Modules {
-		for i, rule := range m.MapLocals {
-			if !rule.Match(r.Context(), r.URL.String()) {
+	input := urlMatchInput{raw: r.URL.String()}
+	return e.mapLocalWith(r, &input, regexBudgetFor(r.Context()))
+}
+
+func (e *Engine) mapLocalWith(r *http.Request, input *urlMatchInput, budget *regexBudget) (*http.Response, error) {
+	mods, flags := e.activeModuleRules()
+	if flags&hasMapLocals == 0 {
+		return nil, nil
+	}
+	ctx := r.Context()
+	for _, mod := range mods {
+		m := mod.module
+		for i := range m.MapLocals {
+			rule := &m.MapLocals[i]
+			if !budget.matchInput(ctx, rule.pattern, input) {
 				continue
 			}
 			e.traceRequest(r, "map_local_match", "module", m.Name, "rule", i+1, "status", rule.Status)

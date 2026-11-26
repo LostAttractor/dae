@@ -22,20 +22,59 @@ import (
 var errScriptAbort = errors.New("request aborted by script")
 
 func (e *Engine) matchScript(kind string, request *http.Request) (*Module, *Script) {
+	input := urlMatchInput{raw: request.URL.String()}
+	return e.matchScriptWith(kind, request, &input, regexBudgetFor(request.Context()))
+}
+
+func (e *Engine) matchScriptWith(kind string, request *http.Request, urlInput *urlMatchInput, budget *regexBudget) (*Module, *Script) {
+	mods, flags := e.activeModuleRules()
+	isReq := kind == "http-request"
+	if isReq {
+		if flags&hasReqScripts == 0 {
+			return nil, nil
+		}
+	} else if kind == "http-response" {
+		if flags&hasRespScripts == 0 {
+			return nil, nil
+		}
+	} else {
+		return nil, nil
+	}
 	var sni string
 	if request.TLS != nil {
 		sni = request.TLS.ServerName
 	}
-	urls := scriptMatchURLs(request.URL, request.Host, sni)
-	for _, m := range e.options.Modules {
-		for i := range m.Scripts {
-			s := &m.Scripts[i]
-			if s.Type != kind {
-				continue
+	var urlBuf [3]string
+	urls := appendScriptMatchURLs(urlBuf[:0], request.URL, urlInput.raw, request.Host, sni)
+	ctx := request.Context()
+	if len(urls) == 1 {
+		for _, mod := range mods {
+			scripts := mod.respScripts
+			if isReq {
+				scripts = mod.reqScripts
 			}
-			for _, rawURL := range urls {
-				if s.Match(request.Context(), rawURL) {
-					return m, s
+			for _, entry := range scripts {
+				if budget.matchInput(ctx, entry.script.pattern, urlInput) {
+					return entry.module, entry.script
+				}
+			}
+		}
+		return nil, nil
+	}
+	var inputs [3]urlMatchInput
+	inputs[0] = *urlInput
+	for i := 1; i < len(urls); i++ {
+		inputs[i].raw = urls[i]
+	}
+	for _, mod := range mods {
+		scripts := mod.respScripts
+		if isReq {
+			scripts = mod.reqScripts
+		}
+		for _, entry := range scripts {
+			for i := range len(urls) {
+				if budget.matchInput(ctx, entry.script.pattern, &inputs[i]) {
+					return entry.module, entry.script
 				}
 			}
 		}
@@ -74,36 +113,57 @@ func appendScriptMatchURLs(urls []string, target *url.URL, rawURL, host, sni str
 
 func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Response, err error) {
 	r, client := exchange.Request.Head, exchange.Client
-	finish, err := e.beginHTTPProcessing(exchange.Request, "http-request")
+	budget, finish, err := e.beginHTTPProcessing(exchange.Request, "http-request")
 	if err != nil {
 		return nil, err
 	}
 	defer finish(&err)
-	r.Header.Set("Host", r.Host)
-	if err := e.rewriteHeaders("http-request", r, r.Header); err != nil {
-		return nil, err
+	mods, flags := e.activeModuleRules()
+	if flags&(hasReqHeaders|hasURLRewrites|hasMapLocals|hasReqBodies|hasReqScripts) == 0 {
+		e.traceRequest(r, "script_skip", "phase", "http-request", "reason", "no_match")
+		return nil, nil
 	}
-	if host := r.Header.Get("Host"); host != "" {
-		r.Host = host
-		r.Header.Del("Host")
+	urlInput := urlMatchInput{raw: r.URL.String()}
+	if flags&hasReqHeaders != 0 {
+		r.Header.Set("Host", r.Host)
+		if err := e.rewriteHeadersWith("http-request", mods, r, r.Header, &urlInput, budget); err != nil {
+			return nil, err
+		}
+		if host := r.Header.Get("Host"); host != "" {
+			r.Host = host
+			r.Header.Del("Host")
+		}
 	}
-	if response, err := e.rewriteURL(r); response != nil || err != nil {
+	if flags&hasURLRewrites != 0 {
+		resp, rewritten, err := e.rewriteURLWith(r, mods, &urlInput, budget)
 		if err != nil {
 			return nil, err
 		}
-		return exchange.NewResponse(response), nil
+		if resp != nil {
+			return exchange.NewResponse(resp), nil
+		}
+		if rewritten {
+			urlInput = urlMatchInput{raw: r.URL.String()}
+		}
 	}
-	if response, err := e.mapLocal(r); response != nil || err != nil {
-		if err != nil {
+	if flags&hasMapLocals != 0 {
+		if resp, err := e.mapLocalWith(r, &urlInput, budget); resp != nil || err != nil {
+			if err != nil {
+				return nil, err
+			}
+			return exchange.NewResponse(resp), nil
+		}
+	}
+	if flags&hasReqBodies != 0 {
+		if err := e.rewriteRequestBodyWith(exchange, &urlInput, budget); err != nil {
 			return nil, err
 		}
-		return exchange.NewResponse(response), nil
 	}
-	if err := e.rewriteRequestBody(exchange); err != nil {
+	module, s := e.matchScriptWith("http-request", r, &urlInput, budget)
+	if err := r.Context().Err(); err != nil {
 		return nil, err
 	}
-	module, s := e.matchScript("http-request", r)
-	if err := regexBudgetError(r.Context()); err != nil {
+	if err := budget.currentErr(); err != nil {
 		return nil, err
 	}
 	if s == nil {
@@ -112,7 +172,7 @@ func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Res
 	}
 	execution := e.traceScript(r, s)
 	defer func() { execution.finish(err) }()
-	message := requestMessage(r)
+	message := requestMessage(r, urlInput.raw)
 	canReplaceBody := len(r.TransferEncoding) == 0 && !strings.EqualFold(r.Header.Get("Expect"), "100-continue")
 	var raw *membuffer.View
 	if s.RequiresBody {
@@ -195,19 +255,32 @@ func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Res
 
 func (e *Engine) processResponse(request *plugin.Request, client *http.Client, response *plugin.Response) (err error) {
 	r := response.Head
-	finish, err := e.beginHTTPProcessing(request, "http-response")
+	budget, finish, err := e.beginHTTPProcessing(request, "http-response")
 	if err != nil {
 		return err
 	}
 	defer finish(&err)
-	if err := e.rewriteHeaders("http-response", r.Request, r.Header); err != nil {
+	mods, flags := e.activeModuleRules()
+	if flags&(hasRespHeaders|hasRespBodies|hasRespScripts) == 0 {
+		e.traceRequest(r.Request, "script_skip", "phase", "http-response", "reason", "no_match")
+		return nil
+	}
+	urlInput := urlMatchInput{raw: r.Request.URL.String()}
+	if flags&hasRespHeaders != 0 {
+		if err := e.rewriteHeadersWith("http-response", mods, r.Request, r.Header, &urlInput, budget); err != nil {
+			return err
+		}
+	}
+	if flags&hasRespBodies != 0 {
+		if err := e.rewriteResponseBodyWith(response, &urlInput, budget); err != nil {
+			return err
+		}
+	}
+	module, s := e.matchScriptWith("http-response", r.Request, &urlInput, budget)
+	if err := r.Request.Context().Err(); err != nil {
 		return err
 	}
-	if err := e.rewriteResponseBody(response); err != nil {
-		return err
-	}
-	module, s := e.matchScript("http-response", r.Request)
-	if err := regexBudgetError(r.Request.Context()); err != nil {
+	if err := budget.currentErr(); err != nil {
 		return err
 	}
 	if s == nil {
@@ -256,7 +329,7 @@ func (e *Engine) processResponse(request *plugin.Request, client *http.Client, r
 		message.Trailers = r.Trailer
 	}
 	execution.start(ctx)
-	result, err := e.runInvocation(ctx, module, s, Invocation{Request: requestMessage(r.Request), Response: message, HTTPClient: client})
+	result, err := e.runInvocation(ctx, module, s, Invocation{Request: requestMessage(r.Request, urlInput.raw), Response: message, HTTPClient: client})
 	if err != nil {
 		execution.failed(err)
 		e.logRequest(r.Request, fmt.Sprintf("Surge script %q failed; forwarding original response", s.Name), err)
@@ -318,9 +391,11 @@ func responseBodyReplaceable(method string, status int) bool {
 
 // URL rewrites stop at the first match, including an in-place URL change.
 func (e *Engine) firstURLRewrite(ctx context.Context, rawURL string) (*Module, int) {
+	budget := regexBudgetFor(ctx)
+	input := urlMatchInput{raw: rawURL}
 	for _, module := range e.options.Modules {
-		for i, rewrite := range module.URLRewrites {
-			if rewrite.Match(ctx, rawURL) {
+		for i := range module.URLRewrites {
+			if budget.matchInput(ctx, module.URLRewrites[i].pattern, &input) {
 				return module, i
 			}
 		}
@@ -329,18 +404,33 @@ func (e *Engine) firstURLRewrite(ctx context.Context, rawURL string) (*Module, i
 }
 
 func (e *Engine) rewriteURL(r *http.Request) (*http.Response, error) {
-	module, index := e.firstURLRewrite(r.Context(), r.URL.String())
-	if module == nil {
-		return nil, nil
+	input := urlMatchInput{raw: r.URL.String()}
+	mods, _ := e.activeModuleRules()
+	resp, _, err := e.rewriteURLWith(r, mods, &input, regexBudgetFor(r.Context()))
+	return resp, err
+}
+
+func (e *Engine) rewriteURLWith(r *http.Request, mods []*moduleRuleIndex, urlInput *urlMatchInput, budget *regexBudget) (*http.Response, bool, error) {
+	ctx := r.Context()
+	for _, mod := range mods {
+		m := mod.module
+		for i := range m.URLRewrites {
+			rule := &m.URLRewrites[i]
+			if !budget.matchInput(ctx, rule.pattern, urlInput) {
+				continue
+			}
+			rewrite := *rule
+			e.traceRequest(r, "url_rewrite_match", "module", m.Name, "rule", i+1, "action", rewrite.Type)
+			e.metrics.match("url_rewrite")
+			target, err := rewrite.rewriteWith(ctx, budget, urlInput.raw)
+			if err != nil {
+				return nil, false, err
+			}
+			resp, err := applyURLRewrite(r, rewrite, target)
+			return resp, resp == nil && err == nil, err
+		}
 	}
-	rewrite := module.URLRewrites[index]
-	e.traceRequest(r, "url_rewrite_match", "module", module.Name, "rule", index+1, "action", rewrite.Type)
-	e.metrics.match("url_rewrite")
-	target, err := rewrite.Rewrite(r.Context(), r.URL.String())
-	if err != nil {
-		return nil, err
-	}
-	return applyURLRewrite(r, rewrite, target)
+	return nil, false, nil
 }
 
 // Applying a declarative URL rule only edits the private request or constructs
@@ -362,13 +452,19 @@ func applyURLRewrite(r *http.Request, rewrite URLRewrite, target string) (*http.
 	}
 }
 
-func (e *Engine) rewriteHeaders(kind string, request *http.Request, headers http.Header) error {
-	for _, m := range e.options.Modules {
-		for i, rewrite := range m.HeaderRewrites {
-			if rewrite.Type == kind && rewrite.Match(request.Context(), request.URL.String()) {
-				e.traceRequest(request, "header_rewrite_match", "module", m.Name, "rule", i+1, "phase", kind, "action", rewrite.Action)
+func (e *Engine) rewriteHeadersWith(kind string, mods []*moduleRuleIndex, request *http.Request, headers http.Header, urlInput *urlMatchInput, budget *regexBudget) error {
+	ctx := request.Context()
+	isReq := kind == "http-request"
+	for _, mod := range mods {
+		rules := mod.respHeaders
+		if isReq {
+			rules = mod.reqHeaders
+		}
+		for _, entry := range rules {
+			if budget.matchInput(ctx, entry.rule.pattern, urlInput) {
+				e.traceRequest(request, "header_rewrite_match", "module", entry.module, "rule", entry.index, "phase", kind, "action", entry.rule.Action)
 				e.metrics.match("header_rewrite")
-				if err := rewrite.Apply(request.Context(), headers); err != nil {
+				if err := entry.rule.applyWith(ctx, budget, headers); err != nil {
 					return err
 				}
 			}
@@ -384,11 +480,11 @@ func (e *Engine) scriptBodyLimit(s *Script) int64 {
 	return e.options.MaxBodySize
 }
 
-func requestMessage(r *http.Request) *Message {
+func requestMessage(r *http.Request, rawURL string) *Message {
 	headers := r.Header.Clone()
 	headers.Set("Host", r.Host)
 	_, id := plugin.IDs(r.Context())
-	return &Message{URL: r.URL.String(), Method: r.Method, Headers: headers, ID: id}
+	return &Message{URL: rawURL, Method: r.Method, Headers: headers, ID: id}
 }
 
 func resultHeaders(values http.Header) (http.Header, error) {

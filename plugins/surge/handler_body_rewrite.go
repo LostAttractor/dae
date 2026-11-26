@@ -20,7 +20,20 @@ func (e *Engine) rewriteResponseBody(response *plugin.Response) error {
 	if r.Request == nil || r.Request.URL == nil || !responseBodyReplaceable(r.Request.Method, r.StatusCode) {
 		return nil
 	}
-	body, err := e.rewriteBody("http-response", r.Request, response.Body(), r.Header, r.ContentLength)
+	input := urlMatchInput{raw: r.Request.URL.String()}
+	return e.rewriteResponseBodyWith(response, &input, regexBudgetFor(r.Request.Context()))
+}
+
+func (e *Engine) rewriteResponseBodyWith(response *plugin.Response, urlInput *urlMatchInput, budget *regexBudget) error {
+	r := response.Head
+	if r.Request == nil || r.Request.URL == nil || !responseBodyReplaceable(r.Request.Method, r.StatusCode) {
+		return nil
+	}
+	rules := e.activeConnRules().respBodies
+	if len(rules) == 0 {
+		return nil
+	}
+	body, err := e.rewriteBodyWith("http-response", rules, r.Request, response.Body(), r.Header, r.ContentLength, urlInput, budget)
 	defer body.Close()
 	if body != nil {
 		return response.Body().Replace(body)
@@ -30,7 +43,17 @@ func (e *Engine) rewriteResponseBody(response *plugin.Response) error {
 
 func (e *Engine) rewriteRequestBody(exchange *plugin.Exchange) error {
 	r := exchange.Request.Head
-	body, err := e.rewriteBody("http-request", r, exchange.Request.Body(), r.Header, r.ContentLength)
+	input := urlMatchInput{raw: r.URL.String()}
+	return e.rewriteRequestBodyWith(exchange, &input, regexBudgetFor(r.Context()))
+}
+
+func (e *Engine) rewriteRequestBodyWith(exchange *plugin.Exchange, urlInput *urlMatchInput, budget *regexBudget) error {
+	rules := e.activeConnRules().reqBodies
+	if len(rules) == 0 {
+		return nil
+	}
+	r := exchange.Request.Head
+	body, err := e.rewriteBodyWith("http-request", rules, r, exchange.Request.Body(), r.Header, r.ContentLength, urlInput, budget)
 	defer body.Close()
 	if body != nil {
 		return exchange.Request.Body().Replace(body)
@@ -40,23 +63,20 @@ func (e *Engine) rewriteRequestBody(exchange *plugin.Exchange) error {
 
 // Rewrites share one body snapshot and budget. Failed expressions keep the
 // preceding value; response overflow replays the original, request overflow fails.
-func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.Body, header http.Header, length int64) (*membuffer.View, error) {
-	type matchedBodyRewrite struct {
-		rule   BodyRewrite
-		module string
-		index  int
-	}
-	var matches []matchedBodyRewrite
-	for _, module := range e.options.Modules {
-		for i, rule := range module.BodyRewrites {
-			if rule.Type == kind && rule.Match(request.Context(), request.URL.String()) {
-				matches = append(matches, matchedBodyRewrite{rule, module.Name, i + 1})
-				e.traceRequest(request, "body_rewrite_match", "module", module.Name, "rule", i+1, "phase", kind)
-				e.metrics.match("body_rewrite")
-			}
+func (e *Engine) rewriteBodyWith(kind string, rules []connBodyRewrite, request *http.Request, source *plugin.Body, header http.Header, length int64, urlInput *urlMatchInput, budget *regexBudget) (*membuffer.View, error) {
+	var matches []connBodyRewrite
+	reqCtx := request.Context()
+	for _, entry := range rules {
+		if budget.matchInput(reqCtx, entry.rule.pattern, urlInput) {
+			matches = append(matches, entry)
+			e.traceRequest(request, "body_rewrite_match", "module", entry.module, "rule", entry.index, "phase", kind)
+			e.metrics.match("body_rewrite")
 		}
 	}
-	if err := regexBudgetError(request.Context()); err != nil {
+	if err := reqCtx.Err(); err != nil {
+		return nil, err
+	}
+	if err := budget.currentErr(); err != nil {
 		return nil, err
 	}
 	if len(matches) == 0 {
@@ -76,11 +96,11 @@ func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.
 		e.traceRequest(request, "body_rewrite_skip", "reason", "body_limit")
 		return nil, nil
 	}
-	raw, err := e.snapshotHTTPBody(request.Context(), source, limit)
+	raw, err := e.snapshotHTTPBody(reqCtx, source, limit)
 	if err != nil {
 		replay := errors.Is(err, membuffer.ErrBudgetExhausted) || !isRequest && errors.Is(err, membuffer.ErrTooLarge)
-		if request.Context().Err() != nil {
-			err, replay = request.Context().Err(), false
+		if reqCtx.Err() != nil {
+			err, replay = reqCtx.Err(), false
 		}
 		if !replay {
 			e.metrics.skip("body_rewrite", "read_failed")
@@ -93,16 +113,16 @@ func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.
 		return nil, nil
 	}
 	defer raw.Close()
-	release, err := e.acquire(request.Context(), "body_rewrite")
+	release, err := e.acquire(reqCtx, "body_rewrite")
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(request.Context(), e.options.ScriptTimeout)
+	ctx, cancel := context.WithTimeout(reqCtx, e.options.ScriptTimeout)
 	defer cancel()
 	body, err := decodeBodyView(ctx, raw, strings.Join(header.Values("Content-Encoding"), ","), limit)
 	if err != nil {
-		if err := request.Context().Err(); err != nil {
+		if err := reqCtx.Err(); err != nil {
 			return nil, err
 		}
 		if isRequest && errors.Is(err, membuffer.ErrTooLarge) {
@@ -137,7 +157,7 @@ func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.
 				e.traceRequest(request, "body_rewrite_end", "module", match.module, "rule", match.index, "outcome", "failed", "reason", traceErrorReason(err), "elapsed_ms", time.Since(started).Milliseconds())
 			}
 			e.logRequest(request, fmt.Sprintf("Surge Body Rewrite module=%q rule=%d failed; keeping previous body", match.module, match.index), err)
-			if regexBudgetError(ctx) != nil {
+			if budget.currentErr() != nil || ctx.Err() != nil {
 				break
 			}
 			continue
@@ -156,7 +176,7 @@ func (e *Engine) rewriteBody(kind string, request *http.Request, source *plugin.
 			body = output
 		}
 	}
-	if bytes.Equal(body.Bytes(), decoded.Bytes()) {
+	if body == decoded || bytes.Equal(body.Bytes(), decoded.Bytes()) {
 		return nil, nil
 	}
 	return body.Clone(), nil
