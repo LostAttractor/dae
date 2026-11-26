@@ -12,6 +12,7 @@ var ErrAbort = errors.New("mitm: abort HTTP stream")
 
 // PolicyTransport selects a named outbound for a plugin's auxiliary request.
 // A client without this capability must not silently ignore an explicit policy.
+// Implementations should preserve other request context options such as HTTPInsecure.
 type PolicyTransport interface {
 	RoundTripPolicy(*http.Request, string) (*http.Response, error)
 }
@@ -30,9 +31,34 @@ func HTTPPolicy(ctx context.Context) string {
 	return policy
 }
 
-type policyRoundTripper struct {
-	base   http.RoundTripper
-	policy string
+// InsecureTransport permits opting a single auxiliary HTTP request out of TLS
+// certificate verification on an isolated connection pool.
+// A client without this capability must not silently ignore an insecure request.
+// Implementations should preserve other request context options such as HTTPPolicy.
+type InsecureTransport interface {
+	RoundTripInsecure(*http.Request) (*http.Response, error)
+}
+
+type insecureContextKey struct{}
+
+// WithHTTPInsecure attaches an explicit TLS verification bypass flag to ctx for
+// routed auxiliary HTTP requests dispatched via PolicyTransport / InsecureTransport.
+// Standard RoundTrip implementations must ignore this flag.
+func WithHTTPInsecure(ctx context.Context, insecure bool) context.Context {
+	return context.WithValue(ctx, insecureContextKey{}, insecure)
+}
+
+// HTTPInsecure reports whether ctx opts out of upstream TLS verification for an
+// explicit auxiliary PolicyTransport / InsecureTransport request.
+func HTTPInsecure(ctx context.Context) bool {
+	insecure, _ := ctx.Value(insecureContextKey{}).(bool)
+	return insecure
+}
+
+type optionsRoundTripper struct {
+	base     http.RoundTripper
+	policy   string
+	insecure bool
 }
 
 // PolicyRoundTripper wraps base so every request uses the named outbound policy
@@ -46,15 +72,87 @@ func PolicyRoundTripper(base http.RoundTripper, policy string) http.RoundTripper
 	if policy == "" {
 		return base
 	}
-	return policyRoundTripper{base: base, policy: policy}
+	if opt, ok := base.(optionsRoundTripper); ok {
+		opt.policy = policy
+		return opt
+	}
+	return optionsRoundTripper{base: base, policy: policy}
 }
 
-func (t policyRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-	transport, ok := t.base.(PolicyTransport)
-	if !ok {
+// InsecureRoundTripper wraps base so every request skips upstream TLS
+// certificate verification via InsecureTransport. It composes with
+// PolicyRoundTripper in either order and returns errors.ErrUnsupported if the
+// underlying transport does not support insecure requests.
+func InsecureRoundTripper(base http.RoundTripper) (http.RoundTripper, error) {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if opt, ok := base.(optionsRoundTripper); ok {
+		if _, ok := opt.base.(InsecureTransport); !ok {
+			return nil, errors.ErrUnsupported
+		}
+		opt.insecure = true
+		return opt, nil
+	}
+	if _, ok := base.(InsecureTransport); !ok {
 		return nil, errors.ErrUnsupported
 	}
-	return transport.RoundTripPolicy(r, t.policy)
+	return optionsRoundTripper{base: base, insecure: true}, nil
+}
+
+func (t optionsRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.policy != "" {
+		return t.RoundTripPolicy(r, t.policy)
+	}
+	if t.insecure {
+		return t.RoundTripInsecure(r)
+	}
+	return t.base.RoundTrip(r)
+}
+
+func closeRequestBody(r *http.Request) {
+	if r != nil && r.Body != nil {
+		_ = r.Body.Close()
+	}
+}
+
+func (t optionsRoundTripper) RoundTripInsecure(r *http.Request) (*http.Response, error) {
+	if t.policy != "" {
+		transport, ok := t.base.(PolicyTransport)
+		if !ok {
+			closeRequestBody(r)
+			return nil, errors.ErrUnsupported
+		}
+		if _, ok := t.base.(InsecureTransport); !ok {
+			closeRequestBody(r)
+			return nil, errors.ErrUnsupported
+		}
+		return transport.RoundTripPolicy(r.WithContext(WithHTTPInsecure(r.Context(), true)), t.policy)
+	}
+	transport, ok := t.base.(InsecureTransport)
+	if !ok {
+		closeRequestBody(r)
+		return nil, errors.ErrUnsupported
+	}
+	return transport.RoundTripInsecure(r)
+}
+
+func (t optionsRoundTripper) RoundTripPolicy(r *http.Request, policy string) (*http.Response, error) {
+	transport, ok := t.base.(PolicyTransport)
+	if !ok {
+		closeRequestBody(r)
+		return nil, errors.ErrUnsupported
+	}
+	if t.insecure {
+		if _, ok := t.base.(InsecureTransport); !ok {
+			closeRequestBody(r)
+			return nil, errors.ErrUnsupported
+		}
+		r = r.WithContext(WithHTTPInsecure(r.Context(), true))
+	} else if HTTPInsecure(r.Context()) {
+		r = r.WithContext(WithHTTPInsecure(r.Context(), false))
+	}
+	return transport.RoundTripPolicy(r, policy)
 }
 
 type HTTPError struct {
