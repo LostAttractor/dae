@@ -369,10 +369,187 @@ func TestRuntimeTimersAndIntervals(t *testing.T) {
 	})
 }
 
+func TestRuntimeWebCrypto(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	_, err := r.Run(t.Context(), `
+		function toHex(buf) {
+			return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
+		}
+		function fromHex(hex) {
+			const out = new Uint8Array(hex.length / 2);
+			for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+			return out;
+		}
+		async function expectReject(promise, name) {
+			let err = null;
+			try { await promise; } catch (e) { err = e; }
+			if (!err) throw Error("expected rejection " + name);
+			if (name && err.name !== name) throw Error("expected " + name + ", got " + err.name + ": " + err.message);
+		}
+		function expectThrow(fn, name) {
+			let err = null;
+			try { fn(); } catch (e) { err = e; }
+			if (!err) throw Error("expected throw " + name);
+			if (name && err.name !== name) throw Error("expected " + name + ", got " + err.name + ": " + err.message);
+		}
+
+		(async () => {
+			// 1. getRandomValues
+			for (const Ctor of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array]) {
+				const arr = new Ctor(8);
+				const ret = crypto.getRandomValues(arr);
+				if (ret !== arr) throw Error("getRandomValues did not return same view for " + Ctor.name);
+			}
+			const backing = new Uint8Array(10);
+			backing.fill(0xAA);
+			const sub = backing.subarray(2, 8);
+			crypto.getRandomValues(sub);
+			if (backing[0] !== 0xAA || backing[1] !== 0xAA || backing[8] !== 0xAA || backing[9] !== 0xAA) {
+				throw Error("getRandomValues wrote outside subarray");
+			}
+			const maxBuf = new Uint8Array(65536);
+			crypto.getRandomValues(maxBuf);
+			expectThrow(() => crypto.getRandomValues(new Uint8Array(65537)), "QuotaExceededError");
+			expectThrow(() => crypto.getRandomValues(new Float32Array(4)), "TypeMismatchError");
+			expectThrow(() => crypto.getRandomValues(new Float64Array(4)), "TypeMismatchError");
+			expectThrow(() => crypto.getRandomValues(new DataView(new ArrayBuffer(8))), "TypeMismatchError");
+			expectThrow(() => crypto.getRandomValues({}), "TypeError");
+
+			// 2. randomUUID
+			const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+			const u1 = crypto.randomUUID();
+			const u2 = crypto.randomUUID();
+			if (!uuidRe.test(u1) || !uuidRe.test(u2) || u1 === u2) throw Error("invalid randomUUID: " + u1 + " / " + u2);
+
+			// 3. subtle.digest (NIST test vectors for "abc")
+			const abc = new TextEncoder().encode("abc");
+			const digestVectors = [
+				["SHA-1", "a9993e364706816aba3e25717850c26c9cd0d89d"],
+				["SHA-256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"],
+				[{name: "sha-384"}, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"],
+				["SHA-512", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"]
+			];
+			for (const [alg, want] of digestVectors) {
+				const out = await crypto.subtle.digest(alg, abc);
+				if (!(out instanceof ArrayBuffer)) throw Error("digest did not return ArrayBuffer");
+				if (toHex(out) !== want) throw Error("digest mismatch for " + JSON.stringify(alg) + ": " + toHex(out));
+			}
+			// Non-zero byteOffset subarray + DataView
+			const padded = new Uint8Array([0, 97, 98, 99, 0]);
+			const subDigest = await crypto.subtle.digest("SHA-256", padded.subarray(1, 4));
+			if (toHex(subDigest) !== digestVectors[1][1]) throw Error("subarray digest mismatch");
+			const dvDigest = await crypto.subtle.digest("SHA-256", new DataView(padded.buffer, 1, 3));
+			if (toHex(dvDigest) !== digestVectors[1][1]) throw Error("DataView digest mismatch");
+			await expectReject(crypto.subtle.digest("MD5", abc), "NotSupportedError");
+
+			// 4. HMAC importKey / sign / verify (RFC 4231 test case 2)
+			const hmacKeyData = new TextEncoder().encode("Jefe");
+			const hmacMsg = new TextEncoder().encode("what do ya want for nothing?");
+			const hmacVectors = [
+				["SHA-1", "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"],
+				["SHA-256", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"],
+				["SHA-384", "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"],
+				["SHA-512", "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"]
+			];
+			for (const [hash, want] of hmacVectors) {
+				const key = await crypto.subtle.importKey("raw", hmacKeyData, {name: "HMAC", hash}, false, ["sign", "verify"]);
+				if (key.type !== "secret" || key.extractable !== false || key.algorithm.name !== "HMAC" || key.algorithm.hash.name !== hash) {
+					throw Error("unexpected CryptoKey metadata");
+				}
+				const sig = await crypto.subtle.sign("HMAC", key, hmacMsg);
+				if (!(sig instanceof ArrayBuffer) || toHex(sig) !== want) throw Error("HMAC " + hash + " mismatch: " + toHex(sig));
+				if (await crypto.subtle.verify("HMAC", key, sig, hmacMsg) !== true) throw Error("HMAC verify valid failed");
+				const badSig = new Uint8Array(sig.slice(0));
+				badSig[0] ^= 0xFF;
+				if (await crypto.subtle.verify("HMAC", key, badSig, hmacMsg) !== false) throw Error("HMAC verify accepted tampered sig");
+				if (await crypto.subtle.verify("HMAC", key, sig, abc) !== false) throw Error("HMAC verify accepted tampered msg");
+			}
+			const signOnlyKey = await crypto.subtle.importKey("raw", hmacKeyData, {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+			await expectReject(crypto.subtle.verify("HMAC", signOnlyKey, new Uint8Array(32), hmacMsg), "InvalidAccessError");
+			await expectReject(crypto.subtle.importKey("raw", new Uint8Array(0), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]), "DataError");
+			await expectReject(crypto.subtle.importKey("jwk", hmacKeyData, {name: "HMAC", hash: "SHA-256"}, false, ["sign"]), "NotSupportedError");
+
+			// Non-byte-aligned HMAC key length clears trailing unused bits without mutating caller buffer.
+			const kFF = new Uint8Array([0xFF]);
+			const k80 = new Uint8Array([0x80]);
+			const k7F = new Uint8Array([0x7F]);
+			const k00 = new Uint8Array([0x00]);
+			const hkFF = await crypto.subtle.importKey("raw", kFF, {name: "HMAC", hash: "SHA-256", length: 1}, false, ["sign", "verify"]);
+			const hk80 = await crypto.subtle.importKey("raw", k80, {name: "HMAC", hash: "SHA-256", length: 1}, false, ["sign", "verify"]);
+			const hk7F = await crypto.subtle.importKey("raw", k7F, {name: "HMAC", hash: "SHA-256", length: 1}, false, ["sign"]);
+			const hk00 = await crypto.subtle.importKey("raw", k00, {name: "HMAC", hash: "SHA-256", length: 1}, false, ["sign"]);
+			if (kFF[0] !== 0xFF || k7F[0] !== 0x7F) throw Error("importKey mutated caller buffer");
+			const sigFF = await crypto.subtle.sign("HMAC", hkFF, abc);
+			const sig80 = await crypto.subtle.sign("HMAC", hk80, abc);
+			const sig7F = await crypto.subtle.sign("HMAC", hk7F, abc);
+			const sig00 = await crypto.subtle.sign("HMAC", hk00, abc);
+			if (toHex(sigFF) !== toHex(sig80)) throw Error("length:1 0xFF and 0x80 HMAC signatures differ: " + toHex(sigFF) + " vs " + toHex(sig80));
+			if (await crypto.subtle.verify("HMAC", hkFF, sig80, abc) !== true) throw Error("length:1 cross-verify failed");
+			if (toHex(sig7F) !== toHex(sig00)) throw Error("length:1 0x7F and 0x00 HMAC signatures differ");
+			if (toHex(sigFF) === toHex(sig00)) throw Error("length:1 distinct MSB keys collided");
+
+			// 5. AES-GCM (128, 192, 256-bit keys, AAD, custom tagLength, tampering)
+			for (const bits of [128, 192, 256]) {
+				const rawKey = crypto.getRandomValues(new Uint8Array(bits / 8));
+				const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
+				if (key.algorithm.name !== "AES-GCM" || key.algorithm.length !== bits) throw Error("AES-GCM key metadata");
+				const iv = crypto.getRandomValues(new Uint8Array(12));
+				const aad = new TextEncoder().encode("header-aad");
+				for (const text of ["", "hello world", "你好世界🚀".repeat(50)]) {
+					const plain = new TextEncoder().encode(text);
+					for (const tagLength of [undefined, 96, 128]) {
+						const params = tagLength ? {name: "AES-GCM", iv, additionalData: aad, tagLength} : {name: "AES-GCM", iv, additionalData: aad};
+						const ct = await crypto.subtle.encrypt(params, key, plain);
+						if (!(ct instanceof ArrayBuffer)) throw Error("AES-GCM encrypt not ArrayBuffer");
+						const pt = await crypto.subtle.decrypt(params, key, ct);
+						if (new TextDecoder().decode(pt) !== text) throw Error("AES-GCM roundtrip mismatch");
+						const tampered = new Uint8Array(ct.slice(0));
+						tampered[tampered.length - 1] ^= 0x01;
+						await expectReject(crypto.subtle.decrypt(params, key, tampered), "OperationError");
+						await expectReject(crypto.subtle.decrypt({...params, additionalData: new Uint8Array([1])}, key, ct), "OperationError");
+					}
+				}
+				await expectReject(crypto.subtle.encrypt({name: "AES-GCM", iv: new Uint8Array(0)}, key, abc), "OperationError");
+				await expectReject(crypto.subtle.encrypt({name: "AES-GCM", iv, tagLength: 0}, key, abc), "OperationError");
+				await expectReject(crypto.subtle.encrypt({name: "AES-GCM", iv, tagLength: null}, key, abc), "OperationError");
+				await expectReject(crypto.subtle.encrypt({name: "AES-GCM", iv, tagLength: 64}, key, abc), "NotSupportedError");
+				await expectReject(crypto.subtle.encrypt({name: "AES-GCM", iv, tagLength: 100}, key, abc), "OperationError");
+			}
+			await expectReject(crypto.subtle.importKey("raw", new Uint8Array(15), "AES-GCM", false, ["encrypt"]), "DataError");
+
+			// 6. AES-CBC (128, 192, 256-bit keys, PKCS#7 padding edge cases)
+			for (const bits of [128, 192, 256]) {
+				const rawKey = crypto.getRandomValues(new Uint8Array(bits / 8));
+				const key = await crypto.subtle.importKey("raw", rawKey, {name: "AES-CBC"}, false, ["encrypt", "decrypt"]);
+				const iv = crypto.getRandomValues(new Uint8Array(16));
+				for (const len of [0, 1, 15, 16, 17, 32, 63]) {
+					const plain = crypto.getRandomValues(new Uint8Array(len));
+					const ct = await crypto.subtle.encrypt({name: "AES-CBC", iv}, key, plain);
+					if (ct.byteLength !== len + (16 - (len % 16))) throw Error("unexpected AES-CBC padded length");
+					const pt = await crypto.subtle.decrypt({name: "AES-CBC", iv}, key, ct);
+					if (toHex(pt) !== toHex(plain)) throw Error("AES-CBC roundtrip mismatch for len=" + len);
+				}
+				const ct = await crypto.subtle.encrypt({name: "AES-CBC", iv}, key, abc);
+				const badIV = new Uint8Array(iv);
+				badIV[15] ^= 13; // "abc" (3 bytes) has 13 bytes of 0x0d PKCS#7 padding -> decrypted last byte is deterministically 0x00
+				await expectReject(crypto.subtle.decrypt({name: "AES-CBC", iv: badIV}, key, ct), "OperationError");
+				await expectReject(crypto.subtle.encrypt({name: "AES-CBC", iv: new Uint8Array(12)}, key, abc), "OperationError");
+				await expectReject(crypto.subtle.decrypt({name: "AES-CBC", iv}, key, new Uint8Array(15)), "OperationError");
+				// Wrong algorithm key mismatch
+				await expectReject(crypto.subtle.encrypt({name: "AES-GCM", iv: new Uint8Array(12)}, key, abc), "InvalidAccessError");
+			}
+			$done();
+		})().catch(e => { setTimeout(() => { throw e; }, 0); });
+	`, Invocation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRuntimeLazyFeatureLoading(t *testing.T) {
 	r := testRuntime(t, RuntimeOptions{})
 	_, err := r.Run(t.Context(), `
-		for (const hidden of ["__daeHost", "__daeHostBin", "__daeInput", "__daeLoad", "__daeRequestBody", "__daeResponseBody", "__daeInstallWeb", "__daeInstallFetch"]) {
+		for (const hidden of ["__daeHost", "__daeHostBin", "__daeInput", "__daeLoad", "__daeRequestBody", "__daeResponseBody", "__daeInstallWeb", "__daeInstallFetch", "__daeInstallCrypto"]) {
 			if (hidden in globalThis) throw Error("internal global leaked: " + hidden);
 		}
 		// Overriding one lazy global before load must work cleanly.
@@ -387,7 +564,9 @@ func TestRuntimeLazyFeatureLoading(t *testing.T) {
 		delete globalThis.Request;
 		if (typeof fetch !== "function" || typeof Headers !== "function") throw Error("lazy fetch load failed");
 		if ("Request" in globalThis) throw Error("lazy fetch load restored a deleted global");
-		for (const hidden of ["__daeInstallWeb", "__daeInstallFetch"]) {
+		if (typeof crypto !== "object" || typeof crypto.subtle.digest !== "function") throw Error("lazy crypto load failed");
+		if (Object.getOwnPropertyDescriptor(globalThis, "crypto").writable) throw Error("crypto is writable");
+		for (const hidden of ["__daeInstallWeb", "__daeInstallFetch", "__daeInstallCrypto"]) {
 			if (hidden in globalThis) throw Error("installer leaked after lazy load: " + hidden);
 		}
 		$done();

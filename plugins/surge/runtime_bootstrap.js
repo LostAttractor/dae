@@ -565,4 +565,6 @@
   defineLazy(["URL", "URLSearchParams", "DOMParser"], () => loadChunk("web")(host));
   defineLazy(["fetch", "Headers", "Request", "Response", "AbortController", "AbortSignal"],
     () => loadChunk("fetch")((method, options, callback) => httpRequest(method, options, callback, true)));
+  defineLazy(["crypto", "Crypto", "SubtleCrypto", "CryptoKey"],
+    () => loadChunk("crypto")(host, toBase64, decodeBase64, hostBin), "crypto");
 })(globalThis.__daeHost, globalThis.__daeHostBin, globalThis.__daeInput, globalThis.__daeLoad, globalThis.__daeRequestBody, globalThis.__daeResponseBody);

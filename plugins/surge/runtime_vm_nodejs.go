@@ -18,8 +18,9 @@ type runtimeBackend struct{ pool *nodejs.Pool }
 
 func newRuntimeBackend(ctx context.Context, opts RuntimeOptions) (*runtimeBackend, error) {
 	features := map[string]string{
-		"web":   runtimeWebBootstrap,
-		"fetch": runtimeFetchBootstrap,
+		"web":    runtimeWebBootstrap,
+		"fetch":  runtimeFetchBootstrap,
+		"crypto": runtimeCryptoBootstrap,
 	}
 	pool, err := nodejs.NewPoolWithFeatures(ctx, opts.NodePath, opts.MemoryLimit, opts.NodeWorkers, runtimeBootstrap, features)
 	if err != nil {

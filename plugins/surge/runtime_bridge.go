@@ -155,6 +155,8 @@ func (s *scriptExecution) hostCallBinary(args []string, bin []byte) (any, error)
 			return nil, nil
 		}
 		return value, nil
+	case "crypto":
+		return runtimeCryptoBytes(s.ctx, arg(1), arg(2), arg(3), bin, min(s.runtime.opts.MemoryLimit/4, 32<<20))
 	default:
 		return nil, errors.New("unknown binary script host operation")
 	}
@@ -189,6 +191,8 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 			return nil, nil
 		}
 		return value, nil
+	case "crypto":
+		return runtimeCrypto(s.ctx, arg(1), arg(2), arg(3), arg(4), min(s.runtime.opts.MemoryLimit/4, 32<<20))
 	case "dom":
 		if s.dom == nil {
 			s.dom = newRuntimeDOM(s.ctx, min(s.runtime.opts.MemoryLimit/4, 8<<20))

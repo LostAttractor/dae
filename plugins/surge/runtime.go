@@ -29,6 +29,9 @@ var runtimeWebBootstrap string
 //go:embed runtime_fetch.js
 var runtimeFetchBootstrap string
 
+//go:embed runtime_crypto.js
+var runtimeCryptoBootstrap string
+
 // Runtime shares its persistent store and recent notifications. Every Run creates a fresh
 // JavaScript context, so globals and callbacks never leak between requests.
 type Runtime struct {

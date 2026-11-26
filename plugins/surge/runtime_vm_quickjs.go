@@ -18,7 +18,7 @@ import (
 const compiledJSRuntime = "quickjs"
 
 type quickJSBootstrap struct {
-	core, web, fetch []byte
+	core, web, fetch, crypto []byte
 }
 
 var quickJSBootstrapChunks = sync.OnceValues(compileQuickJSBootstrapChunks)
@@ -40,6 +40,9 @@ func compileQuickJSBootstrapChunks() (quickJSBootstrap, error) {
 	}
 	if chunks.fetch, err = vm.Compile(runtimeFetchBootstrap); err != nil {
 		return quickJSBootstrap{}, fmt.Errorf("compile fetch bootstrap: %w", err)
+	}
+	if chunks.crypto, err = vm.Compile(runtimeCryptoBootstrap); err != nil {
+		return quickJSBootstrap{}, fmt.Errorf("compile crypto bootstrap: %w", err)
 	}
 	return chunks, nil
 }
@@ -100,6 +103,8 @@ func (vm *quickJSVM) RunScript(in vmRunInput) error {
 			return chunks.web, nil
 		case "fetch":
 			return chunks.fetch, nil
+		case "crypto":
+			return chunks.crypto, nil
 		default:
 			return nil, fmt.Errorf("unknown bootstrap feature %q", name)
 		}
