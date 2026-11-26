@@ -214,7 +214,7 @@ MITM 状态中 `override: null` 表示继承配置，`default` 为配置对该�
   - 运行 `dae plugins surge store migrate 02:00:00:00:00:11 02:00:00:00:00:22 --instance surge` 前，请先停用旧 MAC 流量与后台资格、确认目标 MAC 无数据，并停止其他进程对同一存储文件的写入（跨进程文件锁仅串行化提交，不保护其他进程的整段脚本执行）。
   - 本机数据、通知、计数、排队任务、设备授权、路由与隔离配置均不受影响；旧 MAC 后续再次执行仍会新建分区。内存模式仅移动当前 Runtime 数据，不会开启持久化。
   - 若 `500` 明确提示 `script store migration was published, but durability is unconfirmed`，说明迁移已生效（超时或断线亦不证明未变更）。API 客户端与 CLI 均不自动重试，请先核实结果。
-- **脚本通知**：`plugins[].details.notifications` 按 `(scope, mac, module, script, script_type)` 分组，各保留最多 50 条 `$notification.post`（最新在前，空时省略），并共享每实例 1 MiB 保守 JSON 预算（计入 scope/MAC 及最坏转义长度；超限时先淘汰最长组的最旧条目，相同时淘汰最旧条）。字段含 `id`、`created_at`、`scope`（`local`/`device`/`unknown`，共享 LAN 记 `local`，`local` 与 `unknown` 不混组）、设备专用 `mac`、`module`、`script`、`script_type`、`title`、`subtitle`、`body`（名称与标题/副标题上限 1024 UTF-8 字节、正文上限 4096，截断时置 `truncated: true`）。不受日志级别和脚本成败影响，重载清空。CLI 文本默认每组 3 条，`surge status -v`、`plugins status -v` 与 JSON 返回全部保留记录。MAC 不作为 Prometheus 标签。详见[近期通知](surge-module.md#近期通知)。
+- **脚本通知**：`plugins[].details.notifications` 按 `(scope, mac, module, script, script_type)` 分组，各保留最多 50 条 `$notification.post`（最新在前，空时省略），并共享每实例 1 MiB 保守 JSON 预算（计入 scope/MAC 及最坏转义长度；超限时先淘汰最长组的最旧条目，相同时淘汰最旧条）。字段含 `id`、`created_at`、`scope`（`local`/`device`/`unknown`，共享 LAN 记 `local`，`local` 与 `unknown` 不混组）、设备专用 `mac`、`module`、`script`、`script_type`、`title`、`subtitle`、`body`（名称与标题/副标题上限 1024 UTF-8 字节、正文上限 4096，截断时置 `truncated: true`）。不受日志级别和脚本成败影响；重载复用未变插件实例时保留，实例重建或重启时清空。CLI 文本默认每组 3 条，`surge status -v`、`plugins status -v` 与 JSON 返回全部保留记录。MAC 不作为 Prometheus 标签。详见[近期通知](surge-module.md#近期通知)。
 
 ### 状态快照与插件报告
 
