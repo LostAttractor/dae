@@ -3,8 +3,10 @@
 package devicebench
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"time"
@@ -37,4 +39,25 @@ func (d memoryDialer) DialContext(ctx context.Context, network, _ string) (net.C
 
 func (memoryDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
 	return nil, errors.ErrUnsupported
+}
+
+// payloadCheck verifies output as it arrives without buffering a second copy.
+type payloadCheck struct {
+	expected []byte
+	offset   int
+}
+
+func (c *payloadCheck) Write(p []byte) (int, error) {
+	if len(p) > len(c.expected)-c.offset || !bytes.Equal(p, c.expected[c.offset:c.offset+len(p)]) {
+		return 0, fmt.Errorf("payload mismatch at offset %d", c.offset)
+	}
+	c.offset += len(p)
+	return len(p), nil
+}
+
+func (c *payloadCheck) complete() error {
+	if c.offset != len(c.expected) {
+		return fmt.Errorf("expected %d payload bytes, got %d", len(c.expected), c.offset)
+	}
+	return nil
 }

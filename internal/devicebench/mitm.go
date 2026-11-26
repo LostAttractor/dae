@@ -139,27 +139,14 @@ func NewMITM(ctx context.Context, surge plugin.Definition, warnings io.Writer) (
 		}
 		scratch := buffers.Get().(*[32 << 10]byte)
 		defer buffers.Put(scratch)
-		sink := mitmBenchSink{expected: expected}
+		sink := payloadCheck{expected: expected}
 		n, err := io.CopyBuffer(&sink, wire.Body, scratch[:])
-		if err == nil && n != int64(len(expected)) {
-			err = fmt.Errorf("MITM benchmark expected %d bytes, got %d", len(expected), n)
+		if err == nil {
+			err = sink.complete()
 		}
 		return n, err
 	}
 	return &MITM{Backend: runtimes[0].Backend, Rewrite: run, Close: cleanup}, nil
-}
-
-type mitmBenchSink struct {
-	expected []byte
-	offset   int
-}
-
-func (s *mitmBenchSink) Write(p []byte) (int, error) {
-	if len(p) > len(s.expected)-s.offset || !bytes.Equal(p, s.expected[s.offset:s.offset+len(p)]) {
-		return 0, fmt.Errorf("MITM benchmark Surge rewrite mismatch at offset %d", s.offset)
-	}
-	s.offset += len(p)
-	return len(p), nil
 }
 
 type mitmBenchNoNetwork struct{}

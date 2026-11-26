@@ -89,15 +89,15 @@ func NewProxyStream(ctx context.Context, profile string, download bool) (Operati
 		}
 		return n, err
 	}
-	var check bytes.Buffer
+	check := payloadCheck{expected: payload}
 	if download {
 		dst = &check
 	} else {
 		raw.Writer = &check
 	}
 	_, err = run(ctx)
-	if err == nil && !bytes.Equal(check.Bytes(), payload) {
-		err = fmt.Errorf("%s tunnel changed the payload", profile)
+	if err == nil {
+		err = check.complete()
 	}
 	if err != nil {
 		closeFlow()

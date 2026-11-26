@@ -173,25 +173,21 @@ func legacyFixture(session legacySession, payload, scratch []byte) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	if _, err := copyLegacy(writer, bytes.NewReader(payload), scratch); err != nil {
-		writer.Close()
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
+	_, err = copyLegacy(writer, bytes.NewReader(payload), scratch)
+	if err := errors.Join(err, writer.Close()); err != nil {
 		return nil, err
 	}
 	reader, err := session(&memoryConn{Reader: bytes.NewReader(wire.Bytes()), Writer: io.Discard})
 	if err != nil {
 		return nil, err
 	}
-	var decoded bytes.Buffer
-	decoded.Grow(len(payload))
+	decoded := payloadCheck{expected: payload}
 	_, err = copyLegacy(&decoded, reader, scratch)
 	if err := errors.Join(err, reader.Close()); err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(decoded.Bytes(), payload) {
-		return nil, errors.New("legacy benchmark fixture changed the payload")
+	if err := decoded.complete(); err != nil {
+		return nil, err
 	}
 	return wire.Bytes(), nil
 }
