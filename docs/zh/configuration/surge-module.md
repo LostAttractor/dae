@@ -339,6 +339,13 @@ domain(httpbin.org) && l4proto(udp) && dport(443) -> block
 - **重定向防降级**：自动重定向逐跳禁止 HTTPS 降级到 HTTP（包括 HTTP → HTTPS → HTTP），拒绝时通过回调或 Promise 报错。跨域重定向、直连 HTTP 和 HTTP 升 HTTPS 均放行；`auto-redirect: false` 与 `redirect: "manual"` 返回原始 30x 响应。
 - **`fetch` 能力**：支持 `Headers`、`Request`、`Response`、`text()` / `json()` / `arrayBuffer()` / `bytes()`、复制、`bodyUsed`、`AbortController` 和 `AbortSignal.abort()` / `timeout()`（只取消对应请求）。响应完整缓冲后交付；`timeout`（秒）可进一步收紧脚本剩余预算（默认用剩余预算）。默认不带 Cookie，`credentials: "include"` 使用本次脚本的 CookieJar；`redirect: "manual"` 返回 30x，`"error"` 拒绝跟随。不支持流式正文、`Blob`/`FormData`、CORS 或缓存/来源控制，不支持的选项会报错。
 
+### 运行时工具、Web Crypto 与 trailers
+
+- **HTTP/2 `trailers`**：`$response` 在声明 `requires-body=true` 且存在上游 trailer 时暴露 `trailers`（并兼容 `h2_trailers` 别名）；`$httpClient` 回调 `response` 存在 trailer 时同样暴露 `trailers`/`h2_trailers`，均遵循默认大小写不敏感对象或 `full-header-mode` `{field,value}[]` 格式。`http-response` 与 `http-request` 合成响应的 `$done` 优先读取 `trailers` 并兼容 `h2_trailers`：传入空 `{}` 或 `[]` 会清空上游 trailers 并移除 `Trailer` 头，省略则保留上游 trailers。
+- **GeoIP 与 ASN（`$utils`）**：`$utils.geoip(ip)`、`$utils.ipasn(ip)` 与 `$utils.ipaso(ip)` 复用 dae 的 GeoIP/MMDB 资源（首次查询时按需加载，自动发现 `DAE_LOCATION_ASSET` 等资源目录中的 MMDB 如 `GeoLite2-Country.mmdb`/`Country.mmdb`/`GeoLite2-City.mmdb`/`geoip.mmdb`、`GeoLite2-ASN.mmdb`/`asn.mmdb`，缺少主 MMDB 时回退至 `geoip.dat` 查询国家码，已加载时随配置重载热更新）。分别返回大写 ISO-3166-1 alpha-2 国家码、正整数 ASN 和 AS 组织名；对非字符串、非法/私网等非公网 IP、未知 IP 或未安装对应数据库返回 `null`，非 ISO 国家标签（如厂商标签）在 `geoip` 中返回 `null`（不影响公网 IP 的 ASN/ASO 查询；ASN/ASO 需 MMDB）。 更新 MMDB 时，先在同一目录写入新文件，再通过重命名原子替换当前路径，最后重载 dae。重载释放内存映射前，请保留旧文件内容。
+- **Web Crypto（`crypto`）**：QuickJS 与 Node.js 后端均提供由 Go 标准库支持的 `crypto.getRandomValues`（整数 TypedArray，单次上限 65536 字节）、`crypto.randomUUID` 与 Promise 风格 `crypto.subtle`（`digest`、`importKey` 仅 `raw`、`sign`、`verify`、`encrypt`、`decrypt`，支持 `SHA-1`/`SHA-256`/`SHA-384`/`SHA-512`、`HMAC`、`AES-GCM`、`AES-CBC`），单次输入/输出上限为 `min(memory_limit / 4, 32 MiB)`。
+- **定时器与安全日志**：支持 `setTimeout`/`clearTimeout` 与 `setInterval`/`clearInterval`（支持回调 `...args`），共用每调用 64 个待处理定时器上限，调用 `$done()`、超时或取消时自动清理。`console.*` 安全格式化循环引用、`BigInt`、`Error`、`Symbol`、`undefined` 与函数，不抛出异常。
+
 ```javascript
 (async () => {
   const response = await fetch("https://api.example.com/data", { policy: "DIRECT" });

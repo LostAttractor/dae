@@ -33,6 +33,7 @@
 
 ## API 兼容边界
 
-- 兼容以脚本可观察的输入、返回值和副作用为准，不以函数同名代替实际语义。新增能力须复用宿主的路由、资源限制与取消机制，并保持实例隔离。
-- `$httpClient.policy` 通过宿主选择已加载的出站组，只作用于脚本主动发起的请求，保留目的地址规则、客户端身份和 mark，不影响捕获规则或原连接路由。脚本专用组需通过 `http_policies` 声明依赖；基础 `fetch` 复用同一客户端、资源限制和逐请求取消机制。
-- `$environment` 报告 dae 宿主信息；脚本通知写入日志并保留在插件状态中，不模拟 Surge 应用界面或平台系统集成。`policy-descriptor`、`insecure`、`$network`、`$surge`、`$httpAPI`、GeoIP/ASN 与 crypto 等具体差异见[支持范围](../configuration/surge-module-support.md)。
+- 兼容以脚本可观察的输入、返回值和副作用为准，不以函数同名代替实际语义。新增能力须复用宿主的路由、资源限制与取消机制，保持实例隔离，并在 QuickJS 与 Node.js 后端之间维持一致行为；不引入 dae 专有 JS 全局对象。
+- `$httpClient.policy` 通过宿主选择已加载的出站组，只作用于脚本主动发起的请求，保留目的地址规则、客户端身份和 mark，不影响捕获规则或原连接路由。脚本专用组需通过 `http_policies` 声明依赖；`$httpClient` 的 `insecure: true` 默认拒绝，仅在实例配置 `allow_insecure: true` 时启用，且使用独立 TLS 连接池以免污染正常校验连接池。基础 `fetch` 复用同一客户端、资源限制和逐请求取消机制，始终执行正常 TLS 校验。
+- `$utils.geoip` / `ipasn` / `ipaso` 复用 dae 宿主管理的 GeoIP/MMDB 资源（首次查询按需加载、热重载且不影响未变实例，过滤私网等非公网 IP 及非 ISO 国家标签）；标准 Web Crypto（`crypto.getRandomValues`、`crypto.randomUUID` 与 `crypto.subtle` 受支持子集）由 Go 标准库提供并受宿主输入大小限制。
+- `$environment` 报告 dae 宿主信息；脚本通知写入日志并保留在插件状态中，不模拟 Surge 应用界面或平台系统集成。`policy-descriptor`、`$network`、`$surge`、`$httpAPI`、HTTP/2 `trailers`、定时/手动脚本输出以及各 API 具体差异见[支持范围](../configuration/surge-module-support.md)。
