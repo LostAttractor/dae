@@ -24,7 +24,7 @@ type VM struct {
 	hostInstalled bool
 	memoryLimit   uint64
 	interrupted   atomic.Bool
-	deadline      time.Time
+	timer         *time.Timer
 }
 
 // NewVM requires a locked OS thread. The native stack limit is capped to the
@@ -37,18 +37,24 @@ func NewVM(memoryLimit, stackBytes uint64) (*VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Avoid mid-request GC cycles on short-lived single-invocation VMs while
+	// staying proportional to smaller configured memory limits.
+	gcThreshold := min(int64(memoryLimit/4), 4<<20)
 	vm := &VM{memoryLimit: memoryLimit}
 	vm.runtime = qjs.NewRuntime(
 		qjs.WithMemoryLimit(memoryLimit),
 		qjs.WithLibcHandlers(false),
-		qjs.WithGCThreshold(256<<10),
+		qjs.WithGCThreshold(gcThreshold),
 		qjs.WithMaxStackSize(stackLimit),
 		qjs.WithCanBlock(false),
 		qjs.WithModuleImport(false),
-		qjs.WithStrictOSThread(true),
+		// VM ownership is enforced on one locked OS thread from NewVM through Close.
+		// Disabling per-call owner checks avoids runtime.Stack() on every C/Go call.
+		qjs.WithOwnerGoroutineCheck(false),
+		qjs.WithStrictOSThread(false),
 	)
 	vm.runtime.SetInterruptHandler(func() int {
-		if vm.stopped() {
+		if vm.interrupted.Load() {
 			return 1
 		}
 		return 0
@@ -62,9 +68,6 @@ func NewVM(memoryLimit, stackBytes uint64) (*VM, error) {
 }
 
 func (vm *VM) stopped() bool {
-	if !vm.deadline.IsZero() && !time.Now().Before(vm.deadline) {
-		vm.interrupted.Store(true)
-	}
 	return vm.interrupted.Load()
 }
 
@@ -209,7 +212,10 @@ func (vm *VM) SetEvalTimeout(timeout time.Duration) error {
 	if timeout <= 0 {
 		return errors.New("quickjs: evaluation timeout must be positive")
 	}
-	vm.deadline = time.Now().Add(timeout)
+	if vm.timer != nil {
+		vm.timer.Stop()
+	}
+	vm.timer = time.AfterFunc(timeout, vm.Interrupt)
 	return nil
 }
 
@@ -320,7 +326,14 @@ func (vm *VM) Interrupt() {
 
 // Close is idempotent and must run on the owning OS thread.
 func (vm *VM) Close() {
-	if vm == nil || vm.runtime == nil {
+	if vm == nil {
+		return
+	}
+	if vm.timer != nil {
+		vm.timer.Stop()
+		vm.timer = nil
+	}
+	if vm.runtime == nil {
 		return
 	}
 	vm.runtime.Close()

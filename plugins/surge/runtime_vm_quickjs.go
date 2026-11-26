@@ -41,14 +41,12 @@ func (b *runtimeBackend) newVM(ctx context.Context) (scriptVM, error) {
 		runtime.UnlockOSThread()
 		return nil, err
 	}
-	deadline, _ := ctx.Deadline()
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
 		vm.Close()
 		runtime.UnlockOSThread()
 		return nil, context.DeadlineExceeded
 	}
-	if err := vm.SetEvalTimeout(remaining); err != nil {
+	if err := ctx.Err(); err != nil {
 		vm.Close()
 		runtime.UnlockOSThread()
 		return nil, err
