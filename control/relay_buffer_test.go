@@ -43,7 +43,7 @@ func TestCopyRelayAdaptsToTraffic(t *testing.T) {
 		n := copy(p, chunks[0])
 		chunks[0] = chunks[0][n:]
 		return n, nil
-	}))
+	}), nil)
 	if err != nil || !bytes.Equal(got.Bytes(), want.Bytes()) {
 		t.Fatalf("relay changed payload: error=%v, got %d bytes, want %d", err, got.Len(), want.Len())
 	}
@@ -105,15 +105,18 @@ func TestCopyRelayIOResults(t *testing.T) {
 		written  int
 		writeErr error
 		want     error
+		bytes    uint64
 	}{
-		{"EOF with data", io.EOF, 3, nil, nil},
-		{"read error with data", failure, 3, nil, failure},
-		{"short write", io.EOF, 2, nil, io.ErrShortWrite},
-		{"write error", io.EOF, 2, failure, failure},
-		{"write error before read error", io.ErrUnexpectedEOF, 0, failure, failure},
+		{"EOF with data", io.EOF, 3, nil, nil, 3},
+		{"read error with data", failure, 3, nil, failure, 3},
+		{"short write", io.EOF, 2, nil, io.ErrShortWrite, 2},
+		{"write error", io.EOF, 2, failure, failure, 2},
+		{"write error before read error", io.ErrUnexpectedEOF, 0, failure, failure, 0},
+		{"out-of-range write", io.EOF, 4, failure, failure, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			reads := 0
+			var counted uint64
 			err := copyRelay(relayBufferLarge, relayWriteFunc(func(p []byte) (int, error) {
 				if string(p) != "abc" {
 					t.Fatalf("forwarded %q, want abc", p)
@@ -125,9 +128,12 @@ func TestCopyRelayIOResults(t *testing.T) {
 					t.Fatal("read again after EOF or error")
 				}
 				return copy(p, "abc"), test.readErr
-			}))
+			}), func(n uint64) { counted += n })
 			if !errors.Is(err, test.want) {
 				t.Fatalf("error=%v, want %v", err, test.want)
+			}
+			if counted != test.bytes {
+				t.Fatalf("counted %d bytes, want %d", counted, test.bytes)
 			}
 		})
 	}

@@ -39,7 +39,7 @@ func BenchmarkRelayIdleMemory(b *testing.B) {
 								ready <- len(p)
 								<-release
 								return 0, io.EOF
-							}))
+							}), nil)
 						})
 					}
 					for range directions {
@@ -68,7 +68,7 @@ func BenchmarkCopyRelay(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			for b.Loop() {
-				if err := copyRelay(relayBufferLarge, io.Discard, bytes.NewReader(payload)); err != nil {
+				if err := copyRelay(relayBufferLarge, io.Discard, bytes.NewReader(payload), nil); err != nil {
 					b.Fatal(err)
 				}
 			}

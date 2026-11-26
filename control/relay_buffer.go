@@ -18,15 +18,14 @@ const (
 // and returns the payload bytes accepted by the supplied writer.
 func BenchmarkCopy(dst io.Writer, src io.Reader) (int64, error) {
 	var transferred int64
-	sink := &trafficWriter{Writer: dst, add: func(n uint64) { transferred += int64(n) }}
-	err := copyRelay(relayBufferLarge, sink, src)
+	err := copyRelay(relayBufferLarge, dst, src, func(n uint64) { transferred += int64(n) })
 	return transferred, err
 }
 
 // copyRelay keeps quiet directions small and grows for sustained full reads.
 // Sustained small reads return the large buffer before the next blocking read.
 // It does not change deadlines or wait to fill a buffer before forwarding data.
-func copyRelay(bulkSize int, dst io.Writer, src io.Reader) error {
+func copyRelay(bulkSize int, dst io.Writer, src io.Reader, add func(uint64)) error {
 	buf := pool.GetBuffer(relayBufferSmall)
 	defer func() { pool.PutBuffer(buf) }()
 	fullReads, smallReads := 0, 0
@@ -35,10 +34,13 @@ func copyRelay(bulkSize int, dst io.Writer, src io.Reader) error {
 		if n > 0 {
 			written, err := dst.Write(buf[:n])
 			if written < 0 || written > n {
-				written = 0
-				if err == nil {
-					err = errors.New("invalid write result")
+				if err != nil {
+					return err
 				}
+				return errors.New("invalid write result")
+			}
+			if written > 0 && add != nil {
+				add(uint64(written))
 			}
 			if err != nil {
 				return err

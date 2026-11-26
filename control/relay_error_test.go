@@ -127,7 +127,7 @@ func TestRelayWriteEOFIsAnError(t *testing.T) {
 		_, _ = right.Write([]byte("request"))
 		_ = right.Close()
 	}()
-	err := relayEndpointDirection(&relayEndpoint{conn: relayEOFWriter{}}, &relayEndpoint{conn: left}, func(uint64) {})
+	err := relayEndpointDirection(&relayEndpoint{conn: relayEOFWriter{}}, &relayEndpoint{conn: left}, nil)
 	if err == io.EOF || err == nil {
 		t.Fatal("write EOF must carry failure metadata")
 	}

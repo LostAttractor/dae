@@ -3,7 +3,6 @@
 package control
 
 import (
-	"io"
 	"net"
 
 	"github.com/daeuniverse/dae/common/stats"
@@ -65,23 +64,10 @@ func (p *tcpCopyPair) copy(index int) tcpCopyResult {
 	return outcome
 }
 
-type trafficWriter struct {
-	io.Writer
-	add func(uint64)
-}
-
-func (w *trafficWriter) Write(b []byte) (int, error) {
-	n, err := w.Writer.Write(b)
-	if n > 0 {
-		w.add(uint64(n))
-	}
-	return n, err
-}
-
 func relayEndpointDirection(dst, src *relayEndpoint, add func(uint64)) error {
 	bulkSize := relayBufferLarge
 	if size := netproxy.PreferredWriteSizeOf(dst.conn); size > relayBufferSmall {
 		bulkSize = min(bulkSize, size)
 	}
-	return copyRelay(bulkSize, &trafficWriter{Writer: dst, add: add}, src)
+	return copyRelay(bulkSize, dst, src, add)
 }

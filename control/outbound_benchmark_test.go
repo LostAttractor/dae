@@ -52,7 +52,7 @@ func newOutboundBenchTCP(t testing.TB, nodes outboundBenchNodes, origin netip.Ad
 	for _, pair := range [][2]net.Conn{{left, right}, {right, left}} {
 		workers.Go(func() {
 			dst, src := &relayEndpoint{conn: pair[0]}, &relayEndpoint{conn: pair[1]}
-			_ = relayEndpointDirection(dst, src, func(uint64) {})
+			_ = relayEndpointDirection(dst, src, nil)
 			_ = left.Close()
 			_ = right.Close()
 		})
