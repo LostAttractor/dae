@@ -36,7 +36,7 @@ elif name == 'go':
         if 'control/kern/tests/' in args[1]:
             prefixes = ['control/kern/tests/bpftest_bpfel']
         elif 'control/' in args[1]:
-            prefixes = ['control/bpf_bpfel', 'control/bpf_bpfeb']
+            prefixes = ['control/bpf_bpfel', 'control/bpf_bpfeb', 'internal/bridgeorigin/bpf_bpfel']
             write(root / 'internal/routingabi/abi_generated.go', os.environ['BPF_CFLAGS'])
         else:
             prefixes = ['trace/bpf_x86_bpfel']
@@ -126,6 +126,10 @@ class IncrementalBuildTest(unittest.TestCase):
         (self.root / 'control/bpf_bpfel.o.gz').unlink()
         self.make('ebpf', 'MAX_DOMAIN_ROUTING_NUM=1234')
         self.assertTrue((self.root / 'control/bpf_bpfel.o.gz').exists())
+        observer = self.root / 'internal/bridgeorigin/bpf_bpfel.o'
+        observer.unlink()
+        self.make('ebpf', 'MAX_DOMAIN_ROUTING_NUM=1234')
+        self.assertTrue(observer.exists())
         self.make('ebpf', 'GOARCH=386')
         self.assertEqual((self.root / '.build_tags').read_text(), '\n')
         self.assertFalse((self.root / 'trace/bpf_x86_bpfel.go').exists())

@@ -12,13 +12,17 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/internal/bridgeorigin"
+	"github.com/daeuniverse/dae/internal/routingabi"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -62,7 +66,6 @@ func withTestBridge(t testing.TB, run func(*bridgeFixture)) {
 			t.Fatal(err)
 		}
 	}
-	setBridgeNetfilter(t, true)
 	bridge := &netlink.Bridge{Name: "br-test", HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}}
 	must(netlink.LinkAdd(bridge))
 	must(netlink.LinkSetUp(bridge))
@@ -98,7 +101,10 @@ func setBridgeNetfilter(t testing.TB, enabled bool) {
 	for _, name := range []string{"bridge-nf-call-iptables", "bridge-nf-call-ip6tables"} {
 		err := os.WriteFile("/proc/sys/net/bridge/"+name, value, 0)
 		if errors.Is(err, os.ErrNotExist) {
-			t.Skip("load br_netfilter to exercise live bridge member metadata")
+			if enabled {
+				t.Skip("br_netfilter is unavailable for the extension check")
+			}
+			continue
 		}
 		if err != nil {
 			t.Fatal(err)
@@ -106,19 +112,46 @@ func setBridgeNetfilter(t testing.TB, enabled bool) {
 	}
 }
 
-// A real bridge is necessary: BPF_PROG_TEST_RUN cannot supply skb extensions.
-// All links and sysctl changes are confined to this test's network namespace.
+// Real receive events exercise both metadata sources. The test owns the
+// network interfaces and protocol sysctls in its temporary network namespace.
 func TestBridgePhysinif(t *testing.T) {
+	for _, mode := range []string{"trace", "trace_xdp_frags", "netfilter", "unavailable"} {
+		t.Run(mode, func(t *testing.T) { testBridgePhysinif(t, mode) })
+	}
+}
+
+func testBridgePhysinif(t *testing.T, mode string) {
+	t.Helper()
 	withTestBridge(t, func(f *bridgeFixture) {
-		bridge, ports, peers, fd := f.bridge, f.ports, f.peers, f.fd
+		bridge, ports := f.bridge, f.ports
 		must := func(err error) {
 			t.Helper()
 			if err != nil {
 				t.Fatal(err)
 			}
 		}
-		obj, err := loadTestObjects(t)
+		setBridgeNetfilter(t, mode == "netfilter")
+		obj, err := loadTestObjects(t, "TestBridgeIngress", "LanIngressL2")
 		must(err)
+		tracing := mode == "trace" || mode == "trace_xdp_frags"
+		if tracing {
+			trace, err := bridgeorigin.Attach(obj.BridgeRxMap)
+			must(err)
+			defer trace.Close()
+		}
+		if mode == "trace_xdp_frags" {
+			// A multi-buffer generic XDP program may copy the skb even on XDP_PASS.
+			const xdpPass = 2
+			pass, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+				Type: ebpf.XDP, License: "GPL", Flags: unix.BPF_F_XDP_HAS_FRAGS,
+				Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, xdpPass), asm.Return()},
+			})
+			must(err)
+			defer pass.Close()
+			xdp, err := link.AttachXDP(link.XDPOptions{Interface: bridge.Index, Program: pass, Flags: link.XDPGenericMode})
+			must(err)
+			defer xdp.Close()
+		}
 		attached, err := link.AttachTCX(link.TCXOptions{Interface: bridge.Index, Program: obj.TestBridgeIngress, Attach: ebpf.AttachTCXIngress})
 		must(err)
 		defer attached.Close()
@@ -127,13 +160,14 @@ func TestBridgePhysinif(t *testing.T) {
 		for _, ipv6 := range []bool{false, true} {
 			for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 				for _, tc := range []struct {
-					name, match               string
-					member                    int
-					negate, disabled, capture bool
-					port                      uint16
-					want                      bool
+					name, match                       string
+					member                            int
+					negate, disabled, capture, tagged bool
+					port                              uint16
+					want                              bool
 				}{
 					{name: "member", port: 443, want: true},
+					{name: "tagged member", tagged: true, port: 443, want: true},
 					{name: "other member", member: 1, port: 443},
 					{name: "bridge", member: 1, match: "br-test", port: 443, want: true},
 					{name: "SSH", port: 22},
@@ -147,10 +181,12 @@ func TestBridgePhysinif(t *testing.T) {
 					{name: "unrelated HTTPS", capture: true, member: 1, port: 443},
 					{name: "capture wrong port", capture: true, port: 22},
 				} {
+					if tc.disabled != (mode == "unavailable") || (tc.tagged && !tracing) {
+						continue
+					}
 					// Keep sends on the locked namespace thread, rather than t.Run's goroutine.
 					name := fmt.Sprintf("%s/ipv6=%v/proto=%d", tc.name, ipv6, proto)
 					t.Log(name)
-					setBridgeNetfilter(t, !tc.disabled)
 					sport++
 					index := uint32(ports[0].Attrs().Index)
 					switch tc.match {
@@ -175,17 +211,10 @@ func TestBridgePhysinif(t *testing.T) {
 						source, destination = netip.AddrPortFrom(netip.MustParseAddr("2001:db8::2"), sport), netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1"), tc.port)
 					}
 					packet := bridgePacket(source, destination, proto, bridge.HardwareAddr, 2)
-					must(unix.Sendto(fd, packet, 0, &unix.SockaddrLinklayer{Ifindex: peers[tc.member].Attrs().Index, Protocol: nativeUint16(unix.ETH_P_ALL)}))
-					var observed bpftestBridgeTestResult
-					deadline := time.Now().Add(time.Second)
-					for {
-						err = obj.BridgeTestResults.Lookup(uint32(sport), &observed)
-						if err == nil || !errors.Is(err, ebpf.ErrKeyNotExist) || time.Now().After(deadline) {
-							break
-						}
-						time.Sleep(time.Millisecond)
+					if tc.tagged {
+						packet = slices.Insert(packet, 12, 0x81, 0x00, 0x00, 0x07)
 					}
-					must(err)
+					observed := f.send(t, obj.BridgeTestResults, packet, sport, tc.member)
 					member := uint32(ports[tc.member].Attrs().Index)
 					if tc.disabled {
 						member = 0
@@ -224,9 +253,14 @@ func TestBridgePhysinif(t *testing.T) {
 						}
 					}
 					if proto == unix.IPPROTO_UDP && tc.want && tc.capture {
-						// The next packet arrives on the other member without metadata.
-						// Its source lifetime must retain the first member and decision.
-						setBridgeNetfilter(t, false)
+						// Replay identical bytes on the other member. Per-packet provenance
+						// follows the frame while the cached UDP decision stays with its source.
+						other := 1 - tc.member
+						replay := f.send(t, obj.BridgeTestResults, packet, sport, other)
+						if replay.Physinif != uint32(ports[other].Attrs().Index) || replay.Verdict != 7 {
+							t.Fatalf("%s: other member replay %+v", name, replay)
+						}
+						// TEST_RUN supplies another capture interface and no bridge metadata.
 						must(obj.RoutingTuplesMap.Delete(key))
 						ctx := make([]byte, 256)
 						binary.NativeEndian.PutUint32(ctx[40:44], uint32(ports[1].Attrs().Index))
@@ -241,7 +275,125 @@ func TestBridgePhysinif(t *testing.T) {
 				}
 			}
 		}
+		if mode == "trace_xdp_frags" {
+			packet, key := apiClientPacket(false, 2)
+			installTestAPIDestination(t, obj, key.Dip.U6Addr8)
+			must(obj.ApiPort.Set(key.Dport))
+			f.send(t, obj.BridgeTestResults, packet, 40001, 1)
+			var client bpftestApiClient
+			must(obj.ApiClientMap.Lookup(key, &client))
+			member := uint32(ports[1].Attrs().Index)
+			if client.LinkType != routingabi.API_CLIENT_LINK_ETHERNET || client.Ifindex != uint32(bridge.Index) ||
+				client.Physinif != member || client.Mac != [6]byte(packet[6:12]) {
+				t.Fatalf("API client identity after XDP: %+v", client)
+			}
+
+			installRoutingFlow(t, obj, []bpftestMatchSet{{Type: uint8(consts.MatchType_Fallback)}})
+			source := netip.MustParseAddrPort("192.0.2.2:52001")
+			packet = bridgePacket(source, netip.MustParseAddrPort("192.0.2.1:53"), unix.IPPROTO_UDP, bridge.HardwareAddr, 0)
+			f.send(t, obj.BridgeTestResults, packet, source.Port(), 1)
+			var cookie uint64
+			var dns bpftestDnsHandoff
+			must(obj.DnsHandoffMap.NextKey(nil, &cookie))
+			must(obj.DnsHandoffMap.Lookup(cookie, &dns))
+			if dns.Result.Physinif != member || dns.Reply.Path.Smac != [6]byte(packet[6:12]) ||
+				dns.Reply.Path.Dmac != [6]byte(bridge.HardwareAddr) {
+				t.Fatalf("DNS reply path after XDP: %+v", dns)
+			}
+		}
+		if tracing {
+			// Inject another frame into the master directly, bypassing bridge input.
+			must(netlink.LinkSetNoMaster(ports[1]))
+			redirect, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+				Type: ebpf.SchedCLS, License: "GPL",
+				Instructions: asm.Instructions{
+					asm.Mov.Imm(asm.R1, int32(bridge.Index)),
+					asm.Mov.Imm(asm.R2, unix.BPF_F_INGRESS),
+					asm.FnRedirect.Call(), asm.Return(),
+				},
+			})
+			must(err)
+			defer redirect.Close()
+			inject, err := link.AttachTCX(link.TCXOptions{Interface: ports[1].Attrs().Index, Program: redirect, Attach: ebpf.AttachTCXIngress})
+			must(err)
+			defer inject.Close()
+			sport++
+			packet := bridgePacket(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), sport), netip.MustParseAddrPort("192.0.2.1:443"), unix.IPPROTO_TCP, bridge.HardwareAddr, 2)
+			for _, i := range []int{0, 1, 0, 1} {
+				result := f.send(t, obj.BridgeTestResults, packet, sport, i)
+				want := uint32(ports[0].Attrs().Index)
+				if i == 1 {
+					want = 0
+				}
+				if result.Ifindex != uint32(bridge.Index) || result.Physinif != want {
+					t.Fatalf("ingress from %s: got %+v, want bridge=%d member=%d", ports[i].Attrs().Name, result, bridge.Index, want)
+				}
+			}
+		}
 	})
+}
+
+func TestBridgeObserverVLANUpper(t *testing.T) {
+	withTestBridge(t, func(f *bridgeFixture) {
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		setBridgeNetfilter(t, false)
+		vlan := &netlink.Vlan{Name: "br-test.100", ParentIndex: f.bridge.Index, VlanId: 100}
+		must(netlink.LinkAdd(vlan))
+		must(netlink.LinkSetUp(vlan))
+		obj, err := loadTestObjects(t, "TestBridgeVlanIngress")
+		must(err)
+		observer, err := bridgeorigin.Attach(obj.BridgeRxMap)
+		must(err)
+		defer observer.Close()
+		for _, index := range []int{f.bridge.Index, vlan.Index} {
+			attached, err := link.AttachTCX(link.TCXOptions{Interface: index, Program: obj.TestBridgeVlanIngress, Attach: ebpf.AttachTCXIngress})
+			must(err)
+			defer attached.Close()
+		}
+		packet := make([]byte, 60)
+		copy(packet, f.bridge.HardwareAddr)
+		copy(packet[6:12], []byte{2, 0, 0, 0, 0, 2})
+		binary.BigEndian.PutUint16(packet[12:14], unix.ETH_P_8021Q)
+		binary.BigEndian.PutUint16(packet[14:16], uint16(vlan.VlanId))
+		binary.BigEndian.PutUint16(packet[16:18], unix.ETH_P_802_EX1)
+		for i, port := range f.ports {
+			must(unix.Sendto(f.fd, packet, 0, &unix.SockaddrLinklayer{Ifindex: f.peers[i].Attrs().Index, Protocol: nativeUint16(unix.ETH_P_ALL)}))
+			master := readBridgeResult(t, obj.BridgeTestResults, uint32(f.bridge.Index))
+			upper := readBridgeResult(t, obj.BridgeTestResults, uint32(vlan.Index))
+			if master.Physinif != uint32(port.Attrs().Index) || upper.Physinif != 0 {
+				t.Fatalf("via %s: master %+v, VLAN upper %+v", port.Attrs().Name, master, upper)
+			}
+		}
+	})
+}
+
+func (f *bridgeFixture) send(t testing.TB, results *ebpf.Map, packet []byte, sport uint16, ingress int) bpftestBridgeTestResult {
+	t.Helper()
+	if err := unix.Sendto(f.fd, packet, 0, &unix.SockaddrLinklayer{Ifindex: f.peers[ingress].Attrs().Index, Protocol: nativeUint16(unix.ETH_P_ALL)}); err != nil {
+		t.Fatal(err)
+	}
+	return readBridgeResult(t, results, uint32(sport))
+}
+
+func readBridgeResult(t testing.TB, results *ebpf.Map, key uint32) bpftestBridgeTestResult {
+	t.Helper()
+	var observed bpftestBridgeTestResult
+	deadline := time.Now().Add(time.Second)
+	for {
+		err := results.LookupAndDelete(key, &observed)
+		if err == nil {
+			return observed
+		}
+		if !errors.Is(err, ebpf.ErrKeyNotExist) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func bridgePacket(source, destination netip.AddrPort, proto uint8, mac net.HardwareAddr, tcpFlags uint8) []byte {

@@ -185,6 +185,7 @@ clean-ebpf: clean-ebpf-production clean-ebpf-test
 
 clean-ebpf-production:
 	@rm -f $(BUILD_TAGS_FILE)
+	@rm -f internal/bridgeorigin/bpf_bpf*.go internal/bridgeorigin/bpf_bpf*.o
 	@rm -f control/bpf*bpf*.go && \
 		rm -f control/bpf*bpf*.o control/bpf*bpf*.o.gz
 	@rm -f trace/bpf_*bpf*.go && \
@@ -233,6 +234,7 @@ $(BUILD_TAGS_FILE): $(BPF_INPUTS) build/ebpf.inputs | check-go-version check-bpf
 	esac && \
 	printf '%s\n' "$$tags" > $(BUILD_TAGS_FILE) && \
 	for output in $(BUILD_TAGS_FILE) internal/routingabi/abi_generated.go \
+		internal/bridgeorigin/bpf_bpf*.go internal/bridgeorigin/bpf_bpf*.o \
 		control/bpf*_bpf*.go control/bpf*_bpf*.o control/bpf*_bpf*.o.gz \
 		trace/bpf_*bpf*.go trace/bpf_*bpf*.o trace/bpf_*bpf*.o.gz; do \
 		test ! -f "$$output" || printf '%s\n' "$$output"; \

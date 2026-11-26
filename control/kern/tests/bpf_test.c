@@ -42,6 +42,20 @@ struct {
 	__uint(max_entries, 1);
 } bridge_test_scratch_map SEC(".maps");
 
+/* Read both devices as the tagged test frame moves from master to VLAN. */
+SEC("tc/test_bridge_vlan_ingress")
+int test_bridge_vlan_ingress(struct __sk_buff *skb)
+{
+	__u32 ifindex = skb->ifindex;
+	struct bridge_test_result result = { .ifindex = ifindex };
+
+	if (skb->protocol == bpf_htons(ETH_P_802_EX1)) {
+		result.physinif = skb_bridge_physinif(skb);
+		bpf_map_update_elem(&bridge_test_results, &ifindex, &result, BPF_ANY);
+	}
+	return TCX_NEXT;
+}
+
 /* Observe the real classifier decision on a live bridge, including direct.
  * The integration test sends fixed-size IPv4/IPv6 headers without options.
  */
