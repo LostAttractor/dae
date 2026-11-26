@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/daeuniverse/dae/component/plugin"
 	dns "github.com/miekg/dns"
@@ -145,5 +146,66 @@ func TestSurgeHostSetCannotNegateUnknownContext(t *testing.T) {
 	}
 	if len(m.DNSHosts) != 1 || !m.DNSHosts[0].Match("allowed.example") || m.DNSHosts[0].Match("unrelated.example") {
 		t.Fatal("Host set widened an unsupported predicate")
+	}
+}
+
+func TestSystemResolvConfAtomicSameSizeSameMtimeReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "resolv.conf")
+	tmpPath := filepath.Join(dir, "resolv.conf.tmp")
+	fixedTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	first := []byte("nameserver 1.1.1.1\n")
+	second := []byte("nameserver 8.8.8.8\n")
+	if len(first) != len(second) {
+		t.Fatalf("test fixture sizes differ: %d vs %d", len(first), len(second))
+	}
+	if err := os.WriteFile(path, first, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := systemResolvConfPath
+	systemResolvConfPath = path
+	t.Cleanup(func() { systemResolvConfPath = origPath })
+
+	conf1, err := systemResolvConf()
+	if err != nil {
+		t.Fatalf("initial systemResolvConf: %v", err)
+	}
+	if len(conf1.Servers) != 1 || conf1.Servers[0] != "1.1.1.1" {
+		t.Fatalf("initial servers = %v, want [1.1.1.1]", conf1.Servers)
+	}
+
+	// Atomically replace with identical size and identical mtime.
+	if err := os.WriteFile(tmpPath, second, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmpPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() != beforeInfo.Size() || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatalf("stat changed unexpectedly: before=(%d,%v) after=(%d,%v)", beforeInfo.Size(), beforeInfo.ModTime(), afterInfo.Size(), afterInfo.ModTime())
+	}
+
+	conf2, err := systemResolvConf()
+	if err != nil {
+		t.Fatalf("replaced systemResolvConf: %v", err)
+	}
+	if len(conf2.Servers) != 1 || conf2.Servers[0] != "8.8.8.8" {
+		t.Fatalf("replaced servers = %v, want [8.8.8.8]", conf2.Servers)
 	}
 }

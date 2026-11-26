@@ -207,8 +207,14 @@ func resolvePlainDNSServers(ctx context.Context, request *plugin.DNSExchange, ta
 	})
 }
 
+var systemResolvConfPath = "/etc/resolv.conf"
+
+func systemResolvConf() (*dns.ClientConfig, error) {
+	return dns.ClientConfigFromFile(systemResolvConfPath)
+}
+
 func resolveSystemDNS(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSResponse, error) {
-	conf, err := dns.ClientConfigFromFile("/etc/resolv.conf")
+	conf, err := systemResolvConf()
 	if err != nil {
 		return nil, err
 	}
