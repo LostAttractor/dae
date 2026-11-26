@@ -210,7 +210,8 @@ func modulePlan(httpPolicies []string, modules []*Module) plugin.Plan {
 func (e *Engine) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 	e = e.forConnection(flow.Host, flow.Port)
 	return func(exchange *plugin.Exchange) (response *plugin.Response, err error) {
-		r := exchange.Request.Head
+		request := exchange.Request
+		r := request.Head
 		ctx := r.Context()
 		if _, ok := ctx.Value(scriptScopeKey{}).(func(context.Context) ScriptScope); !ok {
 			// Resolve once using the first isolated script's execution deadline.
@@ -222,7 +223,7 @@ func (e *Engine) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 				})
 				return scope
 			}
-			exchange.Request.WithContext(context.WithValue(ctx, scriptScopeKey{}, identify))
+			request.WithContext(context.WithValue(ctx, scriptScopeKey{}, identify))
 		}
 		e.traceRequest(r, "request_begin", "protocol", r.Proto)
 		response, err = e.processRequest(exchange)
@@ -238,7 +239,7 @@ func (e *Engine) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			response, err = next(exchange)
 			if err == nil {
 				e.traceRequest(r, "upstream_response", "status", response.Head.StatusCode)
-				err = e.processResponse(exchange, response)
+				err = e.processResponse(request, exchange.Client, response)
 				if err != nil {
 					e.logRequest(r, "Surge response rewrite failed", err)
 				}

@@ -258,7 +258,7 @@ rewrite = type=http-response,pattern=.,requires-body=1,binary-body-mode=1,script
 	response := &http.Response{Request: controlledRequest.Head, StatusCode: 200, Body: io.NopCloser(bytes.NewReader(compressed.Bytes())), ContentLength: int64(compressed.Len()), Header: http.Header{"Content-Encoding": {"gzip"}, "Etag": {"old"}}, Trailer: http.Header{"Grpc-Status": {"0"}}}
 	controlledResponse := plugin.NewResponse(response, engine.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledResponse.Close() })
-	if err := engine.processResponse(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}, controlledResponse); err != nil {
+	if err := engine.processResponse(controlledRequest, http.DefaultClient, controlledResponse); err != nil {
 		t.Fatal(err)
 	}
 	response = takeTestResponse(t, controlledResponse)
@@ -315,7 +315,7 @@ bounded = type=http-response,pattern=.,requires-body=1,max-size=64,script-path=a
 			response.Request = controlledRequest.Head
 			controlledResponse := plugin.NewResponse(response, engine.options.BodyMemory)
 			t.Cleanup(func() { _ = controlledResponse.Close() })
-			if err := engine.processResponse(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}, controlledResponse); err != nil {
+			if err := engine.processResponse(controlledRequest, http.DefaultClient, controlledResponse); err != nil {
 				t.Fatal(err)
 			}
 			response = takeTestResponse(t, controlledResponse)
@@ -352,7 +352,7 @@ headers = type=http-response,pattern=.,script-path=a.js
 	response := &http.Response{Request: controlledRequest.Head, StatusCode: 200, Body: body, Header: make(http.Header)}
 	controlledResponse := plugin.NewResponse(response, engine.options.BodyMemory)
 	t.Cleanup(func() { _ = controlledResponse.Close() })
-	if err := engine.processResponse(&plugin.Exchange{Request: controlledRequest, Client: http.DefaultClient}, controlledResponse); err != nil {
+	if err := engine.processResponse(controlledRequest, http.DefaultClient, controlledResponse); err != nil {
 		t.Fatal(err)
 	}
 	response = takeTestResponse(t, controlledResponse)
@@ -440,7 +440,7 @@ func testProcessResponse(e *Engine, response *plugin.Response, client *http.Clie
 	req := plugin.NewRequest(response.Head.Request, e.options.BodyMemory)
 	defer req.Body().Close()
 	response.Head.Request = req.Head
-	return e.processResponse(&plugin.Exchange{Request: req, Client: client}, response)
+	return e.processResponse(req, client, response)
 }
 
 func takeTestResponse(t *testing.T, response *plugin.Response) *http.Response {

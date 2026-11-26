@@ -153,11 +153,10 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		if observation != nil && requestFlow.Host != flow.Host {
 			observation.logger.WithFields(logrus.Fields{"event": "mitm_authority_coalesced", "plugin_scope": chain.scoped}).Trace("MITM accepted alternate request authority")
 		}
-		exchange := &plugin.Exchange{Client: client}
+		var managedReq *plugin.Request
 		defer func() {
-			if exchange.Request != nil {
-				forwards.Delete(exchange.Request)
-				_ = exchange.Request.Body().Close()
+			if managedReq != nil {
+				_ = managedReq.Body().Close()
 			}
 		}()
 		delivery := plugin.DeliveryDefault
@@ -167,15 +166,18 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			BufferPool: responseBufferPool{},
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				forwardRequestTrailers(req, source)
-				managedReq, forward := plugin.NewHostRequest(req, plugin.RequestOptions{
+				request, forward := plugin.NewHostRequest(req, plugin.RequestOptions{
 					Budget:          h.options.bodyMemory(),
 					SetReadDeadline: setReadDeadline,
 					OnSnapshot:      h.httpStages.snapshot,
 				})
-				exchange.Request = managedReq
-				forwards.Store(managedReq, forward)
-				defer forwards.Delete(managedReq)
+				managedReq = request
+				head := request.Head
+				exchange := &plugin.Exchange{Request: request, Client: client}
+				forwards.Store(request, forward)
+				defer forwards.Delete(request)
 				response, err := chain.handle(exchange)
+				response, err = bindPluginResponse(response, head, err)
 				h.httpStages.responseReady.Observe(time.Since(started).Seconds())
 				if observation != nil {
 					observation.event("mitm_response_ready")
@@ -190,7 +192,6 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 				if response == nil {
 					return nil, errors.New("mitm: handler returned no response")
 				}
-				response.Head.Request = exchange.Request.Head
 				wire, mode, err := plugin.TakeHTTPResponse(response)
 				if err != nil {
 					_ = response.Close()

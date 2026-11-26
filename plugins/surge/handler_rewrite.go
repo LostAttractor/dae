@@ -184,9 +184,9 @@ func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Res
 	return nil, nil
 }
 
-func (e *Engine) processResponse(exchange *plugin.Exchange, response *plugin.Response) (err error) {
-	r, client := response.Head, exchange.Client
-	finish, err := e.beginHTTPProcessing(exchange.Request, "http-response")
+func (e *Engine) processResponse(request *plugin.Request, client *http.Client, response *plugin.Response) (err error) {
+	r := response.Head
+	finish, err := e.beginHTTPProcessing(request, "http-response")
 	if err != nil {
 		return err
 	}

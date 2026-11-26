@@ -17,7 +17,7 @@ import (
 )
 
 func TestRequestOwnershipEndsAfterUpstreamOrLocalResponse(t *testing.T) {
-	for _, outcome := range []string{"response", "local", "error", "abort", "body_error"} {
+	for _, outcome := range []string{"response", "local", "error", "clear_request", "abort", "body_error"} {
 		t.Run(outcome, func(t *testing.T) {
 			budget := membuffer.NewBudget(1 << 20)
 			payload := strings.Repeat("final", 32768)
@@ -39,6 +39,9 @@ func TestRequestOwnershipEndsAfterUpstreamOrLocalResponse(t *testing.T) {
 					switch outcome {
 					case "local":
 						return e.NewResponse(response("local")), nil
+					case "clear_request":
+						e.Request = nil
+						fallthrough
 					case "error":
 						return nil, errors.New("plugin failed")
 					case "abort":
@@ -95,7 +98,7 @@ func TestRequestOwnershipEndsAfterUpstreamOrLocalResponse(t *testing.T) {
 				t.Fatalf("upstream calls=%d, want %d", upstreamCalls, wantCalls)
 			}
 			wantStatus := http.StatusOK
-			if outcome == "error" {
+			if outcome == "error" || outcome == "clear_request" {
 				wantStatus = http.StatusBadGateway
 			}
 			if outcome != "abort" && recorder.Code != wantStatus {
@@ -108,8 +111,74 @@ func TestRequestOwnershipEndsAfterUpstreamOrLocalResponse(t *testing.T) {
 	}
 }
 
+func TestLocalResponseOwnershipAfterPluginHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nested    bool
+		response  string
+		pluginErr error
+		status    int
+	}{
+		{"local", false, "valid", nil, http.StatusOK},
+		{"nested", true, "valid", nil, http.StatusOK},
+		{"outer_completes_response", true, "incomplete", nil, http.StatusOK},
+		{"malformed_local_head", false, "invalid_head", nil, http.StatusBadGateway},
+		{"malformed_head", true, "invalid_head", nil, http.StatusBadGateway},
+		{"malformed_head_with_error", true, "invalid_head", &plugin.HTTPError{Status: http.StatusTeapot}, http.StatusTeapot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closes := 0
+			body := &ownershipResponse{check: func() {}, close: func() { closes++ }}
+			plan := plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: testScope("example.com")}}}
+			local := &testPlugin{plan: plan, wrap: func(plugin.Flow, plugin.Handler) plugin.Handler {
+				return func(e *plugin.Exchange) (*plugin.Response, error) {
+					raw := response("")
+					raw.Body = body
+					if tc.response == "incomplete" {
+						raw.Header, raw.Body = nil, nil
+					}
+					r := e.NewResponse(raw)
+					e.Request = nil
+					if tc.response == "invalid_head" {
+						r.Head = nil
+					}
+					return r, tc.pluginErr
+				}
+			}}
+			instances := []Instance{{Plugin: local}}
+			if tc.nested {
+				outer := &testPlugin{plan: plan, wrap: func(_ plugin.Flow, next plugin.Handler) plugin.Handler {
+					return func(e *plugin.Exchange) (*plugin.Response, error) {
+						request := e.Request.Head
+						r, err := next(e)
+						if err == nil && (r == nil || r.Head == nil || r.Head.Request != request) {
+							t.Fatal("local response lost its business request at the plugin boundary")
+						}
+						if err == nil && tc.response == "incomplete" {
+							err = r.Body().Transform(func(io.ReadCloser) (io.ReadCloser, error) { return body, nil })
+						}
+						return r, err
+					}
+				}}
+				instances = append([]Instance{{Plugin: outer}}, instances...)
+			}
+			h := testHost(t, Options{Authority: &localca.Authority{}}, instances...)
+			handler := h.handlerForFlow("https", plugin.Flow{Host: "example.com", Port: 443}, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("local response reached upstream")
+				return nil, nil
+			}), http.DefaultClient)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest("GET", "https://example.com/local", nil))
+			if recorder.Code != tc.status || closes != 1 {
+				t.Fatalf("status=%d, body closes=%d; want status=%d, body closes=1", recorder.Code, closes, tc.status)
+			}
+		})
+	}
+}
+
 type ownershipResponse struct {
 	check func()
+	close func()
 	fail  bool
 }
 
@@ -120,4 +189,9 @@ func (r *ownershipResponse) Read([]byte) (int, error) {
 	}
 	return 0, io.EOF
 }
-func (*ownershipResponse) Close() error { return nil }
+func (r *ownershipResponse) Close() error {
+	if r.close != nil {
+		r.close()
+	}
+	return nil
+}

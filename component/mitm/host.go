@@ -5,12 +5,14 @@
 package mitm
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -449,17 +451,26 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) httpChain {
 			continue
 		}
 		terminal = httpPlugin.Wrap(flow, func(e *plugin.Exchange) (*plugin.Response, error) {
+			if e == nil || e.Request == nil || e.Request.Head == nil {
+				return nil, errors.New("mitm: plugin supplied no request")
+			}
+			request := e.Request.Head
 			// A plugin's read budget ends when it hands the request downstream,
 			// before another plugin buffers it or the transport streams it.
 			_ = e.Request.SetReadDeadline(time.Time{})
 			response, err := next(e)
-			if response != nil {
-				// Every response hook sees its business request, including local
-				// responses and transports using an ingress-bound request copy.
-				response.Head.Request = e.Request.Head
-			}
-			return response, err
+			return bindPluginResponse(response, request, err)
 		})
 	}
 	return httpChain{handle: terminal, scoped: scoped}
+}
+
+func bindPluginResponse(response *plugin.Response, request *http.Request, err error) (*plugin.Response, error) {
+	if response != nil {
+		if bindErr := response.BindRequest(request); bindErr != nil {
+			_ = response.Close()
+			return nil, cmp.Or(err, bindErr)
+		}
+	}
+	return response, err
 }

@@ -36,7 +36,7 @@ func (b *Body) editable() error {
 			return errors.New("plugin: request Head or body ownership was replaced")
 		}
 	} else if r := b.response; r != nil {
-		if r.Head != r.head || r.Head.Body != nil {
+		if !r.hasManagedHead() || r.Head.Body != nil {
 			return errors.New("plugin: response Head or body ownership was replaced")
 		}
 	}

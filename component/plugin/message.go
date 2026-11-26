@@ -120,6 +120,20 @@ func (e *Exchange) NewResponse(raw *http.Response) *Response {
 	return r
 }
 
+// BindRequest associates the business request with a managed response before
+// the host hands the response to another plugin or the downstream client.
+func (r *Response) BindRequest(request *http.Request) error {
+	if !r.hasManagedHead() {
+		return errors.New("plugin: invalid managed response Head")
+	}
+	r.Head.Request = request
+	return nil
+}
+
+func (r *Response) hasManagedHead() bool {
+	return r.body.response == r && r.Head != nil && r.Head == r.head
+}
+
 func (r *Request) forward() (*http.Request, error) {
 	r.body.mu.Lock()
 	defer r.body.mu.Unlock()
@@ -138,6 +152,9 @@ func (r *Request) forward() (*http.Request, error) {
 func TakeHTTPResponse(r *Response) (*http.Response, Delivery, error) {
 	if r == nil {
 		return nil, DeliveryDefault, errors.New("plugin: nil response")
+	}
+	if r.body.response != r {
+		return nil, DeliveryDefault, errors.New("plugin: response requires managed ownership")
 	}
 	r.body.mu.Lock()
 	defer r.body.mu.Unlock()
