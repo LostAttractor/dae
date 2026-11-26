@@ -4,6 +4,7 @@ package geoip
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 )
 
@@ -33,6 +34,26 @@ func TestISOAlpha2Integrity(t *testing.T) {
 	}
 	if !IsValidCountryCode("cn") || IsValidCountryCode("ZZ") || IsValidCountryCode("CLOUDFLARE") {
 		t.Fatal("IsValidCountryCode mismatch")
+	}
+}
+
+func TestOffsetCacheBoundedAndConcurrent(t *testing.T) {
+	c := newOffsetCache(64)
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 1000 {
+				off := uintptr(id*1000 + i)
+				c.Put(off, GeoInfo{CountryCode: "US"})
+				_, _ = c.Get(off)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if len(c.sets)*offsetCacheWays != 64 {
+		t.Fatalf("expected bounded 64 slots, got %d", len(c.sets)*offsetCacheWays)
 	}
 }
 
@@ -82,4 +103,21 @@ func TestRadixTrieEdgeCases(t *testing.T) {
 			t.Fatalf("raw Lookup(%s) = (%d, %v), want (%d, true)", tc.ip, got, ok, tc.want)
 		}
 	}
+}
+
+func BenchmarkOffsetCacheParallelEvict(b *testing.B) {
+	c := newOffsetCache(64)
+	info := GeoInfo{CountryCode: "US"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var i uintptr
+		for pb.Next() {
+			off := (i & 255) + 1
+			if _, ok := c.Get(off); !ok {
+				c.Put(off, info)
+			}
+			i++
+		}
+	})
 }
