@@ -30,6 +30,7 @@ struct {
 
 struct bridge_test_scratch {
 	struct bridge_test_result result;
+	struct ethhdr original;
 	__be16 source;
 	__u32 key;
 };
@@ -51,8 +52,10 @@ int test_bridge_ingress(struct __sk_buff *skb)
 	struct bridge_test_scratch *scratch =
 		bpf_map_lookup_elem(&bridge_test_scratch_map, &zero_key);
 
-	if (!scratch || bpf_skb_load_bytes(skb, ETH_HLEN + ip_len,
-					  &scratch->source, sizeof(scratch->source)))
+	if (!scratch || bpf_skb_load_bytes_relative(skb, ip_len, &scratch->source,
+						    sizeof(scratch->source), BPF_HDR_START_NET) ||
+	    bpf_skb_load_bytes_relative(skb, 0, &scratch->original,
+					sizeof(scratch->original), BPF_HDR_START_MAC))
 		return TCX_NEXT;
 	scratch->key = bpf_ntohs(scratch->source);
 	scratch->result.ifindex = skb->ifindex;
@@ -62,6 +65,17 @@ int test_bridge_ingress(struct __sk_buff *skb)
 
 	scratch = bpf_map_lookup_elem(&bridge_test_scratch_map, &zero_key);
 	if (scratch) {
+		struct ethhdr redirected;
+
+		/* A redirect needs a complete Ethernet frame at data, including
+		 * the client's original source MAC and the dae peer destination.
+		 */
+		if (verdict == TCX_REDIRECT &&
+		    (bpf_skb_load_bytes(skb, 0, &redirected, sizeof(redirected)) ||
+		     redirected.h_proto != scratch->original.h_proto ||
+		     __builtin_memcmp(redirected.h_source, scratch->original.h_source, ETH_ALEN) ||
+		     __builtin_memcmp(redirected.h_dest, (void *)&PARAM.dae0peer_mac, ETH_ALEN)))
+			verdict = TCX_DROP;
 		scratch->result.verdict = verdict;
 		scratch->result.mark = skb->mark;
 		bpf_map_update_elem(&bridge_test_results, &scratch->key, &scratch->result, BPF_ANY);

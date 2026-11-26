@@ -1261,13 +1261,10 @@ static __always_inline int prep_redirect_to_control_plane(
 {
 	if (daemon_offline())
 		return -1;
-	/* Redirect from L3 dev to L2 dev, e.g. wg/ipip/ppp/tun -> netkit */
+	/* Restore the saved Ethernet header, or synthesize it for an L3 device. */
 	if (!link_h_len) {
-		__u16 l3proto = skb->protocol;
-
 		if (bpf_skb_change_head(skb, sizeof(struct ethhdr), 0) ||
-		    bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_proto),
-					&l3proto, sizeof(l3proto), 0))
+		    bpf_skb_store_bytes(skb, 0, ethh, sizeof(*ethh), 0))
 			return -1;
 	}
 
@@ -2059,7 +2056,7 @@ static __noinline void observe_direct_domain(const void *ip)
 
 // Routing and redirect the packet back.
 static __always_inline int do_tproxy_unfragmented(
-	struct __sk_buff *skb, bool is_wan, u32 link_h_len,
+	struct __sk_buff *skb, bool is_wan, u32 link_h_len, bool mac_in_headroom,
 	struct ethhdr *ethh, struct l3_hdr *l3h, struct l4_hdr *l4h,
 	__u8 l4proto, __u32 offset, __u32 packet_end, int parse_ret)
 {
@@ -2303,8 +2300,8 @@ selected:
 
 control_plane:
 	// Assign to control plane.
-	if (prep_redirect_to_control_plane(skb, is_wan, link_h_len, tuples,
-					   ethh, dns))
+	if (prep_redirect_to_control_plane(skb, is_wan, mac_in_headroom ? 0 : link_h_len,
+					   tuples, ethh, dns))
 		return TCX_DROP;
 	if (udp && udp->traffic_origin)
 		udp->traffic_origin = SOURCE_UNKNOWN;
@@ -2325,6 +2322,26 @@ direct:
 	return TCX_NEXT;
 }
 
+struct sk_buff___dae_mac_header {
+	__u16 mac_len;
+	__u16 mac_header;
+	__u16 network_header;
+	unsigned char *head;
+	unsigned char *data;
+} __attribute__((preserve_access_index));
+
+static __always_inline bool ingress_mac_in_headroom(struct __sk_buff *ctx)
+{
+	struct sk_buff___dae_mac_header *skb = bpf_cast_to_kern_ctx(ctx);
+
+	/* A generic XDP copy can leave the MAC in headroom with mac_len zero.
+	 * In that case TCX exposes the network header at the start of data.
+	 */
+	return !skb->mac_len &&
+	       skb->network_header == skb->mac_header + ETH_HLEN &&
+	       skb->data == skb->head + skb->network_header;
+}
+
 static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan,
 				     u32 link_h_len)
 {
@@ -2335,11 +2352,15 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan,
 	__u32 offset = 0;
 	__u32 packet_end;
 	enum fragment_state fragment_state;
-	int ret = parse_transport(skb, link_h_len, &ethh, &l3h, &l4h,
+	bool mac_in_headroom = !is_wan && link_h_len && ingress_mac_in_headroom(skb);
+	int ret = parse_transport(skb, mac_in_headroom ? 0 : link_h_len, &ethh, &l3h, &l4h,
 				  &l4proto, &offset, &packet_end,
 				  &fragment_state);
 
 	if (ret < 0)
+		return TCX_DROP;
+	if (mac_in_headroom &&
+	    bpf_skb_load_bytes_relative(skb, 0, &ethh, sizeof(ethh), BPF_HDR_START_MAC))
 		return TCX_DROP;
 	if (fragment_state != FRAGMENT_NONE) {
 		struct device_route_state *device = device_route(ethh.h_source);
@@ -2369,8 +2390,8 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan,
 		ret = do_tproxy_first_fragment(skb, is_wan, &ethh, &l3h,
 					       &l4h, l4proto, offset, packet_end, ret);
 	else
-		ret = do_tproxy_unfragmented(skb, is_wan, link_h_len, &ethh, &l3h,
-					     &l4h, l4proto, offset, packet_end, ret);
+		ret = do_tproxy_unfragmented(skb, is_wan, link_h_len, mac_in_headroom,
+					     &ethh, &l3h, &l4h, l4proto, offset, packet_end, ret);
 	if (gate)
 		tcp_handshake_release(gate);
 	return ret;
