@@ -45,7 +45,7 @@ func TestPluginPreparationDoesNotConstructInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := loadMITM(loadCtx, conf, nil, http.DefaultClient, nil, configuration, nil, nil, nil, nil)
+	prepared, err := loadMITM(loadCtx, conf, nil, http.DefaultClient, nil, configuration, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,7 +3,9 @@
 package daemon
 
 import (
+	"context"
 	"encoding/binary"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/geodata"
 	"github.com/daeuniverse/dae/pkg/geoip"
 	"google.golang.org/protobuf/proto"
@@ -558,5 +561,63 @@ func TestPluginGeoIPServiceDoesNotHangOnFIFO(t *testing.T) {
 	case <-done:
 	case <-timer.C:
 		t.Fatal("pluginGeoIPService hung on FIFO assets")
+	}
+}
+
+func TestLoadMITMWiresStableGeoIPServiceAcrossReloads(t *testing.T) {
+	t.Setenv("DAE_LOCATION_CACHE", t.TempDir())
+	dir := t.TempDir()
+	writeDaemonTestMMDB(t, dir, "GeoLite2-Country.mmdb", "GeoLite2-Country",
+		[]daemonGeoIPNet{{prefix: "1.1.1.0/24", record: 0}},
+		daemonMMDBMap("country", daemonMMDBMap("iso_code", daemonMMDBStr("sg"))),
+	)
+	geo := newPluginGeoIPService([]string{dir})
+	t.Cleanup(func() { _ = geo.Close() })
+
+	var builds int
+	var seen plugin.GeoIPService
+	definitions := map[string]plugin.Definition{"fixture": {
+		Configure: func(plugin.Spec) (plugin.Configured, error) {
+			return plugin.Configured{
+				Build: func(_ context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+					builds++
+					seen = services.GeoIP
+					return new(deferredTestPlugin), nil
+				},
+			}, nil
+		},
+	}}
+	conf := mitmConfigForTest(t, `plugins { fixture { type: fixture } }`)
+	configured, err := configurePlugins(conf, definitions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := loadMITM(t.Context(), conf, nil, http.DefaultClient, http.DefaultClient, configured, nil, []string{dir}, nil, nil, geo)
+	if err == nil {
+		err = first.Build(t.Context())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = first.Host.Close() })
+	if seen != geo {
+		t.Fatalf("plugin did not receive daemon GeoIP service: got %v", seen)
+	}
+	if cc := seen.LookupCountry(t.Context(), netip.MustParseAddr("1.1.1.1")); cc != "SG" {
+		t.Fatalf("plugin GeoIP lookup = %q, want SG", cc)
+	}
+
+	// Reload with the same stable *pluginGeoIPService pointer reuses the plugin instance.
+	second, err := loadMITM(t.Context(), conf, nil, http.DefaultClient, http.DefaultClient, configured, first.Host, []string{dir}, nil, nil, geo)
+	if err == nil {
+		err = second.Build(t.Context())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = second.Host.Close() })
+	if builds != 1 {
+		t.Fatalf("builds = %d, want 1 (stable GeoIPService pointer should preserve reuse)", builds)
 	}
 }

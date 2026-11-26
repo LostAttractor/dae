@@ -138,7 +138,7 @@ routing { fallback: direct }`, server.URL, server.URL)
 		}
 		plane, err := control.NewUserspaceControlPlane(ctx, control.UserspaceResources{}, inputs.rules, inputs.nodes, conf, nil,
 			func(client *http.Client) (control.PreparedMITM, error) {
-				return loadMITM(ctx, conf, nil, client, nil, plugins, nil, []string{dir}, nil, nil)
+				return loadMITM(ctx, conf, nil, client, nil, plugins, nil, []string{dir}, nil, nil, nil)
 			})
 		if err != nil {
 			t.Fatal(err)

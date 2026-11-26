@@ -54,7 +54,7 @@ func configurePlugins(conf *config.Config, definitions map[string]plugin.Definit
 	return pluginhost.Configure(definitions, configuredPluginSpecs(conf))
 }
 
-func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Authority, client *http.Client, background *http.Client, plugins *pluginhost.Configuration, previous *mitm.Host, geoDirs []string, runtime *control.Runtime, metrics *mitm.Metrics) (control.PreparedMITM, error) {
+func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Authority, client *http.Client, background *http.Client, plugins *pluginhost.Configuration, previous *mitm.Host, geoDirs []string, runtime *control.Runtime, metrics *mitm.Metrics, geoIP plugin.GeoIPService) (control.PreparedMITM, error) {
 	m := conf.MITM
 	if len(conf.Plugins) == 0 && !(m.Enabled && conf.API.Port() != 0) {
 		return control.PreparedMITM{}, nil
@@ -102,6 +102,7 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 		BaseDir:    base,
 		HTTPClient: background,
 		BodyMemory: options.BodyMemory,
+		GeoIP:      geoIP,
 		Logger:     logger,
 	}
 	if runtime != nil {

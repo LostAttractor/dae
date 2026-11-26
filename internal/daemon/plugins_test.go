@@ -31,7 +31,7 @@ func loadTestMITM(ctx context.Context, conf *config.Config, client, background *
 	if err != nil {
 		return nil, err
 	}
-	prepared, err := loadMITM(ctx, conf, certificates.Authority(), client, background, plugins, nil, nil, nil, nil)
+	prepared, err := loadMITM(ctx, conf, certificates.Authority(), client, background, plugins, nil, nil, nil, nil, nil)
 	if err == nil {
 		err = prepared.Build(ctx)
 	}
@@ -68,7 +68,7 @@ func TestDisabledPluginStatusAcceptsWithoutHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := loadMITM(t.Context(), &next, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, nil, nil)
+		prepared, err := loadMITM(t.Context(), &next, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, nil, nil, nil)
 		if err != nil || prepared.Host != nil {
 			t.Fatalf("disabled instances created a host: %+v, %v", prepared, err)
 		}

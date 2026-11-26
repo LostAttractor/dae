@@ -37,7 +37,7 @@ func TestReloadRetainsDiagnosticAndDNSCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	load := func(previous *mitm.Host) *mitm.Host {
-		prepared, err := loadMITM(t.Context(), conf, authority, http.DefaultClient, http.DefaultClient, plugins, previous, nil, nil, nil)
+		prepared, err := loadMITM(t.Context(), conf, authority, http.DefaultClient, http.DefaultClient, plugins, previous, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

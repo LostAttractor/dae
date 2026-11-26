@@ -181,7 +181,7 @@ func testReplacementKernel(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	candidate, err := app.preparePlane(ctx, conf, app.inputs, func(download *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(ctx, conf, app.certificates.Authority(), download, worker, plugins, nil, nil, datapath, nil)
+		return loadMITM(ctx, conf, app.certificates.Authority(), download, worker, plugins, nil, nil, datapath, nil, nil)
 	})
 	if err != nil {
 		t.Fatal(err)

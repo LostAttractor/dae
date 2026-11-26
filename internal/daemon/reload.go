@@ -42,6 +42,7 @@ type application struct {
 	resolver                *netutils.InternalResolver
 	workerClient            *http.Client
 	geoDirs                 []string
+	geoIP                   *pluginGeoIPService
 	localAPI, managementAPI *apiserver.Server
 	pluginMetrics           mitm.Metrics
 	metrics                 http.Handler
@@ -152,7 +153,7 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 	previous := a.plane.MITMHost()
 	var prepared control.PreparedMITM
 	load := func(client *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(loadCtx, next, certificates.Authority(), client, a.workerClient, plugins, previous, a.geoDirs, a.datapath, &a.pluginMetrics)
+		return loadMITM(loadCtx, next, certificates.Authority(), client, a.workerClient, plugins, previous, a.geoDirs, a.datapath, &a.pluginMetrics, a.geoIP)
 	}
 	takePrepared := func(*http.Client) (control.PreparedMITM, error) {
 		host := prepared
@@ -225,6 +226,9 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 		return "", err
 	}
 	a.setCertificates(certificates)
+	if !suspend {
+		_ = a.geoIP.Reload(a.geoDirs)
+	}
 	a.accept(next, inputs, server, true)
 	if !suspend {
 		refresh.Commit()
@@ -263,6 +267,7 @@ func (a *application) replaceServices(ctx context.Context, next *config.Config, 
 		result = "No changes"
 	}
 	a.setCertificates(certificates)
+	_ = a.geoIP.Reload(a.geoDirs)
 	a.accept(next, inputs, server, false)
 	if unchanged {
 		prepared.Host.CommitResources()

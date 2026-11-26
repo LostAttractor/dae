@@ -56,7 +56,7 @@ func TestLoadMITMSharesRuntimeStatesAcrossGenerations(t *testing.T) {
 	load := func() *mitm.Host {
 		t.Helper()
 		// No previous host forces distinct plugin instances, as a changed config does.
-		prepared, err := loadMITM(t.Context(), conf, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, runtime, nil)
+		prepared, err := loadMITM(t.Context(), conf, nil, http.DefaultClient, http.DefaultClient, configured, nil, nil, runtime, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

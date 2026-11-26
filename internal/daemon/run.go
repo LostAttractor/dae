@@ -148,11 +148,17 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 	}
 	worker, closeWorker := datapath.NewWorkerClient()
 	defer closeWorker()
+	geoIP := newPluginGeoIPService(geoDirs)
+	defer func() {
+		if closeErr := geoIP.Close(); closeErr != nil && !errors.Is(runErr, closeErr) {
+			runErr = errors.Join(runErr, closeErr)
+		}
+	}()
 	app := &application{
 		staging: incoming != nil, beginShutdown: startup.beginShutdown,
 		options: options, conf: conf, datapath: datapath,
 		settings: runtimeSettings, definitions: definitions, resolver: resolver, workerClient: worker,
-		geoDirs: geoDirs, operations: newOperations(), managementAPI: inheritedAPI,
+		geoDirs: geoDirs, geoIP: geoIP, operations: newOperations(), managementAPI: inheritedAPI,
 	}
 	app.metrics = newRuntimeMetricsHandler(datapath.DomainRegistryUsage, &app.pluginMetrics)
 	if incoming != nil {
@@ -167,7 +173,7 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 	var candidate *preparedPlane
 	if err == nil {
 		candidate, err = app.assemblePlane(ctx, loadCtx, conf, inputs, func(client *http.Client) (control.PreparedMITM, error) {
-			return loadMITM(loadCtx, conf, certificates.Authority(), client, worker, plugins, nil, geoDirs, datapath, &app.pluginMetrics)
+			return loadMITM(loadCtx, conf, certificates.Authority(), client, worker, plugins, nil, geoDirs, datapath, &app.pluginMetrics, geoIP)
 		})
 	}
 	if err != nil {

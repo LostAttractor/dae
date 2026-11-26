@@ -79,7 +79,7 @@ func prepareReplacementInputs(ctx context.Context, path string, request prefligh
 		SelectorHints:        request.SelectorHints,
 		SkipConnectivityWait: len(configuredPluginSpecs(conf)) == 0,
 	}, inputs.rules, inputs.nodes, conf, nil, func(client *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(ctx, conf, certificates.Authority(), client, nil, plugins, nil, dirs, nil, nil)
+		return loadMITM(ctx, conf, certificates.Authority(), client, nil, plugins, nil, dirs, nil, nil, nil)
 	})
 	if err != nil {
 		return nil, err

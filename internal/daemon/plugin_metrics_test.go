@@ -39,7 +39,7 @@ func TestMetricsEndpointPublishesPluginLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := loadMITM(t.Context(), conf, nil, nil, nil, plugins, nil, nil, nil, &pluginMetrics)
+		prepared, err := loadMITM(t.Context(), conf, nil, nil, nil, plugins, nil, nil, nil, &pluginMetrics, nil)
 		if err == nil {
 			err = prepared.Build(t.Context())
 		}

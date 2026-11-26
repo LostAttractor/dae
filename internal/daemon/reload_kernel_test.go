@@ -172,7 +172,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate, err := app.preparePlane(t.Context(), conf, app.inputs, func(download *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(t.Context(), conf, app.certificates.Authority(), download, client, plugins, nil, nil, datapath, nil)
+		return loadMITM(t.Context(), conf, app.certificates.Authority(), download, client, plugins, nil, nil, datapath, nil, nil)
 	})
 	if err != nil {
 		t.Fatal(err)
