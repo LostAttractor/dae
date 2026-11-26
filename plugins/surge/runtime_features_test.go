@@ -368,3 +368,31 @@ func TestRuntimeTimersAndIntervals(t *testing.T) {
 		}
 	})
 }
+
+func TestRuntimeLazyFeatureLoading(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	_, err := r.Run(t.Context(), `
+		for (const hidden of ["__daeHost", "__daeHostBin", "__daeInput", "__daeLoad", "__daeRequestBody", "__daeResponseBody", "__daeInstallWeb", "__daeInstallFetch"]) {
+			if (hidden in globalThis) throw Error("internal global leaked: " + hidden);
+		}
+		// Overriding one lazy global before load must work cleanly.
+		const custom = { custom: true };
+		globalThis.DOMParser = custom;
+		if (globalThis.DOMParser !== custom) throw Error("lazy setter override failed");
+		Object.defineProperty(globalThis, "URLSearchParams", {value: custom});
+		// Accessing another member of the group loads web features cleanly.
+		const u = new URL("https://example.test/p?a=1&b=2");
+		if (u.pathname !== "/p" || u.searchParams.get("b") !== "2") throw Error("lazy web load failed");
+		if (DOMParser !== custom || URLSearchParams !== custom) throw Error("lazy web load replaced a script global");
+		delete globalThis.Request;
+		if (typeof fetch !== "function" || typeof Headers !== "function") throw Error("lazy fetch load failed");
+		if ("Request" in globalThis) throw Error("lazy fetch load restored a deleted global");
+		for (const hidden of ["__daeInstallWeb", "__daeInstallFetch"]) {
+			if (hidden in globalThis) throw Error("installer leaked after lazy load: " + hidden);
+		}
+		$done();
+	`, Invocation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -179,7 +179,7 @@ Object.setPrototypeOf(takeInputBody, null);
 
 function loadFeature(name) {
   if (typeof name === "string" && Object.hasOwn(featureScripts, name)) {
-    featureScripts[name].runInContext(context);
+    return featureScripts[name].runInContext(context);
   }
 }
 Object.setPrototypeOf(loadFeature, null);
@@ -304,7 +304,7 @@ const prelude = new vm.Script(`
     }
     return value;
   };
-  globalThis.__daeLoad = name => { loadFeature(name); };
+  globalThis.__daeLoad = name => loadFeature(name);
   globalThis.__daeInput = parse(input);
   if (reqLen > 0) {
     const buf = new Uint8Array(reqLen);

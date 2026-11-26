@@ -217,3 +217,24 @@ func TestRuntimeFullHeaderRoundTrip(t *testing.T) {
 		t.Fatalf("header round trip: %+v %v", result, err)
 	}
 }
+
+func TestResolveScriptStoreKey(t *testing.T) {
+	execution := scriptExecution{defaultStoreKey: scriptStoreKey("example.js")}
+	for _, tc := range []struct {
+		name, key, want string
+		invalid         bool
+	}{
+		{name: "omitted", want: execution.defaultStoreKey},
+		{name: "plain", key: "preferences.json", want: "preferences.json"},
+		{name: "slash", key: "settings/dark", invalid: true},
+		{name: "backslash", key: `settings\dark`, invalid: true},
+		{name: "nul", key: "settings\x00dark", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := execution.resolveStoreKey(tc.key)
+			if got != tc.want || (err != nil) != tc.invalid {
+				t.Fatalf("resolveStoreKey(%q) = %q, %v", tc.key, got, err)
+			}
+		})
+	}
+}

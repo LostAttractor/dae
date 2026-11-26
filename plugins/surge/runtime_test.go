@@ -291,6 +291,23 @@ func TestRuntimeHTTPCallbacks(t *testing.T) {
 
 // Minimal binary fixtures cover the compatibility contract without loading
 // application-specific parsers or scripts from outside the repository.
+func TestRuntimeControlHeavyTextBody(t *testing.T) {
+	const size = 3 << 20
+	r := testRuntime(t, RuntimeOptions{MemoryLimit: 16 << 20})
+	msg := &Message{Body: make([]byte, size)}
+	result, err := r.Run(t.Context(), `
+		const body = $request.body;
+		if (typeof body !== "string" || body.length !== (3 << 20) || body.charCodeAt(body.length - 1) !== 0) {
+			throw Error("text body did not survive invocation");
+		}
+		$done();
+	`, Invocation{Request: msg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Close()
+}
+
 func TestRuntimeBinaryRequestAndResponse(t *testing.T) {
 	r := testRuntime(t, RuntimeOptions{})
 	request := &Message{URL: "https://example.test/message", Method: "POST", Body: []byte{1, 2, 3}, Headers: http.Header{"X-Remove": {"yes"}}}

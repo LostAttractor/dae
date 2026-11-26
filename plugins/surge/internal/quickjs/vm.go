@@ -19,12 +19,14 @@ import (
 // VM owns an isolated runtime and a context without std/os, module loading,
 // timers, or networking. Host callbacks must not reenter VM methods.
 type VM struct {
-	runtime       *qjs.Runtime
-	context       *qjs.Context
-	hostInstalled bool
-	memoryLimit   uint64
-	interrupted   atomic.Bool
-	timer         *time.Timer
+	runtime          *qjs.Runtime
+	context          *qjs.Context
+	hostInstalled    bool
+	binHostInstalled bool
+	loaderInstalled  bool
+	memoryLimit      uint64
+	interrupted      atomic.Bool
+	timer            *time.Timer
 }
 
 // NewVM requires a locked OS thread. The native stack limit is capped to the
@@ -139,7 +141,7 @@ func (vm *VM) SetHostFunc(callback func([]string) (any, error)) error {
 		if vm.stopped() {
 			return ctx.ThrowInternalError("interrupted")
 		}
-		args, err := vm.arguments(values)
+		args, err := vm.arguments(values, 0)
 		if err != nil {
 			return vm.hostError(err)
 		}
@@ -147,19 +149,7 @@ func (vm *VM) SetHostFunc(callback func([]string) (any, error)) error {
 		if err != nil {
 			return vm.hostError(err)
 		}
-		switch output := output.(type) {
-		case nil:
-			return ctx.NewNull()
-		case bool:
-			return ctx.NewBool(output)
-		case string:
-			if uint64(len(output)) <= vm.memoryLimit {
-				return ctx.NewString(output)
-			}
-			return vm.hostError(errors.New("host string exceeds memory limit"))
-		default:
-			return vm.hostError(fmt.Errorf("unsupported host value %T", output))
-		}
+		return vm.hostReturn(ctx, output)
 	})
 	// Set transfers ownership of the function to the global object.
 	vm.context.Globals().Set("__daeHost", function)
@@ -169,12 +159,149 @@ func (vm *VM) SetHostFunc(callback func([]string) (any, error)) error {
 	return vm.check()
 }
 
-func (vm *VM) arguments(values []*qjs.Value) ([]string, error) {
+// SetBinaryHostFunc installs __daeHostBin(binOrNull, ...stringArgs) for zero-base64
+// binary transfers between bootstrap wrappers and Go. It is captured and deleted
+// from globalThis before user code runs.
+func (vm *VM) SetBinaryHostFunc(callback func([]string, []byte) (any, error)) error {
+	if err := vm.check(); err != nil {
+		return err
+	}
+	if callback == nil {
+		return errors.New("quickjs: nil binary host callback")
+	}
+	if vm.binHostInstalled {
+		return errors.New("quickjs: binary host callback already installed")
+	}
+	vm.binHostInstalled = true
+	function := vm.context.NewFunction(func(ctx *qjs.Context, _ *qjs.Value, values []*qjs.Value) (result *qjs.Value) {
+		defer func() {
+			if recover() != nil {
+				result = ctx.ThrowTypeError("Go host callback panicked")
+			}
+			if vm.stopped() {
+				if result != nil {
+					result.Free()
+				}
+				result = ctx.ThrowInternalError("interrupted")
+			}
+		}()
+		if vm.stopped() {
+			return ctx.ThrowInternalError("interrupted")
+		}
+		if len(values) == 0 || len(values) > 6 {
+			return vm.hostError(errors.New("binary host callback accepts 1 to 6 arguments"))
+		}
+		var bin []byte
+		if !values[0].IsNull() && !values[0].IsUndefined() {
+			if !values[0].IsUint8Array() && !values[0].IsUint8ClampedArray() {
+				return vm.hostError(errors.New("binary host argument 1 must be a Uint8Array or null"))
+			}
+			n := values[0].ByteLen()
+			if n < 0 || uint64(n) > vm.memoryLimit {
+				return vm.hostError(errors.New("binary host argument exceeds memory limit"))
+			}
+			var err error
+			bin, err = values[0].ToUint8Array()
+			if err != nil {
+				return vm.hostError(err)
+			}
+		}
+		args, err := vm.arguments(values[1:], uint64(len(bin)))
+		if err != nil {
+			return vm.hostError(err)
+		}
+		output, err := callback(args, bin)
+		if err != nil {
+			return vm.hostError(err)
+		}
+		return vm.hostReturn(ctx, output)
+	})
+	vm.context.Globals().Set("__daeHostBin", function)
+	if vm.context.HasException() {
+		return vm.exception()
+	}
+	return vm.check()
+}
+
+// SetFeatureLoader installs __daeLoad(name) to evaluate precompiled trusted
+// bootstrap feature chunks lazily on first access.
+func (vm *VM) SetFeatureLoader(loader func(string) ([]byte, error)) error {
+	if err := vm.check(); err != nil {
+		return err
+	}
+	if loader == nil {
+		return errors.New("quickjs: nil feature loader")
+	}
+	if vm.loaderInstalled {
+		return errors.New("quickjs: feature loader already installed")
+	}
+	vm.loaderInstalled = true
+	function := vm.context.NewFunction(func(ctx *qjs.Context, _ *qjs.Value, values []*qjs.Value) (result *qjs.Value) {
+		defer func() {
+			if recover() != nil {
+				result = ctx.ThrowTypeError("feature loader panicked")
+			}
+			if vm.stopped() {
+				if result != nil {
+					result.Free()
+				}
+				result = ctx.ThrowInternalError("interrupted")
+			}
+		}()
+		if vm.stopped() {
+			return ctx.ThrowInternalError("interrupted")
+		}
+		if len(values) != 1 || !values[0].IsString() {
+			return vm.hostError(errors.New("feature loader expects one string argument"))
+		}
+		name := values[0].ToString()
+		bytecode, err := loader(name)
+		if err != nil {
+			return vm.hostError(err)
+		}
+		if uint64(len(bytecode)) > vm.memoryLimit {
+			return vm.hostError(errors.New("quickjs: feature bytecode exceeds memory limit"))
+		}
+		res := ctx.EvalBytecode(bytecode)
+		if res == nil {
+			return vm.hostError(errors.New("quickjs: no evaluation result"))
+		}
+		return res
+	})
+	vm.context.Globals().Set("__daeLoad", function)
+	if vm.context.HasException() {
+		return vm.exception()
+	}
+	return vm.check()
+}
+
+func (vm *VM) hostReturn(ctx *qjs.Context, output any) *qjs.Value {
+	switch output := output.(type) {
+	case nil:
+		return ctx.NewNull()
+	case bool:
+		return ctx.NewBool(output)
+	case string:
+		if uint64(len(output)) <= vm.memoryLimit {
+			return ctx.NewString(output)
+		}
+		return vm.hostError(errors.New("host string exceeds memory limit"))
+	case []byte:
+		if uint64(len(output)) <= vm.memoryLimit {
+			return ctx.NewUint8Array(output)
+		}
+		return vm.hostError(errors.New("host bytes exceed memory limit"))
+	default:
+		return vm.hostError(fmt.Errorf("unsupported host value %T", output))
+	}
+}
+
+func (vm *VM) arguments(values []*qjs.Value, initialBytes uint64) ([]string, error) {
 	if len(values) > 5 {
 		return nil, errors.New("host callback accepts at most 5 arguments")
 	}
 	args := make([]string, len(values))
-	var totalBytes uint64
+	totalBytes := initialBytes
 	for i, value := range values {
 		if !value.IsString() {
 			return nil, fmt.Errorf("host argument %d must be a string", i+1)
@@ -275,6 +402,40 @@ func (vm *VM) SetInputJSON(data []byte) error {
 	vm.context.Globals().Set("__daeInput", value)
 	if vm.context.HasException() {
 		return vm.exception()
+	}
+	return vm.check()
+}
+
+// SetBinaryBodies injects binary request/response bodies directly as Uint8Arrays
+// without base64 or JSON round-trips.
+func (vm *VM) SetBinaryBodies(requestBody, responseBody []byte) error {
+	if err := vm.check(); err != nil {
+		return err
+	}
+	if uint64(len(requestBody))+uint64(len(responseBody)) > vm.memoryLimit {
+		return errors.New("quickjs: binary body exceeds memory limit")
+	}
+	if len(requestBody) > 0 {
+		v := vm.context.NewUint8Array(requestBody)
+		if v.IsException() {
+			v.Free()
+			return vm.exception()
+		}
+		vm.context.Globals().Set("__daeRequestBody", v)
+		if vm.context.HasException() {
+			return vm.exception()
+		}
+	}
+	if len(responseBody) > 0 {
+		v := vm.context.NewUint8Array(responseBody)
+		if v.IsException() {
+			v.Free()
+			return vm.exception()
+		}
+		vm.context.Globals().Set("__daeResponseBody", v)
+		if vm.context.HasException() {
+			return vm.exception()
+		}
 	}
 	return vm.check()
 }

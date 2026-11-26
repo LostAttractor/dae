@@ -1,5 +1,5 @@
 // Buffered Fetch APIs share $httpClient's routing, deadlines and resource limits.
-globalThis.__daeInstallFetch = function (sendHTTP) {
+(function (sendHTTP) {
   "use strict";
   const headerNameRe = /^[!#$%&'*+.^_`|~0-9a-z-]+$/;
   const headerTrimRe = /^[\t ]+|[\t ]+$/g;
@@ -239,5 +239,5 @@ globalThis.__daeInstallFetch = function (sendHTTP) {
       }); } catch (error) { finish(reject, error); }
     });
   };
-  Object.assign(globalThis, {fetch: fetchFn, Headers, Request, Response, AbortController, AbortSignal});
-};
+  return {fetch: fetchFn, Headers, Request, Response, AbortController, AbortSignal};
+});

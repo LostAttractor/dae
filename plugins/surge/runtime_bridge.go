@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"golang.org/x/net/publicsuffix"
 	"net/http"
 	"net/http/cookiejar"
 	"strconv"
@@ -20,6 +19,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	surgeapi "github.com/daeuniverse/dae/plugins/surge/api"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/text/encoding/unicode"
 )
 
@@ -28,6 +28,7 @@ import (
 type scriptExecution struct {
 	httpWorkers                        sync.WaitGroup
 	runtime                            *Runtime
+	vm                                 scriptVM
 	ctx                                context.Context
 	client                             *http.Client
 	jarOnce                            sync.Once
@@ -44,6 +45,7 @@ type scriptExecution struct {
 	moduleName, scriptName, scriptType string
 	sessionID                          string
 	scope                              ScriptScope
+	defaultStoreKey                    string
 }
 
 type runtimeEvent struct {
@@ -121,6 +123,53 @@ func (s *scriptExecution) log(level log.Level, parts ...string) {
 	entry.Log(level, text.String())
 }
 
+func (s *scriptExecution) hostCallBinary(args []string, bin []byte) (any, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	arg := func(i int) string {
+		if i >= len(args) {
+			return ""
+		}
+		return args[i]
+	}
+	switch arg(0) {
+	case "done":
+		if s.result == nil {
+			result, err := decodeScriptResultWithBinary(unsafeBytes(arg(1)), bin, arg(2), s.bodyMemory, s.bodyLimit)
+			if err != nil {
+				s.bodyError = err
+				return nil, err
+			}
+			s.result = result
+			if s.vm != nil {
+				s.vm.MarkDone()
+			}
+		}
+		return nil, nil
+	case "decode":
+		return decodeUTF8Bytes(bin, arg(1) == "fatal", arg(2) == "keep-bom")
+	case "ungzip":
+		value, err := runtimeUngzipBytes(s.ctx, bin, min(s.runtime.opts.MemoryLimit/4, 32<<20))
+		if err != nil {
+			return nil, nil
+		}
+		return value, nil
+	default:
+		return nil, errors.New("unknown binary script host operation")
+	}
+}
+
+func (s *scriptExecution) resolveStoreKey(key string) (string, error) {
+	if key == "" {
+		return s.defaultStoreKey, nil
+	}
+	if strings.ContainsAny(key, "/\\\x00") {
+		return "", errors.New("store key must be a plain name")
+	}
+	return key, nil
+}
+
 func (s *scriptExecution) hostCall(args []string) (any, error) {
 	if err := s.ctx.Err(); err != nil {
 		return nil, err
@@ -153,6 +202,9 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 				return nil, err
 			}
 			s.result = result
+			if s.vm != nil {
+				s.vm.MarkDone()
+			}
 		}
 		return nil, nil
 	case "log":
@@ -169,10 +221,15 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 		})
 		s.log(log.InfoLevel, arg(1), arg(2), arg(3))
 		return nil, nil
-	case "read":
-		return s.runtime.data.read(s.ctx, s.scope, arg(1))
-	case "write":
-		return s.runtime.data.write(s.ctx, s.scope, arg(1), arg(2), arg(3) == "delete"), nil
+	case "read", "write":
+		key, err := s.resolveStoreKey(arg(1))
+		if err != nil {
+			return nil, err
+		}
+		if args[0] == "read" {
+			return s.runtime.data.read(s.ctx, s.scope, key)
+		}
+		return s.runtime.data.write(s.ctx, s.scope, key, arg(2), arg(3) == "delete"), nil
 	case "encode":
 		return base64.StdEncoding.EncodeToString(unsafeBytes(arg(1))), nil
 	case "decode":

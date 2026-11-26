@@ -29,6 +29,8 @@ func BenchmarkRuntimeBackend(b *testing.B) {
 			{name: "compute", source: `let n = 0; for (let i = 0; i < 1000000; i++) n = (n + Math.imul(i, 31)) | 0; $done({body:String(n)})`},
 			{name: "binary-256KiB", source: `$done({body:$response.body})`, body: bytes.Repeat([]byte("x"), 256<<10)},
 			{name: "text-encodeInto", source: `const text = "Aé中🌏".repeat(4096); const dest = new Uint8Array(40960); const result = new TextEncoder().encodeInto(text, dest); if (result.written !== dest.length || result.read !== text.length) throw Error("incomplete encoding"); $done()`},
+			{name: "text-encode", source: `const text = "Aé中🌏".repeat(4096); const out = new TextEncoder().encode(text); if (out.length !== 40960) throw Error("incomplete encode"); $done()`},
+			{name: "crypto-sha256-64KiB", source: `crypto.subtle.digest("SHA-256", $response.body).then(d => $done({body:new Uint8Array(d)}))`, body: bytes.Repeat([]byte("a"), 64<<10)},
 		} {
 			b.Run(workload.name, func(b *testing.B) {
 				r, err := NewRuntime(b.Context(), RuntimeOptions{NodeWorkers: 1})

@@ -1,15 +1,21 @@
 // Host capabilities are captured and removed from the global namespace.
-(function (host, input) {
+(function (host, hostBin, input, loadChunk, reqBodyBin, respBodyBin) {
   "use strict";
   delete globalThis.__daeHost;
+  delete globalThis.__daeHostBin;
   delete globalThis.__daeInput;
+  delete globalThis.__daeLoad;
+  delete globalThis.__daeRequestBody;
+  delete globalThis.__daeResponseBody;
+
   // Capture the backend's base64 intrinsics before running user scripts. Native
   // encoding avoids building one temporary JS string for every three bytes.
   const toBase64 = Function.prototype.call.bind(Uint8Array.prototype.toBase64);
   const decodeBase64 = Uint8Array.fromBase64;
-  const hasOwn = Object.prototype.hasOwnProperty;
-  const jsonParse = JSON.parse;
   const jsonStringify = JSON.stringify;
+  const jsonParse = JSON.parse;
+  const hasOwn = Object.prototype.hasOwnProperty;
+
   const b64SpaceRe = /[\t\n\f\r ]/g;
   const b64PadRe = /={1,2}$/;
   const b64InvalidRe = /[^A-Za-z0-9+/]/;
@@ -166,9 +172,13 @@
     }
     decode(data = new Uint8Array(), options = {}) {
       if (options.stream) throw new TypeError("Streaming TextDecoder is not supported");
-      return host("decode", toBase64(bytes(data)), this.fatal ? "fatal" : "", this.ignoreBOM ? "keep-bom" : "");
+      const raw = bytes(data);
+      if (raw.byteLength === 0) return "";
+      if (hostBin) return hostBin(raw, "decode", this.fatal ? "fatal" : "", this.ignoreBOM ? "keep-bom" : "");
+      return host("decode", toBase64(raw), this.fatal ? "fatal" : "", this.ignoreBOM ? "keep-bom" : "");
     }
   };
+
   function headerObject(value) {
     const target = value ?? {};
     let index = null;
@@ -219,27 +229,30 @@
     });
   }
 
-  function message(value) {
+  function message(value, binaryBody) {
     if (!value) return undefined;
     value.headers = input.fullHeaders ? value.headers : headerObject(value.headers);
     attachTrailers(value, input.fullHeaders);
-    if (hasOwn.call(value, "bodyBase64")) {
+    if (binaryBody !== undefined) {
+      value.body = binaryBody;
+    } else if (hasOwn.call(value, "bodyBase64")) {
       // Go's JSON encoder already produces padded, standard base64.
       value.body = input.binary ? decodeBase64(value.bodyBase64) : host("decode", value.bodyBase64, "", "");
       delete value.bodyBase64;
     }
     return value;
   }
-  if (input.request) globalThis.$request = message(input.request);
-  if (input.response) globalThis.$response = message(input.response);
+  if (input.request) globalThis.$request = message(input.request, reqBodyBin);
+  if (input.response) globalThis.$response = message(input.response, respBodyBin);
   if (input.argumentSet) globalThis.$argument = input.argument;
   if (input.type === "dns") globalThis.$domain = input.domain;
   if (input.type === "cron") globalThis.$cronexp = input.cronexp;
   if (input.trigger) globalThis.$trigger = input.trigger;
   globalThis.$script = { name: input.name, type: input.type, startTime: input.startTime, sessionID: input.sessionID, binaryBodyMode: input.binary };
   globalThis.$environment = input.environment;
+
   function storeKey(key) {
-    if (key === undefined) return input.storeKey;
+    if (key === undefined) return "";
     if (typeof key !== "string" || !key || badStoreKeyRe.test(key)) throw new TypeError("Store key must be a plain name");
     return key;
   }
@@ -343,10 +356,15 @@
     const values = [title, subtitle, body].map(v => v === undefined ? "" : formatLogValue(v));
     host("notify", ...values);
   } };
-  globalThis.$utils = { ungzip: data => {
-    const result = host("ungzip", toBase64(bytes(data)));
-    return result === null ? null : fromBase64(result);
-  } };
+  globalThis.$utils = {
+    ungzip: data => {
+      const raw = bytes(data);
+      if (hostBin) return hostBin(raw, "ungzip");
+      const result = host("ungzip", toBase64(raw));
+      return result === null ? null : decodeBase64(result);
+    }
+  };
+
   function headers(value) {
     if (value == null) return undefined;
     const out = Object.create(null);
@@ -367,7 +385,7 @@
     }
     return out;
   }
-  function normalize(value) {
+  function normalize(value, binState, targetName) {
     if (value == null) return {};
     if (typeof value !== "object") throw new TypeError("$done expects an object");
     const out = {};
@@ -377,20 +395,55 @@
     else if (value.h2_trailers != null) out.trailers = headers(value.h2_trailers);
     if (value.status != null) out.status = value.status;
     if (value.abort != null) out.abort = !!value.abort;
-    if (value.response != null) out.response = normalize(value.response);
     if (hasOwn.call(value, "body") && value.body != null) {
-      if (typeof value.body === "string") out.body = value.body;
-      else out.bodyBase64 = toBase64(bytes(value.body));
+      if (typeof value.body === "string") {
+        out.body = value.body;
+      } else {
+        const raw = bytes(value.body);
+        if (binState && binState.body === null) {
+          binState.body = raw;
+          binState.target = targetName;
+        } else {
+          out.bodyBase64 = toBase64(raw);
+        }
+      }
+    }
+    if (value.response != null) {
+      const nestedState = binState && binState.body === null && typeof value.response.toJSON !== "function" ? binState : null;
+      out.response = normalize(value.response, nestedState, "response");
     }
     return out;
   }
   let completed = false;
   globalThis.$done = value => {
     if (completed) return;
-    host("done", JSON.stringify(input.type === "cron" || input.type === "generic" ? {} : input.type === "dns" ? value ?? {} : normalize(value)));
+    const stringify = JSON.stringify;
+    if (input.type === "cron" || input.type === "generic") {
+      host("done", "{}");
+    } else if (input.type === "dns") {
+      host("done", stringify(value ?? {}));
+    } else if (
+      hostBin &&
+      stringify === jsonStringify &&
+      Object.prototype.toJSON === undefined &&
+      value != null &&
+      typeof value === "object" &&
+      typeof value.toJSON !== "function"
+    ) {
+      const binState = { body: null, target: "" };
+      const normalized = normalize(value, binState, "body");
+      if (binState.body !== null) {
+        hostBin(binState.body, "done", jsonStringify(normalized), binState.target);
+      } else {
+        host("done", jsonStringify(normalized));
+      }
+    } else {
+      host("done", stringify(normalize(value, null, "")));
+    }
     completed = true;
     intervalIDs.clear();
   };
+
   let sequence = 0;
   const callbacks = new Map();
   const intervalIDs = new Set();
@@ -445,7 +498,7 @@
       fields["Content-Type"] = ["application/json"];
       request = {...options, headers: fields, body: JSON.stringify(options.body)};
     }
-    const payload = normalize(request);
+    const payload = normalize(request, null, "");
     payload.method = method; payload.timeout = options.timeout; payload.fetch = fetch;
     if (options.policy !== undefined && typeof options.policy !== "string") throw new TypeError("policy must be a string");
     if (options["policy-descriptor"] !== undefined) throw new TypeError("policy-descriptor is not supported");
@@ -478,7 +531,38 @@
   for (const method of ["get", "post", "put", "delete", "head", "options", "patch"]) {
     $httpClient[method] = (options, callback) => { httpRequest(method.toUpperCase(), options, callback); };
   }
-  const installFetch = globalThis.__daeInstallFetch;
-  delete globalThis.__daeInstallFetch;
-  installFetch((method, options, callback) => httpRequest(method, options, callback, true));
-})(globalThis.__daeHost, globalThis.__daeInput);
+
+  // Lazily load optional Web/Fetch/Crypto feature chunks on first global access
+  // so ordinary rewrite scripts pay zero initialization cost for unused APIs.
+  const featureTarget = globalThis;
+  const defineProperty = Object.defineProperty;
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  function defineLazy(names, install, readonlyName) {
+    const getters = Object.create(null);
+    let feature;
+    const defineValue = (name, value) => defineProperty(featureTarget, name, {
+      __proto__: null, value, writable: name !== readonlyName, enumerable: true, configurable: true
+    });
+    for (const name of names) {
+      const get = () => {
+        feature ??= install();
+        for (let i = 0; i < names.length; i++) {
+          const key = names[i];
+          if (getOwnPropertyDescriptor(featureTarget, key)?.get === getters[key]) {
+            defineValue(key, feature[key]);
+          }
+        }
+        return feature[name];
+      };
+      getters[name] = get;
+      defineProperty(featureTarget, name, {
+        __proto__: null, get, enumerable: true, configurable: true,
+        set: name === readonlyName ? undefined : value => defineValue(name, value)
+      });
+    }
+  }
+  // Feature loaders return installers privately; scripts see only the installed exports.
+  defineLazy(["URL", "URLSearchParams", "DOMParser"], () => loadChunk("web")(host));
+  defineLazy(["fetch", "Headers", "Request", "Response", "AbortController", "AbortSignal"],
+    () => loadChunk("fetch")((method, options, callback) => httpRequest(method, options, callback, true)));
+})(globalThis.__daeHost, globalThis.__daeHostBin, globalThis.__daeInput, globalThis.__daeLoad, globalThis.__daeRequestBody, globalThis.__daeResponseBody);

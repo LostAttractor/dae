@@ -6,6 +6,8 @@
   const leadingQRe = /^\?/;
   const pct20Re = /%20/g;
   const extraEncodeRe = /[!'()~]/g;
+  const textEncoder = new TextEncoder();
+  const textDecoder = new TextDecoder("utf-8", {ignoreBOM: true});
   const hex = byte => byte >= 48 && byte <= 57 ? byte - 48 :
     byte >= 65 && byte <= 70 ? byte - 55 : byte >= 97 && byte <= 102 ? byte - 87 : -1;
   const decode = text => {
@@ -13,7 +15,7 @@
     if (text.indexOf("%") < 0) return text;
     try { return decodeURIComponent(text); }
     catch (_) {}
-    const input = new TextEncoder().encode(text);
+    const input = textEncoder.encode(text);
     const bytes = new Uint8Array(input.length);
     let length = 0;
     for (let i = 0; i < input.length; i++) {
@@ -27,7 +29,7 @@
       }
       bytes[length++] = input[i];
     }
-    return new TextDecoder("utf-8", {ignoreBOM: true}).decode(bytes.subarray(0, length));
+    return textDecoder.decode(bytes.subarray(0, length));
   };
   const string = value => `${value}`.toWellFormed();
   const encode = value => encodeURIComponent(string(value)).replace(pct20Re, "+")
@@ -151,5 +153,5 @@
       return wrap(host("dom", "parse", String(source), ""));
     }
   }
-  Object.assign(globalThis, { URL, URLSearchParams, DOMParser });
-})(globalThis.__daeHost);
+  return { URL, URLSearchParams, DOMParser };
+});

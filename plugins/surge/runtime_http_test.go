@@ -396,4 +396,40 @@ func TestRuntimeHTTPNULTextBodyLimit(t *testing.T) {
 			t.Fatalf("leaked budget after rejection: %+v", budget.Status())
 		}
 	})
+
+	t.Run("end-to-end $httpClient 8MiB limit", func(t *testing.T) {
+		// MemoryLimit = 32 MiB sets startHTTP maxBody = min(32MiB/4, 32MiB) = 8 MiB.
+		r := testRuntime(t, RuntimeOptions{MemoryLimit: 32 << 20, Timeout: 10 * time.Second})
+		client := &http.Client{Transport: runtimeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			data := nulPayload
+			if req.URL.Path == "/over" {
+				data = oversizedPayload
+			}
+			return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(bytes.NewReader(data))}, nil
+		})}
+		result, err := r.Run(t.Context(), fmt.Sprintf(`
+			$httpClient.get("https://example.com/nul", (error, response, data) => {
+				if (error) throw Error("unexpected error: " + error);
+				if (response.status !== 200) throw Error("unexpected status: " + response.status);
+				if (typeof data !== "string") throw Error("expected text body, got " + typeof data);
+				if (data.length !== %d) throw Error("length = " + data.length);
+				for (let i = 0; i < data.length; i++) {
+					if (data.charCodeAt(i) !== 0) throw Error("non-NUL byte at " + i);
+				}
+				$httpClient.get("https://example.com/over", (err2, resp2, data2) => {
+					if (typeof err2 !== "string" || !err2.includes("exceeds size limit")) {
+						throw Error("expected size limit error, got " + JSON.stringify({err2, resp2, data2}));
+					}
+					if (resp2 !== null || data2 !== null) throw Error("over-limit response leaked");
+					$done({body: "ok"});
+				});
+			});
+		`, nulSize), Invocation{HTTPClient: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Body == nil || string(result.Body.Bytes()) != "ok" {
+			t.Fatalf("unexpected result: %#v", result)
+		}
+	})
 }

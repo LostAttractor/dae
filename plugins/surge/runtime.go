@@ -11,7 +11,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"sync/atomic"
@@ -29,8 +28,6 @@ var runtimeWebBootstrap string
 
 //go:embed runtime_fetch.js
 var runtimeFetchBootstrap string
-
-var runtimeBootstrapSource = runtimeWebBootstrap + "\n" + runtimeFetchBootstrap + "\n" + runtimeBootstrap
 
 // Runtime shares its persistent store and recent notifications. Every Run creates a fresh
 // JavaScript context, so globals and callbacks never leak between requests.
@@ -104,20 +101,20 @@ type invocationJSON struct {
 	ArgumentSet bool              `json:"argumentSet"`
 	Binary      bool              `json:"binary"`
 	FullHeaders bool              `json:"fullHeaders"`
-	StoreKey    string            `json:"storeKey"`
 	StartTime   float64           `json:"startTime"`
 	SessionID   string            `json:"sessionID"`
 	Environment map[string]string `json:"environment"`
 }
 
 type messageJSON struct {
-	URL        string `json:"url"`
-	Method     string `json:"method"`
-	ID         string `json:"id"`
-	Headers    any    `json:"headers"`
-	Status     int    `json:"status"`
-	BodyBase64 []byte `json:"bodyBase64,omitempty"`
-	Trailers   any    `json:"trailers,omitempty"`
+	URL        string  `json:"url"`
+	Method     string  `json:"method"`
+	ID         string  `json:"id"`
+	Headers    any     `json:"headers"`
+	Status     int     `json:"status"`
+	Body       *string `json:"body,omitzero"`
+	BodyBase64 []byte  `json:"bodyBase64,omitempty"`
+	Trailers   any     `json:"trailers,omitempty"`
 }
 
 func scriptStoreKey(path string) string {
@@ -154,11 +151,16 @@ func (r *Runtime) Run(parent context.Context, source string, in Invocation) (res
 	if err != nil {
 		return nil, err
 	}
+	path := in.ScriptPath
+	if path == "" {
+		path = source
+	}
 	execution := &scriptExecution{
-		runtime: r, ctx: ctx, client: in.HTTPClient, timeout: timeout,
+		runtime: r, vm: vm, ctx: ctx, client: in.HTTPClient, timeout: timeout,
 		sessionID:  sessionID,
 		moduleName: in.ModuleName, scriptName: in.ScriptName, scriptType: in.ScriptType,
 		bodyMemory: in.BodyMemory, bodyLimit: in.BodyLimit, scope: in.Scope,
+		defaultStoreKey: scriptStoreKey(path),
 	}
 	defer func() {
 		contextErr := ctx.Err()
@@ -180,40 +182,38 @@ func (r *Runtime) Run(parent context.Context, source string, in Invocation) (res
 	if err := vm.SetHostFunc(execution.hostCall); err != nil {
 		return nil, err
 	}
-	path := in.ScriptPath
-	if path == "" {
-		path = source
+	if err := vm.SetBinaryHostFunc(execution.hostCallBinary); err != nil {
+		return nil, err
 	}
-	reqMsg := runtimeMessage(in.Request, in.FullHeaderMode)
-	respMsg := runtimeMessage(in.Response, in.FullHeaderMode)
+	reqMsg, reqBin := runtimeMessage(in.Request, in.FullHeaderMode, in.BinaryBodyMode, in.BodyLimit)
+	respMsg, respBin := runtimeMessage(in.Response, in.FullHeaderMode, in.BinaryBodyMode, in.BodyLimit)
 	input, err := jsonv2.Marshal(invocationJSON{
 		Domain: in.Domain, CronExp: in.CronExp, Trigger: in.Trigger,
 		Request: reqMsg, Response: respMsg,
 		Name: in.ScriptName, Type: in.ScriptType, Argument: in.Argument,
 		ArgumentSet: in.ArgumentSet || in.Argument != "",
 		Binary:      in.BinaryBodyMode, FullHeaders: in.FullHeaderMode,
-		StoreKey:  scriptStoreKey(path),
 		StartTime: float64(started.UnixMilli()) / 1000, SessionID: sessionID,
 		Environment: r.environment,
 	}, jsontext.AllowInvalidUTF8(true))
 	if err != nil {
 		return nil, err
 	}
-	if err := vm.SetInputJSON(input); err != nil {
-		return nil, fmt.Errorf("initialize Surge script input: %w", err)
-	}
-	if err := vm.Bootstrap(); err != nil {
-		return nil, fmt.Errorf("initialize Surge script: %w", err)
-	}
-	if err := vm.Eval(source); err != nil {
-		return nil, fmt.Errorf("execute Surge script %q: %w", in.ScriptName, err)
+	if err := vm.RunScript(vmRunInput{
+		InputJSON:    input,
+		RequestBody:  reqBin,
+		ResponseBody: respBin,
+		Source:       source,
+		ScriptName:   in.ScriptName,
+	}); err != nil {
+		return nil, err
 	}
 	return execution.waitResult(vm)
 }
 
-func runtimeMessage(m *Message, fullHeaders bool) *messageJSON {
+func runtimeMessage(m *Message, fullHeaders, binaryMode bool, bodyLimit int64) (*messageJSON, []byte) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	msg := &messageJSON{
 		URL:      m.URL,
@@ -223,8 +223,19 @@ func runtimeMessage(m *Message, fullHeaders bool) *messageJSON {
 		Status:   m.Status,
 		Trailers: runtimeTrailers(m.Trailers, fullHeaders),
 	}
-	msg.BodyBase64 = m.Body
-	return msg
+	if len(m.Body) == 0 {
+		return msg, nil
+	}
+	if binaryMode {
+		return msg, m.Body
+	}
+	if textBodyNeedsBase64(m.Body, bodyLimit) {
+		msg.BodyBase64 = m.Body
+		return msg, nil
+	}
+	text, _ := decodeUTF8Bytes(m.Body, false, false)
+	msg.Body = &text
+	return msg, nil
 }
 
 func populatedTrailers(trailers http.Header) http.Header {

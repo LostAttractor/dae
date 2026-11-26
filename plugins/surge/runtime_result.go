@@ -16,7 +16,11 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
-func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *Result, err error) {
+func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (*Result, error) {
+	return decodeScriptResultWithBinary(data, nil, "", budget, limit)
+}
+
+func decodeScriptResultWithBinary(data, bin []byte, binTarget string, budget *membuffer.Budget, limit int64) (_ *Result, err error) {
 	var raw struct {
 		DNSResult
 		URL        *string        `json:"url"`
@@ -48,7 +52,12 @@ func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *
 			r.Close()
 		}
 	}()
-	if raw.Body != nil || raw.Binary != nil {
+	if binTarget == "body" {
+		r.Body, err = copyScriptBinaryBody(bin, limit, budget)
+		if err != nil {
+			return nil, err
+		}
+	} else if raw.Body != nil || raw.Binary != nil {
 		r.Body, err = readScriptBody(raw.Body, raw.Binary, limit, budget)
 		if err != nil {
 			return nil, err
@@ -61,7 +70,12 @@ func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *
 		}
 	}
 	if len(raw.Response) > 0 && string(raw.Response) != "null" {
-		r.Response, err = decodeScriptResult(raw.Response, budget, limit)
+		var nestedBin []byte
+		var nestedTarget string
+		if binTarget == "response" {
+			nestedBin, nestedTarget = bin, "body"
+		}
+		r.Response, err = decodeScriptResultWithBinary(raw.Response, nestedBin, nestedTarget, budget, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -76,6 +90,19 @@ func canonicalizeHeaders(header http.Header) {
 			delete(header, name)
 		}
 	}
+}
+
+func copyScriptBinaryBody(bin []byte, limit int64, budget *membuffer.Budget) (*membuffer.View, error) {
+	if limit <= 0 || limit >= int64(math.MaxInt) {
+		return nil, membuffer.ErrInvalidLimit
+	}
+	if int64(len(bin)) > limit {
+		return nil, membuffer.ErrTooLarge
+	}
+	if budget == nil {
+		return nil, membuffer.ErrBudgetRequired
+	}
+	return membuffer.Copy(bin, budget)
 }
 
 func readScriptBody(text, binary *string, limit int64, budget *membuffer.Budget) (*membuffer.View, error) {
