@@ -15,6 +15,7 @@ import (
 type tcpRelay struct {
 	lConn  net.Conn
 	rConn  net.Conn
+	src    netip.AddrPort
 	dst    netip.AddrPort
 	domain string
 
@@ -75,7 +76,7 @@ func (r *tcpRelay) runMITM() error {
 		_ = r.lConn.Close()
 	})
 	defer stop()
-	return r.mitm.admission.ServeConn(r.lConn, plugin.Flow{Host: r.domain, Port: r.dst.Port(), SourceMAC: r.deviceMAC, SourceOrigin: r.sourceOrigin}, mitmPlannerWithLease(r.mitm.planner, lease))
+	return r.mitm.admission.ServeConn(r.lConn, plugin.Flow{Host: r.domain, Port: r.dst.Port(), Source: r.src, Destination: r.dst, SourceMAC: r.deviceMAC, SourceOrigin: r.sourceOrigin}, mitmPlannerWithLease(r.mitm.planner, lease))
 }
 
 // copyTCP coordinates the two copy workers independently of their copy method.

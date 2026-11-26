@@ -46,8 +46,18 @@ func (a *Admission) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlan
 		return err
 	}
 	defer h.untrack(original)
-	flow.Source, _ = netip.ParseAddrPort(conn.RemoteAddr().String())
-	flow.Destination, _ = netip.ParseAddrPort(conn.LocalAddr().String())
+	if !flow.Source.IsValid() && conn.RemoteAddr() != nil {
+		flow.Source, _ = netip.ParseAddrPort(conn.RemoteAddr().String())
+	}
+	if !flow.Destination.IsValid() && conn.LocalAddr() != nil {
+		flow.Destination, _ = netip.ParseAddrPort(conn.LocalAddr().String())
+	}
+	if flow.Source.IsValid() {
+		flow.Source = netip.AddrPortFrom(flow.Source.Addr().Unmap(), flow.Source.Port())
+	}
+	if flow.Destination.IsValid() {
+		flow.Destination = netip.AddrPortFrom(flow.Destination.Addr().Unmap(), flow.Destination.Port())
+	}
 	diagnostic := false
 	for _, scope := range h.diagnosticScopes {
 		if scope.Match(host, port) {

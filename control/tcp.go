@@ -111,7 +111,7 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 			policyLease = dialOption.PolicyLease
 		}
 		return &tcpRelay{
-			lConn: sniffer, dst: dst, domain: host,
+			lConn: sniffer, src: src, dst: dst, domain: host,
 			activity:     observe,
 			mitm:         intercepted,
 			deviceMAC:    routingResult.Mac,

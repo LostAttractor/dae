@@ -3,6 +3,7 @@
 package mitm
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 
@@ -215,5 +217,76 @@ func TestMITMForwardingIgnoresRequestContextHTTPInsecure(t *testing.T) {
 	handler.ServeHTTP(w, httptest.NewRequest("GET", "https://untrusted.example/mitm-with-insecure-ctx", nil))
 	if w.Code != http.StatusBadGateway || upstreamHits.Load() != hitsAfterAux {
 		t.Fatalf("MITM request after aux insecure succeeded: status=%d hits=%d->%d", w.Code, hitsAfterAux, upstreamHits.Load())
+	}
+}
+
+type addrConn struct {
+	net.Conn
+	local, remote net.Addr
+}
+
+func (c addrConn) LocalAddr() net.Addr  { return c.local }
+func (c addrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestTCPServeConnPopulatesAndUnmapsFlowAddresses(t *testing.T) {
+	mappedSrc := netip.MustParseAddrPort("[::ffff:192.0.2.10]:50000")
+	mappedDst := netip.MustParseAddrPort("[::ffff:198.51.100.20]:80")
+	wantSrc := netip.MustParseAddrPort("192.0.2.10:50000")
+	wantDst := netip.MustParseAddrPort("198.51.100.20:80")
+
+	for _, tc := range []struct {
+		name string
+		flow plugin.Flow
+	}{
+		{
+			name: "prepopulated_mapped",
+			flow: plugin.Flow{Host: "example.test", Port: 80, Source: mappedSrc, Destination: mappedDst},
+		},
+		{
+			name: "fallback_conn_addrs",
+			flow: plugin.Flow{Host: "example.test", Port: 80},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCh := make(chan plugin.Flow, 1)
+			capture := &testPlugin{
+				plan: plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: plugin.Scope{{Host: "example.test", Ports: []uint16{80}}}}}},
+				wrap: func(flow plugin.Flow, _ plugin.Handler) plugin.Handler {
+					return func(e *plugin.Exchange) (*plugin.Response, error) {
+						gotCh <- flow
+						return e.NewResponse(response("ok")), nil
+					}
+				},
+			}
+			host := testHost(t, Options{Authority: &localca.Authority{}}, Instance{ID: "capture", Type: "test", Plugin: capture, Plan: capture.plan})
+			serverSide, clientSide := net.Pipe()
+			wrapped := addrConn{
+				Conn:   serverSide,
+				remote: net.TCPAddrFromAddrPort(mappedSrc),
+				local:  net.TCPAddrFromAddrPort(mappedDst),
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- host.ServeConn(wrapped, tc.flow, nil)
+			}()
+			_, err := io.WriteString(clientSide, "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(clientSide), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			clientSide.Close()
+			if err := <-done; err != nil {
+				t.Fatalf("ServeConn: %v", err)
+			}
+			got := <-gotCh
+			if got.Source != wantSrc || got.Destination != wantDst {
+				t.Fatalf("flow addresses = (%v, %v), want (%v, %v)", got.Source, got.Destination, wantSrc, wantDst)
+			}
+		})
 	}
 }
