@@ -7,11 +7,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
-	"encoding/json"
+	"encoding/hex"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
@@ -35,6 +40,8 @@ type Runtime struct {
 	environment   map[string]string
 	notifications notificationHistory
 	backend       *runtimeBackend
+	sessionPrefix string
+	sessionSeq    atomic.Uint64
 }
 
 // NewRuntime prepares storage and backend settings without starting workers.
@@ -66,7 +73,13 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{opts: opts, data: data, environment: scriptEnvironment(), backend: backend}, nil
+	return &Runtime{
+		opts:          opts,
+		data:          data,
+		environment:   scriptEnvironment(),
+		backend:       backend,
+		sessionPrefix: rand.Text()[:8],
+	}, nil
 }
 
 // Warm initializes one reusable worker without executing user scripts.
@@ -79,13 +92,49 @@ func (r *Runtime) Close() error {
 	return nil
 }
 
+type invocationJSON struct {
+	Domain      string            `json:"domain"`
+	CronExp     string            `json:"cronexp"`
+	Trigger     string            `json:"trigger,omitempty"`
+	Request     *messageJSON      `json:"request,omitempty"`
+	Response    *messageJSON      `json:"response,omitempty"`
+	Name        string            `json:"name"`
+	Type        string            `json:"type"`
+	Argument    string            `json:"argument"`
+	ArgumentSet bool              `json:"argumentSet"`
+	Binary      bool              `json:"binary"`
+	FullHeaders bool              `json:"fullHeaders"`
+	StoreKey    string            `json:"storeKey"`
+	StartTime   float64           `json:"startTime"`
+	SessionID   string            `json:"sessionID"`
+	Environment map[string]string `json:"environment"`
+}
+
+type messageJSON struct {
+	URL        string `json:"url"`
+	Method     string `json:"method"`
+	ID         string `json:"id"`
+	Headers    any    `json:"headers"`
+	Status     int    `json:"status"`
+	BodyBase64 []byte `json:"bodyBase64,omitempty"`
+	Trailers   any    `json:"trailers,omitempty"`
+}
+
+func scriptStoreKey(path string) string {
+	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(path), len(path)))
+	var buf [len("/script/") + 64]byte
+	copy(buf[:], "/script/")
+	hex.Encode(buf[len("/script/"):], sum[:])
+	return string(buf[:])
+}
+
 // Run executes source with a wall-clock budget shared by synchronous code,
 // promise jobs, timers, and HTTP requests. Scripts receive the Surge host bridge
 // without Node globals, QuickJS std/os helpers, or native module loaders.
 // The caller supplies a body budget and limit, and closes the returned Result.
 func (r *Runtime) Run(parent context.Context, source string, in Invocation) (result *Result, err error) {
 	started := time.Now()
-	sessionID := rand.Text()[:12]
+	sessionID := r.sessionPrefix + strconv.FormatUint(r.sessionSeq.Add(1), 36)
 	timeout := r.opts.Timeout
 	if in.Timeout > 0 {
 		timeout = in.Timeout
@@ -135,16 +184,18 @@ func (r *Runtime) Run(parent context.Context, source string, in Invocation) (res
 	if path == "" {
 		path = source
 	}
-	input, err := json.Marshal(map[string]any{
-		"domain": in.Domain, "cronexp": in.CronExp, "trigger": in.Trigger,
-		"request": runtimeMessage(in.Request, in.FullHeaderMode), "response": runtimeMessage(in.Response, in.FullHeaderMode),
-		"name": in.ScriptName, "type": in.ScriptType, "argument": in.Argument,
-		"argumentSet": in.ArgumentSet || in.Argument != "",
-		"binary":      in.BinaryBodyMode, "fullHeaders": in.FullHeaderMode,
-		"storeKey":  fmt.Sprintf("/script/%x", sha256.Sum256([]byte(path))),
-		"startTime": float64(started.UnixMilli()) / 1000, "sessionID": sessionID,
-		"environment": r.environment,
-	})
+	reqMsg := runtimeMessage(in.Request, in.FullHeaderMode)
+	respMsg := runtimeMessage(in.Response, in.FullHeaderMode)
+	input, err := jsonv2.Marshal(invocationJSON{
+		Domain: in.Domain, CronExp: in.CronExp, Trigger: in.Trigger,
+		Request: reqMsg, Response: respMsg,
+		Name: in.ScriptName, Type: in.ScriptType, Argument: in.Argument,
+		ArgumentSet: in.ArgumentSet || in.Argument != "",
+		Binary:      in.BinaryBodyMode, FullHeaders: in.FullHeaderMode,
+		StoreKey:  scriptStoreKey(path),
+		StartTime: float64(started.UnixMilli()) / 1000, SessionID: sessionID,
+		Environment: r.environment,
+	}, jsontext.AllowInvalidUTF8(true))
 	if err != nil {
 		return nil, err
 	}
@@ -160,18 +211,20 @@ func (r *Runtime) Run(parent context.Context, source string, in Invocation) (res
 	return execution.waitResult(vm)
 }
 
-func runtimeMessage(m *Message, fullHeaders bool) any {
+func runtimeMessage(m *Message, fullHeaders bool) *messageJSON {
 	if m == nil {
 		return nil
 	}
-	v := map[string]any{"url": m.URL, "method": m.Method, "id": m.ID, "headers": runtimeHeaders(m.Headers, fullHeaders), "status": m.Status}
-	if len(m.Body) != 0 {
-		v["bodyBase64"] = m.Body // JSON encodes byte slices as base64.
+	msg := &messageJSON{
+		URL:      m.URL,
+		Method:   m.Method,
+		ID:       m.ID,
+		Headers:  runtimeHeaders(m.Headers, fullHeaders),
+		Status:   m.Status,
+		Trailers: runtimeTrailers(m.Trailers, fullHeaders),
 	}
-	if trailers := runtimeTrailers(m.Trailers, fullHeaders); trailers != nil {
-		v["trailers"] = trailers
-	}
-	return v
+	msg.BodyBase64 = m.Body
+	return msg
 }
 
 func populatedTrailers(trailers http.Header) http.Header {

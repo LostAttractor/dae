@@ -4,7 +4,8 @@ package surge
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -18,31 +19,30 @@ import (
 func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *Result, err error) {
 	var raw struct {
 		DNSResult
-		URL        *string         `json:"url"`
-		Headers    http.Header     `json:"headers"`
-		Trailers   http.Header     `json:"trailers"`
-		H2Trailers http.Header     `json:"h2_trailers"`
-		Body       *string         `json:"body"`
-		Binary     *string         `json:"bodyBase64"`
-		Status     *int            `json:"status"`
-		Response   json.RawMessage `json:"response"`
-		Abort      bool            `json:"abort"`
+		URL        *string        `json:"url"`
+		Headers    http.Header    `json:"headers"`
+		Trailers   http.Header    `json:"trailers"`
+		H2Trailers http.Header    `json:"h2_trailers"`
+		Body       *string        `json:"body"`
+		Binary     *string        `json:"bodyBase64"`
+		Status     *int           `json:"status"`
+		Response   jsontext.Value `json:"response"`
+		Abort      bool           `json:"abort"`
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := jsonv2.Unmarshal(data, &raw,
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+		jsonv2.MatchCaseInsensitiveNames(true),
+	); err != nil {
 		return nil, fmt.Errorf("invalid $done result: %w", err)
 	}
-	if raw.Trailers == nil {
-		raw.Trailers = raw.H2Trailers
+	trailers := raw.Trailers
+	if trailers == nil {
+		trailers = raw.H2Trailers
 	}
-	for _, header := range []http.Header{raw.Headers, raw.Trailers} {
-		for name, values := range header {
-			if canonical := http.CanonicalHeaderKey(name); canonical != name {
-				header[canonical] = append(header[canonical], values...)
-				delete(header, name)
-			}
-		}
-	}
-	r := &Result{DNS: raw.DNSResult, URL: raw.URL, Headers: raw.Headers, Trailers: raw.Trailers, Abort: raw.Abort}
+	canonicalizeHeaders(raw.Headers)
+	canonicalizeHeaders(trailers)
+	r := &Result{DNS: raw.DNSResult, URL: raw.URL, Headers: raw.Headers, Trailers: trailers, Abort: raw.Abort}
 	defer func() {
 		if err != nil {
 			r.Close()
@@ -61,13 +61,21 @@ func decodeScriptResult(data []byte, budget *membuffer.Budget, limit int64) (_ *
 		}
 	}
 	if len(raw.Response) > 0 && string(raw.Response) != "null" {
-		var err error
 		r.Response, err = decodeScriptResult(raw.Response, budget, limit)
 		if err != nil {
 			return nil, err
 		}
 	}
 	return r, nil
+}
+
+func canonicalizeHeaders(header http.Header) {
+	for name, values := range header {
+		if canonical := http.CanonicalHeaderKey(name); canonical != name {
+			header[canonical] = append(header[canonical], values...)
+			delete(header, name)
+		}
+	}
 }
 
 func readScriptBody(text, binary *string, limit int64, budget *membuffer.Budget) (*membuffer.View, error) {
@@ -81,7 +89,7 @@ func readScriptBody(text, binary *string, limit int64, budget *membuffer.Budget)
 		encoded := *binary
 		if size, ok := scriptBase64Size(encoded); ok && int64(size) <= limit {
 			view, err := membuffer.FillExact(size, budget, func(dst []byte) error {
-				n, err := base64.StdEncoding.Decode(dst, []byte(encoded))
+				n, err := base64.StdEncoding.Decode(dst, unsafeBytes(encoded))
 				if err != nil {
 					return err
 				}

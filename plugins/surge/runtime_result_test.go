@@ -5,7 +5,10 @@ package surge
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -182,4 +185,116 @@ func TestScriptResultTextDeniesOnce(t *testing.T) {
 	if status := budget.Status(); status.Used != 0 || status.Denied != 1 {
 		t.Fatal(status)
 	}
+}
+
+func TestRuntimeJSONBoundaryInvalidUTF8Headers(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	client := &http.Client{Transport: runtimeRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Status:     "200 OK",
+			Header:     http.Header{"X-Bad-Utf8": {"cb\xffend"}},
+			Body:       io.NopCloser(strings.NewReader("ok")),
+		}, nil
+	})}
+	for _, fullHeaders := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fullHeaders=%t", fullHeaders), func(t *testing.T) {
+			result, err := r.Run(t.Context(), fmt.Sprintf(`
+				const getHeader = (h, name) => Array.isArray(h)
+					? h.find(e => e.field.toLowerCase() === name.toLowerCase())?.value
+					: h[name];
+				const reqVal = getHeader($request.headers, "X-Req-Bad");
+				const respVal = getHeader($response.headers, "X-Resp-Bad");
+				if (reqVal !== "req\ufffdend" || respVal !== "resp\ufffdend") {
+					throw Error("unexpected sanitized message headers: " + JSON.stringify({reqVal, respVal}));
+				}
+				$httpClient.get({url: "https://example.test/", "full-header-mode": %t}, (error, response, data) => {
+					if (error) throw Error(error);
+					const cbVal = getHeader(response.headers, "X-Bad-Utf8");
+					if (cbVal !== "cb\ufffdend" || data !== "ok") {
+						throw Error("unexpected sanitized callback header: " + JSON.stringify({cbVal, data}));
+					}
+					$done({body: reqVal + "|" + respVal + "|" + cbVal});
+				});
+			`, fullHeaders), Invocation{
+				FullHeaderMode: fullHeaders,
+				HTTPClient:     client,
+				Request: &Message{
+					URL:     "https://example.test/",
+					Method:  "GET",
+					Headers: http.Header{"X-Req-Bad": {"req\xffend"}},
+				},
+				Response: &Message{
+					Status:  200,
+					Headers: http.Header{"X-Resp-Bad": {"resp\xffend"}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "req\ufffdend|resp\ufffdend|cb\ufffdend"
+			if result.Body == nil || string(result.Body.Bytes()) != want {
+				t.Fatalf("body = %q, want %q", result.Body.Bytes(), want)
+			}
+		})
+	}
+}
+
+func TestRuntimeJSONBoundaryLoneSurrogates(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	t.Run("http body and headers", func(t *testing.T) {
+		result, err := r.Run(t.Context(), `
+			const hi = "😀".slice(0, 1);
+			const lo = "😀".slice(1, 2);
+			$done({
+				body: "a" + hi + "b" + lo + "c",
+				headers: {"X-Surrogate": hi},
+				response: {status: 200, body: lo + hi}
+			});
+		`, Invocation{ScriptType: "http-response"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Body == nil || string(result.Body.Bytes()) != "a\ufffdb\ufffdc" {
+			t.Fatalf("body = %q, want %q", result.Body.Bytes(), "a\ufffdb\ufffdc")
+		}
+		if got := result.Headers.Get("X-Surrogate"); got != "\ufffd" {
+			t.Fatalf("header = %q, want %q", got, "\ufffd")
+		}
+		if result.Response == nil || result.Response.Body == nil || string(result.Response.Body.Bytes()) != "\ufffd\ufffd" {
+			t.Fatalf("nested response body = %#v", result.Response)
+		}
+	})
+
+}
+
+func TestRuntimeJSONBoundaryDNSCaseInsensitiveFields(t *testing.T) {
+	r := testRuntime(t, RuntimeOptions{})
+	t.Run("address and TTL", func(t *testing.T) {
+		result, err := r.Run(t.Context(), `$done({Address: "1.2.3.4", TTL: 60});`, Invocation{
+			ScriptType: "dns",
+			Domain:     "example.test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.DNS.Address != "1.2.3.4" || result.DNS.TTL == nil || *result.DNS.TTL != 60 {
+			t.Fatalf("DNS result = %+v", result.DNS)
+		}
+	})
+	t.Run("addresses server servers TTL", func(t *testing.T) {
+		result, err := r.Run(t.Context(), `$done({Addresses: ["1.1.1.1", "2606:4700:4700::1111"], Server: "8.8.8.8", Servers: ["9.9.9.9"], TTL: 120});`, Invocation{
+			ScriptType: "dns",
+			Domain:     "example.test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAddrs := []string{"1.1.1.1", "2606:4700:4700::1111"}
+		wantServers := []string{"9.9.9.9"}
+		if !slices.Equal(result.DNS.Addresses, wantAddrs) || result.DNS.Server != "8.8.8.8" ||
+			!slices.Equal(result.DNS.Servers, wantServers) || result.DNS.TTL == nil || *result.DNS.TTL != 120 {
+			t.Fatalf("DNS result = %+v", result.DNS)
+		}
+	})
 }

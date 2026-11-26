@@ -126,11 +126,11 @@ type Result struct {
 }
 
 type DNSResult struct {
-	Address   string   `json:"address"`
-	Addresses []string `json:"addresses"`
-	Server    string   `json:"server"`
-	Servers   []string `json:"servers"`
-	TTL       *uint32  `json:"ttl"`
+	Address   string   `json:"address,case:ignore"`
+	Addresses []string `json:"addresses,case:ignore"`
+	Server    string   `json:"server,case:ignore"`
+	Servers   []string `json:"servers,case:ignore"`
+	TTL       *uint32  `json:"ttl,case:ignore"`
 }
 
 type RuntimeOptions struct {
