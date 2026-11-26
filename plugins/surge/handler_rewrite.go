@@ -46,19 +46,28 @@ func (e *Engine) matchScript(kind string, request *http.Request) (*Module, *Scri
 // Runtime matching and diagnostics use the same URL aliases. SNI carries no
 // port, so its alias retains the request URL's explicit destination port.
 func scriptMatchURLs(target *url.URL, host, sni string) []string {
-	urls := []string{target.String()}
+	return appendScriptMatchURLs(make([]string, 0, 3), target, target.String(), host, sni)
+}
+
+func appendScriptMatchURLs(urls []string, target *url.URL, rawURL, host, sni string) []string {
+	urls = append(urls, rawURL)
+	var hostAlias string
 	if host != "" && host != target.Host {
+		hostAlias = host
 		alias := target.Clone()
-		alias.Host = host
+		alias.Host = hostAlias
 		urls = append(urls, alias.String())
 	}
 	if sni != "" {
-		alias := target.Clone()
-		alias.Host = sni
+		sniHost := sni
 		if port := target.Port(); port != "" {
-			alias.Host = net.JoinHostPort(sni, port)
+			sniHost = net.JoinHostPort(sni, port)
 		}
-		urls = append(urls, alias.String())
+		if sniHost != target.Host && sniHost != hostAlias {
+			alias := target.Clone()
+			alias.Host = sniHost
+			urls = append(urls, alias.String())
+		}
 	}
 	return urls
 }

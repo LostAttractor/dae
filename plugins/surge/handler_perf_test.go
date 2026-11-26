@@ -5,8 +5,10 @@ package surge
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,27 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 	dns "github.com/miekg/dns"
 )
+
+func TestScriptMatchURLsDeduplicatesSNI(t *testing.T) {
+	u, err := url.Parse("https://api.example.com/v1/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scriptMatchURLs(u, "api.example.com", "api.example.com"); !slices.Equal(got, []string{"https://api.example.com/v1/feed"}) {
+		t.Fatalf("duplicate URLs for normal HTTPS: %v", got)
+	}
+
+	uPort, err := url.Parse("https://192.0.2.1:8443/v1/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scriptMatchURLs(uPort, "api.example.com:8443", "api.example.com"); !slices.Equal(got, []string{"https://192.0.2.1:8443/v1/feed", "https://api.example.com:8443/v1/feed"}) {
+		t.Fatalf("unexpected URLs when Host and SNI match: %v", got)
+	}
+	if got := scriptMatchURLs(uPort, "host.example.com:8443", "sni.example.com"); !slices.Equal(got, []string{"https://192.0.2.1:8443/v1/feed", "https://host.example.com:8443/v1/feed", "https://sni.example.com:8443/v1/feed"}) {
+		t.Fatalf("missing distinct Host/SNI aliases: %v", got)
+	}
+}
 
 func TestDNSHostIndexPriorityAndLookup(t *testing.T) {
 	dir := t.TempDir()
