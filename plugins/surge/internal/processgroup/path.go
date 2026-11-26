@@ -207,5 +207,13 @@ func poolParent(root, current string) (string, error) {
 		if path == root {
 			return "", fmt.Errorf("%w: cgroup mount root %s has no delegated memory controller", ErrUnavailable, path)
 		}
+		// Placing a worker above a capped group would bypass that group's limit.
+		limit, err := os.ReadFile(filepath.Join(path, "memory.max"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("read memory limit in %s: %w", path, err)
+		}
+		if err == nil && strings.TrimSpace(string(limit)) != "max" {
+			return "", fmt.Errorf("%w: placing a worker above %s would bypass its memory.max", ErrUnavailable, path)
+		}
 	}
 }

@@ -116,7 +116,7 @@ Node.js 优先使用可写且已委派 `memory` 控制器的 cgroup v2。缺少�
 内核没有 swap 支持时，worker 和池的 RAM 硬限额依然生效。降级模式下，超时和关闭会终止 worker 的进程组，包括 `node_path` 包装器派生并留在该组的子进程。包装器可以用 `exec node` 启动 Node，使 RSS/PSS 直接采样 Node 进程。
 
 - **计账口径**：父池多出的 1 份余量用于吸收退出进程尚未释放的内核计账，避免槽位复用被迫等待。限额涵盖 V8 堆、ArrayBuffer、原生分配和计入 cgroup 的内核内存（不等同于 RSS/PSS，也不含 dae 宿主桥接缓冲；固定运行时余量需按目标 Node 版本与负载校准）。各实例（包括重载期间并存的新旧代际）各自拥有独立父池额度。
-- **委派**：要启用 worker 和进程池限额，可将 dae 启动在叶子组中，父组需已委派、可写，并为子组开启 `memory`。仓库提供的 systemd unit 使用 `Delegate=memory` 和 `DelegateSubgroup=daemon`（需要 **systemd 254+**）。OpenWrt 的 procd 等进程管理器也可由启动脚本准备同样的 cgroup 布局。worker 留在所属服务的 cgroup 内，服务内存上限仍覆盖 dae、所有 worker 及重载重叠期。
+- **委派**：要启用 worker 和进程池限额，可将 dae 启动在叶子组中，父组需已委派、可写，并为子组开启 `memory`。将共享内存上限设置在父组，覆盖 dae、所有 worker 及重载重叠期。如果使用该父组会绕过某个 cgroup 的 `memory.max` 硬限额，dae 会将委派视为不可用。仓库提供的 systemd unit 使用 `Delegate=memory` 和 `DelegateSubgroup=daemon`（需要 **systemd 254+**）。OpenWrt 的 procd 等进程管理器也可由启动脚本准备同样的 cgroup 布局。
 - **有委派时的生命周期与 OOM**：worker 创建时直接进入独立 worker cgroup；回收时终止组内进程、等待退出并删除 cgroup。若清理失败，进程池保留所有权并在后台重试，期间暂停接单，清理完成后恢复（已进入最终关闭的池不恢复）。内核 OOM kill 会作为明确的脚本执行错误返回（可能由 worker、祖先组限额或整机内存压力触发），故障进程及其后代回收后才会重建替代进程。
 - **状态与指标**：`dae plugins surge status` 和 `dae plugins status --verbose` 展示进程池忙闲数、容量、启动/复用/回收/失败计数、RSS/PSS 以及 cgroup 当前/峰值/上限/OOM 次数与采样年龄。内存每 5 秒后台采样并缓存，与 Prometheus（`dae_plugin_surge_nodejs_*`，见[指标说明（英文）](../../en/configuration/metrics.md#surge)）共用；查询只读缓存。未采样不代表零占用，PSS 比直接加总 RSS 更能反映池内存。启动探测使用独立临时池不计入业务计数，准备期保留的预热进程计入业务启动，实例关闭不计入失败或空闲回收。
 

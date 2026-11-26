@@ -140,6 +140,57 @@ func TestPoolParentRejectsInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestPoolParentPreservesMemoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, current, limited string
+		unavailable            bool
+	}{
+		{"limited-daemon-leaf", "daemon", "daemon", true},
+		{"limited-intermediate", "router/daemon", "router", true},
+		{"limited-parent", "router/daemon", ".", false},
+		{"unlimited-nested", "router/daemon", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			parent := filepath.Join(root, "parent")
+			current := filepath.Join(parent, tc.current)
+			if err := os.MkdirAll(current, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for path := current; ; path = filepath.Dir(path) {
+				var controllers []byte
+				if path == parent {
+					controllers = []byte("memory\n")
+				}
+				if err := os.WriteFile(filepath.Join(path, "cgroup.subtree_control"), controllers, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if path == parent {
+					break
+				}
+			}
+			child, _, _ := strings.Cut(tc.current, "/")
+			if err := os.WriteFile(filepath.Join(parent, child, "memory.max"), []byte("max\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			limitPath := filepath.Join(parent, tc.limited)
+			if tc.limited != "" {
+				if err := os.WriteFile(filepath.Join(limitPath, "memory.max"), []byte("134217728\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := poolParent(root, current)
+			if tc.unavailable {
+				if got != "" || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), limitPath) {
+					t.Fatalf("crossed cgroup limit in %s: parent=%q err=%v", limitPath, got, err)
+				}
+			} else if err != nil || got != parent {
+				t.Fatalf("parent=%q, err=%v, want %q", got, err, parent)
+			}
+		})
+	}
+}
+
 func TestPoolParentDelegationBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name, unit, current, controllers string
