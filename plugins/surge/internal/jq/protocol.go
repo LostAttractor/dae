@@ -29,7 +29,6 @@ var ErrExpression = errors.New("Surge jq expression failed")
 type frame struct {
 	Magic      uint32
 	Status     uint32
-	Generation uint64
 	Job        uint64
 	Expression uint32
 	Body       uint32

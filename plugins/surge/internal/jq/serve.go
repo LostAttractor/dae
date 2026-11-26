@@ -78,7 +78,7 @@ func Serve(input io.Reader, output io.Writer) error {
 			return err
 		}
 		result, err := evaluate(&cache, string(expression), body, int64(request.Limit), request.Validate != 0)
-		response := frame{Magic: frameMagic, Generation: request.Generation, Job: request.Job, Status: statusOK}
+		response := frame{Magic: frameMagic, Job: request.Job, Status: statusOK}
 		var data []byte
 		if err != nil {
 			response.Status = statusError

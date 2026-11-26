@@ -175,6 +175,9 @@ func TestPoolIsolationAndRecovery(t *testing.T) {
 		if len(pool.idle) != 0 || workerGroups(t, pool) != 0 {
 			t.Fatal("failed worker was not removed")
 		}
+		if cap(pool.idle) != 0 && pool.idle[:1][0] != nil {
+			t.Fatal("idle slice retained the failed worker")
+		}
 		result, err = pool.Apply(t.Context(), ".", []byte(`{}`), 1024, budget)
 		if err != nil {
 			t.Fatal("worker did not recover", err)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,7 @@ type Pool struct {
 	slots    chan struct{}
 	queue    chan struct{}
 	mu       sync.Mutex
-	idle     []*worker
+	idle     []*processgroup.Process
 	jobs     sync.WaitGroup
 	sequence atomic.Uint64
 	closed   chan struct{} // closed once the last release finishes close
@@ -168,10 +169,10 @@ func (p *Pool) run(parent context.Context, expression string, body []byte, limit
 		return nil, err
 	}
 	p.mu.Lock()
-	var w *worker
-	if len(p.idle) != 0 {
-		w = p.idle[len(p.idle)-1]
-		p.idle = p.idle[:len(p.idle)-1]
+	var w *processgroup.Process
+	if last := len(p.idle) - 1; last >= 0 {
+		w = p.idle[last]
+		p.idle = slices.Delete(p.idle, last, len(p.idle))
 	}
 	p.mu.Unlock()
 	if w == nil {
@@ -195,7 +196,7 @@ func (p *Pool) run(parent context.Context, expression string, body []byte, limit
 			err = fmt.Errorf("jq worker: %w", errors.Join(processgroup.ErrOOMKilled, err))
 		}
 	}()
-	request := frame{Magic: frameMagic, Generation: w.generation, Job: p.sequence.Add(1), Expression: uint32(len(expression)), Body: uint32(len(body)), Limit: uint32(limit)}
+	request := frame{Magic: frameMagic, Job: p.sequence.Add(1), Expression: uint32(len(expression)), Body: uint32(len(body)), Limit: uint32(limit)}
 	if validate {
 		request.Validate = 1
 	}
@@ -212,7 +213,7 @@ func (p *Pool) run(parent context.Context, expression string, body []byte, limit
 	if err != nil {
 		return nil, fmt.Errorf("jq worker exited or returned an invalid frame: %w", err)
 	}
-	if response.Generation != request.Generation || response.Job != request.Job {
+	if response.Job != request.Job {
 		return nil, errors.New("stale jq worker result")
 	}
 	switch response.Status {
@@ -251,13 +252,7 @@ func (p *Pool) run(parent context.Context, expression string, body []byte, limit
 	}
 }
 
-type worker struct {
-	*processgroup.Process
-	generation uint64
-}
-
-func (p *Pool) start() (*worker, error) {
-	id := p.sequence.Add(1)
+func (p *Pool) start() (*processgroup.Process, error) {
 	// The installed path can point to a different image after deployment.
 	command := exec.Command("/proc/self/exe", "plugins", "surge", "__jq-worker")
 	command.Env = []string{"GOMAXPROCS=1", "GOMEMLIMIT=96MiB", "LANG=C.UTF-8"}
@@ -265,5 +260,5 @@ func (p *Pool) start() (*worker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start memory constrained jq worker: %w", err)
 	}
-	return &worker{Process: process, generation: id}, nil
+	return process, nil
 }
