@@ -234,9 +234,11 @@ func (o *DatReaderOptimizer) loadGeoSite(filename string, code string) (params [
 		if err := o.contextErr(); err != nil {
 			return nil, err
 		}
-		for _, item := range geoSite.Domain {
-			if err := o.contextErr(); err != nil {
-				return nil, err
+		for i, item := range geoSite.Domain {
+			if i&1023 == 0 {
+				if err := o.contextErr(); err != nil {
+					return nil, err
+				}
 			}
 			if attr != "" {
 				// Filter by attr.
@@ -279,6 +281,9 @@ func (o *DatReaderOptimizer) loadGeoSite(filename string, code string) (params [
 				})
 			}
 		}
+		if err := o.contextErr(); err != nil {
+			return nil, err
+		}
 		return params, nil
 	})
 }
@@ -308,9 +313,11 @@ func (o *DatReaderOptimizer) loadGeoIp(filename string, code string) (params []*
 		if geoIp.InverseMatch {
 			return nil, fmt.Errorf("not support inverse match yet")
 		}
-		for _, item := range geoIp.Cidr {
-			if err := o.contextErr(); err != nil {
-				return nil, err
+		for i, item := range geoIp.Cidr {
+			if i&1023 == 0 {
+				if err := o.contextErr(); err != nil {
+					return nil, err
+				}
 			}
 			ip, ok := netip.AddrFromSlice(item.Ip)
 			if !ok {
@@ -320,6 +327,9 @@ func (o *DatReaderOptimizer) loadGeoIp(filename string, code string) (params []*
 				Key: "",
 				Val: netip.PrefixFrom(ip, int(item.Prefix)).String(),
 			})
+		}
+		if err := o.contextErr(); err != nil {
+			return nil, err
 		}
 		return params, nil
 	})
@@ -367,10 +377,14 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 	// Many networks share the same data record. Decode each offset once, and
 	// only format prefixes for values actually referenced by the configuration.
 	records := make(map[uintptr]*mmdbNetworks)
+	var count int
 	for result := range db.Networks() {
-		if err := o.contextErr(); err != nil {
-			return nil, err
+		if count&1023 == 0 {
+			if err := o.contextErr(); err != nil {
+				return nil, err
+			}
 		}
+		count++
 		if err := result.Err(); err != nil {
 			return nil, err
 		}
@@ -390,6 +404,9 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 			records[offset] = networks
 		}
 		networks.prefixes = append(networks.prefixes, result.Prefix())
+	}
+	if err := o.contextErr(); err != nil {
+		return nil, err
 	}
 
 	fileCache := o.mmdbCaches[filePath]
@@ -454,8 +471,8 @@ func (o *DatReaderOptimizer) Optimize(rules []*config_parser.RoutingRule) ([]*co
 					return nil, err
 				}
 				newParams = append(newParams, params...)
-				f.Params = newParams
 			}
+			f.Params = newParams
 		}
 	}
 	return rules, nil
