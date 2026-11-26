@@ -92,14 +92,17 @@ func BenchmarkTCPReadFrames(b *testing.B) {
 				b.SetBytes(int64(len(buf)))
 				for b.Loop() {
 					refresh()
-					raw := &memoryConn{reader: bytes.NewReader(*wire.Load())}
-					var carrier net.Conn = raw
+					var carrier net.Conn
+					var raw *memoryConn
 					if loopback {
 						var err error
 						carrier, err = net.Dial("tcp", listener.Addr().String())
 						if err != nil {
 							b.Fatal(err)
 						}
+					} else {
+						raw = &memoryConn{reader: bytes.NewReader(*wire.Load())}
+						carrier = raw
 					}
 					conn := newClientForTest(b, carrier, key)
 					_, err := io.ReadFull(conn, buf)
@@ -107,7 +110,9 @@ func BenchmarkTCPReadFrames(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					reads += raw.reads
+					if raw != nil {
+						reads += raw.reads
+					}
 				}
 				if !loopback {
 					b.ReportMetric(float64(reads)/float64(b.N), "reads/op")
