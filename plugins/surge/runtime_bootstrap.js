@@ -7,6 +7,7 @@
   // encoding avoids building one temporary JS string for every three bytes.
   const toBase64 = Function.prototype.call.bind(Uint8Array.prototype.toBase64);
   const decodeBase64 = Uint8Array.fromBase64;
+  const jsonParse = JSON.parse;
   const jsonStringify = JSON.stringify;
   function fromBase64(text) {
     text = String(text).replace(/[\t\n\f\r ]/g, "");
@@ -243,27 +244,51 @@
     if (completed) return;
     host("done", JSON.stringify(input.type === "cron" || input.type === "generic" ? {} : input.type === "dns" ? value ?? {} : normalize(value)));
     completed = true;
+    intervalIDs.clear();
   };
   let sequence = 0;
   const callbacks = new Map();
-  function registerCallback(callback, operation, payload) {
+  const intervalIDs = new Set();
+  function registerCallback(callback, operation, payload, mode) {
     const id = ++sequence;
     callbacks.set(id, callback);
-    try { host(operation, String(id), payload); }
-    catch (error) { callbacks.delete(id); throw error; }
+    try {
+      if (mode !== undefined) host(operation, String(id), payload, mode);
+      else host(operation, String(id), payload);
+    } catch (error) {
+      callbacks.delete(id);
+      throw error;
+    }
     return id;
   }
   globalThis.__daeDispatch = (id, json) => {
     const callback = callbacks.get(id);
     if (!callback || completed) return;
-    callbacks.delete(id);
-    callback(JSON.parse(json));
+    if (!intervalIDs.has(id)) callbacks.delete(id);
+    callback(json === "null" ? null : jsonParse(json));
   };
+  function clearTimer(id) {
+    intervalIDs.delete(id);
+    callbacks.delete(id);
+    host("clear-timer", String(id));
+  }
   globalThis.setTimeout = (fn, ms = 0, ...args) => {
     if (typeof fn !== "function") throw new TypeError("setTimeout expects a function");
     return registerCallback(() => fn(...args), "timer", String(Math.max(0, Math.floor(Number(ms) || 0))));
   };
-  globalThis.clearTimeout = id => { callbacks.delete(id); host("clear-timer", String(id)); };
+  globalThis.clearTimeout = clearTimer;
+  globalThis.setInterval = (fn, ms = 0, ...args) => {
+    if (typeof fn !== "function") throw new TypeError("setInterval expects a function");
+    const delay = String(Math.max(0, Math.floor(Number(ms) || 0)));
+    const id = registerCallback(() => {
+      if (completed || !intervalIDs.has(id)) return;
+      fn(...args);
+    }, "timer", delay, "interval");
+    intervalIDs.add(id);
+    return id;
+  };
+  globalThis.clearInterval = clearTimer;
+
   function httpRequest(method, options, callback, fetch = false) {
     if (typeof callback !== "function") throw new TypeError("$httpClient expects a callback");
     options = typeof options === "string" ? { url: options } : options;

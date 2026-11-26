@@ -49,8 +49,11 @@ type runtimeEvent struct {
 }
 
 type runtimeTimer struct {
-	id   int
-	when time.Time
+	id       int
+	when     time.Time
+	delay    time.Duration
+	interval bool
+	firing   bool // Keeps an executing interval's timer slot reserved.
 }
 
 const maxScriptLogText = 4096
@@ -165,7 +168,13 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 			ms = 0
 		}
 		ms = min(ms, s.timeout.Milliseconds()+1)
-		s.timers = append(s.timers, runtimeTimer{id, time.Now().Add(time.Duration(ms) * time.Millisecond)})
+		delay := time.Duration(ms) * time.Millisecond
+		s.timers = append(s.timers, runtimeTimer{
+			id:       id,
+			when:     time.Now().Add(delay),
+			delay:    delay,
+			interval: arg(3) == "interval",
+		})
 		return nil, nil
 	case "clear-timer":
 		id, _ := strconv.Atoi(arg(1))
@@ -210,35 +219,57 @@ func (s *scriptExecution) hostCall(args []string) (any, error) {
 }
 
 func (s *scriptExecution) waitResult(vm scriptVM) (*Result, error) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
+		if err := s.ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := vm.ExecutePendingJobs(); err != nil {
 			return nil, fmt.Errorf("execute Surge script promise: %w", err)
 		}
 		if s.result != nil {
 			return s.result, nil
 		}
-		var timer *time.Timer
 		var timerC <-chan time.Time
 		next := -1
 		for i := range s.timers {
+			if s.timers[i].firing {
+				continue
+			}
 			if next == -1 || s.timers[i].when.Before(s.timers[next].when) {
 				next = i
 			}
 		}
 		if next >= 0 {
-			timer = time.NewTimer(max(time.Until(s.timers[next].when), 0))
+			wait := max(time.Until(s.timers[next].when), 0)
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				timer.Reset(wait)
+			}
 			timerC = timer.C
 		}
 		var event runtimeEvent
+		firingIntervalID := 0
 		select {
 		case <-s.ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
 			return nil, s.ctx.Err()
 		case <-timerC:
-			event = runtimeEvent{id: s.timers[next].id, data: "null"}
-			s.timers = append(s.timers[:next], s.timers[next+1:]...)
+			t := &s.timers[next]
+			event = runtimeEvent{id: t.id, data: "null"}
+			if t.interval {
+				// Keep the interval in s.timers while its callback executes so
+				// its timer quota slot remains reserved until cleared or done.
+				t.firing = true
+				firingIntervalID = t.id
+			} else {
+				s.timers = append(s.timers[:next], s.timers[next+1:]...)
+			}
 		case event = <-s.events:
 			delete(s.httpCancels, event.id)
 		}
@@ -249,6 +280,15 @@ func (s *scriptExecution) waitResult(vm scriptVM) (*Result, error) {
 		event.memory.Close()
 		if err != nil {
 			return nil, fmt.Errorf("execute Surge script callback: %w", err)
+		}
+		if firingIntervalID != 0 && s.result == nil {
+			for i := range s.timers {
+				if s.timers[i].id == firingIntervalID {
+					s.timers[i].firing = false
+					s.timers[i].when = time.Now().Add(s.timers[i].delay)
+					break
+				}
+			}
 		}
 	}
 }
