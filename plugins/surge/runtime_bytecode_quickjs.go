@@ -5,9 +5,10 @@
 package surge
 
 import (
-	"container/list"
 	"crypto/sha256"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
 // Only locally compiled bytecode is retained. Each invocation still receives
@@ -15,25 +16,33 @@ import (
 var runtimeBytecode = bytecodeCache{limit: 16 << 20}
 
 type bytecodeEntry struct {
-	key  [32]byte
-	data []byte
+	key      [32]byte
+	data     []byte
+	lastUsed atomic.Uint64
 }
 
 type bytecodeCache struct {
-	mu           sync.Mutex
-	entries      map[[32]byte]*list.Element
-	recent       list.List
+	mu           sync.RWMutex
+	entries      map[[32]byte]*bytecodeEntry
+	clock        atomic.Uint64
 	bytes, limit int
 }
 
+func hashSource(source string) [32]byte {
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(source), len(source)))
+}
+
 func (c *bytecodeCache) get(source string) []byte {
-	key := sha256.Sum256([]byte(source))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if entry := c.entries[key]; entry != nil {
-		c.recent.MoveToFront(entry)
-		return entry.Value.(bytecodeEntry).data
+	key := hashSource(source)
+	c.mu.RLock()
+	entry := c.entries[key]
+	if entry != nil {
+		entry.lastUsed.Store(c.clock.Add(1))
+		data := entry.data
+		c.mu.RUnlock()
+		return data
 	}
+	c.mu.RUnlock()
 	return nil
 }
 
@@ -41,23 +50,34 @@ func (c *bytecodeCache) put(source string, data []byte) {
 	if len(data) == 0 || len(data) > c.limit {
 		return
 	}
-	key := sha256.Sum256([]byte(source))
+	key := hashSource(source)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[[32]byte]*list.Element)
+		c.entries = make(map[[32]byte]*bytecodeEntry)
 	}
 	if entry := c.entries[key]; entry != nil {
-		c.recent.MoveToFront(entry)
+		entry.lastUsed.Store(c.clock.Add(1))
 		return
 	}
 	for c.bytes+len(data) > c.limit || len(c.entries) >= 256 {
-		oldest := c.recent.Back()
-		entry := oldest.Value.(bytecodeEntry)
-		delete(c.entries, entry.key)
-		c.bytes -= len(entry.data)
-		c.recent.Remove(oldest)
+		var oldest *bytecodeEntry
+		var oldestTick uint64
+		for _, candidate := range c.entries {
+			tick := candidate.lastUsed.Load()
+			if oldest == nil || tick < oldestTick {
+				oldest = candidate
+				oldestTick = tick
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(c.entries, oldest.key)
+		c.bytes -= len(oldest.data)
 	}
-	c.entries[key] = c.recent.PushFront(bytecodeEntry{key, data})
+	entry := &bytecodeEntry{key: key, data: data}
+	entry.lastUsed.Store(c.clock.Add(1))
+	c.entries[key] = entry
 	c.bytes += len(data)
 }
