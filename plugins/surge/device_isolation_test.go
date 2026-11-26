@@ -77,7 +77,10 @@ func TestDeviceStoreCapacityIsSharedAcrossDevices(t *testing.T) {
 	}
 	value := strings.Repeat("x", maxStoreValueSize)
 	for i := range 15 {
-		store.values[fmt.Sprintf("02:00:00:00:00:%02x", i+1)] = map[string]string{"value": value}
+		scope := testMACScope([6]byte{2, 0, 0, 0, 0, byte(i + 1)})
+		if !store.write(t.Context(), scope, "value", value, false) {
+			t.Fatalf("seed device %d failed", i+1)
+		}
 	}
 	mac := [6]byte{2, 0, 0, 0, 0, 16}
 	if store.write(t.Context(), testMACScope(mac), "value", value, false) {

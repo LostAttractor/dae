@@ -3,13 +3,18 @@
 package surge
 
 import (
+	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,6 +245,268 @@ func TestRuntimeStoreCacheExternalChanges(t *testing.T) {
 		t.Fatalf("writer lost external data: %v, %v", values, err)
 	}
 	read("latest")
+}
+
+func TestRuntimeStoreRetryAfterSyncDirFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	store, err := openRuntimeStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failSync atomic.Bool
+	var syncCalls atomic.Int64
+	failSync.Store(true)
+	store.syncDir = func(dir string) error {
+		syncCalls.Add(1)
+		if failSync.Load() {
+			return errors.New("simulated directory sync failure")
+		}
+		return nil
+	}
+
+	// First write publishes the file but fails directory sync.
+	if store.write(t.Context(), testLocalScope, "cookie", "v1", false) {
+		t.Fatal("write succeeded despite syncDir failure")
+	}
+	if got := syncCalls.Load(); got != 1 {
+		t.Fatalf("syncDir calls = %d, want 1", got)
+	}
+	afterPublish, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-value retry must re-run syncDir and keep returning false while failing.
+	if store.write(t.Context(), testLocalScope, "cookie", "v1", false) {
+		t.Fatal("same-value retry short-circuited while syncDir still failing")
+	}
+	if got := syncCalls.Load(); got != 2 {
+		t.Fatalf("syncDir calls after failing retry = %d, want 2", got)
+	}
+
+	// Once syncDir recovers, same-value retry succeeds and clears pending state.
+	failSync.Store(false)
+	if !store.write(t.Context(), testLocalScope, "cookie", "v1", false) {
+		t.Fatal("same-value retry failed after syncDir recovered")
+	}
+	if got := syncCalls.Load(); got != 3 {
+		t.Fatalf("syncDir calls after recovery = %d, want 3", got)
+	}
+
+	// Subsequent same-value write preserves the no-op optimization without syncing or replacing.
+	if !store.write(t.Context(), testLocalScope, "cookie", "v1", false) {
+		t.Fatal("subsequent no-op write failed")
+	}
+	if got := syncCalls.Load(); got != 3 {
+		t.Fatalf("syncDir called on clean no-op write: got %d, want 3", got)
+	}
+	afterNoop, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(afterPublish, afterNoop) {
+		t.Fatal("retry/no-op write replaced already-published store file")
+	}
+
+	// Repeat delete retry after syncDir failure.
+	failSync.Store(true)
+	if store.write(t.Context(), testLocalScope, "cookie", "", true) {
+		t.Fatal("delete succeeded despite syncDir failure")
+	}
+	if got := syncCalls.Load(); got != 4 {
+		t.Fatalf("syncDir calls after failed delete = %d, want 4", got)
+	}
+	if store.write(t.Context(), testLocalScope, "cookie", "", true) {
+		t.Fatal("repeat delete short-circuited while syncDir still failing")
+	}
+	if got := syncCalls.Load(); got != 5 {
+		t.Fatalf("syncDir calls after failing repeat delete = %d, want 5", got)
+	}
+	failSync.Store(false)
+	if !store.write(t.Context(), testLocalScope, "cookie", "", true) {
+		t.Fatal("repeat delete failed after syncDir recovered")
+	}
+	if got := syncCalls.Load(); got != 6 {
+		t.Fatalf("syncDir calls after delete recovery = %d, want 6", got)
+	}
+	if !store.write(t.Context(), testLocalScope, "cookie", "", true) {
+		t.Fatal("clean no-op delete failed")
+	}
+	if got := syncCalls.Load(); got != 6 {
+		t.Fatalf("syncDir called on clean no-op delete: got %d, want 6", got)
+	}
+	if got, err := store.read(t.Context(), testLocalScope, "cookie"); err != nil || got != nil {
+		t.Fatalf("deleted key still present: (%v, %v)", got, err)
+	}
+}
+
+func writeLargeStoreFile(t *testing.T, path, version string) {
+	t.Helper()
+	chunk := strings.Repeat("a", 3<<20)
+	payload, err := json.Marshal(map[string]map[string]string{
+		"local": {
+			"version": version,
+			"blob0":   chunk,
+			"blob1":   chunk,
+			"blob2":   chunk,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := path + ".next"
+	if err := os.WriteFile(tmp, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeStoreCoalescesConcurrentReads(t *testing.T) {
+	const callers = 16
+	path := filepath.Join(t.TempDir(), "store.json")
+	writeLargeStoreFile(t, path, "v1")
+
+	// Measure a single decode baseline so allocation checks stay accurate under -race.
+	runtime.GC()
+	var baseBefore, baseAfter runtime.MemStats
+	runtime.ReadMemStats(&baseBefore)
+	if _, _, err := readRuntimeStoreSnapshot(path); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&baseAfter)
+	singleDecodeAlloc := baseAfter.TotalAlloc - baseBefore.TotalAlloc
+
+	store, err := openRuntimeStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodes atomic.Int64
+	store.readSnapshot = func(p string) (map[string]map[string]string, os.FileInfo, error) {
+		decodes.Add(1)
+		return readRuntimeStoreSnapshot(p)
+	}
+
+	runBurst := func(phase, wantVersion string) {
+		t.Helper()
+		decodes.Store(0)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+
+		start := make(chan struct{})
+		ready := make(chan struct{}, callers)
+		errs := make(chan error, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				ready <- struct{}{}
+				<-start
+				got, err := store.read(t.Context(), testLocalScope, "version")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if got != wantVersion {
+					errs <- fmt.Errorf("got version %v, want %q", got, wantVersion)
+				}
+			})
+		}
+		for range callers {
+			<-ready
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		runtime.ReadMemStats(&after)
+
+		for err := range errs {
+			t.Fatalf("%s: %v", phase, err)
+		}
+		if got := decodes.Load(); got != 1 {
+			t.Fatalf("%s: decodes = %d, want 1", phase, got)
+		}
+		allocDelta := after.TotalAlloc - before.TotalAlloc
+		maxAllowed := singleDecodeAlloc*3 + (4 << 20)
+		if allocDelta > maxAllowed {
+			t.Fatalf("%s: TotalAlloc delta = %d bytes (single decode = %d bytes, limit = %d bytes)", phase, allocDelta, singleDecodeAlloc, maxAllowed)
+		}
+	}
+
+	runBurst("initial-cold-load", "v1")
+	writeLargeStoreFile(t, path, "v2")
+	runBurst("post-atomic-replace", "v2")
+}
+
+func TestRuntimeStoreCoalescedReadRespectsWaiterContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	if err := os.WriteFile(path, []byte(`{"local":{"cookie":"fresh"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openRuntimeStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodes atomic.Int64
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	store.readSnapshot = func(p string) (map[string]map[string]string, os.FileInfo, error) {
+		if decodes.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return readRuntimeStoreSnapshot(p)
+	}
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	res1 := make(chan error, 1)
+	go func() {
+		_, err := store.read(ctx1, testLocalScope, "cookie")
+		res1 <- err
+	}()
+	<-entered
+
+	// A waiter with a short timeout must unblock promptly without canceling the shared load.
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel2()
+	if _, err := store.read(ctx2, testLocalScope, "cookie"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed-out waiter err = %v, want DeadlineExceeded", err)
+	}
+
+	// Another waiter joins the same in-flight load, then the initiator cancels.
+	type readResult struct {
+		val any
+		err error
+	}
+	res3 := make(chan readResult, 1)
+	go func() {
+		v, err := store.read(t.Context(), testLocalScope, "cookie")
+		res3 <- readResult{v, err}
+	}()
+	cancel1()
+	select {
+	case err := <-res1:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled initiator err = %v, want Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled initiator blocked on in-flight load")
+	}
+
+	close(release)
+	select {
+	case r := <-res3:
+		if r.err != nil || r.val != "fresh" {
+			t.Fatalf("surviving waiter got (%v, %v), want (fresh, nil)", r.val, r.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("surviving waiter did not finish")
+	}
+	if got := decodes.Load(); got != 1 {
+		t.Fatalf("decodes = %d, want 1", got)
+	}
 }
 
 func BenchmarkRuntimeStoreCachedRead(b *testing.B) {

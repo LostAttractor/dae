@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,6 +106,61 @@ DOMAIN-SET:set.list = 192.0.2.3
 			t.Fatalf("query %s got %v, want %s", tc.query, msg.Answer, tc.want)
 		}
 	}
+}
+
+func TestRuntimeStoreNoopWriteAndNonBlockingReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	store, err := openRuntimeStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.write(t.Context(), testLocalScope, "k", "v1", false) {
+		t.Fatal("initial write failed")
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Writing the same value or deleting an absent key must be a no-op (no file replacement).
+	if !store.write(t.Context(), testLocalScope, "k", "v1", false) {
+		t.Fatal("no-op write failed")
+	}
+	if !store.write(t.Context(), testLocalScope, "missing", "", true) {
+		t.Fatal("no-op delete failed")
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("no-op write replaced the store file on disk")
+	}
+
+	// Verify concurrent reads and beginExecution do not block behind a slow syncDir during write.
+	enteredSync := make(chan struct{})
+	releaseSync := make(chan struct{})
+	store.syncDir = func(string) error {
+		close(enteredSync)
+		<-releaseSync
+		return nil
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if !store.write(t.Context(), testLocalScope, "k", "v2", false) {
+			t.Error("blocked write failed")
+		}
+	})
+	<-enteredSync
+	val, err := store.read(t.Context(), testLocalScope, "k")
+	if err != nil || val != "v2" {
+		t.Fatalf("read during syncDir = (%v, %v), want (v2, nil)", val, err)
+	}
+	if err := store.beginExecution(t.Context(), testDeviceMAC); err != nil {
+		t.Fatalf("beginExecution blocked during syncDir: %v", err)
+	}
+	store.endExecution(testDeviceMAC)
+	close(releaseSync)
+	wg.Wait()
 }
 
 func BenchmarkHTTPRewriteNoMatch(b *testing.B) {
@@ -318,6 +374,51 @@ DOMAIN-SET:domains.list = 192.0.2.3
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+func BenchmarkRuntimeStoreReadNoopWrite(b *testing.B) {
+	for _, persisted := range []bool{false, true} {
+		name := "memory"
+		var path string
+		if persisted {
+			name = "disk"
+			path = filepath.Join(b.TempDir(), "store.json")
+		}
+		store, err := openRuntimeStore(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !store.write(b.Context(), testLocalScope, "token", "abc123", false) {
+			b.Fatal("seed write failed")
+		}
+		b.Run(name+"/read", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if v, err := store.read(b.Context(), testLocalScope, "token"); err != nil || v != "abc123" {
+					b.Fatalf("read = (%v, %v)", v, err)
+				}
+			}
+		})
+		b.Run(name+"/noop-write", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if !store.write(b.Context(), testLocalScope, "token", "abc123", false) {
+					b.Fatal("noop write failed")
+				}
+			}
+		})
+		b.Run(name+"/read-parallel", func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if v, err := store.read(b.Context(), testLocalScope, "token"); err != nil || v != "abc123" {
+						b.Errorf("read = (%v, %v)", v, err)
+						return
+					}
+				}
+			})
 		})
 	}
 }
