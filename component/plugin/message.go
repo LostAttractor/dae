@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,10 +31,13 @@ type Request struct {
 }
 
 type Response struct {
-	Head     *http.Response
-	head     *http.Response
-	body     Body
-	delivery Delivery
+	Head                *http.Response
+	head                http.Response
+	body                Body
+	delivery            Delivery
+	upstreamTrailer     *http.Header
+	lastUpstreamTrailer http.Header
+	trailerOverride     bool
 }
 
 // RequestOptions configures host-owned budget, read deadline, and timing hooks
@@ -70,7 +74,9 @@ func NewRequest(raw *http.Request, budget *membuffer.Budget) *Request {
 func NewResponse(raw *http.Response, budget *membuffer.Budget) *Response {
 	reader := raw.Body
 	raw.Body = nil
-	r := &Response{Head: raw, head: raw}
+	// The transport retains raw to publish its trailers when the body reaches EOF.
+	r := &Response{head: *raw, upstreamTrailer: &raw.Trailer, lastUpstreamTrailer: raw.Trailer}
+	r.Head = &r.head
 	r.body = Body{reader: ownBody(reader), budget: budget, response: r}
 	return r
 }
@@ -113,6 +119,40 @@ func (r *Response) SetDelivery(delivery Delivery) error {
 	return nil
 }
 
+// SetTrailers explicitly overrides the response trailers, replacing or clearing
+// any trailers that the upstream body would otherwise populate at EOF.
+func (r *Response) SetTrailers(trailers http.Header) error {
+	r.body.mu.Lock()
+	defer r.body.mu.Unlock()
+	if err := r.body.editable(); err != nil {
+		return err
+	}
+	r.Head.Trailer = nil
+	if len(trailers) != 0 {
+		r.Head.Trailer = trailers.Clone()
+	}
+	if r.Head.Header != nil {
+		r.Head.Header.Del("Trailer")
+		maps.DeleteFunc(r.Head.Header, func(name string, _ []string) bool {
+			return strings.HasPrefix(name, http.TrailerPrefix)
+		})
+	}
+	r.trailerOverride = true
+	return nil
+}
+
+func (r *Response) followsUpstreamTrailers() bool {
+	// A plugin can replace Head.Trailer with a different map before upstream EOF.
+	return !r.trailerOverride && reflect.ValueOf(r.Head.Trailer).UnsafePointer() == reflect.ValueOf(r.lastUpstreamTrailer).UnsafePointer()
+}
+
+func (r *Response) syncUpstreamTrailers() {
+	if r.followsUpstreamTrailers() {
+		r.lastUpstreamTrailer = *r.upstreamTrailer
+		r.Head.Trailer = r.lastUpstreamTrailer
+	}
+}
+
 func (e *Exchange) NewResponse(raw *http.Response) *Response {
 	r := NewResponse(raw, e.Request.body.budget)
 	r.Head.Request = e.Request.Head
@@ -131,7 +171,7 @@ func (r *Response) BindRequest(request *http.Request) error {
 }
 
 func (r *Response) hasManagedHead() bool {
-	return r.body.response == r && r.Head != nil && r.Head == r.head
+	return r.body.response == r && r.Head == &r.head
 }
 
 func (r *Request) forward() (*http.Request, error) {
@@ -196,21 +236,22 @@ func TakeHTTPResponse(r *Response) (*http.Response, Delivery, error) {
 				wire.Header.Set("Content-Length", strconv.FormatInt(wire.ContentLength, 10))
 			}
 		}
-	} else {
-		wire.Body = &responseTrailerBody{ReadCloser: wire.Body, head: r.Head, wire: wire}
+	} else if r.followsUpstreamTrailers() {
+		wire.Body = &responseTrailerBody{ReadCloser: wire.Body, upstreamTrailer: r.upstreamTrailer, wire: wire}
 	}
 	return wire, r.delivery, nil
 }
 
 type responseTrailerBody struct {
 	io.ReadCloser
-	head, wire *http.Response
+	upstreamTrailer *http.Header
+	wire            *http.Response
 }
 
 func (b *responseTrailerBody) Read(dst []byte) (int, error) {
 	n, err := b.ReadCloser.Read(dst)
 	if err == io.EOF {
-		b.wire.Trailer = b.head.Trailer
+		b.wire.Trailer = *b.upstreamTrailer
 	}
 	return n, err
 }

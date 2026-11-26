@@ -102,6 +102,9 @@ func (b *Body) Snapshot(ctx context.Context, limit int64) (*membuffer.View, erro
 	closed := b.closed
 	if !closed {
 		b.reader = reader
+		if r := b.response; r != nil && err == nil {
+			r.syncUpstreamTrailers()
+		}
 	}
 	b.mu.Unlock()
 	if closed {
@@ -290,8 +293,9 @@ func (b *transformedBody) Read(dst []byte) (int, error) {
 	if err == io.EOF {
 		if b.body.request != nil {
 			stripRepresentationMetadata(b.body.request.Head.Trailer)
-		} else {
-			stripRepresentationMetadata(b.body.response.Head.Trailer)
+		} else if r := b.body.response; !r.trailerOverride {
+			r.syncUpstreamTrailers()
+			stripRepresentationMetadata(r.Head.Trailer)
 		}
 	}
 	return n, err

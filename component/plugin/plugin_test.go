@@ -3,11 +3,16 @@
 package plugin
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
 type testCloser struct{ closed bool }
@@ -231,6 +236,133 @@ func TestInsecureRoundTripperAndPolicyComposition(t *testing.T) {
 	}
 	if both3.gotPolicy != "proxy" || both3.gotInsecure {
 		t.Fatalf("Policy(base) leaked stray insecure flag: policy=%q insecure=%v", both3.gotPolicy, both3.gotInsecure)
+	}
+}
+
+func TestResponseSetTrailersOverrideStreaming(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		override   bool
+		assignHead bool
+		trailers   http.Header
+		want       http.Header
+	}{
+		{
+			name:     "unset forwards upstream trailers at EOF",
+			override: false,
+			want:     http.Header{"X-Upstream": {"old"}, "Grpc-Status": {"7"}},
+		},
+		{
+			name:     "explicit clear ignores upstream trailers at EOF",
+			override: true,
+			trailers: http.Header{},
+			want:     nil,
+		},
+		{
+			name:     "explicit replace ignores upstream trailers at EOF",
+			override: true,
+			trailers: http.Header{"X-Script": {"new"}, "Grpc-Status": {"0"}},
+			want:     http.Header{"X-Script": {"new"}, "Grpc-Status": {"0"}},
+		},
+		{
+			name:       "direct assignment preserves replacement at EOF",
+			assignHead: true,
+			trailers:   http.Header{"X-Script": {"new"}, "Grpc-Status": {"0"}},
+			want:       http.Header{"X-Script": {"new"}, "Grpc-Status": {"0"}},
+		},
+		{
+			name:       "direct assignment preserves clearing at EOF",
+			assignHead: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Trailer": {"X-Upstream, Grpc-Status"}},
+				Trailer:    http.Header{"X-Upstream": nil, "Grpc-Status": nil},
+			}
+			raw.Body = &lateTrailerBody{
+				Reader: strings.NewReader("streamed-body"),
+				finish: func() {
+					raw.Trailer = http.Header{"X-Upstream": {"old"}, "Grpc-Status": {"7"}}
+				},
+			}
+			resp := NewResponse(raw, nil)
+			if tc.override {
+				if err := resp.SetTrailers(tc.trailers); err != nil {
+					t.Fatalf("SetTrailers: %v", err)
+				}
+			} else if tc.assignHead {
+				resp.Head.Trailer = tc.trailers
+			}
+			wire, _, err := TakeHTTPResponse(resp)
+			if err != nil {
+				t.Fatalf("TakeHTTPResponse: %v", err)
+			}
+			body, err := io.ReadAll(wire.Body)
+			_ = wire.Body.Close()
+			if err != nil || string(body) != "streamed-body" {
+				t.Fatalf("body=%q err=%v", body, err)
+			}
+			if len(wire.Trailer) != len(tc.want) {
+				t.Fatalf("wire.Trailer=%v, want %v", wire.Trailer, tc.want)
+			}
+			for k, wantVals := range tc.want {
+				gotVals := wire.Trailer.Values(k)
+				if len(gotVals) != len(wantVals) || (len(wantVals) > 0 && gotVals[0] != wantVals[0]) {
+					t.Fatalf("trailer %s=%v, want %v (full=%v)", k, gotVals, wantVals, wire.Trailer)
+				}
+			}
+		})
+	}
+}
+
+func TestResponseTrailersAfterSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		override   http.Header
+		want       http.Header
+		assignHead bool
+	}{
+		{name: "upstream", want: http.Header{"Grpc-Status": {"7"}, "X-Upstream": {"old"}}},
+		{name: "clear", override: http.Header{}},
+		{name: "replace", override: http.Header{"Grpc-Status": {"0"}}, want: http.Header{"Grpc-Status": {"0"}}},
+		{name: "direct assignment", assignHead: true, want: http.Header{"Grpc-Status": {"0"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.NewReader("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: Grpc-Status, X-Upstream\r\n\r\n" +
+				"2\r\nok\r\n0\r\nGrpc-Status: 7\r\nX-Upstream: old\r\n\r\n")
+			raw, err := http.ReadResponse(bufio.NewReader(input), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := NewResponse(raw, membuffer.NewBudget(4096))
+			defer response.Close()
+			if tc.assignHead {
+				response.Head.Trailer = tc.want.Clone()
+			} else if tc.override != nil {
+				if err := response.SetTrailers(tc.override); err != nil {
+					t.Fatal(err)
+				}
+			}
+			view, err := response.Body().Snapshot(t.Context(), 1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view.Close()
+			if !reflect.DeepEqual(response.Head.Trailer, tc.want) {
+				t.Fatalf("plugin trailers = %v, want %v", response.Head.Trailer, tc.want)
+			}
+			wire, _, err := TakeHTTPResponse(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wire.Body.Close()
+			body, err := io.ReadAll(wire.Body)
+			if err != nil || string(body) != "ok" || !reflect.DeepEqual(wire.Trailer, tc.want) {
+				t.Fatalf("wire body = %q, trailers = %v, want %v, err = %v", body, wire.Trailer, tc.want, err)
+			}
+		})
 	}
 }
 
