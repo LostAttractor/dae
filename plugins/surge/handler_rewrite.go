@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -230,7 +232,7 @@ func (e *Engine) processRequest(exchange *plugin.Exchange) (response *plugin.Res
 		execution.outcome = "success"
 	}
 	if result.Headers != nil {
-		headers, err := resultHeaders(result.Headers)
+		headers, err := validateResultHeadersInPlace(result.Headers)
 		if err != nil {
 			return nil, err
 		}
@@ -340,7 +342,7 @@ func (e *Engine) processResponse(request *plugin.Request, client *http.Client, r
 		return errScriptAbort
 	}
 	if result.Headers != nil {
-		headers, err := resultHeaders(result.Headers)
+		headers, err := validateResultHeadersInPlace(result.Headers)
 		if err != nil {
 			return err
 		}
@@ -481,8 +483,9 @@ func (e *Engine) scriptBodyLimit(s *Script) int64 {
 }
 
 func requestMessage(r *http.Request, rawURL string) *Message {
-	headers := r.Header.Clone()
-	headers.Set("Host", r.Host)
+	headers := make(http.Header, len(r.Header)+1)
+	maps.Copy(headers, r.Header)
+	headers["Host"] = []string{r.Host}
 	_, id := plugin.IDs(r.Context())
 	return &Message{URL: rawURL, Method: r.Method, Headers: headers, ID: id}
 }
@@ -493,14 +496,40 @@ func resultHeaders(values http.Header) (http.Header, error) {
 		if !httpguts.ValidHeaderFieldName(k) {
 			return nil, fmt.Errorf("invalid script header %q", k)
 		}
+		canonical := http.CanonicalHeaderKey(k)
 		for _, v := range entries {
 			if !httpguts.ValidHeaderFieldValue(v) {
 				return nil, fmt.Errorf("invalid script header %q", k)
 			}
-			headers.Add(k, v)
+		}
+		if existing := headers[canonical]; existing == nil {
+			headers[canonical] = slices.Clone(entries)
+		} else {
+			headers[canonical] = append(existing, entries...)
 		}
 	}
 	return headers, nil
+}
+
+func validateResultHeadersInPlace(values http.Header) (http.Header, error) {
+	needsCanonical := false
+	for k, entries := range values {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return nil, fmt.Errorf("invalid script header %q", k)
+		}
+		if http.CanonicalHeaderKey(k) != k {
+			needsCanonical = true
+		}
+		for _, v := range entries {
+			if !httpguts.ValidHeaderFieldValue(v) {
+				return nil, fmt.Errorf("invalid script header %q", k)
+			}
+		}
+	}
+	if needsCanonical {
+		return resultHeaders(values)
+	}
+	return values, nil
 }
 
 func resultTrailers(values http.Header) (http.Header, error) {
