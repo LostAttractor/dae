@@ -200,3 +200,13 @@ func TestPoolParentDelegationBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestNewPoolRollsBackInvalidLimit(t *testing.T) {
+	group, err := NewPool("invalid-pool-limit", -2)
+	if group != nil || err == nil || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrCleanup) {
+		if group != nil {
+			_ = group.Delete()
+		}
+		t.Fatalf("invalid limit did not return a clean setup error: group=%v err=%v", group, err)
+	}
+}

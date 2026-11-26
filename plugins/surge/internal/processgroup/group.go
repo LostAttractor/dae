@@ -75,9 +75,8 @@ func (g *Group) configureMemory(limit int64) error {
 	return g.Update(&cgroup2.Resources{Memory: memory})
 }
 
-// NewPool keeps workers inside the daemon's delegated subtree. An unavailable
-// environment is reported only after rollback completes. A non-nil group on
-// failure must not be used to start workers.
+// NewPool keeps workers inside the daemon's delegated subtree.
+// On failure it returns a group only if rollback failed and cleanup is pending.
 func NewPool(kind string, limit int64) (*Group, error) {
 	root, current, err := Current()
 	if err != nil {
@@ -99,9 +98,7 @@ func NewPool(kind string, limit int64) (*Group, error) {
 			} else {
 				err = unavailableOnAccess(err)
 			}
-			if errors.Is(err, ErrUnavailable) {
-				group = nil
-			}
+			group = nil
 		}
 		return group, fmt.Errorf("create Surge %s memory group in %s: %w", kind, parent, err)
 	}
