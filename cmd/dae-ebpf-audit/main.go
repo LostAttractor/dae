@@ -104,6 +104,9 @@ func run(objectPath string, outputDir string, hold bool) error {
 	if err := writeSpecSummaries(spec, specDir); err != nil {
 		return err
 	}
+	if err := auditSpecStackDepth(spec, specDir); err != nil {
+		return err
+	}
 
 	variable, ok := spec.Variables["PARAM"]
 	if !ok {
@@ -345,6 +348,18 @@ func writeSpecSummaries(spec *ebpf.CollectionSpec, specDir string) error {
 		return fmt.Errorf("write variable spec summary: %w", err)
 	}
 	return nil
+}
+
+func auditSpecStackDepth(spec *ebpf.CollectionSpec, specDir string) error {
+	reports, checkErr := kernel.CheckCollectionStack(spec, kernel.MaxBPFStack)
+	lines := make([]string, 0, len(reports))
+	for _, r := range reports {
+		lines = append(lines, fmt.Sprintf("%s\t%d\t%d\t%s", r.Program, r.Calls, r.Combined, r.FormatChain()))
+	}
+	if err := os.WriteFile(filepath.Join(specDir, "stack-depth.tsv"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write stack depth summary: %w", err)
+	}
+	return checkErr
 }
 
 func writeProgramVerifierLogs(programs map[string]*ebpf.Program, verifierDir string) error {

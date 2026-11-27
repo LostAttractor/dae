@@ -10,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 )
 
@@ -76,5 +79,48 @@ func TestValidateDaeParamQualifiers(t *testing.T) {
 	}
 	if err := validateDaeParamQualifiers(&btf.Const{Type: strct}); err == nil {
 		t.Fatal("non-volatile dae_param accepted")
+	}
+}
+
+func TestAuditSpecStackDepth(t *testing.T) {
+	dir := t.TempDir()
+	okSpec := &ebpf.CollectionSpec{
+		Programs: map[string]*ebpf.ProgramSpec{
+			"small": {
+				Instructions: asm.Instructions{
+					asm.StoreMem(asm.RFP, -128, asm.R0, asm.DWord).WithSymbol("small"),
+					asm.Mov.Imm(asm.R0, 0),
+					asm.Return(),
+				},
+			},
+		},
+	}
+	if err := auditSpecStackDepth(okSpec, dir); err != nil {
+		t.Fatalf("valid spec rejected: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "stack-depth.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "small\t1\t128\tsmall(128)") {
+		t.Fatalf("unexpected stack-depth.tsv: %q", data)
+	}
+
+	badSpec := &ebpf.CollectionSpec{
+		Programs: map[string]*ebpf.ProgramSpec{
+			"too_deep": {
+				Instructions: asm.Instructions{
+					asm.StoreMem(asm.RFP, -480, asm.R0, asm.DWord).WithSymbol("too_deep"),
+					asm.Call.Label("callee"),
+					asm.Return(),
+					asm.StoreImm(asm.RFP, -40, 0, asm.Word).WithSymbol("callee"),
+					asm.Mov.Imm(asm.R0, 0),
+					asm.Return(),
+				},
+			},
+		},
+	}
+	if err := auditSpecStackDepth(badSpec, dir); err == nil {
+		t.Fatal("over-budget spec was accepted")
 	}
 }
