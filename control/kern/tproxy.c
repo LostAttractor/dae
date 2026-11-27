@@ -787,6 +787,23 @@ static int ipv6_ext_step(struct ipv6_ext_ctx *ctx)
 	return 0;
 }
 
+/* Linear-head fast load for constant offsets; falls back to bpf_skb_load_bytes
+ * on nonlinear skbs. Cuts helper calls on the hot L2/L3/L4 parsing path.
+ */
+static __always_inline int skb_load_const(const struct __sk_buff *skb,
+					  const __u32 offset, void *dst,
+					  const __u32 len)
+{
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	if (data + offset + len <= data_end) {
+		__builtin_memcpy(dst, data + offset, len);
+		return 0;
+	}
+	return bpf_skb_load_bytes(skb, offset, dst, len);
+}
+
 static __always_inline int
 parse_transport(const struct __sk_buff *skb, __u32 link_h_len,
 		struct ethhdr *ethh, struct l3_hdr *l3h,
@@ -1023,7 +1040,7 @@ static __always_inline void fill_udp_routing_cache_key(
 static int expire_udp_route(void *map, struct udp_routing_cache_key *key,
 			    struct udp_routing_cache_value *value)
 {
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = bpf_ktime_get_coarse_ns();
 	__u64 remaining = 0;
 
 	bpf_spin_lock(&value->lock);
@@ -1113,13 +1130,19 @@ static __noinline int read_udp_route(struct udp_routing_cache_key *key,
 	/* Read once outside the lock: an ending lifetime is not a stale one to
 	 * close, because its element may already hold another source's route. */
 	__u32 fallback = *(volatile __u32 *)&value->fallback;
+	__u64 cached_until = *(volatile __u64 *)&value->cached_until;
 
-	if (!*(volatile __u64 *)&value->cached_until)
+	if (!cached_until)
 		return -1;
 	bool stale = (device && device->epoch != value->result.route_epoch) ||
 		value->result.generation != routing_generation ||
 		!fallback_live(fallback);
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = bpf_ktime_get_coarse_ns();
+
+	/* Reply-path TTL renewals skip spinlock & cacheline dirtying when refreshed within 1s. */
+	if (!result && !source && !stale &&
+	    cached_until > now + (UDP_ROUTING_CACHE_TTL_NS - NSEC_PER_SEC))
+		return 1;
 
 	bpf_spin_lock(&value->lock);
 	if (!value->cached_until) {
@@ -1136,7 +1159,8 @@ static __noinline int read_udp_route(struct udp_routing_cache_key *key,
 			return -1;
 		}
 		value->cached_until = now + UDP_ROUTING_CACHE_TTL_NS;
-		*result = value->result;
+		if (result)
+			*result = value->result;
 	}
 	bpf_spin_unlock(&value->lock);
 	if (expired) {
@@ -1160,7 +1184,7 @@ static __noinline int save_udp_route(struct udp_routing_cache_key *key,
 	/* result can be value->result; only the timer/lock bytes need clearing. */
 	__builtin_memset(value->zero, 0, sizeof(value->zero));
 	value->result = *result;
-	value->cached_until = bpf_ktime_get_ns() + UDP_ROUTING_CACHE_TTL_NS;
+	value->cached_until = bpf_ktime_get_coarse_ns() + UDP_ROUTING_CACHE_TTL_NS;
 	value->fallback = fallback;
 	int ret = bpf_map_update_elem(&udp_routing_cache_map, key, value, BPF_NOEXIST);
 
@@ -1632,9 +1656,12 @@ static __always_inline bool tcp_handoff_live(struct tuples_key *key, __be32 syn_
 					     __u64 route_epoch, bool syn)
 {
 	struct routing_handoff *pending = bpf_map_lookup_elem(&routing_tuples_map, key);
+
+	if (!pending)
+		return false;
 	__u32 now = bpf_ktime_get_ns() / NSEC_PER_SEC;
 
-	return pending && (__s32)(pending->expires - now) > 0 &&
+	return (__s32)(pending->expires - now) > 0 &&
 	       (!syn || (pending->syn_seq == syn_seq &&
 			 pending->result.route_epoch == route_epoch));
 }
@@ -1810,7 +1837,6 @@ static __always_inline int do_tproxy_first_fragment(
 	enum route_debug_reason debug_reason = ROUTE_DEBUG_POLICY;
 	bool new_decision = false;
 
-	get_tuples(skb, tuples, l3h, l4h, l4proto);
 	struct pid_pname *pid_pname = NULL;
 
 	if (is_wan && pid_is_control_plane(skb, &pid_pname))
@@ -2011,14 +2037,11 @@ static __always_inline int do_tproxy_unfragmented(
 	if (l4proto == IPPROTO_ICMPV6)
 		return TCX_NEXT;
 
-	// Prepare five tuples.
 	struct ingress_scratch *scratch = bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
 
 	if (!scratch)
 		return TCX_DROP;
 	struct tuples *tuples = &scratch->tuples;
-
-	get_tuples(skb, tuples, l3h, l4h, l4proto);
 
 	// Preserve these scalars before helpers can invalidate the verifier's skb knowledge.
 	u16 protocol = skb->protocol;
@@ -2041,13 +2064,11 @@ static __always_inline int do_tproxy_unfragmented(
 
 	bool isdns = tuples->five.dport == bpf_htons(53);
 
-	struct device_route_state *device = device_route(ethh->h_source);
 	bool exempt = api_destination &&
 		(api_ingress_slot == (__u32)-1 ||
 		 api_ingress_matches(api_ingress_slot, is_wan ? 0 : ifindex));
+	struct device_route_state *device = exempt ? NULL : device_route(ethh->h_source);
 
-	if (exempt)
-		device = NULL;
 	if (device && device->updating)
 		return TCX_DROP;
 	__u64 route_epoch = device ? device->epoch : 0;
@@ -2212,8 +2233,8 @@ selected:
 	if (stopping() && !(routing_result->flow_flags & FLOW_EXPLICIT_DIRECT))
 		return TCX_DROP;
 	/* A membership commit may have raced route evaluation. */
-	device = device_route(ethh->h_source);
-	if (device && (device->updating || device->epoch != route_epoch) && !exempt)
+	device = exempt ? NULL : device_route(ethh->h_source);
+	if (device && (device->updating || device->epoch != route_epoch))
 		return TCX_DROP;
 	if (routing_result->outbound == OUTBOUND_DIRECT && !routing_result->capture_flags) {
 		if (!fallback_live(fallback))
@@ -2315,20 +2336,23 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan,
 	if (fragment_state == FRAGMENT_NONFIRST)
 		return daemon_offline() ? TCX_DROP : TCX_NEXT;
 	__u64 *gate = NULL;
+	bool tcp = !ret && l4proto == IPPROTO_TCP;
 
-	if (!ret && l4proto == IPPROTO_TCP && l4h.tcph.syn &&
+	if (tcp && l4h.tcph.syn &&
 	    (l4h.tcph.rst || l4h.tcph.fin))
 		return TCX_DROP;
-	if (!ret && l4proto == IPPROTO_TCP && (l4h.tcph.syn || l4h.tcph.rst)) {
+	if (tcp || (!ret && l4proto == IPPROTO_UDP)) {
 		struct ingress_scratch *scratch =
 			bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
 
 		if (!scratch)
 			return TCX_DROP;
 		get_tuples(skb, &scratch->tuples, &l3h, &l4h, l4proto);
-		gate = tcp_handshake_gate(&scratch->tuples.five);
-		if (!gate)
-			return TCX_DROP;
+		if (tcp && (l4h.tcph.syn || l4h.tcph.rst)) {
+			gate = tcp_handshake_gate(&scratch->tuples.five);
+			if (!gate)
+				return TCX_DROP;
+		}
 	}
 	if (fragment_state == FRAGMENT_FIRST)
 		ret = do_tproxy_first_fragment(skb, is_wan, &ethh, &l3h,
@@ -2397,10 +2421,8 @@ static __always_inline int do_reply_path(struct __sk_buff *skb, u32 link_h_len,
 			.sip = tuples.five.dip,
 			.sport = tuples.five.dport,
 		};
-		struct routing_result ignored;
-
 		/* Replies renew only current-generation caches, releasing retired timer programs. */
-		read_udp_route(&source, &ignored, NULL);
+		read_udp_route(&source, NULL, NULL);
 
 		/* A packet without state may start an inbound flow, whose replies
 		 * leave directly; its state waits for the answer. On WAN ingress,
@@ -2634,23 +2656,21 @@ int tproxy_dae0_ingress(struct __sk_buff *skb)
 	struct redirect_tuple redirect_tuple = {};
 
 	if (skb->protocol == bpf_htons(ETH_P_IP)) {
-		bpf_skb_load_bytes(skb,
-				   ETH_HLEN + offsetof(struct iphdr, daddr),
-				   &redirect_tuple.sip.u6_addr32[3],
-				   sizeof(redirect_tuple.sip.u6_addr32[3]));
-		bpf_skb_load_bytes(skb,
-				   ETH_HLEN + offsetof(struct iphdr, saddr),
-				   &redirect_tuple.dip.u6_addr32[3],
-				   sizeof(redirect_tuple.dip.u6_addr32[3]));
+		__be32 addrs[2];
+
+		if (skb_load_const(skb, ETH_HLEN + offsetof(struct iphdr, saddr),
+				   addrs, sizeof(addrs)))
+			return TC_ACT_SHOT;
+		redirect_tuple.dip.u6_addr32[3] = addrs[0];
+		redirect_tuple.sip.u6_addr32[3] = addrs[1];
 	} else {
-		bpf_skb_load_bytes(skb,
-				   ETH_HLEN + offsetof(struct ipv6hdr, daddr),
-				   &redirect_tuple.sip,
-				   sizeof(redirect_tuple.sip));
-		bpf_skb_load_bytes(skb,
-				   ETH_HLEN + offsetof(struct ipv6hdr, saddr),
-				   &redirect_tuple.dip,
-				   sizeof(redirect_tuple.dip));
+		union ip6 addrs[2];
+
+		if (skb_load_const(skb, ETH_HLEN + offsetof(struct ipv6hdr, saddr),
+				   addrs, sizeof(addrs)))
+			return TC_ACT_SHOT;
+		redirect_tuple.dip = addrs[0];
+		redirect_tuple.sip = addrs[1];
 	}
 	redirect_entry = bpf_map_lookup_elem(&redirect_track, &redirect_tuple);
 
@@ -2658,11 +2678,15 @@ int tproxy_dae0_ingress(struct __sk_buff *skb)
 		return TC_ACT_OK;
 
 redirect:
-	if (bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_source),
-				redirect_entry->dmac, sizeof(redirect_entry->dmac), 0) ||
-	    bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_dest),
-				redirect_entry->smac, sizeof(redirect_entry->smac), 0))
-		return TC_ACT_SHOT;
+	{
+		__u8 macs[ETH_ALEN * 2];
+
+		__builtin_memcpy(macs, redirect_entry->smac, ETH_ALEN);
+		__builtin_memcpy(macs + ETH_ALEN, redirect_entry->dmac, ETH_ALEN);
+		if (bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_dest),
+					macs, sizeof(macs), 0))
+			return TC_ACT_SHOT;
+	}
 	__u32 type = redirect_entry->from_wan ? PACKET_HOST : PACKET_OTHERHOST;
 
 	if (bpf_skb_change_type(skb, type))

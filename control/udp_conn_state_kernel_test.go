@@ -11,6 +11,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common/consts"
+	"golang.org/x/sys/unix"
 )
 
 // Neither UDP flow nor route-cache timers may retain retired programs under continuous traffic.
@@ -61,15 +62,48 @@ func TestUDPConnStateReleasesRetiredGeneration(t *testing.T) {
 					t.Fatalf("UDP verdict=%d err=%v, want direct", verdict, err)
 				}
 			}
-			classify(retired.LanIngressL2, packet)
 			key := udpSourceKey(source)
 			var cached bpfUdpRoutingCacheValue
-			if err := retired.UdpRoutingCacheMap.Lookup(&key, &cached); err != nil || cached.Result.Generation != 1 {
-				t.Fatalf("initial route cache=%+v, err=%v", cached, err)
+			coarseNow := func() time.Duration {
+				t.Helper()
+				var now unix.Timespec
+				if err := unix.ClockGettime(unix.CLOCK_MONOTONIC_COARSE, &now); err != nil {
+					t.Fatal(err)
+				}
+				return time.Duration(now.Nano())
 			}
-			before := cached.CachedUntil
+			waitPast := func(instant time.Duration) {
+				for now := coarseNow(); now <= instant; now = coarseNow() {
+					time.Sleep(instant - now + time.Millisecond)
+				}
+			}
+			var refreshedBy time.Duration
+			var freshUntil uint64
+			for range 3 {
+				start := coarseNow()
+				classify(retired.LanIngressL2, packet)
+				if err := retired.UdpRoutingCacheMap.Lookup(&key, &cached); err != nil || cached.Result.Generation != 1 || cached.CachedUntil == 0 {
+					t.Fatalf("initial route cache=%+v, err=%v", cached, err)
+				}
+				refreshedBy = coarseNow()
+				// A renewal is observable once the clock advances to a different tick.
+				waitPast(refreshedBy)
+				classify(retired.LanEgressL2, reply)
+				if coarseNow()-start >= time.Second {
+					continue
+				}
+				freshUntil = cached.CachedUntil
+				if err := retired.UdpRoutingCacheMap.Lookup(&key, &cached); err != nil || cached.Result.Generation != 1 || cached.CachedUntil != freshUntil {
+					t.Fatalf("reply changed a fresh route cache: %+v, err=%v", cached, err)
+				}
+				break
+			}
+			if freshUntil == 0 {
+				t.Fatal("could not send the reply within the route cache's first second")
+			}
+			waitPast(refreshedBy + time.Second)
 			classify(retired.LanEgressL2, reply)
-			if err := retired.UdpRoutingCacheMap.Lookup(&key, &cached); err != nil || cached.Result.Generation != 1 || cached.CachedUntil <= before {
+			if err := retired.UdpRoutingCacheMap.Lookup(&key, &cached); err != nil || cached.Result.Generation != 1 || cached.CachedUntil <= freshUntil {
 				t.Fatalf("same-generation reply did not renew the route cache: %+v, err=%v", cached, err)
 			}
 			info, err := retired.LanIngressL2.Info()
