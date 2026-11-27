@@ -382,7 +382,10 @@ func (p *UdpEndpointPool) deliverMITM(src, dst netip.AddrPort, ue *UdpEndpoint, 
 	if !ok || !p.refreshTimerLocked(src, ue, time.Now()) {
 		return
 	}
-	_, _ = bridge.WriteTo(data, net.UDPAddrFromAddrPort(dst))
+	if ue.writeAddr == nil || ue.writeDst != dst {
+		ue.writeDst, ue.writeAddr = dst, net.UDPAddrFromAddrPort(dst)
+	}
+	_, _ = bridge.WriteTo(data, ue.writeAddr)
 	ue.observeTarget(dst, false)
 }
 

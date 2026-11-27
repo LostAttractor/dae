@@ -29,7 +29,10 @@ type queuedUDPTask struct {
 	next   *queuedUDPTask
 }
 
-var queuedUDPTasks = sync.Pool{New: func() any { return new(queuedUDPTask) }}
+var (
+	queuedUDPTasks = sync.Pool{New: func() any { return new(queuedUDPTask) }}
+	udpTaskQueues  = sync.Pool{New: func() any { return new(udpTaskQueue) }}
+)
 
 // A source is either being processed by one worker or on the ready list.
 // Only pending tasks retain a queue; NAT association lifetime is independent.
@@ -177,7 +180,8 @@ func (p *udpTaskPool) emitPacket(packet *udpPacket, work udpPacketWork) bool {
 	work.deadline = owned.deadline
 	task.packet, task.work = owned, work
 	if q == nil {
-		q = &udpTaskQueue{key: key}
+		q = udpTaskQueues.Get().(*udpTaskQueue)
+		q.key = key
 		p.queues[key] = q
 		p.enqueue(q)
 	}
@@ -246,6 +250,8 @@ func (p *udpTaskPool) run(slot *udpWriteSlot) {
 		p.tasks--
 		if q.head == nil {
 			delete(p.queues, q.key)
+			*q = udpTaskQueue{}
+			udpTaskQueues.Put(q)
 		} else {
 			// One packet per turn: a busy source cannot monopolize a worker.
 			p.enqueue(q)

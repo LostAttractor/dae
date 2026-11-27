@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -40,6 +41,8 @@ type Anyfrom struct {
 	writeMu        sync.Mutex
 	socketOnce     sync.Once
 	socket         *netproxy.UDPSocket
+	raw            syscall.RawConn
+	family         int
 	closed         atomic.Bool
 	closeMu        sync.Mutex
 }
@@ -66,7 +69,24 @@ func (a *Anyfrom) Close() error {
 }
 
 // Send the DNS cookie and mark per message without changing shared socket identity.
+// Tries a non-blocking sendmsg first to avoid writeMu contention and poller deadline
+// churn; falls back to a deadline-bounded WriteMsgUDPAddrPort only on EAGAIN or
+// unsupported addresses (such as zoned link-local addresses).
 func (a *Anyfrom) writeDNSReply(data, oob []byte, addr netip.AddrPort, deadline time.Time) (int, error) {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := a.trySendMsg(data, oob, addr)
+	switch {
+	case err == nil:
+		return n, nil
+	case errors.Is(err, syscall.EAGAIN), errors.Is(err, errors.ErrUnsupported):
+		return a.writeDNSReplyWithDeadline(data, oob, addr, deadline)
+	}
+	return 0, err
+}
+
+func (a *Anyfrom) writeDNSReplyWithDeadline(data, oob []byte, addr netip.AddrPort, deadline time.Time) (int, error) {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	if err := a.conn.SetWriteDeadline(deadline); err != nil {

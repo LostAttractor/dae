@@ -34,6 +34,8 @@ type mitmPacketConn struct {
 	pair          *mitmPacketPair
 	peer          *mitmPacketConn
 	local         netip.AddrPort
+	localAddr     *net.UDPAddr
+	peerAddr      *net.UDPAddr
 	upload        bool // writes go from the client to the server
 	readDeadline  time.Time
 	writeDeadline time.Time
@@ -50,8 +52,10 @@ type mitmPacketConn struct {
 // connection cannot block the transparent packet worker.
 func newMITMPacketPair(client, destination netip.AddrPort, route *netproxy.Lease) (ingress, server net.PacketConn) {
 	pair := &mitmPacketPair{memory: udpPacketMemory, lease: netproxy.NewLease(netproxy.NewResourceRef(), route)}
-	a := &mitmPacketConn{pair: pair, local: client, upload: true, readChanged: make(chan struct{})}
-	b := &mitmPacketConn{pair: pair, local: destination, readChanged: make(chan struct{})}
+	clientAddr := net.UDPAddrFromAddrPort(client)
+	destAddr := net.UDPAddrFromAddrPort(destination)
+	a := &mitmPacketConn{pair: pair, local: client, localAddr: clientAddr, peerAddr: destAddr, upload: true, readChanged: make(chan struct{})}
+	b := &mitmPacketConn{pair: pair, local: destination, localAddr: destAddr, peerAddr: clientAddr, readChanged: make(chan struct{})}
 	a.peer, b.peer = b, a
 	return a, b
 }
@@ -84,7 +88,7 @@ func (c *mitmPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 			}
 			n := copy(buf, packet.data)
 			packet.release()
-			return n, net.UDPAddrFromAddrPort(c.peer.local), nil
+			return n, c.peerAddr, nil
 		}
 		changed := c.readChanged
 		c.pair.mu.Unlock()
@@ -200,7 +204,7 @@ func (c *mitmPacketConn) Close() error {
 }
 
 func (c *mitmPacketConn) LocalAddr() net.Addr {
-	return net.UDPAddrFromAddrPort(c.local)
+	return c.localAddr
 }
 
 func (c *mitmPacketConn) SetDeadline(deadline time.Time) error {

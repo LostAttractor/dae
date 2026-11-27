@@ -126,6 +126,43 @@ func TestAnyfromInvalidDestinationUsesNetValidation(t *testing.T) {
 	}
 }
 
+func TestAnyfromWriteDNSReplyNonBlocking(t *testing.T) {
+	sender, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	receiver, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	dst := receiver.LocalAddr().(*net.UDPAddr).AddrPort()
+	a := &Anyfrom{conn: sender, idleTTL: time.Hour}
+	data := []byte("dns reply payload")
+
+	if _, err := a.writeDNSReply(data, nil, dst, time.Now().Add(-time.Second)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expired DNS reply = %v, want ErrDeadlineExceeded", err)
+	}
+	// Hold writeMu to prove the fast non-blocking sendmsg path does not serialize on it.
+	a.writeMu.Lock()
+	n, err := a.writeDNSReply(data, nil, dst, time.Now().Add(time.Second))
+	a.writeMu.Unlock()
+	if err != nil || n != len(data) {
+		t.Fatalf("writeDNSReply = (%d, %v), want (%d, nil)", n, err, len(data))
+	}
+	_ = receiver.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	rn, _, err := receiver.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:rn], data) {
+		t.Fatalf("received = (%q, %v), want %q", buf[:rn], err, data)
+	}
+	_ = a.Close()
+	if _, err := a.writeDNSReply(data, nil, dst, time.Now().Add(time.Second)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed DNS reply = %v, want net.ErrClosed", err)
+	}
+}
+
 // One reply on an uncontended socket, including the kernel send to a loopback
 // receiver that drains in the background.
 func BenchmarkAnyfromWrite(b *testing.B) {

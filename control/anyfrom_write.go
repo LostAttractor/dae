@@ -7,11 +7,90 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
+	"golang.org/x/sys/unix"
 )
+
+func (a *Anyfrom) initFastSocket() {
+	a.socket = netproxy.NewUDPSocket(a.conn)
+	raw, err := a.conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	var family int
+	var optErr error
+	if err := raw.Control(func(fd uintptr) {
+		family, optErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_DOMAIN)
+	}); err != nil || optErr != nil {
+		return
+	}
+	a.raw = raw
+	a.family = family
+}
+
+type dnsMsgSend struct {
+	data []byte
+	oob  []byte
+	to   unix.Sockaddr
+	v4   unix.SockaddrInet4
+	v6   unix.SockaddrInet6
+	n    int
+	err  error
+	send func(uintptr)
+}
+
+var dnsMsgSends = sync.Pool{New: func() any {
+	req := new(dnsMsgSend)
+	req.send = req.write
+	return req
+}}
+
+func (w *dnsMsgSend) write(fd uintptr) {
+	for {
+		w.n, w.err = unix.SendmsgN(int(fd), w.data, w.oob, w.to, unix.MSG_DONTWAIT)
+		if w.err != unix.EINTR {
+			return
+		}
+	}
+}
+
+func (a *Anyfrom) trySendMsg(data, oob []byte, addr netip.AddrPort) (int, error) {
+	if !addr.IsValid() || addr.Addr().Zone() != "" {
+		return 0, errors.ErrUnsupported
+	}
+	a.socketOnce.Do(a.initFastSocket)
+	if a.raw == nil {
+		return 0, errors.ErrUnsupported
+	}
+	req := dnsMsgSends.Get().(*dnsMsgSend)
+	defer func() {
+		req.data, req.oob, req.to, req.err, req.n = nil, nil, nil, nil, 0
+		dnsMsgSends.Put(req)
+	}()
+	ip := addr.Addr()
+	switch {
+	case a.family == unix.AF_INET && ip.Unmap().Is4():
+		req.v4.Port, req.v4.Addr = int(addr.Port()), ip.Unmap().As4()
+		req.to = &req.v4
+	case a.family == unix.AF_INET6:
+		req.v6.Port, req.v6.Addr = int(addr.Port()), ip.As16()
+		req.to = &req.v6
+	default:
+		return 0, errors.ErrUnsupported
+	}
+	req.data, req.oob = data, oob
+	if err := a.raw.Control(req.send); err != nil {
+		return 0, err
+	}
+	if errno, ok := req.err.(syscall.Errno); ok && errno != syscall.EAGAIN {
+		return 0, &net.OpError{Op: "write", Net: "udp", Source: a.conn.LocalAddr(), Addr: net.UDPAddrFromAddrPort(addr), Err: os.NewSyscallError("sendmsg", errno)}
+	}
+	return req.n, req.err
+}
 
 // trySend sends data to addr without waiting and without touching another
 // writer's poller deadline. It returns syscall.EAGAIN if the send buffer is
@@ -21,7 +100,7 @@ func (a *Anyfrom) trySend(data []byte, addr netip.AddrPort) error {
 	if !addr.IsValid() {
 		return errors.ErrUnsupported
 	}
-	a.socketOnce.Do(func() { a.socket = netproxy.NewUDPSocket(a.conn) })
+	a.socketOnce.Do(a.initFastSocket)
 	err := a.socket.Send(data, addr)
 	if errno, ok := err.(syscall.Errno); ok && errno != syscall.EAGAIN {
 		err = &net.OpError{Op: "write", Net: "udp", Source: a.conn.LocalAddr(), Addr: net.UDPAddrFromAddrPort(addr), Err: os.NewSyscallError("sendto", errno)}

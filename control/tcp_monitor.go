@@ -71,10 +71,11 @@ type tcpProgressDirection struct {
 // exact writes; native copies are sampled from kernel counters, and a completed
 // copy retires its reader before FIN and settles the exact accepted-write count.
 type tcpRelayProgress struct {
-	traffic      *stats.Connection
-	lastProgress atomic.Int64 // tick of the latest payload or half-close
-	halfClosed   atomic.Bool
-	idle         chan struct{}
+	traffic          *stats.Connection
+	lastProgress     atomic.Int64 // tick of the latest payload or half-close
+	halfClosed       atomic.Bool
+	bufferedActivity atomic.Bool // established writes since the previous sample
+	idle             chan struct{}
 
 	// Proxied relays report a peer that leaves the caller's payload unanswered.
 	// Set before registration; buffered copies only.
@@ -104,13 +105,12 @@ func (p *tcpRelayProgress) touch(now time.Time) {
 	}
 }
 
-// record accounts one buffered write.
+// Established writes are sampled. Once either side reaches EOF, time the remaining writes exactly.
 func (p *tcpRelayProgress) record(index int, n uint64) {
-	now := time.Now()
 	if index == 0 {
 		p.traffic.RecordUpload(n)
 		if p.unanswered != nil && p.firstUpload.Load() == 0 {
-			p.firstUpload.CompareAndSwap(0, tcpProgressTick(now))
+			p.firstUpload.CompareAndSwap(0, tcpProgressTick(time.Now()))
 		}
 	} else {
 		p.traffic.RecordDownload(n)
@@ -118,7 +118,11 @@ func (p *tcpRelayProgress) record(index int, n uint64) {
 			p.answered.Store(true)
 		}
 	}
-	p.touch(now)
+	if p.halfClosed.Load() {
+		p.touch(time.Now())
+	} else {
+		p.bufferedActivity.Store(true)
+	}
 }
 
 // unansweredLocked fires once when the peer has returned nothing for as long
@@ -137,9 +141,10 @@ func (p *tcpRelayProgress) unansweredLocked(now time.Time) bool {
 
 // halfClose starts the shorter idle timeout at EOF, even if forwarding FIN blocks.
 func (p *tcpRelayProgress) halfClose() {
-	// Publish activity before the monitor can observe the shorter timeout.
-	p.touch(time.Now())
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.halfClosed.Store(true)
+	p.touch(time.Now())
 }
 
 func (p *tcpRelayProgress) publishLocked(now time.Time, changed bool, err error) {
@@ -185,6 +190,8 @@ func (p *tcpRelayProgress) sampleLocked(now time.Time) bool {
 	}
 	if native {
 		p.publishLocked(now, changed, sampleErr)
+	} else if !p.halfClosed.Load() && p.bufferedActivity.Swap(false) {
+		p.touch(now)
 	}
 	return sampleErr == nil
 }

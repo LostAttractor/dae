@@ -204,6 +204,23 @@ func TestTCPMonitorHalfClosedTimeout(t *testing.T) {
 	}
 }
 
+func TestTCPMonitorBufferedHalfCloseActivity(t *testing.T) {
+	m, p, _ := monitorTestProgress(t, nil)
+	p.record(0, 1)
+	p.halfClose()
+	backdateTCPProgress(p, 2*time.Second)
+	m.sample()
+	select {
+	case <-p.idle:
+	default:
+		t.Fatal("pre-EOF write extended the half-closed timeout")
+	}
+	p.record(1, 1)
+	if m.confirmIdle(p) {
+		t.Fatal("post-EOF write did not renew the half-closed timeout")
+	}
+}
+
 func TestTCPMonitorProgressDoesNotMoveBackwards(t *testing.T) {
 	p := newTCPRelayProgress(nil)
 	older := time.Now().Add(-time.Second)
