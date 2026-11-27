@@ -7,7 +7,13 @@ package sniffing
 
 import (
 	"bytes"
-	"strings"
+)
+
+var (
+	httpSpace     = []byte(" ")
+	httpCRLF      = []byte("\r\n")
+	httpColon     = []byte{':'}
+	httpHostField = []byte("host")
 )
 
 func (s *Sniffer) SniffHttp() (d string, err error) {
@@ -20,7 +26,7 @@ func (s *Sniffer) SniffHttp() (d string, err error) {
 	if len(search) > 12 {
 		search = search[:12]
 	}
-	method, _, found := bytes.Cut(search, []byte(" "))
+	method, _, found := bytes.Cut(search, httpSpace)
 	if !found {
 		// A read may end in the method itself. Only uppercase prefixes can
 		// still become one of the supported methods on the next read.
@@ -38,11 +44,15 @@ func (s *Sniffer) SniffHttp() (d string, err error) {
 		return "", ErrNotApplicable
 	}
 
+	// Skip the request line before scanning headers.
+	_, remaining, complete := bytes.Cut(s.buf.Bytes(), httpCRLF)
+	if !complete {
+		return "", ErrNeedMore
+	}
 	// Inspect complete lines only. A partial Host value must never become
 	// a routing decision, and an incomplete header is not a missing Host.
-	remaining := s.buf.Bytes()
 	for {
-		line, rest, complete := bytes.Cut(remaining, []byte("\r\n"))
+		line, rest, complete := bytes.Cut(remaining, httpCRLF)
 		if !complete {
 			return "", ErrNeedMore
 		}
@@ -50,12 +60,16 @@ func (s *Sniffer) SniffHttp() (d string, err error) {
 			return "", ErrNotFound
 		}
 		remaining = rest
-		key, value, found := bytes.Cut(line, []byte{':'})
+		key, value, found := bytes.Cut(line, httpColon)
 		if !found {
 			// Bad key value.
 			continue
 		}
-		if strings.EqualFold(string(key), "host") {
+		if bytes.EqualFold(key, httpHostField) {
+			value = bytes.TrimSpace(value)
+			if len(value) == 0 {
+				continue
+			}
 			return string(value), nil
 		}
 	}

@@ -33,3 +33,22 @@ func BenchmarkSniffQuic(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkSniffQuicMultiPacket(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		sniffer := NewPacketSniffer(nil)
+		sniffer.AppendBorrowedData(QuicStream2_1)
+		if _, isQuic, _ := sniffer.SniffUdp(); !isQuic || !sniffer.NeedMore() {
+			b.Fatal("expected incomplete QUIC after packet 1")
+		}
+		sniffer.AppendBorrowedData(QuicStream2_2)
+		d, isQuic, err := sniffer.SniffUdp()
+		if err != nil || !isQuic || d != "i.ytimg.com" {
+			b.Fatalf("multi-packet sniff = (%q, %v, %v)", d, isQuic, err)
+		}
+		if err := sniffer.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

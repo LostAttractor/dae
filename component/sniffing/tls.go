@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"strings"
 
-	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -21,7 +20,10 @@ const (
 	TlsExtension_ServerName              uint16 = 0
 	TlsExtension_ServerNameType_HostName byte   = 0
 
-	AssumedTlsClientHelloMaxLength = quicutils.MaxCryptoReassemblySize
+	// RFC 8446 §5.1 caps plaintext TLS records at 2^14 bytes.
+	tlsMaxPlaintextRecordLen = 16384
+
+	AssumedTlsClientHelloMaxLength = 4096
 )
 
 var (
@@ -29,7 +31,7 @@ var (
 	Version_Tls1_2 = []byte{0x03, 0x03}
 )
 
-// SniffTls only supports tls1.2, tls1.3
+// SniffTls supports TLS 1.0–1.3 ClientHello records (including multi-record fragmentation).
 func (s *Sniffer) SniffTls() (d string, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
@@ -57,7 +59,22 @@ func (s *Sniffer) sniffTlsLocked() (d string, err error) {
 			return "", ErrNeedMore
 		}
 		length := int(binary.BigEndian.Uint16(records[3:5]))
+		if length == 0 || length > tlsMaxPlaintextRecordLen {
+			return "", ErrNotApplicable
+		}
 		if len(records) < 5+length {
+			// Fail fast on the first record if the handshake header is already invalid.
+			if hello == nil && len(records) > 5 {
+				if records[5] != HandShakeType_Hello {
+					return "", ErrNotApplicable
+				}
+				if len(records) >= 9 {
+					size := 4 + int(records[6])<<16 + int(records[7])<<8 + int(records[8])
+					if size > streamSniffingMaxBytes {
+						return "", ErrNotApplicable
+					}
+				}
+			}
 			return "", ErrNeedMore
 		}
 		payload := records[5 : 5+length]
@@ -73,6 +90,9 @@ func (s *Sniffer) sniffTlsLocked() (d string, err error) {
 			hello = joined.Bytes()
 		}
 		if len(hello) < 4 {
+			if len(hello) > 0 && hello[0] != HandShakeType_Hello {
+				return "", ErrNotApplicable
+			}
 			continue
 		}
 		size := 4 + int(hello[1])<<16 + int(hello[2])<<8 + int(hello[3])
@@ -91,15 +111,25 @@ func (s *Sniffer) sniffTlsLocked() (d string, err error) {
 	}
 }
 
-// clientHelloExtensions accepts one complete, contiguous ClientHello.
+// clientHelloExtensions accepts one complete, contiguous TLS 1.0–1.3 ClientHello.
 func clientHelloExtensions(hello []byte) ([]byte, error) {
+	return parseClientHelloExtensions(hello, 0x0301)
+}
+
+// clientHelloExtensionsQUIC accepts one complete, contiguous TLS 1.3 ClientHello
+// (RFC 9001 requires legacy_version == 0x0303).
+func clientHelloExtensionsQUIC(hello []byte) ([]byte, error) {
+	return parseClientHelloExtensions(hello, 0x0303)
+}
+
+func parseClientHelloExtensions(hello []byte, minVersion uint16) ([]byte, error) {
 	input := cryptobyte.String(hello)
 	var kind uint8
 	var version uint16
 	var body, ignored, extensions cryptobyte.String
 	if !input.ReadUint8(&kind) || kind != HandShakeType_Hello ||
 		!input.ReadUint24LengthPrefixed(&body) || !input.Empty() ||
-		!body.ReadUint16(&version) || version != 0x0303 ||
+		!body.ReadUint16(&version) || version < minVersion || version > 0x0303 ||
 		!body.Skip(32) || // random
 		!body.ReadUint8LengthPrefixed(&ignored) || // session ID
 		!body.ReadUint16LengthPrefixed(&ignored) || // cipher suites

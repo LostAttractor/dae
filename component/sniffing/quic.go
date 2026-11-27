@@ -31,6 +31,15 @@ const (
 	QuicFlag_LongPacketType_InitialV2 = 1
 )
 
+type quicLongPacketKind uint8
+
+const (
+	quicPacketInvalid quicLongPacketKind = iota
+	quicPacketInitial
+	quicPacketOtherLong // 0-RTT or Handshake (has Length varint)
+	quicPacketRetry     // spans remainder of datagram
+)
+
 func (s *Sniffer) SniffQuic() (d string, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
@@ -47,24 +56,61 @@ func (s *Sniffer) sniffQuicLocked() (d string, err error) {
 		if len(packet) > 0 {
 			remaining := packet
 			parsedInitial := false
-			for {
-				s.quicCryptos, remaining, err = sniffQuicBlock(s.quicCryptos, remaining)
-				if err == nil {
-					parsedInitial = true
-					if len(remaining) == 0 {
-						break
+			sawNonInitialQuic := false
+			for len(remaining) > 0 {
+				kind, version, destConnId, headerEnd, packetEnd := parseQuicLongHeaderWithGreased(remaining, s.quicNextRead > 0)
+				switch kind {
+				case quicPacketInitial:
+					var next []byte
+					s.quicKeys, s.quicCryptos, next, err = sniffQuicInitialBlock(s.quicKeys, s.quicCryptos, version, destConnId, headerEnd, packetEnd, remaining)
+					if err == nil {
+						parsedInitial = true
+						remaining = next
+						continue
 					}
+					if errors.Is(err, ErrNotApplicable) && parsedInitial {
+						remaining = nil
+						continue // Ignore trailing padding after a valid Initial.
+					}
+					if errors.Is(err, fs.ErrClosed) {
+						return "", ErrNotFound
+					}
+					return "", err
+				case quicPacketOtherLong:
+					// Coalesced 0-RTT or Handshake packet: skip via its Length
+					// field so a following coalesced Initial is still inspected.
+					sawNonInitialQuic = true
+					remaining = remaining[packetEnd:]
 					continue
+				case quicPacketRetry:
+					sawNonInitialQuic = true
+					remaining = nil
+					continue
+				default:
+					if parsedInitial {
+						remaining = nil
+						continue // Trailing padding or Short Header after a valid Initial.
+					}
+					// An active QUIC sniffing session may see an interleaved
+					// Short Header (1-RTT) packet between fragmented Initials
+					// (with Fixed Bit either 1 or greased 0 per RFC 9287).
+					if s.quicNextRead > 0 && (remaining[0]&0x80) == 0 {
+						sawNonInitialQuic = true
+						remaining = nil
+						continue
+					}
+					if s.quicNextRead > 0 && sawNonInitialQuic {
+						remaining = nil
+						continue
+					}
+					return "", ErrNotApplicable
 				}
-				if errors.Is(err, ErrNotApplicable) && parsedInitial {
-					break // Ignore trailing padding after a valid Initial.
-				}
-				if errors.Is(err, fs.ErrClosed) {
-					return "", ErrNotFound
-				}
-				return "", err
 			}
-			s.quicNextRead += len(packet)
+			if parsedInitial {
+				s.quicNextRead += len(packet)
+			} else if s.quicNextRead == 0 {
+				return "", ErrNotApplicable
+			}
 		}
 		if !s.stream {
 			s.packetRead++
@@ -73,11 +119,11 @@ func (s *Sniffer) sniffQuicLocked() (d string, err error) {
 	if s.quicNextRead == 0 {
 		return "", ErrNotApplicable
 	}
-	// Resolve holes once, before parsing SNI or ALPN from contiguous bytes.
-	hello, err := s.quicCryptos.Bytes()
+	// Resolve holes once, before parsing SNI or ALPN from contiguous ClientHello bytes.
+	hello, definitive, err := s.quicCryptos.ClientHelloBytes()
 	var extensions []byte
 	if err == nil {
-		extensions, err = clientHelloExtensions(hello)
+		extensions, err = clientHelloExtensionsQUIC(hello)
 	}
 	completeHello := err == nil
 	var sni string
@@ -86,7 +132,7 @@ func (s *Sniffer) sniffQuicLocked() (d string, err error) {
 		sni, err = findSniExtension(extensions)
 	}
 	if err != nil {
-		if !completeHello && !s.quicCryptos.WindowComplete() {
+		if !completeHello && !definitive && !s.quicCryptos.WindowComplete() {
 			s.needMore = true
 		}
 		return "", ErrNotFound
@@ -114,76 +160,149 @@ func hasHTTP3ALPN(extensions []byte) bool {
 	return found
 }
 
-// parseQuicInitialHeader parses the unprotected portion of a QUIC Initial.
-func parseQuicInitialHeader(buf []byte) (destConnId []byte, headerEnd, packetEnd int, ok bool) {
+// parseQuicLongHeader parses an RFC 9000 / RFC 9369 / RFC 9287 Long Header
+// packet enough to either decrypt an Initial or skip a coalesced 0-RTT/Handshake packet.
+func parseQuicLongHeader(buf []byte) (kind quicLongPacketKind, version quicutils.Version, destConnId []byte, headerEnd, packetEnd int) {
+	return parseQuicLongHeaderWithGreased(buf, false)
+}
+
+func parseQuicLongHeaderWithGreased(buf []byte, allowGreasedNonInitial bool) (kind quicLongPacketKind, version quicutils.Version, destConnId []byte, headerEnd, packetEnd int) {
 	const dstConnIdPos = 6
 	if len(buf) < dstConnIdPos {
-		return nil, 0, 0, false
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
 
 	protectedFlag := buf[0]
-	if ((protectedFlag >> QuicFlag_HeaderForm) & 0b11) != QuicFlag_HeaderForm_LongHeader {
-		return nil, 0, 0, false
+	// RFC 9000 §17.2: Long Header requires Header Form (bit 7) = 1.
+	if (protectedFlag & 0x80) == 0 {
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
-	version, err := quicutils.ParseVersion(binary.BigEndian.Uint32(buf[1:5]))
+	fixedBit := (protectedFlag & 0x40) != 0
+
+	var err error
+	version, err = quicutils.ParseVersion(binary.BigEndian.Uint32(buf[1:5]))
 	if err != nil {
-		return nil, 0, 0, false
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
-	initialType := byte(QuicFlag_LongPacketType_InitialV1)
+
+	packetType := (protectedFlag >> QuicFlag_LongPacketType) & 0b11
+	zeroRTTType := byte(1)
 	if version == quicutils.Version_V2 {
-		initialType = QuicFlag_LongPacketType_InitialV2
+		// RFC 9369 §3.2: Retry=0, Initial=1, 0-RTT=2, Handshake=3.
+		zeroRTTType = 2
+		switch packetType {
+		case 0:
+			kind = quicPacketRetry
+		case 1:
+			kind = quicPacketInitial
+		default:
+			kind = quicPacketOtherLong
+		}
+	} else {
+		// RFC 9000 §17.2: Initial=0, 0-RTT=1, Handshake=2, Retry=3.
+		switch packetType {
+		case 0:
+			kind = quicPacketInitial
+		case 3:
+			kind = quicPacketRetry
+		default:
+			kind = quicPacketOtherLong
+		}
 	}
-	if ((protectedFlag >> QuicFlag_LongPacketType) & 0b11) != initialType {
-		return nil, 0, 0, false
+
+	if !fixedBit {
+		// RFC 9287 §3.1 permits clearing the bit on 0-RTT sent with a
+		// token-bearing Initial. Skipping it still requires a decryptable Initial.
+		if version != quicutils.Version_V1 && version != quicutils.Version_V2 {
+			return quicPacketInvalid, 0, nil, 0, 0
+		}
+		if kind != quicPacketInitial && packetType != zeroRTTType && !allowGreasedNonInitial {
+			return quicPacketInvalid, 0, nil, 0, 0
+		}
 	}
 
 	cursor := dstConnIdPos
 	destConnIdLength := int(buf[cursor-1])
+	if (version == quicutils.Version_V1 || version == quicutils.Version_V2) && destConnIdLength > quicutils.MaxConnectionIDLen {
+		return quicPacketInvalid, 0, nil, 0, 0
+	}
 	if destConnIdLength > len(buf)-cursor {
-		return nil, 0, 0, false
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
 	destConnId = buf[cursor : cursor+destConnIdLength]
 	cursor += destConnIdLength
 
 	if cursor >= len(buf) {
-		return nil, 0, 0, false
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
 	srcConnIdLength := int(buf[cursor])
 	cursor++
+	if (version == quicutils.Version_V1 || version == quicutils.Version_V2) && srcConnIdLength > quicutils.MaxConnectionIDLen {
+		return quicPacketInvalid, 0, nil, 0, 0
+	}
 	if srcConnIdLength > len(buf)-cursor {
-		return nil, 0, 0, false
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
 	cursor += srcConnIdLength
 
-	tokenLength, n, err := quicutils.BigEndianUvarint(buf[cursor:])
-	if err != nil {
-		return nil, 0, 0, false
+	if kind == quicPacketRetry {
+		return quicPacketRetry, version, destConnId, cursor, len(buf)
 	}
-	cursor += n
-	if tokenLength > uint64(len(buf)-cursor) {
-		return nil, 0, 0, false
+
+	if kind == quicPacketInitial {
+		tokenLength, n, err := quicutils.BigEndianUvarint(buf[cursor:])
+		if err != nil {
+			return quicPacketInvalid, 0, nil, 0, 0
+		}
+		if !fixedBit && tokenLength == 0 {
+			return quicPacketInvalid, 0, nil, 0, 0
+		}
+		cursor += n
+		if tokenLength > uint64(len(buf)-cursor) {
+			return quicPacketInvalid, 0, nil, 0, 0
+		}
+		cursor += int(tokenLength)
 	}
-	cursor += int(tokenLength)
 
 	length, n, err := quicutils.BigEndianUvarint(buf[cursor:])
 	if err != nil {
-		return nil, 0, 0, false
+		return quicPacketInvalid, 0, nil, 0, 0
 	}
 	cursor += n
-	if length > uint64(len(buf)-cursor) || length < quicutils.MaxPacketNumberLength {
-		return nil, 0, 0, false
+	if length > uint64(len(buf)-cursor) {
+		return quicPacketInvalid, 0, nil, 0, 0
+	}
+	if kind == quicPacketInitial {
+		minLen := uint64(quicutils.MaxPacketNumberLength)
+		if !fixedBit {
+			minLen += quicutils.SampleSize
+		}
+		if length < minLen {
+			return quicPacketInvalid, 0, nil, 0, 0
+		}
 	}
 	packetEnd = cursor + int(length)
 	headerEnd = cursor + quicutils.MaxPacketNumberLength
-	return destConnId, headerEnd, packetEnd, true
+	return kind, version, destConnId, headerEnd, packetEnd
 }
 
-func sniffQuicBlock(cryptos *quicutils.CryptoReassembler, buf []byte) (new *quicutils.CryptoReassembler, next []byte, err error) {
-	destConnId, headerEnd, packetEnd, ok := parseQuicInitialHeader(buf)
-	if !ok {
-		return cryptos, nil, ErrNotApplicable
+// parseQuicInitialHeader parses the unprotected portion of a QUIC Initial.
+func parseQuicInitialHeader(buf []byte) (destConnId []byte, headerEnd, packetEnd int, ok bool) {
+	kind, _, dcid, hEnd, pEnd := parseQuicLongHeader(buf)
+	if kind != quicPacketInitial {
+		return nil, 0, 0, false
 	}
+	return dcid, hEnd, pEnd, true
+}
 
+func sniffQuicInitialBlock(
+	cachedKeys *quicutils.Keys,
+	cryptos *quicutils.CryptoReassembler,
+	version quicutils.Version,
+	destConnId []byte,
+	headerEnd, packetEnd int,
+	buf []byte,
+) (keys *quicutils.Keys, nextCryptos *quicutils.CryptoReassembler, next []byte, err error) {
 	header := buf[:headerEnd]
 	originalFirstByte := header[0]
 	var originalPacketNumber [quicutils.MaxPacketNumberLength]byte
@@ -193,18 +312,55 @@ func sniffQuicBlock(cryptos *quicutils.CryptoReassembler, buf []byte) (new *quic
 		copy(header[headerEnd-quicutils.MaxPacketNumberLength:], originalPacketNumber[:])
 	}()
 
+	keys = cachedKeys
+	var derived *quicutils.Keys
+	if !keys.Matches(version, destConnId) {
+		derived, err = quicutils.NewKeys(destConnId, version, nil)
+		if err != nil {
+			return cachedKeys, cryptos, nil, ErrNotApplicable
+		}
+		keys = derived
+	}
+
 	plaintextBuffer := pool.GetBuffer(packetEnd - headerEnd)
 	defer pool.PutBuffer(plaintextBuffer)
-	plaintext, err := quicutils.DecryptQuic_(plaintextBuffer[:0], header, packetEnd, destConnId)
+	plaintext, err := keys.DecryptQuic_(plaintextBuffer[:0], header, packetEnd)
 	if err != nil {
+		if derived != nil {
+			_ = derived.Close()
+		}
+		return cachedKeys, cryptos, nil, ErrNotApplicable
+	}
+
+	// If this valid Initial switched DCID/version (e.g. post-Retry with Token),
+	// discard previous handshake state so CRYPTO offsets never collide.
+	if derived != nil {
+		if cachedKeys != nil {
+			_ = cachedKeys.Close()
+			quicutils.ReleaseCryptoReassembler(cryptos)
+			cryptos = nil
+		}
+		cachedKeys = derived
+	}
+
+	// Reassembly copies retained CRYPTO bytes before plaintextBuffer is returned.
+	if nextCryptos, err = quicutils.ReassembleCryptos(cryptos, plaintext); err != nil {
+		if errors.Is(err, fs.ErrClosed) {
+			return cachedKeys, cryptos, nil, err
+		}
+		return cachedKeys, cryptos, buf[packetEnd:], ErrNotApplicable
+	}
+	return cachedKeys, nextCryptos, buf[packetEnd:], nil
+}
+
+func sniffQuicBlock(cryptos *quicutils.CryptoReassembler, buf []byte) (new *quicutils.CryptoReassembler, next []byte, err error) {
+	kind, version, destConnId, headerEnd, packetEnd := parseQuicLongHeader(buf)
+	if kind != quicPacketInitial {
 		return cryptos, nil, ErrNotApplicable
 	}
-	// Reassembly copies retained CRYPTO bytes before plaintextBuffer is returned.
-	if new, err = quicutils.ReassembleCryptos(cryptos, plaintext); err != nil {
-		if errors.Is(err, fs.ErrClosed) {
-			return cryptos, nil, err
-		}
-		return cryptos, buf[packetEnd:], ErrNotApplicable
+	keys, nextCryptos, next, err := sniffQuicInitialBlock(nil, cryptos, version, destConnId, headerEnd, packetEnd, buf)
+	if keys != nil {
+		_ = keys.Close()
 	}
-	return new, buf[packetEnd:], nil
+	return nextCryptos, next, err
 }

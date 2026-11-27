@@ -140,3 +140,54 @@ func TestFindSniExtensionRejectsMalformedLists(t *testing.T) {
 		})
 	}
 }
+
+func TestSniffTLS10And11AndFailFastRecordBounds(t *testing.T) {
+	for _, ver := range []uint16{tls.VersionTLS10, tls.VersionTLS11} {
+		hello := bytes.Clone(tlsStreamWindowsOdinGame)
+		binary.BigEndian.PutUint16(hello[1:3], ver)
+		binary.BigEndian.PutUint16(hello[9:11], ver)
+		s := NewStreamSniffer(bytes.NewReader(hello), time.Second)
+		d, err := s.SniffTcp()
+		_ = s.Close()
+		if err != nil || d != "odin.game.daum.net" || !s.IsTLS() {
+			t.Fatalf("TLS %#x: domain=%q isTLS=%v err=%v", ver, d, s.IsTLS(), err)
+		}
+	}
+
+	// Zero-length or >16384B TLS plaintext records must fail fast as ErrNotApplicable.
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"zero record len", []byte{22, 3, 3, 0, 0}},
+		{"oversized record len", []byte{22, 3, 3, 0x40, 0x01, 1, 0, 0, 10}},
+		{"partial non-clienthello", []byte{22, 3, 3, 0, 100, 2, 0, 0, 96}},
+		{"partial oversized clienthello", []byte{22, 3, 3, 0x40, 0x00, 1, 0x02, 0x00, 0x00}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStreamSniffer(bytes.NewReader(tc.data), time.Second)
+			defer s.Close()
+			if _, err := s.SniffTcp(); !errors.Is(err, ErrNotApplicable) {
+				t.Fatalf("SniffTcp(%s) = %v, want ErrNotApplicable", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestSniffHTTPRequestLineAndEmptyHost(t *testing.T) {
+	// Request target containing ':' must not fool header parsing; empty Host must be skipped.
+	req := []byte("GET http://proxy.example:8080/path HTTP/1.1\r\nHost:   \r\nhOsT: api.example.com:443 \r\n\r\n")
+	s := NewStreamSniffer(bytes.NewReader(req), time.Second)
+	defer s.Close()
+	d, err := s.SniffTcp()
+	if err != nil || d != "api.example.com" {
+		t.Fatalf("SniffTcp(HTTP) = (%q, %v), want api.example.com", d, err)
+	}
+
+	emptyOnly := []byte("GET / HTTP/1.1\r\nHost: \r\n\r\n")
+	s2 := NewStreamSniffer(bytes.NewReader(emptyOnly), time.Second)
+	defer s2.Close()
+	if d, err := s2.SniffTcp(); d != "" || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty Host = (%q, %v), want ErrNotFound", d, err)
+	}
+}

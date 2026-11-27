@@ -15,16 +15,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
 )
 
 const (
 	streamSniffingMaxBytes         = 64 * 1024
+	streamSniffReadChunk           = 4096
 	packetSniffingMaxBufferedBytes = 64 * 1024
 	packetSniffingMaxPackets       = 32
 )
+
+var closedDataReady = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
 
 type Sniffer struct {
 	// Stream
@@ -43,6 +49,7 @@ type Sniffer struct {
 	readMu    sync.Mutex
 
 	// Packet
+	inlineData   [4][]byte
 	data         [][]byte
 	needMore     bool
 	packetBytes  int
@@ -50,6 +57,7 @@ type Sniffer struct {
 	packetRead   int
 	packetLimit  bool
 	quicNextRead int
+	quicKeys     *quicutils.Keys
 	quicCryptos  *quicutils.CryptoReassembler
 	quicHTTP3    bool
 }
@@ -93,18 +101,29 @@ func NewStreamSniffer(r io.Reader, timeout time.Duration) *Sniffer {
 
 func NewPacketSniffer(data []byte) *Sniffer {
 	buffer := pool.GetBytesBuffer()
-	buffer.Write(data)
+	if len(data) != 0 {
+		buffer.Write(data)
+	}
 	s := &Sniffer{
 		buf:       buffer,
-		data:      [][]byte{buffer.Bytes()},
-		dataReady: make(chan struct{}),
+		dataReady: closedDataReady,
 	}
+	s.inlineData[0] = buffer.Bytes()
+	s.data = s.inlineData[:1]
 	if len(data) != 0 {
 		s.packetBytes = len(data)
 		s.packetCount = 1
 		s.packetLimit = len(data) > packetSniffingMaxBufferedBytes
 	}
 	return s
+}
+
+func (s *Sniffer) closeDataReadyLocked() {
+	select {
+	case <-s.dataReady:
+	default:
+		close(s.dataReady)
+	}
 }
 
 type sniff func() (d string, err error)
@@ -122,23 +141,21 @@ func sniffGroup(sniffs ...sniff) (d string, err error) {
 	return "", ErrNotApplicable
 }
 
-func (s *Sniffer) readStreamOnce() error {
+func (s *Sniffer) readStreamOnce(conn net.Conn, buf []byte) error {
 	if s.dataError != nil {
-		close(s.dataReady)
 		return s.dataError
 	}
-	if conn, ok := s.r.(net.Conn); ok {
-		return s.readConnOnce(conn)
+	if conn != nil {
+		return s.readConnOnce(conn, buf)
 	}
 
-	defer close(s.dataReady)
 	if s.pending == nil {
 		result := make(chan streamReadResult, 1)
 		s.pending = result
 		go func() {
-			buf := make([]byte, consts.EthernetMtu)
-			n, err := s.r.Read(buf)
-			result <- streamReadResult{data: buf[:n], err: err}
+			readBuf := make([]byte, streamSniffReadChunk)
+			n, err := s.r.Read(readBuf)
+			result <- streamReadResult{data: readBuf[:n], err: err}
 		}()
 	}
 	select {
@@ -157,22 +174,10 @@ func (s *Sniffer) readStreamOnce() error {
 	}
 }
 
-func (s *Sniffer) readConnOnce(conn net.Conn) error {
-	defer close(s.dataReady)
+func (s *Sniffer) readConnOnce(conn net.Conn, buf []byte) error {
 	if err := s.ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotApplicable, context.DeadlineExceeded)
 	}
-
-	deadline, _ := s.ctx.Deadline()
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		return fmt.Errorf("%w: set read deadline: %v", ErrNotApplicable, err)
-	}
-	defer func() {
-		// The sniffing deadline must not affect normal reads or direct handoff.
-		_ = conn.SetReadDeadline(time.Time{})
-	}()
-	buf := pool.GetBuffer(consts.EthernetMtu)
-	defer pool.PutBuffer(buf)
 	n, err := conn.Read(buf)
 	if n > 0 {
 		s.buf.Write(buf[:n])
@@ -203,6 +208,29 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 	}()
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
+	defer s.closeDataReadyLocked()
+
+	var conn net.Conn
+	var readBuf []byte
+	if s.stream {
+		if c, ok := s.r.(net.Conn); ok {
+			if err := s.ctx.Err(); err != nil {
+				return "", fmt.Errorf("%w: %w", ErrNotApplicable, context.DeadlineExceeded)
+			}
+			deadline, _ := s.ctx.Deadline()
+			if err := c.SetReadDeadline(deadline); err != nil {
+				return "", fmt.Errorf("%w: set read deadline: %v", ErrNotApplicable, err)
+			}
+			defer func() {
+				// The sniffing deadline must not affect normal reads or direct handoff.
+				_ = c.SetReadDeadline(time.Time{})
+			}()
+			conn = c
+			readBuf = pool.GetBuffer(streamSniffReadChunk)
+			defer pool.PutBuffer(readBuf)
+		}
+	}
+
 	var oerr error
 	defer func() {
 		if err != nil && oerr != nil {
@@ -211,11 +239,9 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 	}()
 	for {
 		if s.stream {
-			if err := s.readStreamOnce(); err != nil {
+			if err := s.readStreamOnce(conn, readBuf); err != nil {
 				return "", err
 			}
-		} else {
-			close(s.dataReady)
 		}
 
 		if s.buf.Len() == 0 {
@@ -232,7 +258,6 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 				return "", ErrNotFound
 			}
 			oerr = err
-			s.dataReady = make(chan struct{})
 			continue
 		}
 		return d, err
@@ -246,12 +271,7 @@ func (s *Sniffer) SniffUdp() (d string, isQuic bool, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
-	// Always ready.
-	select {
-	case <-s.dataReady:
-	default:
-		close(s.dataReady)
-	}
+	s.closeDataReadyLocked()
 
 	if s.packetBytes == 0 || s.packetLimit {
 		return "", s.quicNextRead != 0, ErrNotApplicable
@@ -344,7 +364,11 @@ func (s *Sniffer) Close() error {
 	if isConn {
 		_ = conn.SetReadDeadline(time.Time{})
 	}
-	// Packet replay only aliases buf; the QUIC reassembly is private to the sniffer.
+	// Packet replay only aliases buf; QUIC keys and reassembly are private to the sniffer.
+	if s.quicKeys != nil {
+		_ = s.quicKeys.Close()
+		s.quicKeys = nil
+	}
 	quicutils.ReleaseCryptoReassembler(s.quicCryptos)
 	s.quicCryptos = nil
 	if s.pending == nil && s.buf != nil && s.buf.Len() == 0 {

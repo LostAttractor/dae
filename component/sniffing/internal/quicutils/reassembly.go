@@ -25,9 +25,10 @@ const (
 	Quic_FrameType_ConnectionClose  = 0x1c
 	Quic_FrameType_ConnectionClose2 = 0x1d
 
-	// MaxCryptoReassemblySize bounds data retained for QUIC SNI sniffing. It
-	// matches the existing 4 KiB ClientHello budget of this best-effort sniffer.
-	MaxCryptoReassemblySize = 4096
+	// MaxCryptoReassemblySize bounds data retained for QUIC SNI sniffing.
+	// 16 KiB accommodates post-quantum hybrid key shares (e.g. X25519MLKEM768)
+	// combined with ECH and TLS 1.3 session tickets.
+	MaxCryptoReassemblySize = 16384
 )
 
 type CryptoReassembler struct {
@@ -47,12 +48,18 @@ func acquireCryptoReassembler() *CryptoReassembler {
 	return &CryptoReassembler{}
 }
 
-// ReleaseCryptoReassembler clears reassembly and transfers it to the pool.
+// ReleaseCryptoReassembler clears only the populated prefix and returns it to the pool.
 func ReleaseCryptoReassembler(reassembly *CryptoReassembler) {
 	if reassembly == nil {
 		return
 	}
-	*reassembly = CryptoReassembler{}
+	if reassembly.dataSize > 0 {
+		clear(reassembly.data[:reassembly.dataSize])
+		clear(reassembly.covered[:(int(reassembly.dataSize)+7)/8])
+	}
+	reassembly.dataSize = 0
+	reassembly.contiguousSize = 0
+	reassembly.limitExceeded = false
 	cryptoReassemblerPool.Put(reassembly)
 }
 
@@ -242,4 +249,28 @@ func (r *CryptoReassembler) Bytes() ([]byte, error) {
 	return r.data[:r.dataSize], nil
 }
 
-var ErrMissingCrypto = fmt.Errorf("missing crypto frame")
+// ClientHelloBytes returns a complete, hole-free TLS ClientHello handshake
+// message from offset 0 as soon as [0, declaredLen) is contiguous, ignoring
+// trailing data or holes beyond the ClientHello. definitive is true when no
+// additional packets can make this stream a valid in-window ClientHello.
+func (r *CryptoReassembler) ClientHelloBytes() (hello []byte, definitive bool, err error) {
+	if r == nil || r.contiguousSize < 4 {
+		return nil, false, ErrMissingCrypto
+	}
+	if r.data[0] != 1 { // HandshakeType ClientHello
+		return nil, true, ErrInvalidClientHello
+	}
+	helloLen := 4 + (int(r.data[1])<<16 | int(r.data[2])<<8 | int(r.data[3]))
+	if helloLen > MaxCryptoReassemblySize {
+		return nil, true, ErrOutOfRange
+	}
+	if int(r.contiguousSize) < helloLen {
+		return nil, false, ErrMissingCrypto
+	}
+	return r.data[:helloLen], true, nil
+}
+
+var (
+	ErrMissingCrypto      = fmt.Errorf("missing crypto frame")
+	ErrInvalidClientHello = fmt.Errorf("not a TLS ClientHello")
+)
