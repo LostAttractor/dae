@@ -471,40 +471,161 @@ set_ipv6_short_ah_fragment(struct __sk_buff *skb)
 }
 
 static __always_inline int
-set_utp_extension_packet(struct __sk_buff *skb, __u16 declared_payload_len,
-			 __u8 extension_len)
+set_ipv4_udp_raw(struct __sk_buff *skb, __u16 sport, __u16 dport,
+		 __u16 ip_payload_len, __u16 udp_payload_len,
+		 const void *payload, __u32 copy_len)
 {
-	const __u16 actual_payload_len = 162;
+	bool first_fragment = ip_payload_len < udp_payload_len;
 	const __u32 udp_offset = ETH_HLEN + IP4_HLEN;
 	const __u32 payload_offset = udp_offset + UDP_HLEN;
-	bpf_skb_change_tail(skb, payload_offset + actual_payload_len, 0);
 
 	struct ethhdr eth = { .h_proto = bpf_htons(ETH_P_IP) };
 	struct iphdr ip = {
 		.ihl = 5,
 		.version = 4,
-		.tot_len = bpf_htons(IP4_HLEN + UDP_HLEN + declared_payload_len),
+		.tot_len = bpf_htons(IP4_HLEN + UDP_HLEN + ip_payload_len),
+		.frag_off = bpf_htons(first_fragment ? 0x2000 : 0),
 		.protocol = IPPROTO_UDP,
 		.saddr = bpf_htonl(IPV4(192,168,0,44)),
 		.daddr = bpf_htonl(IPV4(1,1,1,44)),
 	};
 	struct udphdr udp = {
-		.source = bpf_htons(19344),
-		.dest = bpf_htons(80),
-		.len = bpf_htons(UDP_HLEN + declared_payload_len),
+		.source = bpf_htons(sport),
+		.dest = bpf_htons(dport),
+		.len = bpf_htons(UDP_HLEN + udp_payload_len),
 	};
-	__u8 utp_header[2] = { 0x11, 1 };
-	__u8 extension_header[2] = { 0, extension_len };
 
-	if (bpf_skb_store_bytes(skb, 0, &eth, sizeof(eth), 0) ||
+	if (bpf_skb_change_tail(skb, payload_offset + ip_payload_len, 0) ||
+	    bpf_skb_store_bytes(skb, 0, &eth, sizeof(eth), 0) ||
 	    bpf_skb_store_bytes(skb, ETH_HLEN, &ip, sizeof(ip), 0) ||
 	    bpf_skb_store_bytes(skb, udp_offset, &udp, sizeof(udp), 0) ||
-	    bpf_skb_store_bytes(skb, payload_offset, utp_header,
-				sizeof(utp_header), 0) ||
-	    bpf_skb_store_bytes(skb, payload_offset + 160, extension_header,
-				sizeof(extension_header), 0))
+	    (copy_len &&
+	     bpf_skb_store_bytes(skb, payload_offset, payload, copy_len, 0)))
 		return TC_ACT_SHOT;
 	return TC_ACT_OK;
+}
+
+static __always_inline int
+set_utp_packet_wnd(struct __sk_buff *skb, __u16 ip_payload_len,
+		   __u16 udp_payload_len, __u8 extension, __u8 extension_len,
+		   __u32 wnd_size)
+{
+	__u8 buf[30] = {
+		[0] = 0x41, /* ST_SYN v1 */
+		[1] = extension,
+		[3] = 1, /* Connection ID */
+		[7] = 1, /* Timestamp */
+		[12] = (wnd_size >> 24) & 0xFF,
+		[13] = (wnd_size >> 16) & 0xFF,
+		[14] = (wnd_size >> 8) & 0xFF,
+		[15] = wnd_size & 0xFF,
+		[16] = 0x7F, [17] = 0x31, /* Randomized seq_nr (libtorrent style) */
+		/* ack_nr = 0, timestamp_difference_microseconds = 0 */
+	};
+	__u32 copy_len = 20;
+
+	if (extension) {
+		buf[20] = 0; /* next_ext = 0 */
+		buf[21] = extension_len;
+		buf[22] = 1;
+		copy_len = ip_payload_len < sizeof(buf) ? ip_payload_len : sizeof(buf);
+	}
+	return set_ipv4_udp_raw(skb, 19344, 6881, ip_payload_len, udp_payload_len,
+				buf, copy_len);
+}
+
+static __always_inline int
+set_utp_packet(struct __sk_buff *skb, __u16 ip_payload_len, __u16 udp_payload_len,
+	       __u8 extension, __u8 extension_len)
+{
+	return set_utp_packet_wnd(skb, ip_payload_len, udp_payload_len,
+				  extension, extension_len, 1U << 16);
+}
+
+static __always_inline int
+set_telegram_turn_dtls_packet(struct __sk_buff *skb)
+{
+	/* RFC 5766 TURN ChannelData (0x4100) wrapping RFC 6347 DTLS 1.2 ClientHello:
+	 * bytes 0..1 = 0x41 0x00, bytes 8..11 = DTLS epoch_lo(0) + seq[0..2](0).
+	 */
+	__u8 payload[48] = {
+		[0] = 0x41, [1] = 0x00, /* TURN Channel 0x4100 */
+		[2] = 0x00, [3] = 44,   /* TURN payload length */
+		[4] = 0x16,             /* DTLS Handshake */
+		[5] = 0xFE, [6] = 0xFD, /* DTLS 1.2 */
+		/* bytes 7..14: epoch 0x0000, seq 0x000000000000 */
+		[15] = 0x00, [16] = 31, /* DTLS record length */
+		[17] = 0x01,            /* ClientHello */
+	};
+	return set_ipv4_udp_raw(skb, 54321, 599, sizeof(payload), sizeof(payload),
+				payload, sizeof(payload));
+}
+
+static __always_inline int
+set_telegram_turn_dtls_20b_packet(struct __sk_buff *skb)
+{
+	/* Exact 20-byte RFC 5766 TURN ChannelData (0x4100, len=16) wrapping a
+	 * 16-byte DTLS 1.2 record (epoch=0, seq=0): bytes 12..15 (wnd_size) and
+	 * bytes 18..19 (ack_nr) are all zero. Must still be rejected.
+	 */
+	__u8 payload[20] = {
+		[0] = 0x41, [1] = 0x00, /* TURN Channel 0x4100 */
+		[2] = 0x00, [3] = 16,   /* TURN payload length */
+		[4] = 0x16,             /* DTLS Handshake */
+		[5] = 0xFE, [6] = 0xFD, /* DTLS 1.2 */
+		/* bytes 7..14: epoch 0x0000, seq 0x000000000000 */
+		[15] = 0x00, [16] = 3,  /* DTLS record length */
+		[17] = 0x01,            /* 3-byte DTLS fragment ending in 0x0000 */
+	};
+	return set_ipv4_udp_raw(skb, 54322, 599, sizeof(payload), sizeof(payload),
+				payload, sizeof(payload));
+}
+
+static __always_inline int
+set_telegram_reflector_packet(struct __sk_buff *skb)
+{
+	/* Telegram tgcalls/libtgvoip UDP reflector callee packet:
+	 * peer_tag[0] = 0x01 (callee), zeroed bytes 8..11.
+	 */
+	__u8 payload[48] = {
+		[0] = 0x01, [1] = 0x00,
+		[2] = 0xAB, [3] = 0xCD,
+		[4] = 0x11, [5] = 0x22, [6] = 0x33, [7] = 0x44,
+		/* bytes 8..11 zero */
+		[13] = 0x10,
+	};
+	return set_ipv4_udp_raw(skb, 55000, 599, sizeof(payload), sizeof(payload),
+				payload, sizeof(payload));
+}
+
+static __always_inline int
+set_stun_response_packet(struct __sk_buff *skb)
+{
+	/* RFC 5389 STUN Binding Success Response (0x0101) with zero TID prefix. */
+	__u8 payload[32] = {
+		[0] = 0x01, [1] = 0x01,
+		[2] = 0x00, [3] = 12,
+		[4] = 0x21, [5] = 0x12, [6] = 0xA4, [7] = 0x42,
+		/* bytes 8..11 zero */
+		[13] = 0x10,
+	};
+	return set_ipv4_udp_raw(skb, 3478, 51000, sizeof(payload), sizeof(payload),
+				payload, sizeof(payload));
+}
+
+static __always_inline int
+set_dns_utp_collision_packet(struct __sk_buff *skb)
+{
+	/* RFC 1035 non-EDNS0 DNS query on port 53 with TxID=0x4100, NSCOUNT=ARCOUNT=0. */
+	__u8 payload[20] = {
+		[0] = 0x41, [1] = 0x00, /* TxID */
+		[2] = 0x01, [3] = 0x00, /* Flags */
+		[4] = 0x00, [5] = 0x01, /* QDCOUNT=1 */
+		/* ANCOUNT=0, NSCOUNT=0, ARCOUNT=0 (bytes 6..11) */
+		[13] = 0x10, [17] = 0x01,
+	};
+	return set_ipv4_udp_raw(skb, 51000, 53, sizeof(payload), sizeof(payload),
+				payload, sizeof(payload));
 }
 
 static __always_inline int

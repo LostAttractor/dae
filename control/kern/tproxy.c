@@ -61,7 +61,6 @@ extern void *bpf_cast_to_kern_ctx(void *ctx) __ksym;
 #endif
 #define MAX_ARG_LEN 128
 
-#define UTP_MAX_EXTENSIONS 4
 #define IPV6_MAX_EXTENSIONS 8
 
 #define ipv6_optlen(p) (((p)+1) << 3)
@@ -989,62 +988,7 @@ parse_transport(const struct __sk_buff *skb, __u32 link_h_len,
 	return 0;
 }
 
-// Only work for first packet of a new connection.
-static __always_inline bool
-is_utp(const struct __sk_buff *skb, __u8 l4proto, __u32 offset,
-       __u32 packet_end)
-{
-	if (l4proto != IPPROTO_UDP || offset > packet_end ||
-	    packet_end - offset < 160)
-		return false;
-
-	__u8 header[2];
-	int ret = bpf_skb_load_bytes(skb, offset, header, sizeof(header));
-
-	if (ret)
-		return false;
-
-	__u8 typ = header[0] >> 4;
-	__u8 version = header[0] & 0x0F;
-
-	if (version != 1 || typ > 4)
-		return false;
-
-	__u8 extension = header[1];
-
-	u32 timestamp_difference_microseconds;
-
-	ret = bpf_skb_load_bytes(skb, offset + 64,
-				 &timestamp_difference_microseconds,
-				 sizeof(timestamp_difference_microseconds));
-	if (ret)
-		return false;
-	if (timestamp_difference_microseconds != 0)
-		return false; // This should be 0 for a new connection.
-
-	offset += 160;
-
-	for (int i = 0; i < UTP_MAX_EXTENSIONS; i++) {
-		if (extension == 0)
-			return true;
-		if (extension > 0x04)
-			return false;
-		if (offset > packet_end || packet_end - offset < sizeof(header))
-			return false;
-
-		ret = bpf_skb_load_bytes(skb, offset, header, sizeof(header));
-		if (ret)
-			return false;
-
-		__u32 extension_len = header[1] + sizeof(header);
-
-		if (extension_len > packet_end - offset)
-			return false;
-		extension = header[0];
-		offset += extension_len;
-	}
-	return false;
-}
+#include "utp.h"
 
 #include "routing.h"
 #include "kernel_events.h"
@@ -1796,7 +1740,7 @@ static __always_inline void fill_route_params(
 	params->sport = l4h->udph.source;
 	params->dport = l4h->udph.dest;
 	params->l4proto_type = l4proto == IPPROTO_TCP ? L4ProtoType_TCP : L4ProtoType_UDP;
-	if (l4proto == IPPROTO_UDP && is_utp(skb, l4proto, payload_offset, packet_end))
+	if (l4proto == IPPROTO_UDP && is_utp(skb, &l4h->udph, payload_offset, packet_end))
 		params->l4proto_type |= L4ProtoType_uTP;
 	params->ipversion_type =
 		protocol == bpf_htons(ETH_P_IP) ? IpVersionType_4 : IpVersionType_6;

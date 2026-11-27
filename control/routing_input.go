@@ -117,7 +117,11 @@ func (r *routingResult) routingInput(src, dst netip.AddrPort, domain string, pro
 }
 
 func (p *RouteParam) routingInput(domain string, destination netip.AddrPort) routingInput {
-	return p.routingResult.routingInput(p.Src, destination, domain, p.networkType.L4Proto.ToL4ProtoType())
+	proto := p.networkType.L4Proto.ToL4ProtoType()
+	if proto == consts.L4ProtoType_UDP && p.routingResult != nil {
+		proto |= consts.L4ProtoType(p.routingResult.FlowFlags) & consts.L4ProtoType_uTP
+	}
+	return p.routingResult.routingInput(p.Src, destination, domain, proto)
 }
 
 // targetInput is shared by live routing and its explanation. Explicit targets

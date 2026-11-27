@@ -1392,21 +1392,37 @@ int testcheck_ipv6_invalid_version_nonfirst_fragment(struct __sk_buff *skb)
 	return check_status_code(skb, TCX_DROP);
 }
 
-SEC("tc/pktgen/utp_extension_outside_packet")
-int testpktgen_utp_extension_outside_packet(struct __sk_buff *skb)
+static __always_inline int test_utp_classification(struct __sk_buff *skb)
 {
-	return set_utp_extension_packet(skb, 160, 0);
+	struct ethhdr ethh;
+	struct l3_hdr l3h;
+	struct l4_hdr l4h;
+	__u8 l4proto;
+	__u32 offset = 0;
+	__u32 packet_end;
+	enum fragment_state fragment_state;
+
+	if (parse_transport(skb, ETH_HLEN, &ethh, &l3h, &l4h, &l4proto,
+			    &offset, &packet_end, &fragment_state) ||
+	    l4proto != IPPROTO_UDP)
+		return TC_ACT_SHOT;
+	return is_utp(skb, &l4h.udph, offset, packet_end);
 }
 
-SEC("tc/setup/utp_extension_outside_packet")
-int testsetup_utp_extension_outside_packet(struct __sk_buff *skb)
+SEC("tc/pktgen/utp_extension_outside_datagram")
+int testpktgen_utp_extension_outside_datagram(struct __sk_buff *skb)
 {
-	return is_utp(skb, IPPROTO_UDP, ETH_HLEN + IP4_HLEN + UDP_HLEN,
-		ETH_HLEN + IP4_HLEN + UDP_HLEN + 160);
+	return set_utp_packet(skb, 30, 20, UTP_EXT_EXT_BITS, UTP_EXT_BITS_LEN);
 }
 
-SEC("tc/check/utp_extension_outside_packet")
-int testcheck_utp_extension_outside_packet(struct __sk_buff *skb)
+SEC("tc/setup/utp_extension_outside_datagram")
+int testsetup_utp_extension_outside_datagram(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_extension_outside_datagram")
+int testcheck_utp_extension_outside_datagram(struct __sk_buff *skb)
 {
 	return check_setup_result(skb, false);
 }
@@ -1414,14 +1430,13 @@ int testcheck_utp_extension_outside_packet(struct __sk_buff *skb)
 SEC("tc/pktgen/utp_extension_overrun")
 int testpktgen_utp_extension_overrun(struct __sk_buff *skb)
 {
-	return set_utp_extension_packet(skb, 162, 10);
+	return set_utp_packet(skb, 26, 26, UTP_EXT_EXT_BITS, 10);
 }
 
 SEC("tc/setup/utp_extension_overrun")
 int testsetup_utp_extension_overrun(struct __sk_buff *skb)
 {
-	return is_utp(skb, IPPROTO_UDP, ETH_HLEN + IP4_HLEN + UDP_HLEN,
-		ETH_HLEN + IP4_HLEN + UDP_HLEN + 162);
+	return test_utp_classification(skb);
 }
 
 SEC("tc/check/utp_extension_overrun")
@@ -1433,20 +1448,234 @@ int testcheck_utp_extension_overrun(struct __sk_buff *skb)
 SEC("tc/pktgen/utp_extension_valid")
 int testpktgen_utp_extension_valid(struct __sk_buff *skb)
 {
-	return set_utp_extension_packet(skb, 162, 0);
+	/* BEP 29 ST_SYN with legacy ext_bits (type 2, 8-byte payload) => 30B exact. */
+	return set_utp_packet(skb, 30, 30, UTP_EXT_EXT_BITS, UTP_EXT_BITS_LEN);
 }
 
 SEC("tc/setup/utp_extension_valid")
 int testsetup_utp_extension_valid(struct __sk_buff *skb)
 {
-	return is_utp(skb, IPPROTO_UDP, ETH_HLEN + IP4_HLEN + UDP_HLEN,
-		ETH_HLEN + IP4_HLEN + UDP_HLEN + 162);
+	return test_utp_classification(skb);
 }
 
 SEC("tc/check/utp_extension_valid")
 int testcheck_utp_extension_valid(struct __sk_buff *skb)
 {
 	return check_setup_result(skb, true);
+}
+
+SEC("tc/pktgen/utp_syn_trailing_payload")
+int testpktgen_utp_syn_trailing_payload(struct __sk_buff *skb)
+{
+	return set_utp_packet(skb, 24, 24, 0, 0);
+}
+
+SEC("tc/setup/utp_syn_trailing_payload")
+int testsetup_utp_syn_trailing_payload(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_syn_trailing_payload")
+int testcheck_utp_syn_trailing_payload(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_syn_sack_rejected")
+int testpktgen_utp_syn_sack_rejected(struct __sk_buff *skb)
+{
+	return set_utp_packet(skb, 26, 26, UTP_EXT_SACK, 4);
+}
+
+SEC("tc/setup/utp_syn_sack_rejected")
+int testsetup_utp_syn_sack_rejected(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_syn_sack_rejected")
+int testcheck_utp_syn_sack_rejected(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_telegram_turn_dtls")
+int testpktgen_utp_telegram_turn_dtls(struct __sk_buff *skb)
+{
+	return set_telegram_turn_dtls_packet(skb);
+}
+
+SEC("tc/setup/utp_telegram_turn_dtls")
+int testsetup_utp_telegram_turn_dtls(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_telegram_turn_dtls")
+int testcheck_utp_telegram_turn_dtls(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_telegram_turn_dtls_20b")
+int testpktgen_utp_telegram_turn_dtls_20b(struct __sk_buff *skb)
+{
+	return set_telegram_turn_dtls_20b_packet(skb);
+}
+
+SEC("tc/setup/utp_telegram_turn_dtls_20b")
+int testsetup_utp_telegram_turn_dtls_20b(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_telegram_turn_dtls_20b")
+int testcheck_utp_telegram_turn_dtls_20b(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_syn_small_nonzero_wnd")
+int testpktgen_utp_syn_small_nonzero_wnd(struct __sk_buff *skb)
+{
+	return set_utp_packet_wnd(skb, 20, 20, 0, 0, 512);
+}
+
+SEC("tc/setup/utp_syn_small_nonzero_wnd")
+int testsetup_utp_syn_small_nonzero_wnd(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_syn_small_nonzero_wnd")
+int testcheck_utp_syn_small_nonzero_wnd(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_telegram_reflector")
+int testpktgen_utp_telegram_reflector(struct __sk_buff *skb)
+{
+	return set_telegram_reflector_packet(skb);
+}
+
+SEC("tc/setup/utp_telegram_reflector")
+int testsetup_utp_telegram_reflector(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_telegram_reflector")
+int testcheck_utp_telegram_reflector(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_stun_response")
+int testpktgen_utp_stun_response(struct __sk_buff *skb)
+{
+	return set_stun_response_packet(skb);
+}
+
+SEC("tc/setup/utp_stun_response")
+int testsetup_utp_stun_response(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_stun_response")
+int testcheck_utp_stun_response(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_dns_port53")
+int testpktgen_utp_dns_port53(struct __sk_buff *skb)
+{
+	return set_dns_utp_collision_packet(skb);
+}
+
+SEC("tc/setup/utp_dns_port53")
+int testsetup_utp_dns_port53(struct __sk_buff *skb)
+{
+	return test_utp_classification(skb);
+}
+
+SEC("tc/check/utp_dns_port53")
+int testcheck_utp_dns_port53(struct __sk_buff *skb)
+{
+	return check_setup_result(skb, false);
+}
+
+SEC("tc/pktgen/utp_syn")
+int testpktgen_utp_syn(struct __sk_buff *skb)
+{
+	return set_utp_packet(skb, 20, 20, 0, 0);
+}
+
+static __always_inline int select_utp_route(struct __sk_buff *skb)
+{
+	struct match_set match = {
+		.type = MatchType_L4Proto,
+		.l4proto_type = L4ProtoType_uTP,
+		.outbound = OUTBOUND_DIRECT,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &match, BPF_ANY);
+	set_routing_fallback(OUTBOUND_BLOCK, &one_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_SHOT;
+}
+
+SEC("tc/setup/utp_syn")
+int testsetup_utp_syn(struct __sk_buff *skb)
+{
+	return select_utp_route(skb);
+}
+
+SEC("tc/check/utp_syn")
+int testcheck_utp_syn(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_NEXT);
+}
+
+SEC("tc/pktgen/utp_syn_zero_wnd")
+int testpktgen_utp_syn_zero_wnd(struct __sk_buff *skb)
+{
+	/* libtorrent 2.0 initial ST_SYN legitimately carries wnd_size == 0. */
+	return set_utp_packet_wnd(skb, 20, 20, 0, 0, 0);
+}
+
+SEC("tc/setup/utp_syn_zero_wnd")
+int testsetup_utp_syn_zero_wnd(struct __sk_buff *skb)
+{
+	return select_utp_route(skb);
+}
+
+SEC("tc/check/utp_syn_zero_wnd")
+int testcheck_utp_syn_zero_wnd(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_NEXT);
+}
+
+SEC("tc/pktgen/utp_first_fragment")
+int testpktgen_utp_first_fragment(struct __sk_buff *skb)
+{
+	/* Truncated first fragment cannot be a complete 20B ST_SYN; must not match uTP. */
+	return set_utp_packet(skb, 24, 40, 0, 0);
+}
+
+SEC("tc/setup/utp_first_fragment")
+int testsetup_utp_first_fragment(struct __sk_buff *skb)
+{
+	return select_utp_route(skb);
+}
+
+SEC("tc/check/utp_first_fragment")
+int testcheck_utp_first_fragment(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_DROP);
 }
 
 SEC("tc/pktgen/ipv6_atomic_udp_fragment")
