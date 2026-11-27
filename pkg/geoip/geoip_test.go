@@ -129,6 +129,18 @@ func mmdbMap(pairs ...any) []byte {
 	return data
 }
 
+func mmdbSlice(items ...[]byte) []byte {
+	if len(items) >= 29 {
+		panic("test slice too large")
+	}
+	// Extended type 11 (array/slice): control byte = (0<<5)|len, next byte = 11-7 = 4.
+	data := []byte{byte(len(items)), 0x04}
+	for _, item := range items {
+		data = append(data, item...)
+	}
+	return data
+}
+
 func writeTestGeoIPDat(t testing.TB, dir, name string, entries []*geodata.GeoIP, nonCanonical bool) string {
 	t.Helper()
 	raw, err := proto.Marshal(&geodata.GeoIPList{Entry: entries})
@@ -154,7 +166,39 @@ func mustCIDR(s string) *geodata.CIDR {
 	}
 }
 
+// Reference list of recognized ISO-3166-1 alpha-2 codes, including XK.
+const isoAlpha2Codes = "" +
+	"ADAEAFAGAIALAMAOAQARASATAUAWAXAZ" +
+	"BABBBDBEBFBGBHBIBJBLBMBNBOBQBRBSBTBVBWBYBZ" +
+	"CACCCDCFCGCHCICKCLCMCNCOCRCUCVCWCXCYCZ" +
+	"DEDJDKDMDODZ" +
+	"ECEEEGEHERESET" +
+	"FIFJFKFMFOFR" +
+	"GAGBGDGEGFGGGHGIGLGMGNGPGQGRGSGTGUGWGY" +
+	"HKHMHNHRHTHU" +
+	"IDIEILIMINIOIQIRISIT" +
+	"JEJMJOJP" +
+	"KEKGKHKIKMKNKPKRKWKYKZ" +
+	"LALBLCLILKLRLSLTLULVLY" +
+	"MAMCMDMEMFMGMHMKMLMMMNMOMPMQMRMSMTMUMVMWMXMYMZ" +
+	"NANCNENFNGNINLNONPNRNUNZ" +
+	"OM" +
+	"PAPEPFPGPHPKPLPMPNPRPSPTPWPY" +
+	"QA" +
+	"RERORSRURW" +
+	"SASBSCSDSESGSHSISJSKSLSMSNSOSRSSSTSVSXSYSZ" +
+	"TCTDTFTGTHTJTKTLTMTNTOTRTTTVTWTZ" +
+	"UAUGUMUSUYUZ" +
+	"VAVCVEVGVIVNVU" +
+	"WFWS" +
+	"XK" +
+	"YEYT" +
+	"ZAZMZW"
+
 func TestISOAlpha2Integrity(t *testing.T) {
+	if len(countryCentroids) != len(isoAlpha2Codes)/2 {
+		t.Fatalf("country centroid count = %d, want %d", len(countryCentroids), len(isoAlpha2Codes)/2)
+	}
 	if len(isoAlpha2Codes) != 500 {
 		t.Fatalf("expected 250 ISO codes (500 bytes), got %d bytes", len(isoAlpha2Codes))
 	}
@@ -168,6 +212,11 @@ func TestISOAlpha2Integrity(t *testing.T) {
 		got, ok := isoAlpha2Code(code)
 		if !ok || got != code {
 			t.Fatalf("isoAlpha2Code(%q) = (%q, %v)", code, got, ok)
+		}
+		c, ok := LookupCountryCentroid(code)
+		if !ok || c.Code != code || c.Name == "" || c.Continent == "" ||
+			c.Lat < -90 || c.Lat > 90 || c.Lon < -180 || c.Lon > 180 {
+			t.Fatalf("invalid centroid for %q: %+v", code, c)
 		}
 		gotB, okB := isoAlpha2CodeBytes([]byte(code))
 		if !okB || gotB != code {
@@ -213,11 +262,24 @@ func TestSchemasMaxMindCityCountryASNAndSimple(t *testing.T) {
 		mmdbMap("autonomous_system_number", mmdbUint(15169), "autonomous_system_organization", mmdbStr("Google LLC")),
 	)
 
-	engine, err := Open(Config{PrimaryMMDB: cityPath, ASNMMDB: asnPath})
+	cfg := Config{PrimaryMMDB: cityPath, ASNMMDB: asnPath}
+	lightweight, err := Open(cfg)
 	if err != nil {
-		t.Fatalf("Open failed: %v", err)
+		t.Fatal(err)
+	}
+	defer lightweight.Close()
+
+	cfg.IncludeLocation = true
+	engine, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer engine.Close()
+
+	if caps := engine.Capabilities(); !caps.Available || !caps.HasCity || !caps.HasCoordinates || !caps.HasASN ||
+		!caps.Primary.Loaded || caps.Primary.DatabaseType != "GeoLite2-City" || !caps.ASN.Loaded {
+		t.Fatalf("city and ASN capabilities = %+v", caps)
+	}
 
 	// Exact Country + ASN match (including IPv4-in-IPv6 unmapping & IPv6 match)
 	for _, rawIP := range []string{"192.0.2.42", "::ffff:192.0.2.42"} {
@@ -229,7 +291,15 @@ func TestSchemasMaxMindCityCountryASNAndSimple(t *testing.T) {
 			t.Fatalf("LookupASN(%s) = (%d, %q)", rawIP, asn, org)
 		}
 		info := engine.Lookup(ip)
-		if info.CountryCode != "US" || info.ASN != 13335 || info.ASOrg != "Cloudflare, Inc." {
+		if asn, org := lightweight.LookupASN(ip); asn != info.ASN || org != info.ASOrg || lightweight.LookupCountry(ip) != info.CountryCode {
+			t.Fatalf("lightweight and full lookup disagree: %+v", info)
+		}
+		if simple := lightweight.Lookup(ip); simple.City != "" || simple.Latitude == info.Latitude || simple.Longitude == info.Longitude {
+			t.Fatalf("lightweight lookup decoded city details: %+v", simple)
+		}
+		if info.CountryCode != "US" || info.ASN != 13335 || info.ASOrg != "Cloudflare, Inc." ||
+			info.CountryName != "United States" || info.ContinentCode != "NA" || info.City != "San Francisco" ||
+			!info.HasCoords || info.Latitude != 37.7749 || info.Longitude != -122.4194 {
 			t.Fatalf("Lookup(%s) = %+v", rawIP, info)
 		}
 	}
@@ -240,6 +310,18 @@ func TestSchemasMaxMindCityCountryASNAndSimple(t *testing.T) {
 	// registered_country fallback with case normalization
 	if cc := engine.LookupCountry(netip.MustParseAddr("198.51.100.1")); cc != "AU" {
 		t.Fatalf("registered_country LookupCountry = %q, want AU", cc)
+	}
+	au, _ := LookupCountryCentroid("AU")
+	if info := engine.Lookup(netip.MustParseAddr("198.51.100.1")); info.CountryName != "Australia" ||
+		info.ContinentCode != "OC" || !info.HasCoords || info.Latitude != au.Lat || info.Longitude != au.Lon {
+		t.Fatalf("registered country did not use centroid: %+v", info)
+	}
+
+	if err := lightweight.Reload(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := lightweight.Lookup(netip.MustParseAddr("192.0.2.42")); got.City != "San Francisco" {
+		t.Fatalf("reload did not enable detailed lookup: %+v", got)
 	}
 
 	// ASN-only IP (not in primary DB)
@@ -376,6 +458,10 @@ func TestGeoIPDatFallbackAndLongestPrefixMatch(t *testing.T) {
 				t.Fatalf("WaitReady failed: %v", err)
 			}
 
+			if caps := engine.Capabilities(); !caps.Available || !caps.GeoIPDat.Loaded || !caps.HasCoordinates {
+				t.Fatalf("fallback capabilities = %+v", caps)
+			}
+
 			cases := []struct {
 				ip   string
 				want string
@@ -393,8 +479,13 @@ func TestGeoIPDatFallbackAndLongestPrefixMatch(t *testing.T) {
 				if got := engine.LookupCountry(ip); got != tc.want {
 					t.Fatalf("LookupCountry(%s) = %q, want %q", tc.ip, got, tc.want)
 				}
-				if got := engine.Lookup(ip); got.CountryCode != tc.want {
+				got := engine.Lookup(ip)
+				if got.CountryCode != tc.want {
 					t.Fatalf("Lookup(%s) = %+v, want %q", tc.ip, got, tc.want)
+				}
+				if c, ok := LookupCountryCentroid(tc.want); ok && (!got.HasCoords ||
+					got.Latitude != c.Lat || got.Longitude != c.Lon || got.CountryName != c.Name || got.ContinentCode != c.Continent) {
+					t.Fatalf("fallback lookup missed centroid for %s: %+v", tc.ip, got)
 				}
 			}
 		})
@@ -430,6 +521,13 @@ func TestAutoDiscoverPrefersCountryMMDBOverCityAndGeoIPDat(t *testing.T) {
 	}
 	if asn, org := engine.LookupASN(netip.MustParseAddr("192.0.2.1")); asn != 45102 || org != "Alibaba" {
 		t.Fatalf("auto-discover ASN = (%d, %q)", asn, org)
+	}
+
+	if err := engine.Reload(Config{LocationFinder: assets.NewLocationFinder([]string{dir}), IncludeLocation: true}); err != nil {
+		t.Fatal(err)
+	}
+	if cc := engine.LookupCountry(netip.MustParseAddr("192.0.2.1")); cc != "DE" {
+		t.Fatalf("detailed auto-discovery country = %q, want DE (City MMDB preferred)", cc)
 	}
 }
 
@@ -555,7 +653,7 @@ func TestHandleReuseAndConcurrentHotReload(t *testing.T) {
 }
 
 func TestOffsetCacheBoundedAndConcurrent(t *testing.T) {
-	c := newOffsetCache(64)
+	c := newOffsetCache[geoAttribution](64)
 	var wg sync.WaitGroup
 	for g := range 4 {
 		wg.Add(1)
@@ -563,7 +661,7 @@ func TestOffsetCacheBoundedAndConcurrent(t *testing.T) {
 			defer wg.Done()
 			for i := range 1000 {
 				off := uintptr(id*1000 + i)
-				c.Put(off, GeoInfo{CountryCode: "US"})
+				c.Put(off, geoAttribution{CountryCode: "US"})
 				_, _ = c.Get(off)
 			}
 		}(g)
@@ -1043,8 +1141,8 @@ func TestRejectsFIFOAndSupportsSymlinks(t *testing.T) {
 }
 
 func BenchmarkOffsetCacheParallelEvict(b *testing.B) {
-	c := newOffsetCache(64)
-	info := GeoInfo{CountryCode: "US"}
+	c := newOffsetCache[geoAttribution](64)
+	info := geoAttribution{CountryCode: "US"}
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
@@ -1242,7 +1340,7 @@ func BenchmarkEngineLookupMMDBParallel(b *testing.B) {
 
 func BenchmarkEngineLookupMMDBDecodeMiss(b *testing.B) {
 	path := buildBenchCityMMDB(b, 4096)
-	handle, err := openMMDB(b.Context(), path, DefaultOffsetCacheSize)
+	handle, err := openMMDB(b.Context(), path, DefaultOffsetCacheSize, false)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1281,5 +1379,122 @@ func BenchmarkEngineLookupGeoIPDat(b *testing.B) {
 	}
 	if sink == "" {
 		b.Fatal("unexpected miss")
+	}
+}
+
+func TestSubdivisionFallbackAndBroadCityMMDBDiscovery(t *testing.T) {
+	// 1. Subdivision fallback when city.names.en is absent, while preserving real city when present.
+	dir := t.TempDir()
+	path := writeTestMMDB(t, dir, "GeoLite2-City.mmdb", "GeoLite2-City", 6,
+		[]testNet{
+			{prefix: "2409:8a1e::/32", record: 0},
+			{prefix: "203.0.113.0/24", record: 1},
+		},
+		// Record 0: CN IPv6 block with subdivisions[0].names.en="Shanghai" and no city.
+		mmdbMap(
+			"country", mmdbMap("iso_code", mmdbStr("CN"), "names", mmdbMap("en", mmdbStr("China"))),
+			"subdivisions", mmdbSlice(
+				mmdbMap("names", mmdbMap("en", mmdbStr("Shanghai"))),
+				mmdbMap("names", mmdbMap("en", mmdbStr("Pudong"))),
+			),
+			"location", mmdbMap("latitude", mmdbFloat64(31.2304), "longitude", mmdbFloat64(121.4737)),
+		),
+		// Record 1: Both subdivisions and city present -> city wins even if subdivisions appears first.
+		mmdbMap(
+			"country", mmdbMap("iso_code", mmdbStr("US")),
+			"subdivisions", mmdbSlice(mmdbMap("names", mmdbMap("en", mmdbStr("California")))),
+			"city", mmdbMap("names", mmdbMap("en", mmdbStr("San Jose"))),
+			"location", mmdbMap("latitude", mmdbFloat64(37.3382), "longitude", mmdbFloat64(-121.8863)),
+		),
+	)
+	engine, err := Open(Config{PrimaryMMDB: path, IncludeLocation: true, DisableDiscovery: true, DisableFallback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	sh := engine.Lookup(netip.MustParseAddr("2409:8a1e:4d02:ce0d::1"))
+	if sh.CountryCode != "CN" || sh.City != "Shanghai" || !sh.HasCoords || sh.Latitude != 31.2304 || sh.Longitude != 121.4737 {
+		t.Fatalf("subdivision fallback lookup = %+v, want CN/Shanghai (31.2304, 121.4737)", sh)
+	}
+	sj := engine.Lookup(netip.MustParseAddr("203.0.113.5"))
+	if sj.CountryCode != "US" || sj.City != "San Jose" || !sj.HasCoords {
+		t.Fatalf("city precedence lookup = %+v, want US/San Jose", sj)
+	}
+
+	// 2. Broad City MMDB auto-discovery takes priority over Country.mmdb.
+	for _, filename := range []string{"dbip-city-lite.mmdb", "City.mmdb"} {
+		t.Run(filename, func(t *testing.T) {
+			d := t.TempDir()
+			writeTestMMDB(t, d, "Country.mmdb", "GeoLite2-Country", 4,
+				[]testNet{{prefix: "198.51.100.0/24", record: 0}},
+				mmdbMap("country", mmdbMap("iso_code", mmdbStr("CN"))),
+			)
+			writeTestMMDB(t, d, filename, "DBIP-City-Lite", 4,
+				[]testNet{{prefix: "198.51.100.0/24", record: 0}},
+				mmdbMap(
+					"country", mmdbMap("iso_code", mmdbStr("CN")),
+					"subdivisions", mmdbSlice(mmdbMap("names", mmdbMap("en", mmdbStr("Shanghai")))),
+					"location", mmdbMap("latitude", mmdbFloat64(31.2304), "longitude", mmdbFloat64(121.4737)),
+				),
+			)
+			eng, err := Open(Config{
+				LocationFinder:  assets.NewLocationFinder([]string{d}),
+				IncludeLocation: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+
+			caps := eng.Capabilities()
+			if !caps.Primary.Loaded || !caps.HasCity || !caps.HasCoordinates {
+				t.Fatalf("%s capabilities = %+v, want loaded city MMDB", filename, caps)
+			}
+			got := eng.Lookup(netip.MustParseAddr("198.51.100.9"))
+			if got.CountryCode != "CN" || got.City != "Shanghai" || got.Latitude != 31.2304 {
+				t.Fatalf("%s lookup = %+v, want CN/Shanghai", filename, got)
+			}
+		})
+	}
+}
+
+func TestRegionalMMDBDiscoveryIsLimitedToLocationQueries(t *testing.T) {
+	dir := t.TempDir()
+	writeTestGeoIPDat(t, dir, "geoip.dat", []*geodata.GeoIP{{
+		CountryCode: "US", Cidr: []*geodata.CIDR{mustCIDR("1.1.1.0/24")},
+	}}, false)
+	writeTestMMDB(t, dir, "GeoCN.mmdb", "GeoLite2-City", 4,
+		[]testNet{{prefix: "2.2.2.0/24", record: 0}},
+		mmdbMap("country", mmdbMap("iso_code", mmdbStr("CN"))),
+	)
+
+	cfg := Config{LocationFinder: assets.NewLocationFinder([]string{dir}), SyncFallback: true}
+	eng, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	if country := eng.LookupCountry(netip.MustParseAddr("1.1.1.1")); country != "US" {
+		t.Fatalf("country-only lookup = %q, want US from geoip.dat", country)
+	}
+
+	cfg.IncludeLocation = true
+	if err := eng.Reload(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if country := eng.LookupCountry(netip.MustParseAddr("2.2.2.1")); country != "CN" {
+		t.Fatalf("location lookup = %q, want CN from GeoCN.mmdb", country)
+	}
+
+	writeTestMMDB(t, dir, "Country.mmdb", "GeoLite2-Country", 4,
+		[]testNet{{prefix: "1.1.1.0/24", record: 0}},
+		mmdbMap("country", mmdbMap("iso_code", mmdbStr("US"))),
+	)
+	if err := eng.Reload(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if country := eng.LookupCountry(netip.MustParseAddr("1.1.1.1")); country != "US" {
+		t.Fatalf("location lookup = %q, want US from global Country.mmdb", country)
 	}
 }

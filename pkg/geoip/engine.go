@@ -9,25 +9,30 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/daeuniverse/dae/common/assets"
 )
 
 var (
-	// Prefer compact Country MMDBs (~6 MB, ~250 unique data offsets, near-100%
-	// offsetCache hit rate) over large City MMDBs (~70 MB), keeping City MMDBs
-	// as fallbacks when no Country MMDB is installed.
-	primaryMMDBCandidates = []string{
+	countryMMDBCandidates = []string{
 		"GeoLite2-Country.mmdb",
 		"GeoIP2-Country.mmdb",
 		"Country.mmdb",
 		"geoip.mmdb",
+	}
+	cityMMDBCandidates = []string{
 		"GeoLite2-City.mmdb",
 		"GeoIP2-City.mmdb",
 		"dbip-city.mmdb",
 		"geoip-city.mmdb",
 	}
+	primaryMMDBCandidates  = slices.Concat(countryMMDBCandidates, cityMMDBCandidates)
+	locationMMDBCandidates = slices.Concat(
+		cityMMDBCandidates, []string{"dbip-city-lite.mmdb", "City.mmdb"},
+		countryMMDBCandidates, []string{"GeoCN.mmdb"},
+	)
 	asnMMDBCandidates = []string{
 		"GeoLite2-ASN.mmdb",
 		"GeoIP2-ASN.mmdb",
@@ -95,7 +100,7 @@ func (e *Engine) LookupCountry(ip netip.Addr) string {
 // When primary already has an ASN without ASOrg, secondary's ASOrg is adopted
 // only if both databases report the same ASN; conflicting ASNs preserve primary's
 // attribution rather than mixing organizations across autonomous systems.
-func mergeSecondaryASN(info *GeoInfo, asnInfo GeoInfo) {
+func mergeSecondaryASN(info *geoRecord, asnInfo geoRecord) {
 	if info.ASN == 0 {
 		info.ASN = asnInfo.ASN
 		if info.ASOrg == "" {
@@ -118,7 +123,7 @@ func (e *Engine) LookupASN(ip netip.Addr) (uint32, string) {
 	}
 	ip = ip.Unmap()
 	e.rw.RLock()
-	var info GeoInfo
+	var info geoRecord
 	if e.asn != nil && (e.primary == nil || !e.primary.mayHaveASN) {
 		info, _ = e.asn.lookup(ip)
 	} else {
@@ -135,14 +140,14 @@ func (e *Engine) LookupASN(ip netip.Addr) (uint32, string) {
 	return info.ASN, info.ASOrg
 }
 
-// Lookup resolves country and ASN metadata for ip from the active databases.
+// Lookup resolves attribution and location for ip from the active databases.
 func (e *Engine) Lookup(ip netip.Addr) GeoInfo {
 	if e == nil || !ip.IsValid() {
 		return GeoInfo{}
 	}
 	ip = ip.Unmap()
 	e.rw.RLock()
-	var info GeoInfo
+	var info geoRecord
 	if e.primary != nil {
 		info, _ = e.primary.lookup(ip)
 	} else if e.dat != nil {
@@ -154,7 +159,33 @@ func (e *Engine) Lookup(ip netip.Addr) GeoInfo {
 		}
 	}
 	e.rw.RUnlock()
-	return info
+	return info.info()
+}
+
+// Capabilities describes the active database snapshot.
+func (e *Engine) Capabilities() Capabilities {
+	if e == nil {
+		return Capabilities{}
+	}
+	e.rw.RLock()
+	defer e.rw.RUnlock()
+
+	caps := Capabilities{
+		Primary: e.primary.status(),
+		ASN:     e.asn.status(),
+		HasASN:  e.asn != nil,
+	}
+	if primary := e.primary; primary != nil {
+		caps.HasCity = primary.hasCity
+		caps.HasCoordinates = primary.hasCoordinates || primary.hasCountry
+		caps.HasASN = caps.HasASN || primary.hasASN
+	}
+	if e.dat != nil {
+		caps.GeoIPDat = DBStatus{Loaded: true, DatabaseType: "geoip.dat"}
+		caps.HasCoordinates = true
+	}
+	caps.Available = caps.HasCity || caps.HasCoordinates || caps.HasASN
+	return caps
 }
 
 // WaitReady blocks until any background geoip.dat fallback load completes or
@@ -204,7 +235,11 @@ func (e *Engine) reload(ctx context.Context, cfg Config) error {
 	oldPrimary, oldASN, oldDat := e.primary, e.asn, e.dat
 	hasExisting := oldPrimary != nil || oldASN != nil || oldDat != nil
 
-	primaryPath, primaryErr := resolveMMDB(ctx, cfg, cfg.PrimaryMMDB, primaryMMDBCandidates)
+	candidates := primaryMMDBCandidates
+	if cfg.IncludeLocation {
+		candidates = locationMMDBCandidates
+	}
+	primaryPath, primaryErr := resolveMMDB(ctx, cfg, cfg.PrimaryMMDB, candidates)
 	asnPath, asnErr := resolveMMDB(ctx, cfg, cfg.ASNMMDB, asnMMDBCandidates)
 
 	var (
@@ -216,13 +251,13 @@ func (e *Engine) reload(ctx context.Context, cfg Config) error {
 	)
 
 	if primaryErr == nil && primaryPath != "" {
-		primary, primaryErr = openOrReuseHandle(ctx, primaryPath, cfg.CacheSize, oldPrimary)
+		primary, primaryErr = openOrReuseHandle(ctx, primaryPath, cfg.CacheSize, cfg.IncludeLocation, oldPrimary)
 		if primaryErr != nil && (cfg.PrimaryMMDB != "" || oldPrimary != nil) {
 			loadErr = errors.Join(loadErr, primaryErr)
 		}
 	}
 	if asnErr == nil && asnPath != "" && asnPath != primaryPath {
-		asn, asnErr = openOrReuseHandle(ctx, asnPath, cfg.CacheSize, oldASN)
+		asn, asnErr = openOrReuseHandle(ctx, asnPath, cfg.CacheSize, false, oldASN)
 		if asnErr != nil && (cfg.ASNMMDB != "" || oldASN != nil) {
 			loadErr = errors.Join(loadErr, asnErr)
 		}
@@ -382,15 +417,15 @@ func (e *Engine) Close() error {
 	return nil
 }
 
-func openOrReuseHandle(ctx context.Context, path string, cacheSize int, prev *mmdbHandle) (*mmdbHandle, error) {
+func openOrReuseHandle(ctx context.Context, path string, cacheSize int, includeLocation bool, prev *mmdbHandle) (*mmdbHandle, error) {
 	id, err := statFileIdentity(path)
 	if err != nil {
 		return nil, err
 	}
-	if prev != nil && prev.path == path && prev.identity == id {
+	if prev != nil && prev.path == path && prev.identity == id && (prev.locationCache != nil) == includeLocation {
 		return prev, nil
 	}
-	return openMMDB(ctx, path, cacheSize)
+	return openMMDB(ctx, path, cacheSize, includeLocation)
 }
 
 func resolveMMDB(ctx context.Context, cfg Config, path string, candidates []string) (string, error) {

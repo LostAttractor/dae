@@ -43,16 +43,20 @@ func normalizeCode(s string) string {
 // geoRecordDecoder is a zero-reflection mmdbdata.CursorUnmarshaler supporting
 // MaxMind/GeoLite2/DB-IP Country, City, Enterprise, and ASN schemas as well as
 // sing-box/MetaCubeX/Clash root-string and flat-map GeoIP MMDB records.
-// Only country ISO code, ASN, and AS organization are decoded; unused fields
-// such as city, location, continent, and localized names are skipped in O(1).
+// Country and ASN queries leave location details disabled.
 type geoRecordDecoder struct {
-	info   GeoInfo
-	budget int
+	countryCode string
+	asOrg       string
+	location    *geoLocation
+	asn         uint32
+	budget      int32
 }
 
-func (d *geoRecordDecoder) reset() {
-	d.info = GeoInfo{}
-	d.budget = maxRecordWorkEntries
+func (d *geoRecordDecoder) record() geoRecord {
+	return geoRecord{
+		geoAttribution: geoAttribution{CountryCode: d.countryCode, ASOrg: d.asOrg, ASN: d.asn},
+		location:       d.location,
+	}
 }
 
 func (d *geoRecordDecoder) consumeBudget() error {
@@ -76,7 +80,7 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 		if err != nil {
 			return mmdbdata.Cursor{}, err
 		}
-		d.info.CountryCode = normalizeCode(s)
+		d.countryCode = normalizeCode(s)
 		return next, nil
 	}
 	if kind != mmdbdata.KindMap {
@@ -89,14 +93,16 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 	}
 
 	var (
-		countryCode    string
-		regCountryCode string
-		repCountryCode string
-		flatCountry    string
-		fallbackASN    uint32
-		fallbackASOrg  string
+		countryCode, countryName       string
+		regCountryCode, regCountryName string
+		repCountryCode, repCountryName string
+		flatCountry                    string
+		fallbackSubdivision            string
+		fallbackASN                    uint32
+		fallbackASOrg                  string
 	)
 
+	loc := d.location
 	var next mmdbdata.Cursor
 	for key, val, ok := mc.Next(next); ok; key, val, ok = mc.Next(next) {
 		if err := d.consumeBudget(); err != nil {
@@ -104,13 +110,13 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 		}
 		switch string(key) {
 		case "country":
-			vk, err := val.Kind()
-			if err != nil {
-				return mmdbdata.Cursor{}, err
+			vk, kerr := val.Kind()
+			if kerr != nil {
+				return mmdbdata.Cursor{}, kerr
 			}
 			switch vk {
 			case mmdbdata.KindMap:
-				countryCode, next, err = d.decodeCountryISO(val)
+				countryCode, countryName, next, err = d.decodeCountry(val)
 			case mmdbdata.KindString:
 				flatCountry, next, err = val.ReadStringMaxSize(maxRecordStringBytes)
 			default:
@@ -125,7 +131,7 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 					return mmdbdata.Cursor{}, kerr
 				}
 				if vk == mmdbdata.KindMap {
-					regCountryCode, next, err = d.decodeCountryISO(val)
+					regCountryCode, regCountryName, next, err = d.decodeCountry(val)
 				} else {
 					next, err = val.Skip()
 				}
@@ -139,19 +145,42 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 					return mmdbdata.Cursor{}, kerr
 				}
 				if vk == mmdbdata.KindMap {
-					repCountryCode, next, err = d.decodeCountryISO(val)
+					repCountryCode, repCountryName, next, err = d.decodeCountry(val)
 				} else {
 					next, err = val.Skip()
 				}
+			}
+		case "continent", "city":
+			if loc == nil {
+				next, err = val.Skip()
+				break
+			}
+			if string(key) == "continent" {
+				loc.continent, next, err = d.decodeText(val, "code")
+				loc.continent = normalizeCode(loc.continent)
+			} else {
+				loc.city, next, err = d.decodeText(val, "names", "en")
+			}
+		case "subdivisions":
+			if loc == nil || loc.city != "" || fallbackSubdivision != "" {
+				next, err = val.Skip()
+			} else {
+				fallbackSubdivision, next, err = d.decodeFirstSubdivision(val)
+			}
+		case "location":
+			if loc == nil {
+				next, err = val.Skip()
+			} else {
+				next, err = d.decodeCoordinates(val, loc)
 			}
 		case "autonomous_system_number":
 			var asn uint32
 			asn, next, err = decodeASNNumber(val)
 			if err == nil && asn > 0 {
-				d.info.ASN = asn
+				d.asn = asn
 			}
 		case "asn":
-			if d.info.ASN != 0 {
+			if d.asn != 0 {
 				next, err = val.Skip()
 			} else {
 				var asn uint32
@@ -161,17 +190,17 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 				}
 			}
 		case "autonomous_system_organization":
-			vk, err := val.Kind()
-			if err != nil {
-				return mmdbdata.Cursor{}, err
+			vk, kerr := val.Kind()
+			if kerr != nil {
+				return mmdbdata.Cursor{}, kerr
 			}
 			if vk == mmdbdata.KindString {
-				d.info.ASOrg, next, err = val.ReadStringMaxSize(maxRecordStringBytes)
+				d.asOrg, next, err = val.ReadStringMaxSize(maxRecordStringBytes)
 			} else {
 				next, err = val.Skip()
 			}
 		case "as_org", "organization":
-			if d.info.ASOrg != "" {
+			if d.asOrg != "" {
 				next, err = val.Skip()
 			} else {
 				vk, kerr := val.Kind()
@@ -213,54 +242,186 @@ func (d *geoRecordDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmd
 
 	switch {
 	case countryCode != "":
-		d.info.CountryCode = normalizeCode(countryCode)
+		d.countryCode = normalizeCode(countryCode)
 	case regCountryCode != "":
-		d.info.CountryCode = normalizeCode(regCountryCode)
+		d.countryCode = normalizeCode(regCountryCode)
+		countryName = regCountryName
 	case repCountryCode != "":
-		d.info.CountryCode = normalizeCode(repCountryCode)
+		d.countryCode = normalizeCode(repCountryCode)
+		countryName = repCountryName
 	case flatCountry != "":
-		d.info.CountryCode = normalizeCode(flatCountry)
+		d.countryCode = normalizeCode(flatCountry)
 	}
 
-	if d.info.ASN == 0 && fallbackASN != 0 {
-		d.info.ASN = fallbackASN
+	if loc != nil {
+		loc.countryName = countryName
+		if loc.city == "" && fallbackSubdivision != "" {
+			loc.city = fallbackSubdivision
+		}
 	}
-	if d.info.ASOrg == "" && fallbackASOrg != "" {
-		d.info.ASOrg = fallbackASOrg
+	if d.asn == 0 && fallbackASN != 0 {
+		d.asn = fallbackASN
+	}
+	if d.asOrg == "" && fallbackASOrg != "" {
+		d.asOrg = fallbackASOrg
 	}
 
 	return endCursor, nil
 }
 
-func (d *geoRecordDecoder) decodeCountryISO(cursor mmdbdata.Cursor) (isoCode string, next mmdbdata.Cursor, err error) {
+func (d *geoRecordDecoder) decodeCountry(cursor mmdbdata.Cursor) (isoCode, name string, next mmdbdata.Cursor, err error) {
 	mc, err := cursor.Map()
 	if err != nil {
-		return "", mmdbdata.Cursor{}, err
+		return "", "", mmdbdata.Cursor{}, err
 	}
 	var cur mmdbdata.Cursor
 	for key, val, ok := mc.Next(cur); ok; key, val, ok = mc.Next(cur) {
 		if err := d.consumeBudget(); err != nil {
-			return "", mmdbdata.Cursor{}, err
+			return "", "", mmdbdata.Cursor{}, err
 		}
-		if isoCode == "" && string(key) == "iso_code" {
-			vk, kerr := val.Kind()
+		switch {
+		case isoCode == "" && string(key) == "iso_code":
+			kind, kerr := val.Kind()
 			if kerr != nil {
-				return "", mmdbdata.Cursor{}, kerr
+				return "", "", mmdbdata.Cursor{}, kerr
 			}
-			if vk == mmdbdata.KindString {
+			if kind == mmdbdata.KindString {
 				isoCode, cur, err = val.ReadStringMaxSize(maxRecordStringBytes)
 			} else {
 				cur, err = val.Skip()
 			}
-		} else {
+		case d.location != nil && string(key) == "names":
+			name, cur, err = d.decodeText(val, "en")
+		default:
 			cur, err = val.Skip()
+		}
+		if err != nil {
+			return "", "", mmdbdata.Cursor{}, err
+		}
+	}
+	end, err := mc.End()
+	return isoCode, name, end, err
+}
+
+func (d *geoRecordDecoder) decodeFirstSubdivision(cursor mmdbdata.Cursor) (string, mmdbdata.Cursor, error) {
+	kind, err := cursor.Kind()
+	if err != nil {
+		return "", mmdbdata.Cursor{}, err
+	}
+	switch kind {
+	case mmdbdata.KindSlice:
+		sc, err := cursor.Slice()
+		if err != nil {
+			return "", mmdbdata.Cursor{}, err
+		}
+		var value string
+		var cur mmdbdata.Cursor
+		for _, elem, ok := sc.Next(cur); ok; _, elem, ok = sc.Next(cur) {
+			if err := d.consumeBudget(); err != nil {
+				return "", mmdbdata.Cursor{}, err
+			}
+			if value == "" {
+				value, cur, err = d.decodeText(elem, "names", "en")
+			} else {
+				cur, err = elem.Skip()
+			}
+			if err != nil {
+				return "", mmdbdata.Cursor{}, err
+			}
+		}
+		end, err := sc.End()
+		return value, end, err
+	case mmdbdata.KindMap, mmdbdata.KindString:
+		return d.decodeText(cursor, "names", "en")
+	default:
+		next, err := cursor.Skip()
+		return "", next, err
+	}
+}
+
+// decodeText accepts either a string or a text field within the expected maps.
+func (d *geoRecordDecoder) decodeText(cursor mmdbdata.Cursor, path ...string) (string, mmdbdata.Cursor, error) {
+	kind, err := cursor.Kind()
+	if err != nil {
+		return "", mmdbdata.Cursor{}, err
+	}
+	if kind == mmdbdata.KindString {
+		return cursor.ReadStringMaxSize(maxRecordStringBytes)
+	}
+	if kind != mmdbdata.KindMap || len(path) == 0 {
+		next, err := cursor.Skip()
+		return "", next, err
+	}
+	mc, err := cursor.Map()
+	if err != nil {
+		return "", mmdbdata.Cursor{}, err
+	}
+	var value string
+	var next mmdbdata.Cursor
+	for key, val, ok := mc.Next(next); ok; key, val, ok = mc.Next(next) {
+		if err := d.consumeBudget(); err != nil {
+			return "", mmdbdata.Cursor{}, err
+		}
+		if value == "" && string(key) == path[0] {
+			value, next, err = d.decodeText(val, path[1:]...)
+		} else {
+			next, err = val.Skip()
 		}
 		if err != nil {
 			return "", mmdbdata.Cursor{}, err
 		}
 	}
 	end, err := mc.End()
-	return isoCode, end, err
+	return value, end, err
+}
+
+func (d *geoRecordDecoder) decodeCoordinates(cursor mmdbdata.Cursor, loc *geoLocation) (mmdbdata.Cursor, error) {
+	kind, err := cursor.Kind()
+	if err != nil {
+		return mmdbdata.Cursor{}, err
+	}
+	if kind != mmdbdata.KindMap {
+		return cursor.Skip()
+	}
+	mc, err := cursor.Map()
+	if err != nil {
+		return mmdbdata.Cursor{}, err
+	}
+	var lat, lon float64
+	var hasLat, hasLon bool
+	var next mmdbdata.Cursor
+	for key, val, ok := mc.Next(next); ok; key, val, ok = mc.Next(next) {
+		if err := d.consumeBudget(); err != nil {
+			return mmdbdata.Cursor{}, err
+		}
+		name := string(key)
+		if name == "latitude" || name == "longitude" {
+			kind, kerr := val.Kind()
+			if kerr != nil {
+				return mmdbdata.Cursor{}, kerr
+			}
+			if kind == mmdbdata.KindFloat64 || kind == mmdbdata.KindFloat32 {
+				var coord float64
+				coord, next, err = val.ReadFloat()
+				if name == "latitude" {
+					lat, hasLat = coord, coord >= -90 && coord <= 90
+				} else {
+					lon, hasLon = coord, coord >= -180 && coord <= 180
+				}
+			} else {
+				next, err = val.Skip()
+			}
+		} else {
+			next, err = val.Skip()
+		}
+		if err != nil {
+			return mmdbdata.Cursor{}, err
+		}
+	}
+	if hasLat && hasLon {
+		loc.latitude, loc.longitude, loc.hasCoords = lat, lon, true
+	}
+	return mc.End()
 }
 
 func decodeASNNumber(val mmdbdata.Cursor) (uint32, mmdbdata.Cursor, error) {

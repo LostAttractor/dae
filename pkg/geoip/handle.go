@@ -31,13 +31,18 @@ func (m *mmapRegion) release() {
 // mmdbHandle wraps an immutable mmap'd *maxminddb.Reader with on-disk
 // FileIdentity tracking and a bounded lock-free offset cache.
 type mmdbHandle struct {
-	path       string
-	identity   FileIdentity
-	reader     *maxminddb.Reader
-	mapped     *mmapRegion
-	cleanup    runtime.Cleanup
-	cache      *offsetCache
-	mayHaveASN bool
+	path           string
+	identity       FileIdentity
+	reader         *maxminddb.Reader
+	mapped         *mmapRegion
+	cleanup        runtime.Cleanup
+	cache          *offsetCache[geoAttribution]
+	locationCache  *offsetCache[geoRecord]
+	mayHaveASN     bool
+	hasCountry     bool
+	hasCity        bool
+	hasCoordinates bool
+	hasASN         bool
 }
 
 // dbTypeMayContainASN returns false for well-known pure-geolocation MMDB types
@@ -55,7 +60,7 @@ func dbTypeMayContainASN(dbType string) bool {
 	}
 }
 
-func openMMDB(ctx context.Context, path string, cacheSize int) (*mmdbHandle, error) {
+func openMMDB(ctx context.Context, path string, cacheSize int, includeLocation bool) (*mmdbHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -103,15 +108,63 @@ func openMMDB(ctx context.Context, path string, cacheSize int) (*mmdbHandle, err
 		identity:   id,
 		reader:     reader,
 		mapped:     region,
-		cache:      newOffsetCache(cacheSize),
 		mayHaveASN: dbTypeMayContainASN(reader.Metadata.DatabaseType),
+	}
+	if includeLocation {
+		h.locationCache = newOffsetCache[geoRecord](cacheSize)
+	} else {
+		h.cache = newOffsetCache[geoAttribution](cacheSize)
 	}
 	if region != nil {
 		h.cleanup = runtime.AddCleanup(h, func(m *mmapRegion) {
 			m.release()
 		}, region)
 	}
+	h.inspectFeatures(ctx)
 	return h, nil
+}
+
+func (h *mmdbHandle) inspectFeatures(ctx context.Context) {
+	dbType := strings.ToLower(h.reader.Metadata.DatabaseType)
+	h.hasASN = strings.Contains(dbType, "asn")
+	h.hasCity = strings.Contains(dbType, "city") || strings.Contains(dbType, "enterprise")
+	h.hasCoordinates = h.hasCity
+	h.hasCountry = h.hasCity || strings.Contains(dbType, "country") || dbType == "sing-geoip" ||
+		dbType == "metacubex" || dbType == "clash"
+	if h.locationCache == nil {
+		return
+	}
+
+	// Custom MMDBs can hold the same record layouts under different names.
+	i := 0
+	for res := range h.reader.Networks() {
+		if i >= 8 || res.Err() != nil || ctx.Err() != nil {
+			break
+		}
+		i++
+		dec := geoRecordDecoder{location: new(geoLocation)}
+		if err := res.Decode(&dec); err != nil {
+			continue
+		}
+		rec := dec.record()
+		h.hasCountry = h.hasCountry || rec.CountryCode != ""
+		h.hasASN = h.hasASN || rec.ASN != 0 || rec.ASOrg != ""
+		if rec.location != nil {
+			h.hasCity = h.hasCity || rec.location.city != ""
+			h.hasCoordinates = h.hasCoordinates || rec.location.hasCoords
+		}
+	}
+}
+
+func (h *mmdbHandle) status() DBStatus {
+	if h == nil {
+		return DBStatus{}
+	}
+	return DBStatus{
+		Loaded:       true,
+		DatabaseType: h.reader.Metadata.DatabaseType,
+		BuildEpoch:   h.reader.Metadata.BuildEpoch,
+	}
 }
 
 func (h *mmdbHandle) close() {
@@ -131,28 +184,39 @@ func (h *mmdbHandle) close() {
 
 // lookup resolves an already-valid, already-unmapped ip against this MMDB
 // handle using the lock-free offset cache and zero-reflection cursor decoder.
-func (h *mmdbHandle) lookup(ip netip.Addr) (GeoInfo, bool) {
+func (h *mmdbHandle) lookup(ip netip.Addr) (geoRecord, bool) {
 	if h == nil {
-		return GeoInfo{}, false
+		return geoRecord{}, false
 	}
 	if ip.Is6() && h.reader.Metadata.IPVersion == 4 {
-		return GeoInfo{}, false
+		return geoRecord{}, false
 	}
 	res := h.reader.Lookup(ip)
 	if !res.Found() {
-		return GeoInfo{}, false
+		return geoRecord{}, false
 	}
 	offset := res.Offset()
-	if cached, ok := h.cache.Get(offset); ok {
-		return cached, cached.Found()
+	details := h.locationCache
+	if details != nil {
+		if cached, ok := details.Get(offset); ok {
+			return cached, cached.found()
+		}
+	} else if cached, ok := h.cache.Get(offset); ok {
+		return geoRecord{geoAttribution: cached}, cached.found()
 	}
 
 	var dec geoRecordDecoder
-	dec.reset()
-	if err := res.Decode(&dec); err != nil {
-		return GeoInfo{}, false
+	if details != nil {
+		dec.location = new(geoLocation)
 	}
-	info := dec.info
-	h.cache.Put(offset, info)
-	return info, info.Found()
+	if err := res.Decode(&dec); err != nil {
+		return geoRecord{}, false
+	}
+	info := dec.record()
+	if details != nil {
+		details.Put(offset, info)
+	} else {
+		h.cache.Put(offset, info.geoAttribution)
+	}
+	return info, info.found()
 }
