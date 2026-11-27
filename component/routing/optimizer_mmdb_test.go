@@ -16,6 +16,7 @@ import (
 
 	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/resource"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/oschwald/maxminddb-golang/v2"
 )
 
@@ -278,5 +279,135 @@ func TestMMDBInputReplayUsesFrozenLocationAndBytes(t *testing.T) {
 	missing := NewDatReaderOptimizer(resource.WithInputReplay(t.Context(), nil), assets.NewLocationFinder([]string{dir}))
 	if _, err := missing.loadMMDB("geoip", "country", "cn"); !errors.Is(err, resource.ErrInputReplay) {
 		t.Fatalf("missing MMDB input was not fatal: %v", err)
+	}
+}
+
+func TestMMDBOptimizeBatchesMultipleFieldsAndReusesHandle(t *testing.T) {
+	path := writeTestMMDB(t, 6, []mmdbTestNetwork{
+		{"192.0.2.0/24", 0}, {"198.51.100.0/24", 0},
+		{"203.0.113.0/24", 1}, {"2001:db8::/32", 0}, {"2001:db9::/32", 2},
+	}, mmdbTestMap("country", mmdbTestString("CN"), "continent", mmdbTestString("Asia")),
+		mmdbTestMap("country", mmdbTestString("US"), "continent", mmdbTestString("America")),
+		mmdbTestMap("continent", mmdbTestString("Asia")))
+
+	rules := []*config_parser.RoutingRule{
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "country=cn"}},
+		}}},
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "continent=asia"}},
+		}}},
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "country=us"}},
+		}}},
+	}
+
+	opt := NewDatReaderOptimizer(t.Context(), assets.NewLocationFinder([]string{filepath.Dir(path)}))
+	gotRules, err := opt.Optimize(rules)
+	if err != nil {
+		t.Fatalf("Optimize failed: %v", err)
+	}
+	if len(opt.mmdbHandles) != 0 {
+		t.Fatalf("Optimize leaked %d open MMDB handles", len(opt.mmdbHandles))
+	}
+
+	want := [][]string{
+		{"192.0.2.0/24", "198.51.100.0/24", "2001:db8::/32"},
+		{"192.0.2.0/24", "198.51.100.0/24", "2001:db8::/32", "2001:db9::/32"},
+		{"203.0.113.0/24"},
+	}
+	for i, w := range want {
+		var got []string
+		for _, p := range gotRules[i].AndFunctions[0].Params {
+			got = append(got, p.Val)
+		}
+		if !reflect.DeepEqual(got, w) {
+			t.Fatalf("rule %d: got %v, want %v", i, got, w)
+		}
+	}
+}
+
+func TestMMDBOptimizeBatchFallbackPreservesErrorOrdering(t *testing.T) {
+	path := writeTestMMDB(t, 4, []mmdbTestNetwork{{"192.0.2.0/24", 0}},
+		mmdbTestMap("country", mmdbTestString("CN"), "badfield", mmdbTestUint(42)))
+
+	rules := []*config_parser.RoutingRule{
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "country=cn"}},
+		}}},
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "badfield=42"}},
+		}}},
+	}
+
+	opt := NewDatReaderOptimizer(t.Context(), assets.NewLocationFinder([]string{filepath.Dir(path)}))
+	if _, err := opt.Optimize(rules); err == nil {
+		t.Fatal("expected Optimize to reject non-string badfield")
+	}
+	if params := rules[0].AndFunctions[0].Params; len(params) != 1 || params[0].Key != "" || params[0].Val != "192.0.2.0/24" {
+		t.Fatalf("first field should expand before the invalid second field: %v", params)
+	}
+	if len(opt.mmdbHandles) != 0 {
+		t.Fatalf("Optimize leaked %d open MMDB handles on error", len(opt.mmdbHandles))
+	}
+}
+
+func TestMMDBSkipsEmptyFieldPrefixes(t *testing.T) {
+	path := writeTestMMDB(t, 4, []mmdbTestNetwork{
+		{"192.0.2.0/24", 0},
+		{"198.51.100.0/24", 1},
+	},
+		mmdbTestMap("country", mmdbTestString("CN"), "continent", mmdbTestString("Asia")),
+		mmdbTestMap("continent", mmdbTestString("Europe")), // missing "country"
+	)
+
+	rules := []*config_parser.RoutingRule{
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "country=cn"}},
+		}}},
+		{AndFunctions: []*config_parser.Function{{
+			Name:   "dip",
+			Params: []*config_parser.Param{{Key: "mmdb", Val: "continent=europe"}},
+		}}},
+	}
+	opt := NewDatReaderOptimizer(t.Context(), assets.NewLocationFinder([]string{filepath.Dir(path)}))
+	if _, err := opt.Optimize(rules); err != nil {
+		t.Fatalf("Optimize failed: %v", err)
+	}
+	if _, hasEmpty := opt.mmdbCaches[path]["country"][""]; hasEmpty {
+		t.Fatal("mmdbCaches retained unreachable empty-string bucket for missing field")
+	}
+}
+
+func BenchmarkMMDBOptimizeMultiField(b *testing.B) {
+	networks := make([]mmdbTestNetwork, 1<<16)
+	for i := range networks {
+		networks[i] = mmdbTestNetwork{fmt.Sprintf("%d.%d.0.0/16", i>>8, i&255), i % 16}
+	}
+	var records [][]byte
+	for i := range 16 {
+		records = append(records, mmdbTestMap(
+			"country", mmdbTestString(fmt.Sprintf("c%d", i)),
+			"continent", mmdbTestString(fmt.Sprintf("k%d", i%4)),
+		))
+	}
+	path := writeTestMMDB(b, 4, networks, records...)
+	finder := assets.NewLocationFinder([]string{filepath.Dir(path)})
+	b.ReportAllocs()
+	for b.Loop() {
+		rules := []*config_parser.RoutingRule{
+			{AndFunctions: []*config_parser.Function{{Name: "dip", Params: []*config_parser.Param{{Key: "mmdb", Val: "country=c0"}}}}},
+			{AndFunctions: []*config_parser.Function{{Name: "dip", Params: []*config_parser.Param{{Key: "mmdb", Val: "continent=k0"}}}}},
+		}
+		opt := NewDatReaderOptimizer(b.Context(), finder)
+		if _, err := opt.Optimize(rules); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

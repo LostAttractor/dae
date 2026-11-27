@@ -20,6 +20,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/geodata"
 	"github.com/mohae/deepcopy"
 	"github.com/oschwald/maxminddb-golang/v2"
+	"github.com/oschwald/maxminddb-golang/v2/mmdbdata"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -158,11 +159,23 @@ func (o *DeduplicateParamsOptimizer) Optimize(rules []*config_parser.RoutingRule
 }
 
 type DatReaderOptimizer struct {
-	LocationFinder *assets.LocationFinder
-	mmdbCaches     map[string]map[string]map[string]*mmdbNetworks // filename -> field -> value -> networks
-	datParams      map[datParamsKey][]datParam
-	datParamsBytes int
-	ctx            context.Context
+	LocationFinder    *assets.LocationFinder
+	mmdbCaches        map[string]map[string]map[string]*mmdbNetworks // filename -> field -> value -> networks
+	mmdbHandles       map[string]*maxminddb.Reader                   // preparation-scoped open readers during Optimize
+	pendingMMDBFields map[string][]string                            // filename -> unique fields referenced in Optimize
+	inOptimize        bool
+	datParams         map[datParamsKey][]datParam
+	datParamsBytes    int
+	ctx               context.Context
+}
+
+func (o *DatReaderOptimizer) closeMMDBHandles() {
+	for path, db := range o.mmdbHandles {
+		_ = db.Close()
+		delete(o.mmdbHandles, path)
+	}
+	o.pendingMMDBFields = nil
+	o.inOptimize = false
 }
 
 type mmdbNetworks struct {
@@ -335,6 +348,36 @@ func (o *DatReaderOptimizer) loadGeoIp(filename string, code string) (params []*
 	})
 }
 
+func (o *DatReaderOptimizer) openMMDBHandle(filePath string) (*maxminddb.Reader, bool, error) {
+	if o.inOptimize {
+		if existing, ok := o.mmdbHandles[filePath]; ok {
+			return existing, false, nil
+		}
+	}
+	var db *maxminddb.Reader
+	var err error
+	if resource.HasInputs(o.context()) {
+		data, readErr := assets.ReadFileContext(o.context(), filePath)
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		db, err = maxminddb.OpenBytes(data)
+	} else {
+		db, err = maxminddb.Open(filePath)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if o.inOptimize {
+		if o.mmdbHandles == nil {
+			o.mmdbHandles = make(map[string]*maxminddb.Reader)
+		}
+		o.mmdbHandles[filePath] = db
+		return db, false, nil
+	}
+	return db, true, nil
+}
+
 func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value string) (params []*config_parser.Param, err error) {
 	if !strings.HasSuffix(filename, ".mmdb") {
 		filename += ".mmdb"
@@ -358,25 +401,117 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 		}
 	}
 
-	var db *maxminddb.Reader
-	if resource.HasInputs(o.context()) {
-		data, readErr := assets.ReadFileContext(o.context(), filePath)
-		if readErr != nil {
-			return nil, readErr
-		}
-		db, err = maxminddb.OpenBytes(data)
-	} else {
-		db, err = maxminddb.Open(filePath)
-	}
+	db, shouldClose, err := o.openMMDBHandle(filePath)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	if shouldClose {
+		defer db.Close()
+	}
 
+	// When Optimize() references multiple fields from the same MMDB file, scan
+	// the search tree once and populate all uncached fields together.
+	batchFields := o.uncachedBatchFields(filePath, filename, field)
+	if len(batchFields) > 1 {
+		if batched, ok, err := o.scanMMDBFields(db, batchFields); err != nil {
+			if ok {
+				return nil, err
+			}
+			// A sibling field failed to decode; fall back to scanning only the
+			// requested field so rule error ordering stays deterministic.
+		} else {
+			fileCache := o.mmdbCaches[filePath]
+			if fileCache == nil {
+				fileCache = make(map[string]map[string]*mmdbNetworks, len(batchFields))
+			}
+			for i, f := range batchFields {
+				fileCache[f] = batched[i]
+			}
+			o.mmdbCaches[filePath] = fileCache
+			return fileCache[field][value].params(), nil
+		}
+	}
+
+	fieldCache, err := o.scanMMDBField(db, field)
+	if err != nil {
+		return nil, err
+	}
+
+	fileCache := o.mmdbCaches[filePath]
+	if fileCache == nil {
+		fileCache = make(map[string]map[string]*mmdbNetworks)
+	}
+	fileCache[field] = fieldCache
+	o.mmdbCaches[filePath] = fileCache
+	return fieldCache[value].params(), nil
+}
+
+func (o *DatReaderOptimizer) uncachedBatchFields(filePath, filename, requestedField string) []string {
+	if !o.inOptimize || len(o.pendingMMDBFields) == 0 {
+		return nil
+	}
+	pending := o.pendingMMDBFields[filename]
+	if len(pending) <= 1 {
+		return nil
+	}
+	existing := o.mmdbCaches[filePath]
+	var fields []string
+	hasRequested := false
+	for _, f := range pending {
+		if existing != nil {
+			if _, cached := existing[f]; cached {
+				continue
+			}
+		}
+		if f == requestedField {
+			hasRequested = true
+		}
+		fields = append(fields, f)
+	}
+	if !hasRequested {
+		fields = append(fields, requestedField)
+	}
+	return fields
+}
+
+// mmdbFieldsDecoder extracts the literal string fields named by routing rules.
+type mmdbFieldsDecoder struct {
+	fields []string
+	values []string
+}
+
+func (d *mmdbFieldsDecoder) UnmarshalMaxMindDBCursor(cursor mmdbdata.Cursor) (mmdbdata.Cursor, error) {
+	clear(d.values)
+	m, err := cursor.Map()
+	if err != nil {
+		return mmdbdata.Cursor{}, err
+	}
+	if m.Size() > 4096 {
+		return mmdbdata.Cursor{}, fmt.Errorf("mmdb map exceeds entry work budget")
+	}
+	var next mmdbdata.Cursor
+	remaining := uint64(2 << 20)
+	for key, val, ok := m.Next(next); ok; key, val, ok = m.Next(next) {
+		if i := slices.Index(d.fields, string(key)); i >= 0 {
+			d.values[i], next, err = val.ReadStringMaxSize(remaining)
+			remaining -= uint64(len(d.values[i]))
+		} else {
+			next, err = val.Skip()
+		}
+		if err != nil {
+			return mmdbdata.Cursor{}, err
+		}
+	}
+	return m.End()
+}
+
+func (o *DatReaderOptimizer) scanMMDBField(db *maxminddb.Reader, field string) (map[string]*mmdbNetworks, error) {
 	fieldCache := make(map[string]*mmdbNetworks)
-	// Many networks share the same data record. Decode each offset once, and
-	// only format prefixes for values actually referenced by the configuration.
+	// Many networks share the same data record. Decode each offset once with a
+	// zero-reflection mmdbdata cursor decoder, and only format prefixes for
+	// values actually referenced by the configuration.
 	records := make(map[uintptr]*mmdbNetworks)
+	dec := mmdbFieldsDecoder{fields: []string{field}, values: make([]string, 1)}
 	var count int
 	for result := range db.Networks() {
 		if count&1023 == 0 {
@@ -391,34 +526,131 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 		offset := result.Offset()
 		networks, ok := records[offset]
 		if !ok {
-			var decoded string
-			if err := result.DecodePath(&decoded, field); err != nil {
+			if err := result.Decode(&dec); err != nil {
 				return nil, err
 			}
-			value := strings.ToLower(decoded)
-			networks = fieldCache[value]
-			if networks == nil {
-				networks = new(mmdbNetworks)
-				fieldCache[value] = networks
+			if dec.values[0] != "" {
+				val := strings.ToLower(dec.values[0])
+				networks = fieldCache[val]
+				if networks == nil {
+					networks = new(mmdbNetworks)
+					fieldCache[val] = networks
+				}
 			}
 			records[offset] = networks
 		}
-		networks.prefixes = append(networks.prefixes, result.Prefix())
+		if networks != nil {
+			networks.prefixes = append(networks.prefixes, result.Prefix())
+		}
 	}
 	if err := o.contextErr(); err != nil {
 		return nil, err
 	}
+	return fieldCache, nil
+}
 
-	fileCache := o.mmdbCaches[filePath]
-	if fileCache == nil {
-		fileCache = make(map[string]map[string]*mmdbNetworks)
+// scanMMDBFields populates multiple fields in a single Networks() pass.
+// fatalErr is true when the failure is a tree/context error rather than a
+// field-specific decode mismatch.
+func (o *DatReaderOptimizer) scanMMDBFields(db *maxminddb.Reader, fields []string) ([]map[string]*mmdbNetworks, bool, error) {
+	caches := make([]map[string]*mmdbNetworks, len(fields))
+	for i := range caches {
+		caches[i] = make(map[string]*mmdbNetworks)
 	}
-	fileCache[field] = fieldCache
-	o.mmdbCaches[filePath] = fileCache
-	return fieldCache[value].params(), nil
+	records := make(map[uintptr][]*mmdbNetworks)
+	dec := mmdbFieldsDecoder{fields: fields, values: make([]string, len(fields))}
+	var count int
+	for result := range db.Networks() {
+		if count&1023 == 0 {
+			if err := o.contextErr(); err != nil {
+				return nil, true, err
+			}
+		}
+		count++
+		if err := result.Err(); err != nil {
+			return nil, true, err
+		}
+		offset := result.Offset()
+		targets, ok := records[offset]
+		if !ok {
+			if err := result.Decode(&dec); err != nil {
+				return nil, false, err
+			}
+			targets = make([]*mmdbNetworks, len(fields))
+			for i := range fields {
+				if dec.values[i] == "" {
+					continue
+				}
+				val := strings.ToLower(dec.values[i])
+				networks := caches[i][val]
+				if networks == nil {
+					networks = new(mmdbNetworks)
+					caches[i][val] = networks
+				}
+				targets[i] = networks
+			}
+			records[offset] = targets
+		}
+		prefix := result.Prefix()
+		for _, networks := range targets {
+			if networks != nil {
+				networks.prefixes = append(networks.prefixes, prefix)
+			}
+		}
+	}
+	if err := o.contextErr(); err != nil {
+		return nil, true, err
+	}
+	return caches, false, nil
+}
+
+func (o *DatReaderOptimizer) collectPendingMMDBFields(rules []*config_parser.RoutingRule) error {
+	var count int
+	var seen map[string]map[string]struct{}
+	for _, rule := range rules {
+		for _, f := range rule.AndFunctions {
+			for _, param := range f.Params {
+				if count&1023 == 0 {
+					if err := o.contextErr(); err != nil {
+						return err
+					}
+				}
+				count++
+				if param.Key != "mmdb" {
+					continue
+				}
+				field, value, ok := strings.Cut(param.Val, "=")
+				if !ok || field == "" || value == "" {
+					continue
+				}
+				field = strings.ToLower(field)
+				const filename = "geoip.mmdb"
+				if seen == nil {
+					seen = make(map[string]map[string]struct{})
+				}
+				if seen[filename] == nil {
+					seen[filename] = make(map[string]struct{})
+				}
+				if _, exists := seen[filename][field]; !exists {
+					seen[filename][field] = struct{}{}
+					if o.pendingMMDBFields == nil {
+						o.pendingMMDBFields = make(map[string][]string)
+					}
+					o.pendingMMDBFields[filename] = append(o.pendingMMDBFields[filename], field)
+				}
+			}
+		}
+	}
+	return o.contextErr()
 }
 
 func (o *DatReaderOptimizer) Optimize(rules []*config_parser.RoutingRule) ([]*config_parser.RoutingRule, error) {
+	o.inOptimize = true
+	defer o.closeMMDBHandles()
+	if err := o.collectPendingMMDBFields(rules); err != nil {
+		return nil, err
+	}
+
 	var err error
 	for _, rule := range rules {
 		for _, f := range rule.AndFunctions {
