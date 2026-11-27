@@ -58,6 +58,7 @@ func TestAssetRepresentations(t *testing.T) {
 		{"prefer gzip", "gzip;q=0.5, identity;q=0.1", true, 200},
 		{"gzip only", "gzip, identity;q=0", true, 200},
 		{"identity exception", "*;q=0, identity", false, 200},
+		{"missing quality", "gzip;q", false, 200},
 		{"bad quality", "gzip;q=broken", false, 200},
 		{"nonfinite quality", "gzip;q=NaN", false, 200},
 		{"out of range quality", "gzip;q=2", false, 200},
@@ -152,8 +153,8 @@ func TestAssetRepresentations(t *testing.T) {
 			if test.path != asset && strings.Contains(w.Header().Get("Cache-Control"), "immutable") {
 				t.Fatal("only successful content-hashed assets may be cached")
 			}
-			if test.status == 200 && test.path != asset && w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatal("HTML and unhashed files must stay fresh")
+			if test.status == 200 && test.path != asset && w.Header().Get("Cache-Control") != "no-cache" {
+				t.Fatalf("HTML and unhashed files must use no-cache (got %q)", w.Header().Get("Cache-Control"))
 			}
 		})
 	}

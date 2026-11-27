@@ -11,8 +11,9 @@ import (
 	"net/http"
 	"path"
 	"regexp"
-	"strconv"
 	"strings"
+
+	"github.com/daeuniverse/dae/internal/httpencoding"
 )
 
 // These names follow Vite's content-hashed JS/CSS output convention.
@@ -42,7 +43,7 @@ func serveAsset(files fs.FS, w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	w.Header().Add("Vary", "Accept-Encoding")
-	gzipQuality, identityQuality := encodingQualities(strings.Join(r.Header.Values("Accept-Encoding"), ","))
+	gzipQuality, identityQuality := httpencoding.Qualities(r.Header)
 	compressed := false
 	// The browser must receive the same configuration that dae reads for CSP.
 	if name != "dae-web.json" && gzipQuality > 0 && gzipQuality >= identityQuality {
@@ -67,6 +68,9 @@ func serveAsset(files fs.FS, w http.ResponseWriter, r *http.Request) bool {
 		// Both representations have the same decoded content. A weak tag
 		// supports revalidation without promising identical compressed bytes.
 		w.Header().Set("ETag", `W/"`+path.Base(name)+`"`)
+	} else {
+		// Require revalidation on fresh loads while allowing browser BFCache.
+		w.Header().Set("Cache-Control", "no-cache")
 	}
 	if compressed {
 		w.Header().Set("Content-Encoding", "gzip")
@@ -87,36 +91,4 @@ func serveAsset(files fs.FS, w http.ResponseWriter, r *http.Request) bool {
 	}
 	http.ServeContent(w, r, name, info.ModTime(), content)
 	return true
-}
-
-func encodingQualities(header string) (gzip, identity float64) {
-	qualities := make(map[string]float64)
-	for entry := range strings.SplitSeq(header, ",") {
-		coding, params, _ := strings.Cut(entry, ";")
-		quality := 1.0
-		for param := range strings.SplitSeq(params, ";") {
-			key, value, _ := strings.Cut(strings.TrimSpace(param), "=")
-			if strings.EqualFold(strings.TrimSpace(key), "q") {
-				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-				if err != nil || !(parsed >= 0 && parsed <= 1) {
-					quality = 0
-				} else {
-					quality = parsed
-				}
-			}
-		}
-		qualities[strings.ToLower(strings.TrimSpace(coding))] = quality
-	}
-	gzip, present := qualities["gzip"]
-	if !present {
-		gzip = qualities["*"]
-	}
-	identity, present = qualities["identity"]
-	if !present {
-		identity = 1
-		if wildcard, exists := qualities["*"]; exists && wildcard == 0 {
-			identity = 0
-		}
-	}
-	return gzip, identity
 }

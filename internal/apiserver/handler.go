@@ -184,5 +184,7 @@ func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	w, closeGzip := wrapGzipResponse(w, r)
+	defer closeGzip()
 	s.routes.ServeHTTP(w, r)
 }

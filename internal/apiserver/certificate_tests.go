@@ -54,7 +54,7 @@ type apiTLSIdentity struct {
 
 func newAPITLSIdentity(authority *localca.Authority, directory string) *apiTLSIdentity {
 	i := &apiTLSIdentity{authority: authority, directory: directory, leaves: make(map[netip.Addr]*tls.Certificate), tests: make(map[string]certificateTest)}
-	i.config = &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, SessionTicketsDisabled: true, GetCertificate: i.getCertificate}
+	i.config = &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, SessionTicketsDisabled: true, GetCertificate: i.getCertificate}
 	return i
 }
 
