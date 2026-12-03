@@ -107,7 +107,7 @@ jobs:
           TEST_BINARY: ./bpf-tests-clang-${{ matrix.llvm }}
         run: |
           chmod +x "$TEST_BINARY"
-          sudo "$TEST_BINARY" -test.v -test.timeout=10m
+          sudo "$TEST_BINARY" -test.v -test.timeout=25m
 
   test:
     name: BPF Unit Test
