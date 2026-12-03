@@ -120,8 +120,10 @@ SEC("tc/test_lan_ingress_l3")
 int test_lan_ingress_l3(struct __sk_buff *skb)
 {
 	__u8 packet[64];
-	__u32 len = (skb->len - ETH_HLEN) & 63;
+	__u64 len = (skb->len - ETH_HLEN) & (sizeof(packet) - 1);
 
+	/* Keep the zero check on the same bounded register passed to the helpers. */
+	barrier_var(len);
 	if (!len || len + ETH_HLEN != skb->len ||
 	    bpf_skb_load_bytes(skb, ETH_HLEN, packet, len) ||
 	    bpf_skb_store_bytes(skb, 0, packet, len, 0) ||
