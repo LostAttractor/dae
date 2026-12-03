@@ -1,18 +1,65 @@
 package control
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common/stats"
+	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
 const observeByteFlushInterval = 2 * time.Second
+
+type observeCountingConn struct {
+	net.Conn
+	hub       *ObserveHub
+	session   *time.Time
+	flowID    uint64
+	up        atomic.Uint64
+	down      atomic.Uint64
+	lastFlush atomic.Int64
+}
+
+func (c *observeCountingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.hub.currentFlowSession() == c.session {
+		up := c.up.Add(uint64(n))
+		c.maybeFlush(up, c.down.Load())
+	}
+	return n, err
+}
+
+func (c *observeCountingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.hub.currentFlowSession() == c.session {
+		down := c.down.Add(uint64(n))
+		c.maybeFlush(c.up.Load(), down)
+	}
+	return n, err
+}
+
+func (c *observeCountingConn) CloseWrite() error { return netproxy.CloseWrite(c.Conn) }
+
+func (c *observeCountingConn) maybeFlush(up, down uint64) {
+	if c.hub == nil || c.flowID == 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := c.lastFlush.Load()
+	if now-prev < int64(observeByteFlushInterval) {
+		return
+	}
+	if c.lastFlush.CompareAndSwap(prev, now) {
+		c.hub.UpdateUserspaceFlow(c.flowID, up, down, nil)
+	}
+}
 
 type tcpRelay struct {
 	lConn  net.Conn
@@ -37,8 +84,12 @@ type tcpRelay struct {
 	prefix         uint64 // sniffed bytes setup sent as the first upstream write
 
 	// DNS and MITM take over the accepted connection instead of copying bytes.
-	custom func() error
-	mitm   *mitmRoute
+	custom         func() error
+	mitm           *mitmRoute
+	observeHub     *ObserveHub
+	observeSession *time.Time
+	observeFlowID  uint64
+	ingressMeta    mitm.IngressMeta
 }
 
 func (r *tcpRelay) run() (err error) {
@@ -51,12 +102,48 @@ func (r *tcpRelay) run() (err error) {
 		return r.custom()
 	}
 	if r.mitm != nil {
-		return r.runMITM()
+		conn := r.lConn
+		var obsConn *observeCountingConn
+		if r.observeFlowID != 0 && r.observeHub.currentFlowSession() == r.observeSession {
+			obsConn = &observeCountingConn{
+				Conn:    r.lConn,
+				hub:     r.observeHub,
+				session: r.observeSession,
+				flowID:  r.observeFlowID,
+			}
+			obsConn.lastFlush.Store(time.Now().UnixNano())
+			conn = obsConn
+		}
+		err = r.runMITM(conn)
+		if r.observeFlowID != 0 && r.observeHub.currentFlowSession() == r.observeSession {
+			reason := "fin"
+			var errMsg string
+			if err != nil {
+				reason = "error"
+				errMsg = redactObserveError(err)
+			}
+			var up, down uint64
+			if obsConn != nil {
+				up, down = obsConn.up.Load(), obsConn.down.Load()
+			}
+			r.observeHub.CloseUserspaceFlowWithError(r.observeFlowID, up, down, reason, errMsg)
+		}
+		return err
 	}
 	traffic := stats.DefaultStore.OpenDeviceConnection(r.statsPath, r.fallback, r.deviceMAC)
 	defer func() { err = errors.Join(err, traffic.Close()) }()
 
-	err = r.copyTCP(traffic, netproxy.UnsupportedHalfCloseGrace)
+	var upBytes, downBytes uint64
+	err, upBytes, downBytes = r.copyTCPWithTotals(traffic, netproxy.UnsupportedHalfCloseGrace)
+	if r.observeFlowID != 0 && r.observeHub.currentFlowSession() == r.observeSession {
+		reason := "fin"
+		var errMsg string
+		if err != nil {
+			reason = "error"
+			errMsg = redactObserveError(err)
+		}
+		r.observeHub.CloseUserspaceFlowWithError(r.observeFlowID, upBytes, downBytes, reason, errMsg)
+	}
 	reporter := r.dialer
 	if r.direct {
 		// Native copying retains errno and direction but cannot reliably say
@@ -69,7 +156,7 @@ func (r *tcpRelay) run() (err error) {
 	return nil
 }
 
-func (r *tcpRelay) runMITM() error {
+func (r *tcpRelay) runMITM(conn net.Conn) error {
 	lease := netproxy.NewLease(netproxy.NewResourceRef())
 	defer lease.Invalidate(net.ErrClosed)
 	stop := watchAbort(lease, r.policyLease, r.routeLease, func() {
@@ -78,13 +165,25 @@ func (r *tcpRelay) runMITM() error {
 		_ = r.lConn.Close()
 	})
 	defer stop()
-	return r.mitm.admission.ServeConn(r.lConn, plugin.Flow{Host: r.domain, Port: r.dst.Port(), Source: r.src, Destination: r.dst, SourceMAC: r.deviceMAC, SourceOrigin: r.sourceOrigin}, mitmPlannerWithLease(r.mitm.planner, lease))
+	ctx := context.Background()
+	if r.ingressMeta.FlowID != 0 || r.ingressMeta.Generation != 0 {
+		ctx = mitm.WithIngressMeta(ctx, r.ingressMeta)
+	}
+	return r.mitm.admission.ServeConnContext(ctx, conn, plugin.Flow{Host: r.domain, Port: r.dst.Port(), Source: r.src, Destination: r.dst, SourceMAC: r.deviceMAC, SourceOrigin: r.sourceOrigin}, mitmPlannerWithLease(r.mitm.planner, lease))
 }
 
 // copyTCP coordinates the two copy workers independently of their copy method.
 // EOF half-closes the destination; failures and owner aborts close both endpoints.
 func (r *tcpRelay) copyTCP(traffic *stats.Connection, drainTimeout time.Duration) error {
+	err, _, _ := r.copyTCPWithTotals(traffic, drainTimeout)
+	return err
+}
+
+func (r *tcpRelay) copyTCPWithTotals(traffic *stats.Connection, drainTimeout time.Duration) (error, uint64, uint64) {
 	pair := newTCPCopyPair(r, traffic)
+	pair.progress.observeHub = r.observeHub
+	pair.progress.observeSession = r.observeSession
+	pair.progress.observeFlowID = r.observeFlowID
 	if r.prefix > 0 {
 		pair.progress.record(0, r.prefix)
 	}
@@ -94,7 +193,7 @@ func (r *tcpRelay) copyTCP(traffic *stats.Connection, drainTimeout time.Duration
 	}
 	if !r.monitor.register(pair.progress) {
 		pair.close()
-		return net.ErrClosed
+		return net.ErrClosed, pair.progress.uploadBytes.Load(), pair.progress.downloadBytes.Load()
 	}
 	results := make(chan tcpCopyResult, 2)
 	go func() { results <- pair.copy(1) }()
@@ -143,5 +242,5 @@ func (r *tcpRelay) copyTCP(traffic *stats.Connection, drainTimeout time.Duration
 			err = errors.Join(err, (<-results).err)
 		}
 	}
-	return withoutCleanupErrors(err)
+	return withoutCleanupErrors(err), pair.progress.uploadBytes.Load(), pair.progress.downloadBytes.Load()
 }

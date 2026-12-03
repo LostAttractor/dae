@@ -109,6 +109,9 @@ func (c *ControlPlane) prepareMITM(ctx context.Context, conf *config.Config, rul
 	plan := prepared.plan
 	rules.destinations = append(rules.destinations, plan.Destinations...)
 	rules.enableMITMPlan(plan)
+	if conf.MITM.Enabled {
+		rules.enableInspectCapture()
+	}
 	previousCount := len(c.outbounds)
 	wasAsync := c.outboundCheckAsync
 	err = outbounds.buildRuleTargets(rules.earlyRoutes, rules.lateRoutes)
@@ -126,6 +129,11 @@ func (c *ControlPlane) prepareMITM(ctx context.Context, conf *config.Config, rul
 	c.connectivityOutbounds.Store(new(c.outbounds))
 	if err := c.installRouting(rules, outbounds.nameToID, conf.Group, plan.RequiredOutbounds); err != nil {
 		return err
+	}
+	if conf.MITM.Enabled {
+		if err := c.applyInitialMITMInspect(conf.EffectiveMITMInspect()); err != nil {
+			return fmt.Errorf("apply initial mitm.inspect capture: %w", err)
+		}
 	}
 	if err := c.restoreRuntimeSettings(false); err != nil {
 		return err

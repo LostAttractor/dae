@@ -12,16 +12,48 @@ import (
 
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/common/stats"
+	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	log "github.com/sirupsen/logrus"
 )
 
-func logHTTPDial(source netip.AddrPort, domain string, option *DialOption, err error) {
+func recordMITMUpstreamDial(ctx context.Context, option *DialOption) {
+	if option == nil {
+		return
+	}
+	meta := mitm.UpstreamMeta{
+		DialTarget: option.DialTarget,
+		Mark:       option.Mark,
+		Direct:     option.Direct,
+	}
+	if option.Outbound != nil {
+		meta.Outbound = option.Outbound.Name
+		meta.Policy = option.Outbound.DisplayPolicy()
+	}
+	if option.OriginalOutbound != nil {
+		meta.OriginalOutbound = option.OriginalOutbound.Name
+	}
+	if option.Dialer != nil {
+		meta.Dialer = option.Dialer.Name
+	}
+	mitm.RecordUpstreamDial(ctx, meta)
+}
+
+func logHTTPDial(ctx context.Context, source netip.AddrPort, domain string, option *DialOption, err error) {
 	entry := log.WithFields(log.Fields{
 		"event": "upstream_dial", "domain": domain, "destination": option.DialTarget,
 		"outbound": option.Outbound.Name, "dialer": option.Dialer.Name, "mark": option.Mark,
 	})
+	if connID, reqID := plugin.IDs(ctx); connID != "" || reqID != "" {
+		if connID != "" {
+			entry = entry.WithField("conn_id", connID)
+		}
+		if reqID != "" {
+			entry = entry.WithField("req_id", reqID)
+		}
+	}
 	if source.IsValid() {
 		entry = entry.WithField("source", source.String())
 	}
@@ -43,6 +75,7 @@ func logHTTPDial(source netip.AddrPort, domain string, option *DialOption, err e
 // Attribute HTTP traffic to its actual upstream route. A client connection may
 // visit several outbounds, and local responses must not open a fictitious route.
 func dialHTTPUpstream(parent context.Context, option *DialOption) (net.Conn, error) {
+	recordMITMUpstreamDial(parent, option)
 	conn, err := newUpstreamDial(option).establishUpstream(parent, func(ctx context.Context) (net.Conn, error) {
 		return option.dialerForConnection().DialContext(ctx, "tcp", option.DialTarget)
 	})
@@ -92,6 +125,7 @@ func (c *mitmUpstreamConn) Close() error {
 }
 
 func dialHTTPPacketUpstream(parent context.Context, option *DialOption) (net.PacketConn, net.Addr, error) {
+	recordMITMUpstreamDial(parent, option)
 	conn, err := newUpstreamDial(option).establishUpstream(netproxy.WithQUIC(parent), func(ctx context.Context) (net.PacketConn, error) {
 		return option.dialerForConnection().ListenPacket(ctx, option.DialTarget)
 	})

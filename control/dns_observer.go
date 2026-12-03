@@ -37,8 +37,11 @@ func dnsEvidence(request *plugin.DNSExchange, response *plugin.DNSResponse, at t
 	if request == nil || response == nil {
 		return nil
 	}
-	m := response.MessageCopy()
-	if !dnsResponseMatches(request.MessageCopy(), m) {
+	return dnsMessageEvidence(request.MessageCopy(), response.MessageCopy(), at, nil)
+}
+
+func dnsMessageEvidence(request, m *dns.Msg, at time.Time, ipTTLs map[netip.Addr]uint32) []domainObservation {
+	if !dnsResponseMatches(request, m) {
 		return nil
 	}
 	if m.Opcode != dns.OpcodeQuery || m.Truncated || m.Rcode != dns.RcodeSuccess || len(m.Question) != 1 {
@@ -97,6 +100,7 @@ func dnsEvidence(request *plugin.DNSExchange, response *plugin.DNSResponse, at t
 	}
 	ttl := uint32(1<<31 - 1)
 	var ips []netip.Addr
+	var addressTTLs []uint32
 	for _, rr := range rrs {
 		ttl = min(ttl, observedDNSTTL(rr.Header().Ttl))
 		var raw []byte
@@ -109,6 +113,9 @@ func dnsEvidence(request *plugin.DNSExchange, response *plugin.DNSResponse, at t
 		ip, ok := netip.AddrFromSlice(raw)
 		if ok && !ip.IsUnspecified() && (q.Qtype == dns.TypeA && ip.Unmap().Is4() || q.Qtype == dns.TypeAAAA && ip.Is6() && !ip.Is4In6()) {
 			ips = append(ips, ip.Unmap())
+			if ipTTLs != nil {
+				addressTTLs = append(addressTTLs, observedDNSTTL(rr.Header().Ttl))
+			}
 		}
 	}
 	if len(ips) == 0 {
@@ -117,12 +124,14 @@ func dnsEvidence(request *plugin.DNSExchange, response *plugin.DNSResponse, at t
 	// Validate signature times at delivery. Retaining accepted historical
 	// evidence does not claim that a signature remains valid afterwards.
 	var observations []domainObservation
+	aliasTTL := uint32(1<<31 - 1)
 	for i := len(names) - 1; i >= 0; i-- {
 		name := names[i]
 		rrtype := q.Qtype
 		if i != len(names)-1 {
 			rrtype = dns.TypeCNAME
 			ttl = min(ttl, links[name].ttl)
+			aliasTTL = min(aliasTTL, links[name].ttl)
 		}
 		hasSignature, validSignature := false, false
 		for _, rr := range m.Answer {
@@ -138,6 +147,14 @@ func dnsEvidence(request *plugin.DNSExchange, response *plugin.DNSResponse, at t
 			return nil
 		}
 		observations = append(observations, domainObservation{name: name, ips: ips, ttl: int(ttl)})
+	}
+	for i, answerTTL := range addressTTLs {
+		ip := ips[i]
+		answerTTL = min(answerTTL, aliasTTL)
+		if previous, ok := ipTTLs[ip]; ok {
+			answerTTL = min(answerTTL, previous)
+		}
+		ipTTLs[ip] = answerTTL
 	}
 	return observations
 }

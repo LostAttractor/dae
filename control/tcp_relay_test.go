@@ -6,16 +6,21 @@
 package control
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/netip"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/stats"
+	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	quic "github.com/daeuniverse/quic-go"
@@ -46,6 +51,70 @@ func relayTestTCPPair(t testing.TB) (*net.TCPConn, *net.TCPConn) {
 		t.Fatal(err)
 	}
 	return relay, peer
+}
+
+func TestObserveMITMUpgradePreservesUpstreamHalfClose(t *testing.T) {
+	left, client := relayTestTCPPair(t)
+	right, server := relayTestTCPPair(t)
+	hub := NewObserveHub(ObserveHubOptions{FlowHistorySize: 1})
+	defer hub.Close()
+	host, err := mitm.New(mitm.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	defer client.Close()
+	if err := host.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	admission, err := host.Admit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := &tcpRelay{
+		lConn: left, dst: netip.MustParseAddrPort("192.0.2.1:80"), domain: "example.test",
+		mitm: &mitmRoute{admission: admission, planner: func(*http.Request) (mitm.UpstreamPlan, error) {
+			return mitm.UpstreamPlan{Key: "test", Dial: func(context.Context, string, string) (net.Conn, error) {
+				return right, nil
+			}}, nil
+		}},
+		observeHub: hub, observeSession: hub.currentFlowSession(),
+		observeFlowID: hub.OpenUserspaceFlow(api.FlowRecord{Protocol: "tcp", MITM: true}),
+	}
+	done := make(chan error, 1)
+	go func() { done <- relay.run() }()
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	upstream := bufio.NewReader(server)
+	if _, err := http.ReadRequest(upstream); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(server, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nprefix"); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	downstream := bufio.NewReader(client)
+	if resp, err := http.ReadResponse(downstream, nil); err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade response = %v, err = %v", resp, err)
+	}
+	if body, err := io.ReadAll(downstream); err != nil || string(body) != "prefix" {
+		t.Fatalf("download = %q, err = %v", body, err)
+	}
+	if _, err := io.WriteString(client, "upload after FIN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := io.ReadAll(upstream); err != nil || string(body) != "upload after FIN" {
+		t.Fatalf("upload = %q, err = %v", body, err)
+	}
+	if err := waitTCPRelayTest(t, done); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type relayTestConn struct {

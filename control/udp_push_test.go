@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/stats"
 	"github.com/daeuniverse/dae/component/outbound"
@@ -324,6 +325,49 @@ func TestUDPPushUnseenTargetTakesTheSlowPath(t *testing.T) {
 	if got := stats.DefaultStore.Snapshot()[ue.statsPath].DownloadBytes; got != uint64(len("first")+len("second")) {
 		t.Fatalf("download bytes = %d", got)
 	}
+}
+
+func TestUDPObservedPushDoesNotWaitForObservation(t *testing.T) {
+	hub := NewObserveHub(ObserveHubOptions{FlowHistorySize: 1})
+	defer hub.Close()
+	hub.SetControlPlaneHooks(&ObserveControlPlaneHooks{})
+	events, err := hub.Subscribe(t.Context(), api.ObserveStreamRequest{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, endpoint, conn, replies, src := pushEndpoint(t)
+	p.runtime = new(Runtime)
+	p.runtime.observeHub.Store(hub)
+	replies.set(true, nil)
+	from := netip.MustParseAddrPort("192.0.2.1:443")
+	endpoint.firstDst = from
+	endpoint.startObserveFlow(hub, hub.currentFlowSession(), api.FlowRecord{Protocol: "udp", SourceIP: src.Addr().String()}, nil)
+	<-events // flow_open
+	state := endpoint.observe.Load()
+	state.mu.Lock()
+
+	returned := make(chan struct{})
+	go func() {
+		conn.onPacket([]byte("reply"), from)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+		state.mu.Unlock()
+	case <-time.After(time.Second):
+		state.mu.Unlock()
+		<-returned
+		t.Fatal("push callback waited for observation")
+	}
+	select {
+	case ev := <-events:
+		if ev.Type != "flow_update" || ev.Flow == nil || ev.Flow.DownloadBytes != 5 {
+			t.Fatalf("pushed reply observation = %+v", ev)
+		}
+	case <-time.After(2 * directTCPPollInterval):
+		t.Fatal("pushed reply was not recorded")
+	}
+	waitReplies(t, replies, "reply")
 }
 
 // A reply whose transport was aborted is not sent: delivery ends with the

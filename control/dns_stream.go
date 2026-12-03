@@ -157,7 +157,9 @@ func (s *dnsStream) read(idle time.Duration) {
 		}
 		s.mu.Unlock()
 		if waiter != nil {
-			waiter.response <- &plugin.DNSResponse{DNSPacket: packet, ReceivedAt: time.Now(), Origin: "relay"}
+			waiter.response <- &plugin.DNSResponse{
+				DNSPacket: packet, ReceivedAt: time.Now(), Origin: "relay", Protocol: "tcp", Outbound: dnsConnOutbound(s.conn),
+			}
 			// Transfers may produce additional frames with the same ID. Their
 			// first frame must reach the client before unsolicited continuation.
 			if d := waiter.transfer; d != nil {

@@ -70,7 +70,7 @@ func TestHTTPClientAdmissionSkipsScopesAndSharesResult(t *testing.T) {
 				src: netip.MustParseAddrPort("192.0.2.1:41000"), dst: netip.MustParseAddrPort(tc.destination),
 				l4proto: consts.L4ProtoType_TCP, kernel: true, trace: trace,
 			})
-			if err != nil || got != tc.want || queries != tc.queries {
+			if err != nil || !got.sameDecision(tc.want) || queries != tc.queries {
 				t.Fatalf("got %+v, %v, %d admission queries; want %+v, %d queries", got, err, queries, tc.want, tc.queries)
 			}
 			if !tc.allowed {

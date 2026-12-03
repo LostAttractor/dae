@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/mitm"
@@ -67,6 +68,96 @@ func mitmQUICTestAuthority(t *testing.T) (*localca.Authority, *x509.CertPool) {
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
 	return authority, roots
+}
+
+func TestMITMQUICObserveRejoinsExistingConnection(t *testing.T) {
+	hub := NewObserveHub(ObserveHubOptions{})
+	t.Cleanup(func() { _ = hub.Close() })
+	runtime := NewRuntime()
+	runtime.observeHub.Store(hub)
+	authority, roots := mitmQUICTestAuthority(t)
+	extension := mitmRoutingPlugin("video.example")
+	extension.handle = func(e *plugin.Exchange, _ plugin.Handler) (*plugin.Response, error) {
+		return e.NewResponse(&http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody}), nil
+	}
+	host, err := mitm.New(mitm.Options{Authority: authority, Observer: hub.MITMObserver()}, mitm.Instance{ID: "test", Type: "test", Plugin: extension, Plan: extension.Plan()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	plane := &ControlPlane{mitmHost: host, udpEndpoints: runtime.udpEndpoints}
+	runtime.current = plane
+	param := &RouteParam{
+		Src: netip.MustParseAddrPort("192.0.2.10:56000"), Dest: netip.MustParseAddrPort("198.51.100.10:443"),
+		Domain: "video.example", routingResult: &routingResult{SourceOrigin: uint8(plugin.SourceLAN)},
+	}
+	endpoint := &UdpEndpoint{firstDst: param.Dest, domain: param.Domain, destinationParam: *param, mitm: true, isQUIC: true}
+	defer endpoint.closeTrafficAccounting()
+	route := &mitmRoute{admission: testMITMAdmission(t, host), planner: func(*http.Request) (mitm.UpstreamPlan, error) {
+		return mitm.UpstreamPlan{}, errors.New("unexpected upstream request")
+	}}
+	bridge, err := plane.newMITMQUICForEndpoint(t.Context(), nil, param, route, nil, endpoint, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	wire := &quic.Transport{Conn: bridge}
+	defer wire.Close()
+	transport := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, Dial: func(ctx context.Context, _ string, cfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		return wire.Dial(ctx, net.UDPAddrFromAddrPort(param.Dest), cfg, qc)
+	}}
+	defer transport.Close()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	request := func(path string) {
+		t.Helper()
+		response, err := client.Get("https://video.example/" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			t.Fatalf("status = %v, want 204", response.Status)
+		}
+	}
+	request("before-subscription")
+	if endpoint.observe.Load() != nil {
+		t.Fatal("idle Observe allocated an active flow")
+	}
+
+	observe := func(path string) api.L7Exchange {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		events, err := hub.Subscribe(ctx, api.ObserveStreamRequest{Channels: []string{"flows", "l7"}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			cancel()
+			for range events {
+			}
+		}()
+		request(path)
+		for event := range events {
+			if event.L7 == nil {
+				continue
+			}
+			active, _ := hub.snapshotFlows()
+			if len(active) != 1 || event.L7.FlowID == 0 || event.L7.FlowID != active[0].FlowID || event.L7.Path != "/"+path {
+				t.Fatalf("exchange %+v did not link to the active flow %+v", event.L7, active)
+			}
+			return *event.L7
+		}
+		t.Fatal("missing HTTP/3 event")
+		return api.L7Exchange{}
+	}
+	metadata := observe("metadata")
+	host.SetInspect(mitm.InspectConfig{Enabled: true, Scope: plugin.Scope{{Host: "video.example"}}})
+	hub.SetInspectActive(true)
+	inspected := observe("inspected")
+	if inspected.ConnectionID != metadata.ConnectionID || inspected.FlowID == metadata.FlowID {
+		t.Fatalf("expected a new flow on the same HTTP/3 connection, metadata=%+v inspected=%+v", metadata, inspected)
+	}
 }
 
 func TestMITMQUICUsesSelectedOutboundAndOriginalTarget(t *testing.T) {
