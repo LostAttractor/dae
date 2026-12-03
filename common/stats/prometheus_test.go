@@ -235,3 +235,46 @@ func TestStoreExportsMuxLanePlacements(t *testing.T) {
 	}
 	t.Fatal("lane placement not exported")
 }
+
+func TestStoreExportsInboundProbesFromSharedReader(t *testing.T) {
+	store := newStoreAt(time.Now())
+	store.SetInboundProbeReader(func() api.InboundProbeSummary {
+		return api.InboundProbeSummary{
+			TCPSYNNoLocalListener: 42,
+			UDPNoLocalListener:    7,
+			BudgetDropped:         3,
+		}
+	})
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(store)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]float64)
+	for _, family := range families {
+		if family.GetName() != "dae_inbound_probes_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "type" {
+					got[label.GetValue()] = metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if got["tcp_syn_no_local_listener"] != 42 || got["udp_no_local_listener"] != 7 || got["budget_dropped"] != 3 {
+		t.Fatalf("dae_inbound_probes_total = %v, want tcp_syn_no_local_listener=42 udp_no_local_listener=7 budget_dropped=3", got)
+	}
+	store.SetInboundProbeReader(nil)
+	families, err = registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() == "dae_inbound_probes_total" {
+			t.Fatal("expected dae_inbound_probes_total omitted after clearing reader")
+		}
+	}
+}

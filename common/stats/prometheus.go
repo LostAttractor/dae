@@ -6,12 +6,77 @@
 package stats
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+const maxGeoPrometheusCountries = 300
+
+type geoTrafficCounters struct {
+	upload   atomic.Uint64
+	download atomic.Uint64
+}
+
+func normalizeISOCountryLabel(country string) (string, bool) {
+	if len(country) != 2 {
+		return "", false
+	}
+	b0, b1 := country[0], country[1]
+	if b0 >= 'a' && b0 <= 'z' {
+		b0 -= 'a' - 'A'
+	}
+	if b1 >= 'a' && b1 <= 'z' {
+		b1 -= 'a' - 'A'
+	}
+	if b0 < 'A' || b0 > 'Z' || b1 < 'A' || b1 > 'Z' {
+		return "", false
+	}
+	if b0 == country[0] && b1 == country[1] {
+		return country, true
+	}
+	return string([]byte{b0, b1}), true
+}
+
+// RecordGeoTraffic records bounded per-country payload bytes for Prometheus
+// export under dae_geo_traffic_bytes_total{country,direction}. Only 2-letter
+// ISO-3166 alpha-2 country codes are accepted to keep label cardinality bounded.
+func (s *Store) RecordGeoTraffic(country string, uploadBytes, downloadBytes uint64) {
+	if s == nil || (uploadBytes == 0 && downloadBytes == 0) {
+		return
+	}
+	code, ok := normalizeISOCountryLabel(country)
+	if !ok {
+		return
+	}
+	s.geoTrafficMu.RLock()
+	counters := s.geoTraffic[code]
+	s.geoTrafficMu.RUnlock()
+	if counters == nil {
+		s.geoTrafficMu.Lock()
+		if s.geoTraffic == nil {
+			s.geoTraffic = make(map[string]*geoTrafficCounters)
+		}
+		counters = s.geoTraffic[code]
+		if counters == nil && len(s.geoTraffic) < maxGeoPrometheusCountries {
+			counters = new(geoTrafficCounters)
+			s.geoTraffic[code] = counters
+		}
+		s.geoTrafficMu.Unlock()
+		if counters == nil {
+			return
+		}
+	}
+	if uploadBytes > 0 {
+		counters.upload.Add(uploadBytes)
+	}
+	if downloadBytes > 0 {
+		counters.download.Add(downloadBytes)
+	}
+}
 
 type storeMetrics struct {
 	dialDuration *prometheus.HistogramVec
@@ -108,6 +173,18 @@ var (
 		[]string{"transport"},
 		nil,
 	)
+	geoTrafficDesc = prometheus.NewDesc(
+		"dae_geo_traffic_bytes_total",
+		"Process-lifetime observed payload bytes attributed to an ISO-3166 alpha-2 destination country.",
+		[]string{"country", "direction"},
+		nil,
+	)
+	inboundProbesDesc = prometheus.NewDesc(
+		"dae_inbound_probes_total",
+		"WAN ingress packets without a matching local socket before NAT and inbound flow observation budget drops.",
+		[]string{"type"},
+		nil,
+	)
 )
 
 func (s *Store) Describe(ch chan<- *prometheus.Desc) {
@@ -123,6 +200,8 @@ func (s *Store) Describe(ch chan<- *prometheus.Desc) {
 		udpPacketDropsDesc,
 		udpQueueDelayDesc,
 		muxLanePlacementsDesc,
+		geoTrafficDesc,
+		inboundProbesDesc,
 	} {
 		ch <- descriptor
 	}
@@ -216,8 +295,30 @@ func (s *Store) collectProcess(ch chan<- prometheus.Metric) {
 	}
 }
 
+func (s *Store) collectGeoTraffic(ch chan<- prometheus.Metric) {
+	s.geoTrafficMu.RLock()
+	defer s.geoTrafficMu.RUnlock()
+	for country, counters := range s.geoTraffic {
+		ch <- prometheus.MustNewConstMetric(geoTrafficDesc, prometheus.CounterValue, float64(counters.upload.Load()), country, trafficDirectionUpload)
+		ch <- prometheus.MustNewConstMetric(geoTrafficDesc, prometheus.CounterValue, float64(counters.download.Load()), country, trafficDirectionDownload)
+	}
+}
+
+func (s *Store) collectInboundProbes(ch chan<- prometheus.Metric) {
+	reader := s.inboundProbeReader.Load()
+	if reader == nil || *reader == nil {
+		return
+	}
+	probes := (*reader)()
+	ch <- prometheus.MustNewConstMetric(inboundProbesDesc, prometheus.CounterValue, float64(probes.TCPSYNNoLocalListener), "tcp_syn_no_local_listener")
+	ch <- prometheus.MustNewConstMetric(inboundProbesDesc, prometheus.CounterValue, float64(probes.UDPNoLocalListener), "udp_no_local_listener")
+	ch <- prometheus.MustNewConstMetric(inboundProbesDesc, prometheus.CounterValue, float64(probes.BudgetDropped), "budget_dropped")
+}
+
 func (s *Store) Collect(ch chan<- prometheus.Metric) {
 	s.collectConnections(ch)
+	s.collectGeoTraffic(ch)
+	s.collectInboundProbes(ch)
 	s.availabilityStore.collect(ch)
 	s.collectProcess(ch)
 	s.metrics.collect(ch)

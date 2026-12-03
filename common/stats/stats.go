@@ -36,9 +36,12 @@ type Store struct {
 	samplePaths     map[*pathCounters]struct{}
 	samplePeak      int
 
-	devicesMu  sync.RWMutex
-	devices    map[[6]byte]*Store
-	devicePeak int
+	devicesMu        sync.RWMutex
+	devices          map[[6]byte]*Store
+	devicePeak       int
+	deviceRollupsMu  sync.RWMutex
+	deviceRollups    map[[6]byte]*multiWindowRollups
+	deviceRollupPeak int
 
 	externalReadErrors atomic.Uint64
 
@@ -47,10 +50,31 @@ type Store struct {
 	samplingMu       sync.RWMutex
 	windowStartedAt  time.Time
 	history          [api.TrafficHistorySampleCount]map[Path]trafficRate
+	sampleMeta       *[api.TrafficHistorySampleCount]sample1mMeta
+	rollups          *multiWindowRollups
+	isDeviceStore    bool
 	completedSamples uint64
+
+	geoTrafficMu sync.RWMutex
+	geoTraffic   map[string]*geoTrafficCounters
+
+	inboundProbeReader atomic.Pointer[func() api.InboundProbeSummary]
 
 	lastReload atomic.Int64
 	metrics    storeMetrics
+}
+
+// SetInboundProbeReader registers a read-only eBPF per-CPU counter projection
+// shared between Moon API views and Prometheus export without duplicate counters.
+func (s *Store) SetInboundProbeReader(fn func() api.InboundProbeSummary) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.inboundProbeReader.Store(nil)
+		return
+	}
+	s.inboundProbeReader.Store(&fn)
 }
 
 // DefaultStore records process-wide statistics without starting background work.
