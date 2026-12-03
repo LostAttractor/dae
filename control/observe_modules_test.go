@@ -807,6 +807,78 @@ func TestObserveStatsAggregatorMultiWindowAndArcs(t *testing.T) {
 	}
 }
 
+func TestObserveTopologyDAGAndTailCollapsing(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	var flows []*api.FlowRecord
+	// Create 10 distinct destinations so MaxNodes=16 (perColumn=4) forces collapsing (+7 more).
+	for i := range 10 {
+		flows = append(flows, &api.FlowRecord{
+			FlowID:        uint64(i + 1),
+			State:         "active",
+			Verdict:       "proxy",
+			Datapath:      "userspace",
+			Protocol:      "tcp",
+			StartedAt:     now.Add(-5 * time.Second),
+			UpdatedAt:     now,
+			SourceIP:      "192.168.1.5",
+			MAC:           "aa:bb:cc:dd:ee:10",
+			Hostname:      "workstation",
+			DestIP:        fmt.Sprintf("198.51.100.%d", i+1),
+			Domain:        fmt.Sprintf("svc-%d.example.com", i),
+			Outbound:      "proxy",
+			NodeID:        "node-1",
+			NodeName:      "sg-01",
+			Rule:          &api.FlowRuleAttribution{Policy: "default", RuleID: "r1", Expression: "domain(example.com) -> proxy"},
+			UploadBytes:   uint64((10 - i) * 100),
+			DownloadBytes: uint64((10 - i) * 1000),
+		})
+	}
+
+	topo, err := BuildObserveTopology(api.TopologyRequest{Window: "1m", MaxNodes: 16}, flows, nil, 3, now)
+	if err != nil {
+		t.Fatalf("BuildObserveTopology failed: %v", err)
+	}
+	if topo.Schema != api.ObserveSchemaVersion || topo.Generation != 3 {
+		t.Fatalf("unexpected topology header: %+v", topo)
+	}
+
+	var dstNodes []api.TopologyNode
+	var collapsed *api.TopologyNode
+	for i := range topo.Nodes {
+		n := &topo.Nodes[i]
+		if n.Column == "destination" {
+			dstNodes = append(dstNodes, *n)
+			if n.Kind == "collapsed" {
+				collapsed = n
+			}
+		}
+	}
+	if len(dstNodes) != 4 || collapsed == nil || collapsed.CollapsedCount != 7 || collapsed.Label != "+7 more" {
+		t.Fatalf("unexpected destination tail collapsing: nodes=%+v", dstNodes)
+	}
+	// Sum of download bytes across destination column must conserve exact total (55,000).
+	var totalDown uint64
+	for _, n := range dstNodes {
+		totalDown += n.DownloadBytes
+	}
+	if totalDown != 55000 {
+		t.Fatalf("destination download bytes = %d, want 55000", totalDown)
+	}
+	// Edges into collapsed destination must merge cleanly to 1 edge.
+	collapsedEdges := 0
+	for _, e := range topo.Edges {
+		if e.Target == collapsed.ID {
+			collapsedEdges++
+			if e.TotalFlows != 7 {
+				t.Fatalf("collapsed edge TotalFlows = %d, want 7", e.TotalFlows)
+			}
+		}
+	}
+	if collapsedEdges != 1 {
+		t.Fatalf("expected 1 merged edge to collapsed node, got %d", collapsedEdges)
+	}
+}
+
 func TestObserveL7StoreRingBudgetAndCodecDecode(t *testing.T) {
 	store := NewObserveL7Store(ObserveL7StoreConfig{
 		MaxExchanges:        4,
@@ -1472,6 +1544,98 @@ func TestObserveRollingWindowAcrossFlowL7DNS(t *testing.T) {
 	qDNSSince, err := dnsStore.Query(api.DNSQueryRequest{Filter: api.DNSFilter{Window: "1m", Since: t0.Add(-time.Second)}}, t0.Add(10*time.Minute))
 	if err != nil || qDNSSince.Total != 2 {
 		t.Fatalf("DNS explicit Since must override rolling 1m window: %+v err=%v", qDNSSince, err)
+	}
+}
+
+func TestObserveTopologyColumnLimitsAndWindowAll(t *testing.T) {
+	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	var flows []*api.FlowRecord
+	for i := range 24 {
+		flows = append(flows, &api.FlowRecord{
+			FlowID: uint64(i + 1), State: "active", Verdict: "proxy", Datapath: "userspace", Protocol: "tcp",
+			StartedAt: now.Add(-5 * time.Second), UpdatedAt: now,
+			SourceIP: fmt.Sprintf("192.168.1.%d", i+1), MAC: fmt.Sprintf("aa:bb:cc:dd:00:%02x", i+1),
+			DestIP: fmt.Sprintf("198.51.100.%d", i+1), Domain: fmt.Sprintf("svc-%02d.example.com", i),
+			Outbound: "proxy", NodeID: "node-1", NodeName: "sg-01",
+			DownloadBytes: uint64((30 - i) * 1000),
+		})
+	}
+	oldClosed := &api.FlowRecord{
+		FlowID: 99, State: "closed", Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+		StartedAt: now.Add(-48 * time.Hour), UpdatedAt: now.Add(-48 * time.Hour), ClosedAt: now.Add(-48 * time.Hour),
+		SourceIP: "192.168.1.99", MAC: "aa:bb:cc:dd:00:99", DestIP: "203.0.113.9", Domain: "ancient.example.com",
+		Outbound: "direct", DownloadBytes: 500,
+	}
+
+	// Default MaxNodes=96 allows all 24 destinations without collapsing.
+	defTopo, err := BuildObserveTopology(api.TopologyRequest{Window: "1m"}, flows, nil, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstCount := 0
+	for _, n := range defTopo.Nodes {
+		if n.Column == "destination" {
+			dstCount++
+			if n.Kind == "collapsed" {
+				t.Fatalf("unexpected collapsed destination with 24 items under default MaxNodes=96: %+v", n)
+			}
+		}
+	}
+	if dstCount != 24 {
+		t.Fatalf("default destination node count = %d, want 24", dstCount)
+	}
+
+	// ColumnLimits expands destination while clamping out-of-range values to [4, 200].
+	expTopo, err := BuildObserveTopology(api.TopologyRequest{
+		Window:   "1m",
+		MaxNodes: 16, // default perColumn = 4
+		ColumnLimits: map[string]int{
+			"destination": 24,
+			"source":      1, // clamped up to 4
+		},
+	}, flows, nil, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcNodes, dstNodes, srcCollapsed := 0, 0, false
+	for _, n := range expTopo.Nodes {
+		if n.Column == "source" {
+			srcNodes++
+			if n.Kind == "collapsed" {
+				srcCollapsed = true
+			}
+		}
+		if n.Column == "destination" {
+			dstNodes++
+		}
+	}
+	if dstNodes != 24 || srcNodes != 4 || !srcCollapsed {
+		t.Fatalf("ColumnLimits mismatch: dst=%d src=%d srcCollapsed=%v", dstNodes, srcNodes, srcCollapsed)
+	}
+
+	// Window="all" includes ancient closed flow; explicit Filter.Since/Until scopes topology.
+	allTopo, err := BuildObserveTopology(api.TopologyRequest{Window: "all"}, nil, []*api.FlowRecord{oldClosed}, 1, now)
+	if err != nil || len(allTopo.Nodes) == 0 {
+		t.Fatalf("topology window=all failed: nodes=%d err=%v", len(allTopo.Nodes), err)
+	}
+	rangeTopo, err := BuildObserveTopology(api.TopologyRequest{
+		Window: "1m",
+		Filter: api.FlowFilter{Since: now.Add(-49 * time.Hour), Until: now.Add(-47 * time.Hour)},
+	}, flows, []*api.FlowRecord{oldClosed}, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAncient := false
+	for _, n := range rangeTopo.Nodes {
+		if n.Label == "ancient.example.com" {
+			foundAncient = true
+		}
+		if strings.HasPrefix(n.Label, "svc-") {
+			t.Fatalf("recent flow leaked into historical Since/Until topology: %+v", n)
+		}
+	}
+	if !foundAncient {
+		t.Fatal("expected ancient.example.com in explicit Since/Until topology")
 	}
 }
 
