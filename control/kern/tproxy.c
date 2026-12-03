@@ -2587,8 +2587,9 @@ int tproxy_dae0peer_egress(struct __sk_buff *skb)
 	return TCX_NEXT;
 }
 
-static __always_inline bool dns_reply_matches(struct __sk_buff *skb,
-					      const struct dns_reply *reply)
+/* Shutdown resets and DNS replies share one parse of the IPv6 extension chain. */
+static __always_inline bool
+valid_dae0_reply(struct __sk_buff *skb, const struct dns_reply *reply)
 {
 	struct ethhdr ethh;
 	struct l3_hdr l3h;
@@ -2600,6 +2601,8 @@ static __always_inline bool dns_reply_matches(struct __sk_buff *skb,
 	int ret = parse_transport(skb, ETH_HLEN, &ethh, &l3h, &l4h, &protocol,
 				  &offset, &packet_end, &fragment);
 
+	if (!reply)
+		return !ret && fragment == FRAGMENT_NONE && protocol == IPPROTO_TCP && l4h.tcph.rst;
 	if (ret < 0 || (ret && fragment != FRAGMENT_NONFIRST) ||
 	    (skb->protocol != bpf_htons(ETH_P_IP) && skb->protocol != bpf_htons(ETH_P_IPV6)))
 		return false;
@@ -2627,36 +2630,27 @@ static __always_inline bool dns_reply_matches(struct __sk_buff *skb,
 SEC("netkit/peer")
 int tproxy_dae0_ingress(struct __sk_buff *skb)
 {
-	if (stopping()) {
-		struct ethhdr ethh;
-		struct l3_hdr l3h;
-		struct l4_hdr l4h;
-		__u8 protocol;
-		__u32 offset = 0, packet_end;
-		enum fragment_state fragment;
-
-		if (parse_transport(skb, ETH_HLEN, &ethh, &l3h, &l4h,
-				    &protocol, &offset, &packet_end, &fragment) ||
-		    fragment != FRAGMENT_NONE || protocol != IPPROTO_TCP || !l4h.tcph.rst)
-			return TC_ACT_SHOT;
-	}
-
+	bool stopping_now = stopping();
+	struct dns_reply *reply = NULL;
 	struct redirect_entry *redirect_entry;
 
 	if (skb->cb[0] == DNS_REPLY_MARK) {
 		__u64 cookie = (__u64)skb->cb[2] << 32 | skb->cb[1];
 
-		if (!cookie || cookie >> 63)
+		if (stopping_now || !cookie || cookie >> 63)
 			return TC_ACT_SHOT;
-		struct dns_reply *reply = bpf_map_lookup_elem(&dns_reply_map, &cookie);
-
-		if (!reply || !dns_reply_matches(skb, reply))
+		reply = bpf_map_lookup_elem(&dns_reply_map, &cookie);
+		if (!reply)
 			return TC_ACT_SHOT;
+	} else if (skb->cb[0] != DAE_REPLY_MARK) {
+		return TC_ACT_SHOT;
+	}
+	if ((stopping_now || reply) && !valid_dae0_reply(skb, reply))
+		return TC_ACT_SHOT;
+	if (reply) {
 		redirect_entry = &reply->path;
 		goto redirect;
 	}
-	if (skb->cb[0] != DAE_REPLY_MARK)
-		return TC_ACT_SHOT;
 	// reverse the tuple!
 	struct redirect_tuple redirect_tuple = {};
 
