@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bits-and-blooms/bloom/v3"
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/selector"
 	"github.com/daeuniverse/dae/component/outbound"
@@ -45,6 +46,13 @@ type ControlPlane struct {
 	observeFlags           atomic.Uint32
 	observeRateLimit       atomic.Uint32
 	flowEventSink          atomic.Pointer[KernelFlowEventSink]
+	observeHubOverride     *ObserveHub
+	observeInspectTxMu     sync.Mutex
+	observeInspectMu       sync.RWMutex
+	observeInspect         api.InspectConfig
+	observeClientSets      atomic.Pointer[observeClientSetCache]
+	observeClientSetsBusy  atomic.Bool
+	observeOriginWatch     sync.Once
 	logNames               atomic.Pointer[routeLogNames]
 	routingGeneration      uint32
 	deviceRoutes           *deviceRoutes
@@ -207,8 +215,16 @@ func newControlPlane(
 	if err := preparedRules.bypassLocalAPI(conf.API.Listen); err != nil {
 		return nil, err
 	}
+	if conf.MITM.Enabled {
+		preparedRules.enableInspectCapture()
+	}
 	if err := plane.initializeRouting(preparedRules, outboundBuilder, conf); err != nil {
 		return nil, err
+	}
+	if conf.MITM.Enabled {
+		if err := plane.applyInitialMITMInspect(conf.EffectiveMITMInspect()); err != nil {
+			return nil, fmt.Errorf("apply initial mitm.inspect capture: %w", err)
+		}
 	}
 	if err := plane.startConnectivity(startupCtx); err != nil {
 		return nil, err

@@ -335,6 +335,15 @@ func (c *ControlPlane) SetFlowEventSink(sink KernelFlowEventSink) {
 	c.startKernelFlowEvents()
 }
 
+func (c *ControlPlane) detachObserveHub() {
+	c.MITMHost().SetObserver(nil)
+	c.SetFlowEventSink(nil)
+	if err := c.SetObserveFlags(0); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.WithError(err).Warn("Disable kernel flow events")
+	}
+
+}
+
 // ObserveFlags returns the active eBPF observe_flags bitmask.
 func (c *ControlPlane) ObserveFlags() uint32 {
 	if c == nil {

@@ -70,6 +70,12 @@ func (c *ControlPlane) ReplaceMITM(prepared PreparedMITM, plugins config.Plugins
 	c.mitmHost = host
 	c.pluginStatus.Plugins = pluginConfigurationStatus(plugins)
 	c.mitmMu.Unlock()
+	if old != host {
+		old.SetObserver(nil)
+	}
+	if hub := c.observeHub(); hub != nil {
+		hub.SetInspectActive(c.currentInspectStatus().Active)
+	}
 	if old != nil && old.SameInstances(host) {
 		old.StopWorkers()
 		c.retiredHosts.Go(func() {

@@ -570,6 +570,14 @@ func (r *Runtime) CommitReplacement(ctx context.Context) (err error) {
 		return errors.New("replacement is not prepared")
 	}
 	c := r.current
+	if err := r.commitReplacementCoreLocked(ctx, c); err != nil {
+		return err
+	}
+	c.attachObserveHub(r.ObserveHub(), false)
+	return nil
+}
+
+func (r *Runtime) commitReplacementCoreLocked(ctx context.Context, c *ControlPlane) (err error) {
 	c.core.lifecycleMu.Lock()
 	defer c.core.lifecycleMu.Unlock()
 	if c.core.closed.Err() != nil {

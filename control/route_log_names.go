@@ -120,6 +120,45 @@ func (n *routeLogNames) shortName(host string) string {
 	return host[:end]
 }
 
+// formatHostname normalizes a hostname by trimming whitespace, trailing FQDN
+// dots, and any configured log_trim_domain_suffixes using shortName rules.
+func (n *routeLogNames) formatHostname(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if n == nil {
+		return strings.TrimSuffix(host, ".")
+	}
+	return n.shortName(host)
+}
+
+// resolveLANHostname resolves a LAN client's reverse-DNS hostname when
+// log_lan_hostnames is enabled and trims configured log_trim_domain_suffixes.
+func (c *ControlPlane) resolveLANHostname(ip netip.Addr) string {
+	if c == nil || !ip.IsValid() {
+		return ""
+	}
+	names := c.logNames.Load()
+	if names == nil || names.lan == nil {
+		return ""
+	}
+	host := names.lan.name(ip)
+	if host == "" {
+		return ""
+	}
+	return names.formatHostname(host)
+}
+
+// trimObserveHostname trims trailing dots and configured
+// log_trim_domain_suffixes from an observed hostname.
+func (c *ControlPlane) trimObserveHostname(host string) string {
+	if c == nil {
+		return strings.TrimSuffix(strings.TrimSpace(host), ".")
+	}
+	return c.logNames.Load().formatHostname(host)
+}
+
 // SetRouteLogNames publishes display settings without flushing cached PTRs.
 // The plane's configuration owner serializes updates and shutdown.
 func (c *ControlPlane) SetRouteLogNames(lan bool, suffixes []string) {

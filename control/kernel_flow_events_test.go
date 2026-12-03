@@ -4,6 +4,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf/asm"
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/plugin"
 )
@@ -384,5 +386,209 @@ func TestSetFlowEventSinkDoesNotStartReaderWhenDisabled(t *testing.T) {
 	}
 	if b.routeLog != nil || plane.ObserveFlags() != 0 {
 		t.Fatal("SetObserveFlags changed a closed plane")
+	}
+}
+
+func TestConvertKernelFlowEventDirectionAndInterfaces(t *testing.T) {
+	plane := &ControlPlane{core: &controlPlaneCore{}}
+	now := time.Now()
+	var sport, dport, natDport [2]byte
+	binary.BigEndian.PutUint16(sport[:], 54321)
+	binary.BigEndian.PutUint16(dport[:], 8443)
+	binary.BigEndian.PutUint16(natDport[:], 443)
+
+	// 1. Outbound LAN -> WAN with bridge physinif and FIB-resolved egress_ifindex.
+	lanOut := plane.convertKernelFlowEvent(KernelFlowEvent{
+		FlowID:        (1 << 63) | 1,
+		Ifindex:       10,
+		Physinif:      12,
+		EgressIfindex: 2,
+		Src:           netip.MustParseAddr("192.168.1.50").As16(),
+		Dst:           netip.MustParseAddr("198.51.100.2").As16(),
+		Sport:         sport,
+		Dport:         dport,
+		L4Proto:       uint8(consts.L4ProtoType_TCP),
+		MAC:           [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}, nil, nil, now).Flow
+	if lanOut.Direction != "outbound" || lanOut.Origin != "lan" ||
+		lanOut.IngressIfIndex != 10 || lanOut.BridgePortIfIndex != 12 || lanOut.EgressIfIndex != 2 {
+		t.Fatalf("outbound LAN->WAN mismatch: %+v", lanOut)
+	}
+
+	// 2. Outbound Local -> WAN (ifindex == 0, egress_ifindex == 2).
+	localOut := plane.convertKernelFlowEvent(KernelFlowEvent{
+		FlowID:        (1 << 63) | 2,
+		EgressIfindex: 2,
+		Flags:         FlowEventFlagWAN,
+		PID:           777,
+		Pname:         [16]byte{'c', 'u', 'r', 'l'},
+		Src:           netip.MustParseAddr("198.51.100.1").As16(),
+		Dst:           netip.MustParseAddr("203.0.113.10").As16(),
+		Sport:         sport,
+		Dport:         natDport,
+		L4Proto:       uint8(consts.L4ProtoType_TCP),
+	}, nil, nil, now).Flow
+	if localOut.Direction != "outbound" || localOut.Origin != "local" ||
+		localOut.IngressIfIndex != 0 || localOut.EgressIfIndex != 2 || localOut.IfIndex != 2 {
+		t.Fatalf("outbound Local->WAN mismatch: %+v", localOut)
+	}
+
+	// 3. Inbound WAN -> Local (established SYN-ACK from local sshd/httpsd).
+	wanLocal := plane.convertKernelFlowEvent(KernelFlowEvent{
+		FlowID:  (1 << 63) | 3,
+		Ifindex: 2,
+		Flags:   FlowEventFlagInbound | FlowEventFlagWAN,
+		PID:     999,
+		Pname:   [16]byte{'s', 's', 'h', 'd'},
+		Src:     netip.MustParseAddr("203.0.113.55").As16(),
+		Dst:     netip.MustParseAddr("198.51.100.1").As16(),
+		Sport:   sport,
+		Dport:   natDport,
+		L4Proto: uint8(consts.L4ProtoType_TCP),
+	}, nil, nil, now).Flow
+	if wanLocal.Direction != "inbound" || wanLocal.Origin != "wan" ||
+		wanLocal.IngressIfIndex != 2 || wanLocal.EgressIfIndex != 0 ||
+		wanLocal.PID != 999 || wanLocal.ProcessName != "sshd" {
+		t.Fatalf("inbound WAN->Local mismatch: %+v", wanLocal)
+	}
+	if lk := kernelFlowLookupFor(&wanLocal); !lk.inbound {
+		t.Fatalf("expected inbound lookup flag for WAN->Local flow: %+v", lk)
+	}
+
+	// 4. Inbound WAN -> LAN DNAT (pre-DNAT WAN VIP:443 -> LAN host:8443).
+	wanLAN := plane.convertKernelFlowEvent(KernelFlowEvent{
+		FlowID:        (1 << 63) | 4,
+		Ifindex:       2,
+		EgressIfindex: 10,
+		Physinif:      12,
+		Flags:         FlowEventFlagInbound | FlowEventFlagDNAT,
+		Src:           netip.MustParseAddr("203.0.113.56").As16(),
+		Dst:           netip.MustParseAddr("192.168.1.50").As16(),
+		NATDst:        netip.MustParseAddr("198.51.100.1").As16(),
+		Sport:         sport,
+		Dport:         dport,
+		NATDport:      natDport,
+		L4Proto:       uint8(consts.L4ProtoType_TCP),
+		MAC:           [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+	}, nil, nil, now).Flow
+	if wanLAN.Direction != "inbound" || wanLAN.Origin != "wan" ||
+		wanLAN.IngressIfIndex != 2 || wanLAN.EgressIfIndex != 10 ||
+		wanLAN.BridgePortIfIndex != 12 ||
+		wanLAN.NATDestIP != "198.51.100.1" || wanLAN.NATDestPort != 443 {
+		t.Fatalf("inbound WAN->LAN DNAT mismatch: %+v", wanLAN)
+	}
+
+	// 5. kernelLinks.attachedInterfaceRoles separates LAN and WAN ifindexes.
+	k := &kernelLinks{
+		hostTCXLinks: []hostTCXLink{
+			{linkIndex: 10, role: hostTCXLanIngress},
+			{linkIndex: 10, role: hostTCXLanEgress},
+			{linkIndex: 2, role: hostTCXWanIngress},
+			{linkIndex: 2, role: hostTCXWanEgress},
+		},
+	}
+	lan, wan := k.attachedInterfaceRoles()
+	if _, ok := lan[10]; !ok || len(lan) != 1 {
+		t.Fatalf("unexpected LAN roles: %+v", lan)
+	}
+	if _, ok := wan[2]; !ok || len(wan) != 1 {
+		t.Fatalf("unexpected WAN roles: %+v", wan)
+	}
+}
+
+func TestRuntimeCloseWithActiveObserveHubSucceeds(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	coreCtx, coreCancel := context.WithCancel(t.Context())
+	b := &BPFState{bpfObjects: &bpfObjects{}}
+	plane := &ControlPlane{
+		core:     &controlPlaneCore{bpf: b, closed: coreCtx, close: coreCancel},
+		dnsRelay: &dnsRelay{cancel: func() {}},
+		ctx:      ctx,
+		cancel:   cancel,
+	}
+	plane.core.addCleanup(b.Close)
+
+	r := NewRuntime()
+	r.planes[1] = plane
+	r.current = plane
+
+	hub := NewObserveHub(ObserveHubOptions{})
+	hub.kernelEventsCfg.Store(true)
+	r.observeHub.Store(hub)
+
+	var disabledBeforeBPFClose bool
+	hub.SetControlPlaneHooks(&ObserveControlPlaneHooks{
+		Generation:                1,
+		KernelFlowEventsSupported: true,
+		SetKernelFlowEvents: func(enabled bool, _ *time.Time) error {
+			b.routeLogMu.Lock()
+			closed := b.routeLogClosed
+			b.routeLogMu.Unlock()
+			if closed {
+				return net.ErrClosed
+			}
+			if !enabled {
+				disabledBeforeBPFClose = true
+			}
+			return nil
+		},
+	})
+
+	subCtx, subCancel := context.WithCancel(t.Context())
+	defer subCancel()
+	if _, err := hub.Subscribe(subCtx, api.ObserveStreamRequest{Channels: []string{"flows"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !hub.KernelObserveActive() {
+		t.Fatal("expected active kernel observation with live subscriber")
+	}
+
+	// Regression: live replace calls Runtime.Close() while a Moon SSE client is
+	// still subscribed; Close() must disable telemetry before closing BPFState,
+	// and a subsequent GoOffline() must not inherit net.ErrClosed.
+	if err := r.Close(); err != nil {
+		t.Fatalf("Runtime.Close() with active ObserveHub = %v, want nil", err)
+	}
+	if !disabledBeforeBPFClose {
+		t.Fatal("ObserveHub did not disable kernel flow telemetry before BPFState closed")
+	}
+	if err := r.GoOffline(); err != nil {
+		t.Fatalf("Runtime.GoOffline() after Close() = %v, want nil", err)
+	}
+}
+
+func TestObserveHubCloseAfterBPFStateCloseIgnoresErrClosed(t *testing.T) {
+	b := &BPFState{bpfObjects: &bpfObjects{}}
+	plane := &ControlPlane{
+		core: &controlPlaneCore{bpf: b},
+	}
+	hub := NewObserveHub(ObserveHubOptions{})
+	hub.kernelEventsCfg.Store(true)
+	hub.SetControlPlaneHooks(&ObserveControlPlaneHooks{
+		Generation:                1,
+		KernelFlowEventsSupported: true,
+		SetKernelFlowEvents: func(enabled bool, _ *time.Time) error {
+			if enabled {
+				return nil
+			}
+			return plane.SetObserveFlags(0)
+		},
+	})
+
+	subCtx, subCancel := context.WithCancel(t.Context())
+	defer subCancel()
+	if _, err := hub.Subscribe(subCtx, api.ObserveStreamRequest{Channels: []string{"flows"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !hub.KernelObserveActive() {
+		t.Fatal("expected active kernel observation before BPFState close")
+	}
+
+	// Simulate BPFState closing before ObserveHub teardown (race with shutdown).
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Close(); err != nil {
+		t.Fatalf("ObserveHub.Close() after BPFState.Close() = %v, want nil", err)
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/component/mitm"
 	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/outbound"
@@ -103,12 +105,42 @@ type Runtime struct {
 	interfaces        *network.InterfaceManager
 	pluginInterfaces  plugin.InterfaceMonitor
 	clientNetlink     *clientNetlink
+	keyLog            *keylog.Manager
+	observeHub        atomic.Pointer[ObserveHub]
+	observeFlowIDs    atomic.Uint64
 }
 
 func NewRuntime() *Runtime {
-	return &Runtime{planes: make(map[uint32]*ControlPlane), shared: make(map[string]*ebpf.Map), udpEndpoints: new(UdpEndpointPool),
+	kl := keylog.New()
+	r := &Runtime{planes: make(map[uint32]*ControlPlane), shared: make(map[string]*ebpf.Map), udpEndpoints: new(UdpEndpointPool),
 		bodyMemory: mitm.NewBodyMemoryBudget(),
+		keyLog:     kl,
 		done:       make(chan struct{}), errors: make(chan error, 1)}
+	r.udpEndpoints.runtime = r
+	r.outboundResources.KeyLog = kl
+	return r
+}
+
+// KeyLog returns the process-lifetime TLS keylog manager shared across reloads.
+func (r *Runtime) KeyLog() *keylog.Manager {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.keyLog == nil {
+		r.keyLog = keylog.New()
+		r.outboundResources.KeyLog = r.keyLog
+	}
+	return r.keyLog
+}
+
+// ObserveHub returns the active Moon hub, if enabled.
+func (r *Runtime) ObserveHub() *ObserveHub {
+	if r == nil {
+		return nil
+	}
+	return r.observeHub.Load()
 }
 
 // BodyMemory returns the process-wide HTTP body buffer memory budget shared
@@ -328,6 +360,10 @@ func (r *Runtime) Publish(c *ControlPlane, abort bool) (err error) {
 			return err
 		}
 	}
+	if previous != c.mitmHost {
+		previous.SetObserver(nil)
+	}
+	c.attachObserveHub(r.ObserveHub(), old != nil)
 	if r.recoveringGuards {
 		if err := r.finishReplacementGuards(); err != nil {
 			return err
@@ -482,6 +518,9 @@ func (r *Runtime) Close() error {
 			}
 		}
 		r.ingress.Wait()
+		// Close ObserveHub before closing planes so kernel flow telemetry
+		// disables cleanly while BPFState is still open.
+		r.closeErr = errors.Join(r.closeErr, r.observeHub.Swap(nil).Close())
 		for _, c := range planes {
 			r.closeErr = errors.Join(r.closeErr, c.Close())
 		}
@@ -489,7 +528,7 @@ func (r *Runtime) Close() error {
 			<-r.retired
 		}
 		<-aborted
-		r.closeErr = errors.Join(r.closeErr, r.pluginStates.Close())
+		r.closeErr = errors.Join(r.closeErr, r.pluginStates.Close(), r.keyLog.Close())
 		if r.interfaces != nil {
 			r.closeErr = errors.Join(r.closeErr, r.interfaces.Close())
 		}

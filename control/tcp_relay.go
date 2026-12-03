@@ -12,6 +12,8 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
+const observeByteFlushInterval = 2 * time.Second
+
 type tcpRelay struct {
 	lConn  net.Conn
 	rConn  net.Conn

@@ -639,3 +639,26 @@ func TestDeviceServiceIdentifyDirectLANOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeLookupLANClientMAC(t *testing.T) {
+	mac := [6]byte{0xbc, 0x24, 0x11, 0x22, 0x33, 0x44}
+	lanIP := netip.MustParseAddr("192.0.2.20")
+	r := deviceTestRuntime(&ControlPlane{}, []netlink.Neigh{deviceTestNeighbor(lanIP.String(), mac)})
+	r.clientNetlink.routes = func(ip net.IP, _ *netlink.RouteGetOptions) ([]netlink.Route, error) {
+		if ip.Equal(lanIP.AsSlice()) {
+			return []netlink.Route{{Type: unix.RTN_UNICAST, LinkIndex: 2}}, nil
+		}
+		return []netlink.Route{{Type: unix.RTN_UNICAST, LinkIndex: 9}}, nil
+	}
+
+	got, ok := r.LookupLANClientMAC(t.Context(), lanIP)
+	if !ok || got != mac {
+		t.Fatalf("LookupLANClientMAC(LAN) = (%x, %v), want (%x, true)", got, ok, mac)
+	}
+	if _, ok := r.LookupLANClientMAC(t.Context(), netip.MustParseAddr("198.51.100.10")); ok {
+		t.Fatal("LookupLANClientMAC resolved non-LAN WAN IP")
+	}
+	if _, ok := r.LookupLANClientMAC(t.Context(), netip.MustParseAddr("127.0.0.1")); ok {
+		t.Fatal("LookupLANClientMAC resolved loopback IP")
+	}
+}

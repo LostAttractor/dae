@@ -180,6 +180,7 @@ func testReplacementIdentityHooks(t *testing.T, cleanupFailure bool) {
 	}
 	successor := NewRuntime()
 	defer successor.Close()
+	enableTestMoon(t, successor)
 	must(successor.ImportReplacement(snapshot.Links, files))
 	descriptors := slices.Clone(snapshot.Links)
 	for _, file := range files {
@@ -316,6 +317,9 @@ func testReplacementIdentityHooks(t *testing.T, cleanupFailure bool) {
 	must(netlink.LinkSetName(host, host.Name))
 	must(InitSysctlManager())
 	must(successor.CommitReplacement(t.Context()))
+	if caps, err := successor.ObserveHub().Capabilities(t.Context()); err != nil || !caps.KernelFlowEventsSupported {
+		t.Fatalf("CommitReplacement did not attach ObserveHub hooks: caps=%+v err=%v", caps, err)
+	}
 	if projections != 1 {
 		t.Fatal("commit restored the registry again")
 	}

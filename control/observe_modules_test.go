@@ -1063,6 +1063,70 @@ func TestObserveL7StoreBudgetsWebSocketPreviews(t *testing.T) {
 	}
 }
 
+func TestObserveGeoSanitizesURICredentialsAndResolvesMoreThan256Nodes(t *testing.T) {
+	// 1. extractHost and sanitizeNodeEndpointAddress must strip credentials/secrets.
+	if got := extractHost("vless://secret-uuid@proxy.example.com:443?security=reality#hk"); got != "proxy.example.com" {
+		t.Fatalf("extractHost(vless URI) = %q, want proxy.example.com", got)
+	}
+	if got := extractHost("user:pass@relay.example.com:8443/path"); got != "relay.example.com" {
+		t.Fatalf("extractHost(userinfo) = %q, want relay.example.com", got)
+	}
+	if got := sanitizeNodeEndpointAddress("", "trojan://super-secret-password@node.example.com:443?sni=foo#bar"); got != "node.example.com:443" {
+		t.Fatalf("sanitizeNodeEndpointAddress(link) = %q, want node.example.com:443", got)
+	}
+	if got := sanitizeNodeEndpointAddress("ss://secret@198.51.100.1:8388", ""); got != "198.51.100.1:8388" {
+		t.Fatalf("sanitizeNodeEndpointAddress(url address) = %q, want 198.51.100.1:8388", got)
+	}
+
+	// 2. ObserveGeoManager must resolve >256 hostname nodes without dropping any.
+	var resolvedCount atomic.Int64
+	mgr, err := NewObserveGeoManager(
+		config.ObservabilityGeoIP{AutoDiscover: false},
+		nil,
+		WithObserveGeoResolveInterval(0),
+		WithObserveGeoLookupIP(func(_ context.Context, host string) ([]netip.Addr, error) {
+			if strings.Contains(host, "secret") || strings.Contains(host, "@") || strings.Contains(host, "://") {
+				t.Errorf("DNS resolver received unsanitized credential string: %q", host)
+			}
+			resolvedCount.Add(1)
+			return []netip.Addr{netip.MustParseAddr("198.51.100.42")}, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewObserveGeoManager: %v", err)
+	}
+	defer mgr.Close()
+
+	const totalNodes = 300
+	endpoints := make([]ObserveNodeEndpoint, totalNodes)
+	for i := range totalNodes {
+		endpoints[i] = ObserveNodeEndpoint{
+			NodeID:   fmt.Sprintf("node-%03d", i),
+			NodeName: fmt.Sprintf("n-%03d", i),
+			Outbound: "proxy",
+			Address:  fmt.Sprintf("node-%03d.example.com:443", i),
+		}
+	}
+	mgr.SyncNodes(endpoints)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := mgr.WaitNodeGeo(ctx); err != nil {
+		t.Fatalf("WaitNodeGeo failed: %v", err)
+	}
+	if got := resolvedCount.Load(); got != totalNodes {
+		t.Fatalf("resolved %d/%d hostname nodes", got, totalNodes)
+	}
+	locs := mgr.NodeLocations()
+	if len(locs) != totalNodes {
+		t.Fatalf("NodeLocations len = %d, want %d", len(locs), totalNodes)
+	}
+	for _, ng := range locs {
+		if ng.ResolvedIP != "198.51.100.42" {
+			t.Fatalf("node %s was not resolved: %+v", ng.NodeID, ng)
+		}
+	}
+}
+
 func TestObserveL7StoreDuplicateIDReplacementAndBudgetAccounting(t *testing.T) {
 	store := NewObserveL7Store(ObserveL7StoreConfig{
 		MaxExchanges:  4,

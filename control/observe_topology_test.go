@@ -1213,3 +1213,43 @@ func TestObserveFlowFilterExcludesOnlyMatchingPath(t *testing.T) {
 		}
 	}
 }
+
+func TestObserveTopologyBoundsRequestBudgets(t *testing.T) {
+	req := api.TopologyRequest{Window: "all", MaxNodes: 10000, ColumnLimits: map[string]int{" Source ": 201, "source": 12}}
+	h := NewObserveHub(ObserveHubOptions{FlowHistorySize: 256})
+	defer h.Close()
+	const perColumn = 500 / topologyPrimaryColumns
+	for i := range perColumn + 1 {
+		h.OpenUserspaceFlow(api.FlowRecord{Protocol: "tcp", Verdict: "direct", SourceIP: "192.0.2.1", DestIP: fmt.Sprintf("198.51.100.%d", i+1)})
+	}
+	check := func(topo *api.TopologyResponse) {
+		t.Helper()
+		if topo == nil {
+			t.Fatal("missing topology")
+		}
+		count := 0
+		for _, n := range topo.Nodes {
+			if n.Column == "destination" {
+				count++
+			}
+		}
+		if count != perColumn {
+			t.Fatalf("got %d destination nodes, want %d", count, perColumn)
+		}
+	}
+	snapshot, err := h.Topology(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(&snapshot)
+	ch, err := h.Subscribe(t.Context(), api.ObserveStreamRequest{Channels: []string{"topology"}, Window: req.Window, TopologyMaxNodes: req.MaxNodes}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-ch:
+		check(event.Topology)
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing initial topology event")
+	}
+}
