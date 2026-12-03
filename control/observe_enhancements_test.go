@@ -3,12 +3,14 @@
 package control
 
 import (
+	"bytes"
 	"context"
-
+	"encoding/csv"
+	json "encoding/json/v2"
 	"errors"
 	"net/netip"
 	"strconv"
-
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -238,6 +240,175 @@ func TestObserveClearFlowsAndClearL7(t *testing.T) {
 	l7Resp, err := h.QueryL7(t.Context(), api.L7QueryRequest{})
 	if err != nil || l7Resp.Total != 0 {
 		t.Fatalf("L7 after clear = %+v, err=%v", l7Resp, err)
+	}
+}
+
+func TestObserveExportFlowsAndL7(t *testing.T) {
+	h := NewObserveHub(ObserveHubOptions{
+		FlowHistorySize: 64,
+		L7Store:         NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 32}),
+	})
+	defer h.Close()
+
+	fid := h.OpenUserspaceFlow(api.FlowRecord{
+		Verdict:    "proxy",
+		Protocol:   "tcp",
+		SourceIP:   "192.0.2.10",
+		DestIP:     "198.51.100.10",
+		DestPort:   443,
+		Domain:     "export.example.com",
+		DialMS:     12.5,
+		TLSVersion: "TLS 1.3",
+		TLSCipher:  "TLS_AES_128_GCM_SHA256",
+		Rule:       &api.FlowRuleAttribution{Expression: "domain(export.example.com)", Policy: "proxy"},
+	})
+	h.CloseUserspaceFlowWithError(fid, 128, 256, "error", "upstream reset")
+
+	h.RecordL7Exchange(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				FlowID:          fid,
+				StartedAt:       time.Now().UTC(),
+				Scheme:          "https",
+				Protocol:        "HTTP/2.0",
+				Kind:            "http",
+				Method:          "POST",
+				URL:             "https://export.example.com/api?k=v",
+				Host:            "export.example.com",
+				Path:            "/api?k=v",
+				Status:          201,
+				Outcome:         "ok",
+				ContentType:     "application/json",
+				DurationMS:      42.5,
+				RequestBytes:    12,
+				ResponseBytes:   15,
+				HasRequestBody:  true,
+				HasResponseBody: true,
+				Upstream:        &api.L7Upstream{Outbound: "proxy", Dialer: "hk-1"},
+			},
+			RequestHeaders:  []api.L7Header{{Name: "Content-Type", Value: "application/json"}},
+			ResponseHeaders: []api.L7Header{{Name: "Content-Type", Value: "application/json"}},
+			Timings:         api.L7Timings{DialMS: 10, TLSMS: 12, TTFBMS: 15, TransferMS: 5.5},
+		},
+		RequestBody:  &ObserveL7BodyInput{Data: []byte(`{"hi":"dae"}`), ContentType: "application/json", RawBytes: 12},
+		ResponseBody: &ObserveL7BodyInput{Data: []byte(`{"status":"ok"}`), ContentType: "application/json", RawBytes: 15},
+	})
+
+	// Flow JSONL export.
+	data, ct, fn, err := h.ExportFlows(t.Context(), api.FlowExportRequest{Format: "jsonl"})
+	if err != nil {
+		t.Fatalf("ExportFlows jsonl: %v", err)
+	}
+	if !strings.HasPrefix(ct, "application/x-ndjson") || fn != "dae-flows.jsonl" {
+		t.Fatalf("unexpected jsonl meta: ct=%q fn=%q", ct, fn)
+	}
+	var decoded api.FlowRecord
+	if err := json.Unmarshal(bytes.TrimSpace(data), &decoded); err != nil {
+		t.Fatalf("decode flow jsonl: %v (%s)", err, data)
+	}
+	if decoded.FlowID != fid || decoded.DialMS != 12.5 || decoded.Error != "upstream reset" || decoded.TLSVersion != "TLS 1.3" {
+		t.Fatalf("unexpected exported flow: %+v", decoded)
+	}
+
+	// Flow CSV export.
+	csvData, ct, fn, err := h.ExportFlows(t.Context(), api.FlowExportRequest{Format: "csv"})
+	if err != nil {
+		t.Fatalf("ExportFlows csv: %v", err)
+	}
+	if !strings.HasPrefix(ct, "text/csv") || fn != "dae-flows.csv" {
+		t.Fatalf("unexpected csv meta: ct=%q fn=%q", ct, fn)
+	}
+	rows, err := csv.NewReader(bytes.NewReader(csvData)).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("csv rows = %d, err=%v", len(rows), err)
+	}
+
+	t.Run("flow output budget", func(t *testing.T) {
+		before := exportFlowsMaxOutputBytes
+		t.Cleanup(func() { exportFlowsMaxOutputBytes = before })
+		for format, size := range map[string]int{"csv": len(csvData), "jsonl": len(data)} {
+			exportFlowsMaxOutputBytes = int64(size - 1)
+			got, _, _, err := h.ExportFlows(t.Context(), api.FlowExportRequest{Format: format})
+			if len(got) != 0 || !errors.Is(err, ErrObserveInvalid) {
+				t.Fatalf("%s: got %d bytes, err %v", format, len(got), err)
+			}
+		}
+	})
+
+	// L7 HAR 1.2 export with bodies.
+	harData, ct, fn, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "har", IncludeBodies: true})
+	if err != nil {
+		t.Fatalf("ExportL7 har: %v", err)
+	}
+	if !strings.HasPrefix(ct, "application/json") || fn != "dae-capture.har" {
+		t.Fatalf("unexpected har meta: ct=%q fn=%q", ct, fn)
+	}
+	var har struct {
+		Log struct {
+			Version string `json:"version"`
+			Entries []struct {
+				Request struct {
+					Method   string `json:"method"`
+					PostData *struct {
+						Text string `json:"text"`
+					} `json:"postData"`
+				} `json:"request"`
+				Response struct {
+					Status  int `json:"status"`
+					Content struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"response"`
+				Dae struct {
+					RequestBody *api.L7BodyPayload `json:"request_body"`
+				} `json:"_dae"`
+			} `json:"entries"`
+		} `json:"log"`
+	}
+	if err := json.Unmarshal(harData, &har); err != nil {
+		t.Fatalf("decode HAR: %v", err)
+	}
+	if har.Log.Version != "1.2" || len(har.Log.Entries) != 1 || har.Log.Entries[0].Response.Status != 201 ||
+		har.Log.Entries[0].Request.PostData == nil || har.Log.Entries[0].Request.PostData.Text != `{"hi":"dae"}` ||
+		har.Log.Entries[0].Response.Content.Text != `{"status":"ok"}` || har.Log.Entries[0].Dae.RequestBody != nil {
+		t.Fatalf("unexpected HAR archive: %+v", har)
+	}
+
+	t.Run("HAR binary request", func(t *testing.T) {
+		ex := h.L7Store.Record(ObserveL7RecordInput{
+			Detail:      api.L7ExchangeDetail{Exchange: api.L7Exchange{HasRequestBody: true, RequestBytes: 2}},
+			RequestBody: &ObserveL7BodyInput{Data: []byte{0, 0xff}, RawBytes: 2, ContentType: "application/octet-stream"},
+		})
+		data, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{ExchangeIDs: []string{ex.ID}, IncludeBodies: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		har.Log.Entries = nil
+		if err := json.Unmarshal(data, &har); err != nil || len(har.Log.Entries) != 1 {
+			t.Fatalf("decode HAR: %s, %v", data, err)
+		}
+		entry := har.Log.Entries[0]
+		body := entry.Dae.RequestBody
+		if entry.Request.PostData != nil || body == nil || body.Encoding != "base64" || body.Data != "AP8=" || body.ContentType != "application/octet-stream" {
+			t.Fatalf("unexpected binary request: %s", data)
+		}
+	})
+
+	// L7 JSONL export.
+	l7NDJSON, ct, fn, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "jsonl"})
+	if err != nil {
+		t.Fatalf("ExportL7 jsonl: %v", err)
+	}
+	if !strings.HasPrefix(ct, "application/x-ndjson") || fn != "dae-l7.jsonl" || len(bytes.TrimSpace(l7NDJSON)) == 0 {
+		t.Fatalf("unexpected L7 jsonl: ct=%q fn=%q len=%d", ct, fn, len(l7NDJSON))
+	}
+
+	// Invalid format -> ErrObserveInvalid.
+	if _, _, _, err := h.ExportFlows(t.Context(), api.FlowExportRequest{Format: "xml"}); !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("ExportFlows invalid format err = %v, want ErrObserveInvalid", err)
+	}
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "pcap"}); !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("ExportL7 invalid format err = %v, want ErrObserveInvalid", err)
 	}
 }
 

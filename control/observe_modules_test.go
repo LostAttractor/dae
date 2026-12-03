@@ -1017,6 +1017,55 @@ func TestObserveL7StoreRingBudgetAndCodecDecode(t *testing.T) {
 	}
 }
 
+func TestObserveExportTruncatedGRPCBody(t *testing.T) {
+	hub := NewObserveHub(ObserveHubOptions{FlowHistorySize: 64})
+	defer hub.Close()
+	for _, tc := range []struct {
+		name   string
+		prefix []byte
+	}{
+		{name: "partial first frame"},
+		{name: "partial last frame", prefix: []byte{0, 0, 0, 0, 2, 'o', 'k'}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captured := make([]byte, 64<<10)
+			copy(captured, tc.prefix)
+			offset := len(tc.prefix)
+			binary.BigEndian.PutUint32(captured[offset+1:offset+5], 128<<10)
+			hub.RecordL7Exchange(ObserveL7RecordInput{
+				Detail: api.L7ExchangeDetail{Exchange: api.L7Exchange{
+					ID: tc.name, StartedAt: time.Now(), Kind: "grpc", HasResponseBody: true,
+				}},
+				ResponseBody: &ObserveL7BodyInput{
+					Data: captured, Truncated: true, ContentType: "application/grpc", RawBytes: int64(offset + 5 + (128 << 10)),
+				},
+			})
+			body, found, err := hub.L7Store.GetBody(t.Context(), tc.name)
+			if err != nil || !found || body.Response == nil || !body.Response.Truncated {
+				t.Fatalf("truncated preview missing: found = %v, err = %v", found, err)
+			}
+			if wantDecoded := offset != 0; body.Response.Decoded != wantDecoded {
+				t.Fatalf("decoded = %v, want %v", body.Response.Decoded, wantDecoded)
+			}
+			want := captured
+			if body.Response.Decoded {
+				want = tc.prefix[5:]
+			}
+			if got, err := base64.StdEncoding.DecodeString(body.Response.Data); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("unexpected gRPC preview (%d bytes): %v", len(got), err)
+			}
+			for _, format := range []string{"har", "jsonl"} {
+				_, _, _, err := hub.ExportL7(t.Context(), api.L7ExportRequest{
+					ExchangeIDs: []string{tc.name}, Format: format, IncludeBodies: true,
+				})
+				if err != nil {
+					t.Fatalf("%s export: %v", format, err)
+				}
+			}
+		})
+	}
+}
+
 func TestObserveL7StoreRequestHeadCompleteness(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -1745,5 +1794,64 @@ func TestObserveStatsUntilOnlyOverridesRollingWindow(t *testing.T) {
 	}
 	if resp.Series[0].Timestamp.After(flow.StartedAt) {
 		t.Fatalf("until-only series starts after the retained flow: first=%v, started=%v", resp.Series[0].Timestamp, flow.StartedAt)
+	}
+}
+
+func TestL7ReplacementPreservesPaginationAndErasesReleasedBodies(t *testing.T) {
+	s := NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 3})
+	add := func(id string) {
+		s.Record(ObserveL7RecordInput{Detail: api.L7ExchangeDetail{Exchange: api.L7Exchange{ID: id}}, RequestBody: &ObserveL7BodyInput{Data: []byte("body")}})
+	}
+	add("first")
+	add("second")
+	old := s.byID["second"].reqBody.data
+	page, err := s.Query(api.L7QueryRequest{Limit: 1}, time.Now())
+	if err != nil || page.NextCursor == "" {
+		t.Fatalf("first page: %+v %v", page, err)
+	}
+	add("second")
+	page, err = s.Query(api.L7QueryRequest{Cursor: page.NextCursor, Limit: 1}, time.Now())
+	if err != nil || len(page.Exchanges) != 1 || page.Exchanges[0].ID != "first" {
+		t.Fatalf("continuation: %+v %v", page, err)
+	}
+	if string(old) != "\x00\x00\x00\x00" {
+		t.Fatal("replaced body retained")
+	}
+	old = s.byID["first"].reqBody.data
+	add("third")
+	add("fourth")
+	if string(old) != "\x00\x00\x00\x00" {
+		t.Fatal("evicted body retained")
+	}
+	old = s.byID["fourth"].reqBody.data
+	s.Clear()
+	if string(old) != "\x00\x00\x00\x00" {
+		t.Fatal("cleared body retained")
+	}
+}
+
+func TestWindowBytesUsesCoverageForSelectedFlows(t *testing.T) {
+	a := NewObserveStatsAggregator(nil)
+	now := time.Now()
+	a.coverageStart = now.Add(-time.Minute)
+	a.evictedThrough = now.Add(-2 * time.Minute).UnixNano()
+	flow := &api.FlowRecord{FlowID: 1, StartedAt: now.Add(-5 * time.Second)}
+	points := []api.ObserveSeriesPoint{{Timestamp: flow.StartedAt, Incomplete: true}}
+	if _, incomplete := a.windowBytes([]*api.FlowRecord{flow}, time.Time{}, now, points, 5); incomplete || !points[0].Incomplete {
+		t.Fatal("unrelated eviction or previous point quality lost")
+	}
+	empty := []api.ObserveSeriesPoint{{Timestamp: now.Add(-time.Hour)}}
+	if _, incomplete := a.windowBytes(nil, time.Time{}, empty[0].Timestamp, empty, 5); !incomplete || !empty[0].Incomplete {
+		t.Fatal("empty query before collection reported complete")
+	}
+	flow.StartedAt = now.Add(-90 * time.Second)
+	if _, incomplete := a.windowBytes([]*api.FlowRecord{flow}, time.Time{}, now, nil, 5); !incomplete {
+		t.Fatal("range before collection reported complete")
+	}
+}
+
+func TestFlowFilterBoundsExpressionComplexity(t *testing.T) {
+	if _, err := CompileFlowFilter(api.FlowFilter{Expr: strings.Repeat("!", 520) + "error()"}); err == nil {
+		t.Fatal("over-budget expression accepted")
 	}
 }

@@ -6,7 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-
+	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -31,6 +32,113 @@ func gzipBytes(t *testing.T, raw []byte) []byte {
 	return buf.Bytes()
 }
 
+// Audit #1: ExportL7 restricts export strictly to explicit exchange_ids.
+func TestAuditExportL7ExplicitExchangeIDs(t *testing.T) {
+	h := NewObserveHub(ObserveHubOptions{
+		FlowHistorySize: 64,
+		L7Store:         NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 64}),
+	})
+	defer h.Close()
+
+	now := time.Now().UTC()
+	// Two devices hitting same host, plus two HTTP/2 exchanges sharing one flow.
+	h.RecordL7Exchange(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				ID: "ex-1", FlowID: 100, ConnectionID: "h2-dev1", StartedAt: now, Scheme: "https", Protocol: "HTTP/2.0",
+				Kind: "http", Method: "GET", URL: "https://api.example.com/a", Host: "api.example.com", Path: "/a",
+				Status: 200, Outcome: "ok", HasResponseBody: true,
+				Client: &api.L7ClientInfo{SourceIP: "10.0.0.1", MAC: "aa:bb:cc:dd:ee:01"},
+			},
+		},
+		ResponseBody: &ObserveL7BodyInput{Data: []byte("body-1"), ContentType: "text/plain", RawBytes: 6},
+	})
+	h.RecordL7Exchange(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				ID: "ex-2", FlowID: 100, ConnectionID: "h2-dev1", StartedAt: now, Scheme: "https", Protocol: "HTTP/2.0",
+				Kind: "http", Method: "GET", URL: "https://api.example.com/b", Host: "api.example.com", Path: "/b",
+				Status: 200, Outcome: "ok", HasResponseBody: true,
+				Client: &api.L7ClientInfo{SourceIP: "10.0.0.1", MAC: "aa:bb:cc:dd:ee:01"},
+			},
+		},
+		ResponseBody: &ObserveL7BodyInput{Data: []byte("body-2"), ContentType: "text/plain", RawBytes: 6},
+	})
+	h.RecordL7Exchange(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				ID: "ex-3", FlowID: 200, ConnectionID: "h2-dev2", StartedAt: now, Scheme: "https", Protocol: "HTTP/2.0",
+				Kind: "http", Method: "GET", URL: "https://api.example.com/c", Host: "api.example.com", Path: "/c",
+				Status: 200, Outcome: "ok", HasResponseBody: true,
+				Client: &api.L7ClientInfo{SourceIP: "10.0.0.2", MAC: "aa:bb:cc:dd:ee:02"},
+			},
+		},
+		ResponseBody: &ObserveL7BodyInput{Data: []byte("body-3"), ContentType: "text/plain", RawBytes: 6},
+	})
+
+	// Export ONLY ex-2 (single exchange from shared HTTP/2 connection & shared host).
+	harData, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{
+		ExchangeIDs:   []string{"ex-2"},
+		IncludeBodies: true,
+		Format:        "har",
+	})
+	if err != nil {
+		t.Fatalf("ExportL7 HAR: %v", err)
+	}
+	var har struct {
+		Log struct {
+			Entries []struct {
+				Request struct {
+					URL string `json:"url"`
+				} `json:"request"`
+				Response struct {
+					Content struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"response"`
+				Dae struct {
+					ID string `json:"id"`
+				} `json:"_dae"`
+			} `json:"entries"`
+		} `json:"log"`
+	}
+	if err := json.Unmarshal(harData, &har); err != nil {
+		t.Fatalf("decode HAR: %v", err)
+	}
+	if len(har.Log.Entries) != 1 || har.Log.Entries[0].Dae.ID != "ex-2" || har.Log.Entries[0].Response.Content.Text != "body-2" {
+		t.Fatalf("unexpected HAR entries: %+v", har.Log.Entries)
+	}
+
+	// JSONL with explicit 2 IDs.
+	ndjson, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{
+		ExchangeIDs:   []string{"ex-1", "ex-2"},
+		IncludeBodies: true,
+		Format:        "jsonl",
+	})
+	if err != nil {
+		t.Fatalf("ExportL7 JSONL: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(ndjson)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "body-1") || !strings.Contains(lines[1], "body-2") {
+		t.Fatalf("unexpected JSONL export: %q", string(ndjson))
+	}
+
+	for _, format := range []string{"har", "jsonl"} {
+		data, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: format, ExchangeIDs: []string{"ex-1", "expired"}})
+		if !errors.Is(err, ErrObserveConflict) || len(data) != 0 {
+			t.Fatalf("%s partially retained selection: data=%q err=%v", format, data, err)
+		}
+	}
+	data, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{ExchangeIDs: []string{}})
+	if err != nil || !bytes.Contains(data, []byte(`"entries":[]`)) {
+		t.Fatalf("empty HAR selection: data=%q err=%v", data, err)
+	}
+	_, _, _, err = h.ExportL7(t.Context(), api.L7ExportRequest{ExchangeIDs: make([]string, maxL7ExportLimit+1)})
+	if !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("oversize selection: %v", err)
+	}
+}
+
 func TestObserveStatsStreamTopK(t *testing.T) {
 	hub := NewObserveHub(ObserveHubOptions{FlowHistorySize: 32})
 	defer hub.Close()
@@ -48,6 +156,106 @@ func TestObserveStatsStreamTopK(t *testing.T) {
 		}
 	case <-time.After(time.Second * 3):
 		t.Fatal("stats snapshot timed out")
+	}
+}
+
+// Audit #7: Enforced decoded-body & total output byte budgets for HAR & JSONL.
+func TestAuditExportL7EnforcesDecodedAndOutputBudgets(t *testing.T) {
+	prevBodyBudget := exportL7MaxDecodedBodyBytes
+	prevOutBudget := exportL7MaxOutputBytes
+	t.Cleanup(func() {
+		exportL7MaxDecodedBodyBytes = prevBodyBudget
+		exportL7MaxOutputBytes = prevOutBudget
+	})
+
+	h := NewObserveHub(ObserveHubOptions{
+		FlowHistorySize: 64,
+		L7Store:         NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 32}),
+	})
+	defer h.Close()
+
+	// 4 compressed responses that expand to 4 KiB each (16 KiB total decoded).
+	rawPayload := bytes.Repeat([]byte("A"), 4096)
+	gzPayload := gzipBytes(t, rawPayload)
+	now := time.Now().UTC()
+	for i := range 4 {
+		h.RecordL7Exchange(ObserveL7RecordInput{
+			Detail: api.L7ExchangeDetail{
+				Exchange: api.L7Exchange{
+					FlowID: uint64(i + 1), StartedAt: now, Scheme: "https", Protocol: "HTTP/1.1",
+					Kind: "http", Method: "GET", URL: fmt.Sprintf("https://zip.example.com/%d", i),
+					Host: "zip.example.com", Path: fmt.Sprintf("/%d", i),
+					Status: 200, Outcome: "ok", ContentType: "text/plain", HasResponseBody: true,
+				},
+			},
+			ResponseBody: &ObserveL7BodyInput{
+				Data:            gzPayload,
+				ContentType:     "text/plain",
+				ContentEncoding: "gzip",
+				RawBytes:        int64(len(gzPayload)),
+			},
+		})
+	}
+
+	// Within budget -> succeeds for both HAR and JSONL.
+	exportL7MaxDecodedBodyBytes = 32 * 1024
+	exportL7MaxOutputBytes = 64 * 1024
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "har", IncludeBodies: true}); err != nil {
+		t.Fatalf("HAR within budget failed: %v", err)
+	}
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "jsonl", IncludeBodies: true}); err != nil {
+		t.Fatalf("JSONL within budget failed: %v", err)
+	}
+
+	// Exceeding decoded-body budget (10 KiB < 16 KiB) -> explicit ErrObserveInvalid for both HAR and JSONL.
+	exportL7MaxDecodedBodyBytes = 10 * 1024
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "har", IncludeBodies: true}); !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("HAR over decoded budget err = %v, want ErrObserveInvalid", err)
+	}
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "jsonl", IncludeBodies: true}); !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("JSONL over decoded budget err = %v, want ErrObserveInvalid", err)
+	}
+
+	// Exceeding total output budget -> explicit ErrObserveInvalid for both HAR and JSONL.
+	exportL7MaxDecodedBodyBytes = 64 * 1024
+	exportL7MaxOutputBytes = 1024
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "har", IncludeBodies: true}); !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("HAR over output budget err = %v, want ErrObserveInvalid", err)
+	}
+	if _, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "jsonl", IncludeBodies: true}); !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("JSONL over output budget err = %v, want ErrObserveInvalid", err)
+	}
+}
+
+// Audit #23: ExportL7 retrieves >1000 records up to declared 2048 cap.
+func TestAuditExportL7CapMatches2048(t *testing.T) {
+	const count = 1200
+	h := NewObserveHub(ObserveHubOptions{
+		FlowHistorySize: 64,
+		L7Store:         NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 2048}),
+	})
+	defer h.Close()
+
+	now := time.Now().UTC()
+	for i := range count {
+		h.RecordL7Exchange(ObserveL7RecordInput{
+			Detail: api.L7ExchangeDetail{
+				Exchange: api.L7Exchange{
+					FlowID: uint64(i + 1), StartedAt: now, Scheme: "https", Protocol: "HTTP/2.0",
+					Kind: "http", Method: "GET", URL: "https://cap.example.com/", Host: "cap.example.com", Path: "/",
+					Status: 200, Outcome: "ok",
+				},
+			},
+		})
+	}
+
+	ndjson, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "jsonl", Limit: 2048})
+	if err != nil {
+		t.Fatalf("ExportL7(2048): %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(ndjson)), "\n")
+	if len(lines) != count {
+		t.Fatalf("ExportL7 returned %d lines, want %d (>1000 query cap)", len(lines), count)
 	}
 }
 
@@ -449,6 +657,61 @@ func TestRev2BatchPreservesTerminalStateOverStaleActive(t *testing.T) {
 	}
 }
 
+// Rev2 #8: gRPC body export propagates decoded-body budget errors on subsequent frames after frame 1 succeeded.
+func TestRev2GRPCExportPropagatesSubsequentFrameBudgetError(t *testing.T) {
+	prevBudget := exportL7MaxDecodedBodyBytes
+	exportL7MaxDecodedBodyBytes = 80 // covers frame 1 (40B), exceeded by frame 2 (120B)
+	t.Cleanup(func() { exportL7MaxDecodedBodyBytes = prevBudget })
+
+	l7 := NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 8, MaxBodyBudget: 1 << 20})
+	h := NewObserveHub(ObserveHubOptions{L7Store: l7})
+	defer h.Close()
+
+	makeGRPCFrame := func(payload []byte) []byte {
+		frame := make([]byte, 5+len(payload))
+		frame[0] = 0 // uncompressed
+		frame[1] = byte(len(payload) >> 24)
+		frame[2] = byte(len(payload) >> 16)
+		frame[3] = byte(len(payload) >> 8)
+		frame[4] = byte(len(payload))
+		copy(frame[5:], payload)
+		return frame
+	}
+	raw := append(makeGRPCFrame(bytes.Repeat([]byte("A"), 40)), makeGRPCFrame(bytes.Repeat([]byte("B"), 120))...)
+
+	l7.Record(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				ID:              "grpc-budget-1",
+				FlowID:          501,
+				StartedAt:       time.Now().UTC(),
+				Kind:            "grpc",
+				Protocol:        "HTTP/2.0",
+				Method:          "POST",
+				Host:            "rpc.example",
+				Path:            "/pkg.Svc/Call",
+				URL:             "https://rpc.example/pkg.Svc/Call",
+				Status:          200,
+				Outcome:         "ok",
+				HasResponseBody: true,
+			},
+		},
+		ResponseBody: &ObserveL7BodyInput{
+			Data:        raw,
+			ContentType: "application/grpc",
+			RawBytes:    int64(len(raw)),
+		},
+	})
+
+	_, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{
+		Format:        "jsonl",
+		IncludeBodies: true,
+	})
+	if !errors.Is(err, ErrObserveInvalid) {
+		t.Fatalf("ExportL7 gRPC budget overflow err = %v, want ErrObserveInvalid", err)
+	}
+}
+
 // Rev2 #12: Failed flows started before window and closed inside window are counted once in both global and filtered series.
 func TestRev2FailedFlowBucketedByCloseTimeGlobalAndFiltered(t *testing.T) {
 	agg := NewObserveStatsAggregator(nil)
@@ -594,5 +857,401 @@ func TestRev2IdleTopologyEmitsOutboundHealthChange(t *testing.T) {
 				t.Fatalf("idle topology did not emit updated probe %+v", probe)
 			}
 		}
+	}
+}
+
+func TestL7JSONLWebSocketPreviewsRequireIncludeBodies(t *testing.T) {
+	h := NewObserveHub(ObserveHubOptions{L7Store: NewObserveL7Store(ObserveL7StoreConfig{})})
+	defer h.Close()
+	frame := api.L7WSFrame{Direction: "rx", Opcode: "text", PayloadLen: 7, Preview: "message", Encoding: "utf8"}
+	h.L7Store.Record(ObserveL7RecordInput{Detail: api.L7ExchangeDetail{
+		Exchange: api.L7Exchange{ID: "ws", Kind: "websocket", StartedAt: time.Now()},
+		WSFrames: []api.L7WSFrame{frame},
+	}})
+	for _, include := range []bool{false, true} {
+		data, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{Format: "jsonl", IncludeBodies: include})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var detail api.L7ExchangeDetail
+		if include {
+			var line struct {
+				Detail api.L7ExchangeDetail `json:"detail"`
+			}
+			err = json.Unmarshal(data, &line)
+			detail = line.Detail
+		} else {
+			err = json.Unmarshal(data, &detail)
+		}
+		want := frame
+		if !include {
+			want.Preview, want.Encoding = "", ""
+		}
+		if err != nil || len(detail.WSFrames) != 1 || detail.WSFrames[0] != want {
+			t.Fatalf("include_bodies=%v: frames=%+v, error=%v", include, detail.WSFrames, err)
+		}
+	}
+}
+
+// Rev2 #18: L7 JSONL export with include_bodies=true emits uniform {detail, body?} per line even for bodyless 204.
+func TestRev2L7JSONLExportUniformShapeWithIncludeBodies(t *testing.T) {
+	l7 := NewObserveL7Store(ObserveL7StoreConfig{MaxExchanges: 8, MaxBodyBudget: 1 << 20})
+	h := NewObserveHub(ObserveHubOptions{L7Store: l7})
+	defer h.Close()
+
+	now := time.Now().UTC()
+	l7.Record(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				ID: "l7-200", FlowID: 1, StartedAt: now, Kind: "http", Protocol: "HTTP/1.1",
+				Method: "GET", Host: "api.example", Path: "/ok", URL: "https://api.example/ok",
+				Status: 200, Outcome: "ok", HasResponseBody: true,
+			},
+		},
+		ResponseBody: &ObserveL7BodyInput{
+			Data: []byte(`{"ok":true}`), ContentType: "application/json", RawBytes: 11,
+		},
+	})
+	l7.Record(ObserveL7RecordInput{
+		Detail: api.L7ExchangeDetail{
+			Exchange: api.L7Exchange{
+				ID: "l7-204", FlowID: 2, StartedAt: now.Add(time.Millisecond), Kind: "http", Protocol: "HTTP/1.1",
+				Method: "DELETE", Host: "api.example", Path: "/item", URL: "https://api.example/item",
+				Status: 204, Outcome: "ok", HasRequestBody: false, HasResponseBody: false,
+			},
+		},
+	})
+
+	data, _, _, err := h.ExportL7(t.Context(), api.L7ExportRequest{
+		Format:        "jsonl",
+		IncludeBodies: true,
+	})
+	if err != nil {
+		t.Fatalf("ExportL7 jsonl: %v", err)
+	}
+
+	type uniformLine struct {
+		Detail api.L7ExchangeDetail `json:"detail"`
+		Body   *api.L7BodyResponse  `json:"body,omitempty"`
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSONL lines, got %d:\n%s", len(lines), string(data))
+	}
+	var saw200, saw204 bool
+	for _, line := range lines {
+		var rec uniformLine
+		if err := json.Unmarshal([]byte(line), &rec, json.RejectUnknownMembers(true)); err != nil {
+			t.Fatalf("failed strict uniform decode of line %s: %v", line, err)
+		}
+		switch rec.Detail.Exchange.Status {
+		case 200:
+			if rec.Body == nil || rec.Body.Response == nil || rec.Body.Response.Data != `{"ok":true}` {
+				t.Fatalf("200 line missing body: %+v", rec)
+			}
+			saw200 = true
+		case 204:
+			if rec.Body != nil {
+				t.Fatalf("204 line expected nil body, got %+v", rec.Body)
+			}
+			saw204 = true
+		default:
+			t.Fatalf("unexpected status %d in line %s", rec.Detail.Exchange.Status, line)
+		}
+	}
+	if !saw200 || !saw204 {
+		t.Fatalf("saw200=%v saw204=%v", saw200, saw204)
+	}
+}
+
+// Phase C: Interface zoning, Linux bridge ports, inbound topology/stats/filters/probes & Prometheus reuse.
+func TestPhaseCInterfaceZoningBridgePortsInboundAndProbes(t *testing.T) {
+	h := NewObserveHub(ObserveHubOptions{FlowHistorySize: 32})
+	defer h.Close()
+
+	var probeSyn atomic.Uint64
+	probeSyn.Store(17)
+	h.SetControlPlaneHooks(&ObserveControlPlaneHooks{
+		Generation: 2,
+		InterfaceSnapshot: func() []api.TopologyInterface {
+			return []api.TopologyInterface{
+				{IfIndex: 10, Name: "br-lan", Kind: "bridge", Role: "lan", BridgePorts: []uint32{11, 12}, Up: true},
+				{IfIndex: 11, Name: "lan1", Kind: "ethernet", Role: "lan", MasterIfIndex: 10, MasterName: "br-lan", Up: true},
+				{IfIndex: 12, Name: "wlan0", Kind: "wifi", Role: "lan", MasterIfIndex: 10, MasterName: "br-lan", Up: true},
+				{IfIndex: 20, Name: "pppoe-wan", Kind: "ppp", Role: "wan", Up: true},
+			}
+		},
+		InboundProbes: func() api.InboundProbeSummary {
+			syn := probeSyn.Load()
+			return api.InboundProbeSummary{
+				TCPSYNNoLocalListener: syn,
+				UDPNoLocalListener:    4,
+				BudgetDropped:         1,
+				ByInterface:           map[string]uint64{"pppoe-wan": syn + 4},
+			}
+		},
+	})
+
+	now := time.Now().UTC()
+	outID := h.OpenUserspaceFlow(api.FlowRecord{
+		State:             "active",
+		Direction:         "outbound",
+		Verdict:           "direct",
+		Datapath:          "kernel",
+		Protocol:          "tcp",
+		Origin:            "lan",
+		SourceIP:          "192.168.1.50",
+		SourcePort:        51234,
+		DestIP:            "1.1.1.1",
+		DestPort:          443,
+		MAC:               "aa:bb:cc:dd:ee:01",
+		Hostname:          "laptop",
+		IngressInterface:  "br-lan",
+		IngressIfIndex:    10,
+		BridgePort:        "wlan0",
+		BridgePortIfIndex: 12,
+		BridgeVLAN:        100,
+		EgressInterface:   "pppoe-wan",
+		EgressIfIndex:     20,
+		UploadBytes:       1000,
+		DownloadBytes:     5000,
+		StartedAt:         now,
+	})
+	inLocalID := h.OpenUserspaceFlow(api.FlowRecord{
+		State:            "active",
+		Direction:        "inbound",
+		Verdict:          "direct",
+		Datapath:         "kernel",
+		Protocol:         "tcp",
+		Origin:           "wan",
+		SourceIP:         "203.0.113.10",
+		SourcePort:       44123,
+		DestIP:           "198.51.100.1",
+		DestPort:         22,
+		ProcessName:      "sshd",
+		IngressInterface: "pppoe-wan",
+		IngressIfIndex:   20,
+		UploadBytes:      300,
+		DownloadBytes:    900,
+		StartedAt:        now,
+	})
+	inDNATID := h.OpenUserspaceFlow(api.FlowRecord{
+		State:             "active",
+		Direction:         "inbound",
+		Verdict:           "direct",
+		Datapath:          "kernel",
+		Protocol:          "tcp",
+		Origin:            "wan",
+		SourceIP:          "203.0.113.20",
+		SourcePort:        55123,
+		DestIP:            "192.168.1.20",
+		DestPort:          8443,
+		NATDestIP:         "198.51.100.1",
+		NATDestPort:       443,
+		MAC:               "aa:bb:cc:dd:ee:02",
+		Hostname:          "nas",
+		IngressInterface:  "pppoe-wan",
+		IngressIfIndex:    20,
+		EgressInterface:   "br-lan",
+		EgressIfIndex:     10,
+		BridgePort:        "lan1",
+		BridgePortIfIndex: 11,
+		UploadBytes:       200,
+		DownloadBytes:     800,
+		StartedAt:         now,
+	})
+	_ = inLocalID
+
+	// 1. Structured filters + excludes + DSL predicates.
+	qInbound, err := h.QueryFlows(t.Context(), api.FlowQueryRequest{
+		Filter: api.FlowFilter{Directions: []string{"inbound"}},
+	})
+	if err != nil || len(qInbound.Flows) != 2 {
+		t.Fatalf("QueryFlows inbound = (%d, %v), want 2", len(qInbound.Flows), err)
+	}
+	qSearch, err := h.QueryFlows(t.Context(), api.FlowQueryRequest{
+		Filter: api.FlowFilter{Search: "inbound"},
+	})
+	if err != nil || len(qSearch.Flows) != 2 {
+		t.Fatalf("QueryFlows search inbound = (%d, %v), want 2", len(qSearch.Flows), err)
+	}
+	qBridgePort, err := h.QueryFlows(t.Context(), api.FlowQueryRequest{
+		Filter: api.FlowFilter{BridgePorts: []string{"wlan0"}},
+	})
+	if err != nil || len(qBridgePort.Flows) != 1 || qBridgePort.Flows[0].FlowID != outID {
+		t.Fatalf("QueryFlows bridge_port=wlan0 = (%+v, %v)", qBridgePort.Flows, err)
+	}
+	qDSL, err := h.QueryFlows(t.Context(), api.FlowQueryRequest{
+		Filter: api.FlowFilter{Expr: `direction(inbound) && ingress_interface(pppoe-wan) && bridge_port(lan1) && egress_interface(br-lan)`},
+	})
+	if err != nil || len(qDSL.Flows) != 1 || qDSL.Flows[0].FlowID != inDNATID {
+		t.Fatalf("QueryFlows DSL inbound DNAT = (%+v, %v)", qDSL.Flows, err)
+	}
+	qExcl, err := h.QueryFlows(t.Context(), api.FlowQueryRequest{
+		Filter: api.FlowFilter{Exclude: &api.FlowFilterExclude{Directions: []string{"inbound"}}},
+	})
+	if err != nil || len(qExcl.Flows) != 1 || qExcl.Flows[0].FlowID != outID {
+		t.Fatalf("QueryFlows exclude inbound = (%+v, %v)", qExcl.Flows, err)
+	}
+
+	// 2. Flow detail NetworkContext carries bridge port, VLAN, egress, direction, and NAT target.
+	detail, err := h.Flow(t.Context(), fmt.Sprintf("%d", inDNATID))
+	if err != nil || detail.Network == nil {
+		t.Fatalf("Flow(%d) = (%+v, %v)", inDNATID, detail, err)
+	}
+	if detail.Network.Direction != "inbound" || detail.Network.InInterface != "pppoe-wan" ||
+		detail.Network.EgressInterface != "br-lan" || detail.Network.BridgePort != "lan1" ||
+		detail.Network.NATDestIP != "198.51.100.1" || detail.Network.NATDestPort != 443 {
+		t.Fatalf("unexpected DNAT FlowNetworkContext: %+v", detail.Network)
+	}
+
+	// 3. TopologyResponse carries interface hierarchy totals, inbound nodes/edges, and probes.
+	topo, err := h.Topology(t.Context(), api.TopologyRequest{Window: "all"})
+	if err != nil {
+		t.Fatalf("Topology: %v", err)
+	}
+	if topo.InboundProbes == nil || topo.InboundProbes.TCPSYNNoLocalListener != 17 || topo.InboundProbes.UDPNoLocalListener != 4 || topo.InboundProbes.BudgetDropped != 1 {
+		t.Fatalf("unexpected Topology.InboundProbes: %+v", topo.InboundProbes)
+	}
+	ifByName := make(map[string]api.TopologyInterface, len(topo.Interfaces))
+	for _, iface := range topo.Interfaces {
+		ifByName[iface.Name] = iface
+	}
+	if br := ifByName["br-lan"]; br.Kind != "bridge" || br.Role != "lan" || br.TotalFlows != 2 || br.InboundFlows != 1 {
+		t.Fatalf("unexpected br-lan TopologyInterface: %+v", br)
+	}
+	if wlan := ifByName["wlan0"]; wlan.MasterName != "br-lan" || wlan.TotalFlows != 1 {
+		t.Fatalf("unexpected wlan0 TopologyInterface: %+v", wlan)
+	}
+	if lan1 := ifByName["lan1"]; lan1.MasterName != "br-lan" || lan1.TotalFlows != 1 || lan1.InboundFlows != 1 {
+		t.Fatalf("unexpected lan1 TopologyInterface: %+v", lan1)
+	}
+	if wan := ifByName["pppoe-wan"]; wan.Role != "wan" || wan.TotalFlows != 3 || wan.InboundFlows != 2 {
+		t.Fatalf("unexpected pppoe-wan TopologyInterface: %+v", wan)
+	}
+	nodeByID := make(map[string]api.TopologyNode, len(topo.Nodes))
+	for _, n := range topo.Nodes {
+		nodeByID[n.ID] = n
+	}
+	for id := range nodeByID {
+		if strings.HasPrefix(id, "pol:inbound:") || strings.HasPrefix(id, "out:inbound:") ||
+			strings.HasPrefix(id, "dst:lan:") || strings.HasPrefix(id, "dst:local:") {
+			t.Fatalf("unexpected legacy artificial/duplicate inbound node %q in %+v", id, topo.Nodes)
+		}
+	}
+	if n, ok := nodeByID["in:wan:pppoe-wan/203.0.113.20"]; !ok || n.Kind != "inbound" || n.Origin != "wan" || n.Direction != "inbound" || n.Interface != "pppoe-wan" {
+		t.Fatalf("missing/invalid inbound WAN peer node for DNAT: %+v (ok=%v)", n, ok)
+	}
+	if n, ok := nodeByID["src:dev:aa:bb:cc:dd:ee:02"]; !ok || n.Origin != "lan" || n.Interface != "br-lan" || n.BridgePort != "lan1" {
+		t.Fatalf("missing/invalid canonical LAN target node for inbound DNAT: %+v (ok=%v)", n, ok)
+	}
+	if n, ok := nodeByID["src:proc:sshd"]; !ok || n.Kind != "process" || n.Origin != "local" || n.Direction != "inbound" {
+		t.Fatalf("missing/invalid canonical local process target node for inbound sshd: %+v (ok=%v)", n, ok)
+	}
+	if n, ok := nodeByID["src:dev:aa:bb:cc:dd:ee:01"]; !ok || n.Interface != "br-lan" || n.BridgePort != "wlan0" || n.BridgeVLAN != 100 {
+		t.Fatalf("missing/invalid outbound LAN device bridge metadata: %+v (ok=%v)", n, ok)
+	}
+	for _, edgeSet := range [][]api.TopologyEdge{topo.Edges, topo.ContractedEdges} {
+		foundDNAT := false
+		foundLocal := false
+		for _, e := range edgeSet {
+			if e.Source == "in:wan:pppoe-wan/203.0.113.20" && e.Target == "src:dev:aa:bb:cc:dd:ee:02" &&
+				e.Direction == "inbound" && e.Interface == "pppoe-wan" && e.EgressInterface == "br-lan" && e.BridgePort == "lan1" {
+				foundDNAT = true
+			}
+			if e.Source == "in:wan:pppoe-wan/203.0.113.10" && e.Target == "src:proc:sshd" &&
+				e.Direction == "inbound" && e.Interface == "pppoe-wan" {
+				foundLocal = true
+			}
+		}
+		if !foundDNAT || !foundLocal {
+			t.Fatalf("missing direct inbound WAN->internal edge(s) (dnat=%v local=%v) in %+v", foundDNAT, foundLocal, edgeSet)
+		}
+	}
+
+	// 3b. Verify outbound + inbound on the SAME LAN device merge into ONE canonical node with direction=mixed (zero duplicates!).
+	_ = h.OpenUserspaceFlow(api.FlowRecord{
+		State:             "active",
+		Direction:         "outbound",
+		Verdict:           "direct",
+		Datapath:          "kernel",
+		Protocol:          "tcp",
+		Origin:            "lan",
+		SourceIP:          "192.168.1.20",
+		DestIP:            "1.1.1.1",
+		DestPort:          443,
+		Domain:            "cloudflare.com",
+		MAC:               "aa:bb:cc:dd:ee:02",
+		Hostname:          "nas",
+		IngressInterface:  "br-lan",
+		IngressIfIndex:    10,
+		BridgePort:        "lan1",
+		BridgePortIfIndex: 11,
+		EgressInterface:   "pppoe-wan",
+		EgressIfIndex:     20,
+		UploadBytes:       400,
+		DownloadBytes:     600,
+		StartedAt:         now,
+	})
+	topoMixed, err := h.Topology(t.Context(), api.TopologyRequest{Window: "all"})
+	if err != nil {
+		t.Fatalf("Topology(mixed): %v", err)
+	}
+	var nasCount int
+	var nasNode api.TopologyNode
+	for _, n := range topoMixed.Nodes {
+		if n.ID == "src:dev:aa:bb:cc:dd:ee:02" || n.Label == "nas" {
+			nasCount++
+			nasNode = n
+		}
+	}
+	if nasCount != 1 || nasNode.ID != "src:dev:aa:bb:cc:dd:ee:02" || nasNode.Direction != "mixed" ||
+		nasNode.TotalFlows != 2 || nasNode.Interface != "br-lan" || nasNode.BridgePort != "lan1" {
+		t.Fatalf("expected single unified mixed NAS node, got count=%d node=%+v", nasCount, nasNode)
+	}
+
+	// 4. Stats summary carries inbound counters and InboundProbes.
+	st, err := h.Stats(t.Context(), api.ObserveStatsRequest{Window: "all"})
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if st.Summary.InboundFlows != 2 || st.Summary.InboundActiveFlows != 2 ||
+		st.Summary.InboundUploadBytes != 500 || st.Summary.InboundDownloadBytes != 1700 {
+		t.Fatalf("unexpected inbound stats summary: %+v", st.Summary)
+	}
+	if st.InboundProbes == nil || st.InboundProbes.TCPSYNNoLocalListener != 17 {
+		t.Fatalf("unexpected stats InboundProbes: %+v", st.InboundProbes)
+	}
+
+	// 5. CSV export includes directional & bridge/NAT columns.
+	csvBytes, _, _, err := h.ExportFlows(t.Context(), api.FlowExportRequest{Format: "csv"})
+	if err != nil {
+		t.Fatalf("ExportFlows csv: %v", err)
+	}
+	csvText := string(csvBytes)
+	for _, want := range []string{"direction", "ingress_interface", "bridge_port", "egress_interface", "nat_dest_ip", "pppoe-wan", "wlan0", "198.51.100.1"} {
+		if !strings.Contains(csvText, want) {
+			t.Fatalf("CSV export missing %q:\n%s", want, csvText)
+		}
+	}
+}
+
+func TestFlowCountsRetainLateEventsInsideWindow(t *testing.T) {
+	ring := newFlowCountRing(5*time.Second, 3)
+	at := time.Now().Add(-time.Minute).Truncate(5 * time.Second)
+	ring.recordFlowEvent(at, false, false)
+	ring.recordFlowEvent(at.Add(-10*time.Second), true, false)
+	// A late event outside the window must not replace the current slot.
+	ring.recordFlowEvent(at.Add(-15*time.Second), true, true)
+	slots := ring.countsBySlot(at)
+	if len(slots) != 2 || slots[at.Unix()].newFlows != 1 || slots[at.Unix()].blockedFlows != 0 ||
+		slots[at.Add(-10*time.Second).Unix()].blockedFlows != 1 {
+		t.Fatalf("late event displaced or disappeared from the window: %+v", slots)
+	}
+	// The wall clock moves back with a future bucket occupying this slot.
+	ring.recordFlowEvent(at.Add(24*time.Hour), false, false)
+	ring.recordFlowEvent(at, true, false)
+	if got := ring.countsBySlot(at)[at.Unix()]; got.newFlows != 1 || got.blockedFlows != 1 {
+		t.Fatalf("flow count after rollback: %+v", got)
 	}
 }
