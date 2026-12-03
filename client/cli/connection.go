@@ -19,10 +19,11 @@ import (
 
 // Connection binds a command's API options without opening a connection.
 type Connection struct {
-	endpoint string
-	keyFile  string
-	caFile   string
-	timeout  time.Duration
+	endpoint           string
+	keyFile            string
+	caFile             string
+	timeout            time.Duration
+	defaultTimeoutFlag *pflag.Flag
 }
 
 func (c *Connection) Bind(flags *pflag.FlagSet) {
@@ -34,7 +35,11 @@ func (c *Connection) Bind(flags *pflag.FlagSet) {
 	flags.StringVar(&c.keyFile, "api-key-file", os.Getenv("DAE_API_KEY_FILE"), "Read the user or administrator API key from a file (DAE_API_KEY_FILE; or set DAE_API_KEY)")
 	flags.StringVar(&c.caFile, "api-ca", os.Getenv("DAE_API_CA"), "Trusted API CA PEM file (DAE_API_CA)")
 	defaultTimeout := cmp.Or(c.timeout, client.DefaultTimeout)
+	useSDKDefault := c.timeout == 0
 	flags.DurationVar(&c.timeout, "timeout", defaultTimeout, "API request timeout")
+	if useSDKDefault {
+		c.defaultTimeoutFlag = flags.Lookup("timeout")
+	}
 }
 
 // wrapError adds actionable local-socket hints while preserving wrapped errors.
@@ -91,6 +96,9 @@ func (c *Connection) InvokePluginAction(ctx context.Context, instance, action st
 // Open creates a client using the bound flags and API credentials. The caller closes it.
 func (c *Connection) Open() (*client.Client, error) {
 	options := client.Options{Endpoint: c.endpoint, Timeout: c.timeout}
+	if c.defaultTimeoutFlag != nil && !c.defaultTimeoutFlag.Changed {
+		options.Timeout = 0 // The SDK chooses the default for ordinary requests and downloads.
+	}
 	scheme, _, _ := strings.Cut(c.endpoint, ":")
 	if c.endpoint == "" || strings.EqualFold(scheme, "unix") {
 		return client.New(options)
