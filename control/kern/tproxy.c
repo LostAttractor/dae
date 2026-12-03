@@ -632,6 +632,7 @@ struct {
 struct udp_pending_bytes_key {
 	struct tuples_key reply;
 	__u32 origin;
+	__u32 padding;
 };
 
 struct udp_pending_bytes {
