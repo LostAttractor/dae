@@ -83,9 +83,11 @@ jobs:
       - name: Generate eBPF bindings
         run: make ebpf
       - name: Check native script memory management
-        env:
-          CGO_ENABLED: 1
-        run: CC="$CLANG" go test -asan -tags=netgo,osusergo ./plugins/surge/...
+        run: |
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
+            --property=Delegate=memory --property=DelegateSubgroup=daemon --working-directory="$PWD" \
+            env "PATH=$PATH" "HOME=$HOME" "CC=$CLANG" CGO_ENABLED=1 \
+            go test -asan -tags=netgo,osusergo ./plugins/surge/...
       - name: Set up static musl toolchain
         uses: ./.github/actions/setup-musl
       - name: Build static daemon and script tests
@@ -100,9 +102,15 @@ jobs:
           scripts/check-static.sh dae surgemodule.test quickjs.test
       - name: Run on Alpine without host libraries
         run: |
-          docker run --rm --network none -v "$PWD:/work:ro" alpine:3.23 \
-            /work/dae --version
-          docker run --rm --network none -v "$PWD:/work:ro" alpine:3.23 \
-            /work/surgemodule.test -test.timeout 3m
-          docker run --rm --network none -v "$PWD:/work:ro" alpine:3.23 \
-            /work/quickjs.test -test.timeout 3m
+          # jq workers need a writable delegated subtree inside the Alpine environment.
+          root=$(mktemp -d "$RUNNER_TEMP/alpine.XXXXXX")
+          container=$(docker create alpine:3.23)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker export "$container" | tar -x -C "$root"
+          echo "nameserver 127.0.0.1" > "$root/etc/resolv.conf"
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
+            --property=Delegate=memory --property=DelegateSubgroup=daemon \
+            --property="RootDirectory=$root" --property="BindReadOnlyPaths=$PWD:/work" \
+            --working-directory=/work/plugins/surge --property=MountAPIVFS=yes --property=PrivateNetwork=yes \
+            --property=ProtectSystem=strict --property=PrivateTmp=yes \
+            /bin/sh -ec '/work/dae --version; /work/surgemodule.test -test.timeout 3m; /work/quickjs.test -test.timeout 3m'
