@@ -2861,15 +2861,17 @@ try {
     const stage = 'document.querySelector(".topology-split").dataset.workspaceStage';
     await until(`Boolean(document.querySelector('${row("flow-101")}'))`);
     const field = `${row("flow-101")} [data-copy-field="destination endpoint"]`;
-    const point = await js<{x: number; y: number}>(`(() => {
-      const el = document.querySelector('${field}'); el.scrollIntoView({ block: "nearest" });
-      const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
     const click = async (count: number) => {
-      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: count, ...point });
-      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: count, ...point });
+      const point = await js<{x: number; y: number}>(`(() => {
+        const el = document.querySelector('${field}'); el.scrollIntoView({ block: "nearest", behavior: "instant" });
+        const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`);
+      await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      for (let clickCount = 1; clickCount <= count; clickCount++) {
+        await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount, ...point });
+        await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount, ...point });
+      }
     };
-    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
     await click(1);
     await until(`document.querySelector('${row("flow-101")}').ariaCurrent === "true"`);
     assert.equal(await js(stage), "topology");
@@ -3880,13 +3882,11 @@ try {
     fixture.stats.history = { upload_bytes_per_second: [0, 9999], download_bytes_per_second: [0, 9999], incomplete_samples: [false, true] };
     await js('document.querySelector("#refresh").click()');
     await ready();
-    await until('document.querySelectorAll("#device-traffic .recharts-line-dot").length === 2');
-    assert.match(await js('document.querySelector("#device-traffic .traffic-metrics").textContent'), /Upload rate—Download rate—/);
+    await until('document.querySelector("#device-traffic .traffic-metrics").textContent.includes("Upload rate—Download rate—") && document.querySelectorAll("#device-traffic .recharts-line-dot").length === 2');
     fixture.nextDeviceRead = { status: 403, started: deferred() };
     await js('document.querySelector("#refresh").click()');
     await ready();
-    assert.equal(await js('document.querySelector("#device-traffic .recharts-surface") === null'), true);
-    assert.match(await js('document.querySelector("#device-traffic").textContent'), /Device unavailable/);
+    await until('document.querySelector("#device-traffic").textContent.includes("Device unavailable") && !document.querySelector("#device-traffic .recharts-surface")');
     fixture.stats.history = { upload_bytes_per_second: [1024], download_bytes_per_second: [2048] };
     await js('document.querySelector("#refresh").click()');
     await ready();
@@ -3932,8 +3932,8 @@ try {
       await read.started.promise;
       try {
         await js('document.querySelector("#logout").click()');
-        assert.equal(await js('document.querySelector("#device-mac").textContent'), "Unavailable");
         await ready();
+        assert.equal(await js('document.querySelector("#device-mac").textContent'), "Unavailable");
         read.release.resolve();
         await delay(200);
         assert.equal(await js('document.querySelector("#access-title").textContent'), "Guest");
@@ -7211,7 +7211,9 @@ try {
       // Wheel zoom transforms cleanly WITHOUT automatic re-layout or backend /api/moon/topology re-fetch,
       // and reveals contextual Re-layout / Reset view controls!
       const wheelTopoReqsBefore = observeMock.requests.filter(r => r.path === "/api/moon/topology").length;
+      const graphScale = 'Number(document.querySelector(".topology-canvas-wrap").dataset.scale)';
       for (let i = 0; i < 3; i++) {
+        const before = await js<number>(graphScale);
         await call("Input.dispatchMouseEvent", {
           type: "mouseWheel",
           x: wheelBefore.x,
@@ -7219,9 +7221,8 @@ try {
           deltaX: 0,
           deltaY: 120,
         });
+        await until(`${graphScale} < ${before}`);
       }
-      await until(`Number(document.querySelector(".topology-canvas-wrap")?.dataset.scale) < ${wheelBefore.scale}`);
-      await delay(120);
       const wheelAfterOut = await js<{ scale: number; scrollY: number }>(`({
         scale: Number(document.querySelector(".topology-canvas-wrap").dataset.scale),
         scrollY: window.scrollY,
@@ -7847,22 +7848,20 @@ try {
     await js('document.querySelector(\'[aria-label="Toggle fullscreen map"]\').click()');
     await until('document.querySelector(\'.world-map-globe[data-map-fullscreen="false"]\') !== null');
 
-    // Switching away from #observe/traffic to #setting must suspend all canvas/globe rAF loops.
+    // Leaving a visible globe must stop its animation loop.
     await js(`(() => {
-      if (!window.__origRAF) {
-        window.__origRAF = window.requestAnimationFrame.bind(window);
-        window.__rafCount = 0;
-        window.requestAnimationFrame = cb => { window.__rafCount++; return window.__origRAF(cb); };
-      }
+      document.querySelector(".world-map-globe-stage canvas").scrollIntoView({ block: "center", behavior: "instant" });
+      window.__origRAF = window.requestAnimationFrame.bind(window);
       window.__rafCount = 0;
+      window.requestAnimationFrame = cb => { window.__rafCount++; return window.__origRAF(cb); };
     })()`);
-    await delay(120);
-    assert.equal(await js("window.__rafCount >= 2"), true, "active 2D map runs rAF pulse loop while visible");
+    await until("window.__rafCount >= 2");
     await js('document.querySelector(\'.page-nav a[href="#explain"]\').click()');
     await until('document.querySelector("#explain-page").checkVisibility()');
-    await delay(120);
+    const twoFrames = "new Promise(resolve => window.__origRAF(() => window.__origRAF(resolve)))";
+    await js(twoFrames);
     await js("window.__rafCount = 0");
-    await delay(180);
+    await Promise.all([js(twoFrames), delay(180)]);
     assert.equal(await js("window.__rafCount"), 0, "hidden #observe page must not keep rAF loops spinning");
     await js('document.querySelector(\'.page-nav a[href^="#observe/"]\').click()');
     await until('document.querySelector("#observe-page").checkVisibility()');
@@ -8107,15 +8106,15 @@ try {
         if (!el.contains(document.elementFromPoint(x, y))) throw Error("Endpoint touch target is obscured");
         return { x, y, id: 1 };
       })()`);
-      await js(`window.flowNativeMenus = 0;
-        document.addEventListener("contextmenu", e => { window.flowNativeMenus++; e.preventDefault(); e.stopImmediatePropagation(); }, true);`);
+      await js(`document.addEventListener("contextmenu", e => { e.preventDefault(); e.stopImmediatePropagation(); }, true)`);
       const start = () => call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
       const end = () => call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       await start();
-      await delay(700);
-      const held = await js(`!!document.querySelector('${action}')`);
-      await end();
-      assert.ok(held, `long press opened the field menu independently of ${await js("window.flowNativeMenus")} native contextmenu events`);
+      try {
+        await until(`document.querySelector('${action}')?.checkVisibility()`);
+      } finally {
+        await end();
+      }
       assert.ok(await js(`!!document.querySelector('${action}')`), "releasing the finger keeps the menu open");
       await tap(action, { scrollIntoView: false });
       await until(`navigator.clipboard.readText().then(text => text === "${host}:443")`);
@@ -8123,14 +8122,14 @@ try {
       assert.equal(await js(stage), "topology", "releasing the hold keeps the inspector closed");
       await start();
       await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point, { x: point.x + 66, y: point.y, id: 2 }] });
-      await delay(680);
+      await js("new Promise(resolve => setTimeout(resolve, 680))");
       await end();
       assert.equal(await js(`document.querySelector('${action}')`), null, "a second contact cancels the hold");
       await start();
       for (const dy of [12, 24, 40]) {
         await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ ...point, y: point.y - dy }] });
       }
-      await delay(680);
+      await js("new Promise(resolve => setTimeout(resolve, 680))");
       await end();
       await until('document.querySelector(".observe-flows-scroll").scrollTop > 8');
       assert.equal(await js(`document.querySelector('${action}')`), null, "scrolling cancels the hold");
@@ -9747,7 +9746,7 @@ try {
       await js('document.querySelector("#flows-export-trigger").click()');
       await until('[...document.querySelectorAll("[role=menuitem]")].some(el => el.textContent?.includes("Export JSONL"))');
       await js('[...document.querySelectorAll("[role=menuitem]")].find(el => el.textContent?.includes("Export JSONL")).click()');
-      await until('[...document.querySelectorAll("[role=alert]")].some(el => el.checkVisibility() && el.textContent.includes("is no longer retained"))');
+      await until('[...document.querySelectorAll(".observe-flows-panel [role=alert]")].some(el => el.checkVisibility() && el.textContent.includes("is no longer retained"))');
       assert.equal(await js("window.__capturedBlobs.length"), 3, "a missing exchange yields an error and no download in either view");
       observeMock.l7Exchanges = retainedExchanges;
 
