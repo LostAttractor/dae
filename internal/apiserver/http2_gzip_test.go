@@ -13,7 +13,6 @@ import (
 	json "encoding/json/v2"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,10 +20,9 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/ca"
-	"github.com/daeuniverse/dae/internal/webui"
 )
 
-func setupHTTP2TestServer(t *testing.T, opts Options, webDir string) (*tls.Config, string) {
+func setupHTTP2TestServer(t *testing.T, opts Options, web http.Handler) (*tls.Config, string) {
 	t.Helper()
 	dir := t.TempDir()
 	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
@@ -51,24 +49,11 @@ func setupHTTP2TestServer(t *testing.T, opts Options, webDir string) (*tls.Confi
 	if opts.Certificates == nil {
 		opts.Certificates = &Certificates{Identity: authority.Identity(), Handler: authority.Handler()}
 	}
-	apiHandler := NewHandler(opts)
-	var handler http.Handler = apiHandler
-	if webDir != "" {
-		handler = apiHandler.WithWeb(webui.Handler(webDir))
-	}
-	srv.Configure(handler, authority, t.TempDir())
+	srv.Configure(NewHandler(opts).WithWeb(web), authority, t.TempDir())
 	return &tls.Config{RootCAs: roots}, srv.Addr().String()
 }
 
 func TestServerHTTP2ALPNAndGzipSSEStreaming(t *testing.T) {
-	webDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(webDir, "dae-web.json"), []byte(`{"api_origin":""}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><html><body>dae panel</body></html>"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
 	events := make(chan api.ObserveStreamEvent, 4)
 	subscribed := make(chan struct{}, 1)
 	store := &stubObserveStore{
@@ -92,7 +77,10 @@ func TestServerHTTP2ALPNAndGzipSSEStreaming(t *testing.T) {
 		ResolveClient: verifiedTestLAN,
 		Status:        func() *api.StatusSnapshot { return statusSnapshot },
 	}
-	tlsCfg, addr := setupHTTP2TestServer(t, opts, webDir)
+	web := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+	})
+	tlsCfg, addr := setupHTTP2TestServer(t, opts, web)
 
 	h2Transport := &http.Transport{
 		TLSClientConfig:    tlsCfg,
@@ -102,7 +90,7 @@ func TestServerHTTP2ALPNAndGzipSSEStreaming(t *testing.T) {
 	defer h2Transport.CloseIdleConnections()
 	client := &http.Client{Transport: h2Transport, Timeout: 5 * time.Second}
 
-	// 1. HTML shell over HTTPS negotiates HTTP/2 and uses Cache-Control: no-cache (BFCache-friendly).
+	// 1. HTTP/2 preserves the delegated Web handler's cache policy.
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +272,7 @@ func TestCertificateChallengeOverHTTP2(t *testing.T) {
 			}
 		}),
 	}
-	tlsCfg, addr := setupHTTP2TestServer(t, opts, "")
+	tlsCfg, addr := setupHTTP2TestServer(t, opts, nil)
 	newClient := func() *http.Client {
 		tr := &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true}
 		t.Cleanup(tr.CloseIdleConnections)
