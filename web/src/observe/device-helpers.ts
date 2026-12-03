@@ -1,3 +1,4 @@
+import { deviceDisplayName, devicePrimaryIP, type KnownDevice } from "../known-devices.ts";
 import { deviceIdentityKey, deviceMAC, normalizeDeviceIdentity, normalizeFilter, normalizeIPAddress } from "./filter.ts";
 import { flowDeviceIP, flowDeviceMAC, isActiveFlow } from "./types.ts";
 import type {
@@ -228,6 +229,66 @@ export function extractObservedDevices(
 
 export function selectedDeviceKeysFromFilter(filter: FlowFilter): Set<string> {
   return new Set(filter.device_ids?.map(deviceIdentityKey));
+}
+
+export interface FoldedLanDevice {
+  address: string;
+  name?: string;
+  ip?: string;
+}
+
+/** A complete source snapshot can establish inactivity; a Top-K tail cannot identify its members. */
+export function foldQuietLanSources(
+  topology: TopologyResponse | null | undefined,
+  devices: readonly KnownDevice[] | undefined,
+  cooling: ReadonlySet<string>,
+) {
+  const foldedDevices: FoldedLanDevice[] = [];
+  if (!topology || !devices) return { topology, foldedDevices, hiddenTraffic: false };
+
+  const directory = new Map(devices.map(device => [device.mac, device]));
+  const sources = topology.nodes.filter(node => node.column === "source" && node.kind === "device" &&
+    node.origin !== "wan" && node.origin !== "local" && node.origin !== "daemon");
+  const hasTraffic = (node: TopologyResponse["nodes"][number]) =>
+    node.active_flows > 0 || node.upload_rate_bps > 0 || node.download_rate_bps > 0;
+  const hiddenTraffic = topology.nodes.some(node => node.id.startsWith("collapsed:source") && hasTraffic(node));
+  const busy = new Set<string>();
+  const folded = new Set<string>();
+
+  for (const node of sources) {
+    if (!cooling.has(node.id) && hasTraffic(node)) busy.add(node.id);
+    if (!node.id.startsWith("src:dev:")) continue;
+    const mac = node.id.slice(8);
+    if (!deviceMAC.test(mac)) continue;
+    if (!directory.has(mac)) directory.set(mac, { mac, hostname: node.label === mac ? undefined : node.label });
+    if (!busy.has(node.id)) folded.add(node.id);
+  }
+
+  const knownIPs = new Set<string>();
+  for (const device of directory.values()) {
+    const macID = `src:dev:${device.mac}`;
+    const ips = (device.ips ?? []).map(ip => `src:ip:${normalizeIPAddress(ip)}`);
+    for (const id of ips) knownIPs.add(id);
+    // A busy IP-only source rules out declaring any of its possible owners idle.
+    if (busy.has(macID) || ips.some(id => busy.has(id))) continue;
+    foldedDevices.push({ address: device.mac, name: device.hostname ? deviceDisplayName(device) : undefined, ip: devicePrimaryIP(device) });
+  }
+  for (const node of sources) {
+    if (!node.id.startsWith("src:ip:") || busy.has(node.id)) continue;
+    const ip = normalizeIPAddress(node.id.slice(7));
+    if (!ip || ip === "unknown" || (node.origin !== "lan" && !knownIPs.has(node.id))) continue;
+    folded.add(node.id);
+    if (!knownIPs.has(node.id)) {
+      foldedDevices.push({ address: ip, name: node.label === ip ? undefined : node.label });
+    }
+  }
+  if (!folded.size) return { topology, foldedDevices, hiddenTraffic };
+  const keepEdge = (edge: TopologyResponse["edges"][number]) => !folded.has(edge.source) && !folded.has(edge.target);
+  return {
+    foldedDevices, hiddenTraffic,
+    topology: { ...topology, nodes: topology.nodes.filter(node => !folded.has(node.id)),
+      edges: topology.edges.filter(keepEdge), contracted_edges: topology.contracted_edges?.filter(keepEdge) },
+  };
 }
 
 export function excludedDeviceKeysFromFilter(filter: FlowFilter): Set<string> {

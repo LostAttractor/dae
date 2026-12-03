@@ -20,9 +20,11 @@ import type {
   TransitionEvent as ReactTransitionEvent,
 } from "react";
 import { StatusBanner } from "../notice.tsx";
+import { request } from "../api.ts";
+import { useKnownDevices } from "../known-devices.ts";
 import { SegmentedControl } from "../primitives.tsx";
 import { ALL_TIME_WINDOWS, TimeWindowPicker } from "../time-window.tsx";
-import { selectedDeviceKeysFromFilter } from "./device-helpers.ts";
+import { foldQuietLanSources, selectedDeviceKeysFromFilter, type FoldedLanDevice } from "./device-helpers.ts";
 import { FilterBar } from "./filter-bar.tsx";
 import { createDeviceAddressMatcher, deviceIdentityKey, filterKey, mergeFilterPatch } from "./filter.ts";
 import { FlowsView, type TrafficLogMode, type TrafficLogSelectionScope } from "./flows-view.tsx";
@@ -93,6 +95,28 @@ const DEFAULT_MAX_LOG_WIDTH_PX = 600;
 const trimWindows = ALL_TIME_WINDOWS.map(value => ({ value, label: value === "all" ? "All" : value }));
 const NO_SELECTED_FLOWS: FlowRecord[] = [];
 const EMPTY_PATHS_BY_FLOW_ID: ReadonlyMap<string, VisibleFlowPath> = new Map();
+
+function FoldedLanDevices({ devices, hiddenTraffic }: { devices: readonly FoldedLanDevice[]; hiddenTraffic: boolean }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details data-folded-lan-devices="" onToggle={event => setOpen(event.currentTarget.open)}
+      className="relative shrink-0 rounded-md bg-kumo-control text-xs text-kumo-subtle">
+      <summary className="w-fit cursor-pointer rounded px-2.5 py-1.5 focus-visible:ring-2 focus-visible:ring-kumo-brand">
+        {hiddenTraffic ? "Other LAN devices" : "Idle LAN devices"} ({devices.length})
+      </summary>
+      {open && <div
+        className="absolute bottom-full left-0 z-40 max-h-48 w-max max-w-full overflow-y-auto rounded-md bg-kumo-control p-2 shadow-md ring ring-kumo-line">
+        {hiddenTraffic && <p className="mb-1 max-w-64 px-1">Some sources are grouped. Their individual activity is unknown.</p>}
+        <ul>{devices.map(device => <li key={device.address} data-device-address={device.address}
+          className="flex flex-wrap items-baseline gap-x-2 px-1 py-1">
+          <span className="font-medium text-kumo-default">{device.name ?? device.address}</span>
+          {device.name && <span className="font-mono">{device.address}</span>}
+          {device.ip && <span className="font-mono">{device.ip}</span>}
+        </li>)}</ul>
+      </div>}
+    </details>
+  );
+}
 
 function hasTopologyPulseTraffic(topology: TopologyResponse | null, hideInbound: boolean): boolean {
   const canPulse = (edge: TopologyEdge) =>
@@ -248,7 +272,6 @@ export default function TopologyView({
   const loading = snapshotLoad !== null;
   const [loadedScope, setLoadedScope] = useState("");
   const [topologyRefresh, setTopologyRefresh] = useState(0);
-  const refreshTopology = () => setTopologyRefresh(n => n + 1);
   const [graceTick, setGraceTick] = useState(0);
   const stickyColumnOrderRef = useRef<Partial<Record<TopologyColumn, string[]>>>({});
   const graceCacheRef = useRef(createTopologyGraceCache());
@@ -558,16 +581,11 @@ export default function TopologyView({
     canvasViewport.height,
   ]);
 
-  // Request sufficient source/inbound candidates from the backend so tall Destination bands can
-  // expand Col 0 WAN vertically up to its dynamic budget (up to 24 per interface) without server pre-truncation.
-  const backendColumnLimits = useMemo<Record<TopologyColumn, number>>(() => {
-    const isDesktopCanvas = layoutBaseline.width >= 900 && layoutBaseline.height >= 480;
-    const minSourceForWanHeadroom = isDesktopCanvas ? 44 : 24;
-    return {
-      ...effectiveColumnLimits,
-      source: Math.min(MAX_TOPOLOGY_COLUMN_NODES, Math.max(effectiveColumnLimits.source, minSourceForWanHeadroom)),
-    };
-  }, [effectiveColumnLimits, layoutBaseline.width, layoutBaseline.height]);
+  // Reserve inbound candidates for the destination bands and grow the pool on each source expansion.
+  const backendColumnLimits = useMemo(() => ({
+    ...effectiveColumnLimits,
+    inbound: Math.min(MAX_TOPOLOGY_COLUMN_NODES, Math.max(24, effectiveColumnLimits.destination) + effectiveColumnLimits.source),
+  }), [effectiveColumnLimits]);
 
   const limitsSignature = useMemo(
     () => JSON.stringify(backendColumnLimits),
@@ -579,6 +597,20 @@ export default function TopologyView({
   const mountTopology = logCollapsed || (!isPhone && !topologyCollapsed);
   const showTopology = !isDesktopInspector && mountTopology;
   const canvasActive = active && showTopology;
+  const showDirectory = canvasActive && currentFilterKey === "{}";
+  const directory = useKnownDevices(showDirectory, request);
+  const refreshDirectory = directory.refresh;
+  const refreshTopology = useCallback(() => {
+    setTopologyRefresh(n => n + 1);
+    void refreshDirectory();
+  }, [refreshDirectory]);
+  useEffect(() => {
+    if (!showDirectory || directory.loading || state.paused) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void refreshDirectory();
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [showDirectory, directory.loading, state.paused, refreshDirectory]);
   const measuredTopology = canvasActive && baselineInitializedRef.current;
   // The Live device picker also consumes topology nodes when the graph is folded away.
   const liveStreamReady = !showTopology || measuredTopology;
@@ -753,8 +785,10 @@ export default function TopologyView({
     return mergeTopologyWithGraceCache(graceCacheRef.current, committedRawTopology, Date.now(), TOPOLOGY_GRACE_TTL_MS);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canUseGraceCache, committedRawTopology, graceResetKey, graceTick, canvasActive]);
-  const effectiveTopology = graceMerged.topology;
   const coolingNodeIds = graceMerged.coolingNodeIds;
+  const { topology: effectiveTopology, foldedDevices, hiddenTraffic } = useMemo(() =>
+    foldQuietLanSources(graceMerged.topology, canUseGraceCache && showDirectory ? directory.devices : undefined, coolingNodeIds),
+  [graceMerged, canUseGraceCache, showDirectory, directory.devices, coolingNodeIds]);
 
   // Schedule a single expiry prune timer when grace-retained nodes are active so they fade out cleanly after ~18s.
   useEffect(() => {
@@ -1883,11 +1917,12 @@ export default function TopologyView({
                 ? { left: 0, width: logCollapsed ? "100%" : `calc(100% - ${restingLogWidth} - 16px)` }
                 : isDesktopInspector ? { height: 0 } : stackedPanes ? { height: stackPctStr } : undefined),
             }}
-            className={`min-w-0 overflow-hidden transition-[height,opacity] ${SLIDE_EASE} ${
+            className={`flex min-w-0 flex-col overflow-hidden transition-[height,opacity] ${SLIDE_EASE} ${
               useHorizontalTrack ? "absolute top-0 bottom-0"
                 : isDesktopInspector ? "min-h-0 shrink-0" : stackedPanes ? "min-h-min" : "flex-1"
             } ${isDesktopInspector ? "pointer-events-none opacity-0" : "opacity-100"}`}
           >
+            <div className="min-h-0 flex-1">
               <TopologyCanvas
                 paneNavigation={topologyJumpNav}
                 topControls={dockControlsInCanvas ? contextControls : undefined}
@@ -1939,6 +1974,8 @@ export default function TopologyView({
                 onHoverNodeChange={setHoveredNode}
                 onLayoutAnchorsChange={reportLayoutAnchors}
               />
+            </div>
+            {foldedDevices.length > 0 && <FoldedLanDevices devices={foldedDevices} hiddenTraffic={hiddenTraffic} />}
           </div>}
 
           {mountTopology && showLog && !isDesktopInspector && splitDivider}

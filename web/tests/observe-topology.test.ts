@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { allocateEndpointSlots, endpointColor, endpointKey, endpointPalette } from "../src/observe/destination-color.ts";
+import { endpointKey, endpointPalette, selectEndpointColors } from "../src/observe/destination-color.ts";
 import { matchesFlow } from "../src/observe/filter.ts";
 import { collectCardRoutes } from "../src/observe/topology-card-routes.ts";
 import {
@@ -19,7 +19,6 @@ import {
 import {
   collectDatapathPulses,
   collectTopologyPulses,
-  HIGH_WEIGHT_ACCENT_PALETTE,
   HUB_TRANSIT_MS,
   pulseRouteIdentityKeys,
   transferPulsePhases,
@@ -142,46 +141,50 @@ describe("endpoint identity colors", () => {
   const domain = (id: string) => makeNode(id, "destination", "domain", "Display alias");
   const ip = (id: string) => makeNode(`dst:ip:${id}`, "destination", "ip", id);
   const empty = new Set<string>();
-  const allocate = (nodes: TopologyNode[], tracked = empty, sampled = empty, previous = new Map<string, number>()) =>
-    allocateEndpointSlots(nodes, tracked, sampled, previous);
+  const allocate = (nodes: TopologyNode[], tracked = empty, sampled = empty, previous?: Map<string, string>) =>
+    selectEndpointColors(nodes, true, tracked, sampled, previous);
 
-  it("gives concrete source and destination cards distinct theme pairs independent of ordering", () => {
+  it("retains the canonical identity hue across aliases, neighbors and themes", () => {
     const api = domain("dst:domain:api.example");
     const alias = { ...domain("dst:dom:API.Example."), label: "New alias", active_flows: 0 };
     const nodes = [api, ip("2001:db8::1"), ip("192.0.2.1"), makeNode("src:ip:192.0.2.1", "source", "device", "Source"),
       makeNode("src:proc:worker", "source", "process", "Worker")];
-    const slots = allocate(nodes);
     assert.equal(endpointKey(api), endpointKey(alias));
-    assert.equal(allocate([api]).get(api.id), allocate([alias]).get(alias.id));
-    assert.equal(slots.size, nodes.length);
-    assert.deepEqual(allocate(nodes.toReversed()), slots);
     for (const isDark of [false, true]) {
-      const colors = nodes.map(node => endpointColor(slots, node.id, isDark));
-      assert.ok(colors.every(Boolean));
-      assert.equal(new Set(colors).size, nodes.length);
+      const colors = selectEndpointColors(nodes, isDark);
+      assert.deepEqual(selectEndpointColors(nodes.toReversed(), isDark), colors);
+      assert.equal(selectEndpointColors([alias], isDark).get(alias.id), colors.get(api.id));
+      for (const node of nodes) assert.equal(colors.get(node.id), selectEndpointColors([node], isDark).get(node.id));
     }
   });
 
-  it("protects sampled and tracked endpoints and keeps the other visible slots stable", () => {
-    const sources = Array.from({length: 8}, (_, i) => makeNode(`src:ip:192.0.2.${i+1}`, "source", "device", "Device"));
-    const destinations = Array.from({length: 16}, (_, i) => domain(`dst:domain:d${i}.example`));
+  it("preserves the accent when a device competes for a hue, drops out of the samples or gains focus", () => {
+    const sources = Array.from({length: 22}, (_, i) => makeNode(`src:dev:${i.toString().padStart(2, "0")}`, "source", "device", "Device"));
+    const colors = sources.map(node => allocate([node]).get(node.id)!);
+    const index = colors.findIndex((color, i) => colors.indexOf(color) < i);
+    const device = sources[index]!, peer = sources[colors.indexOf(colors[index]!)]!;
+    assert.equal(allocate([peer, device]).get(device.id), colors[index]);
+    const destinations = Array.from({length: endpointPalette.length}, (_, i) => domain(`dst:domain:d${i}.example`));
     const nodes = [...sources, ...destinations];
-    const sampled = new Set(destinations.slice(0, 5).map(node => node.id));
+    const sampled = new Set(destinations.map(node => node.id));
     const resting = allocate(nodes, empty, sampled);
     assert.equal(resting.size, endpointPalette.length);
-    assert.equal(new Set(resting.values()).size, resting.size);
-    assert.ok([...sampled].every(id => resting.has(id)));
-    assert.equal(sources.filter(node => resting.has(node.id)).length, endpointPalette.length - sampled.size);
-    const updated = nodes.toReversed().map((node, i) => ({ ...node, download_rate_bps: i }));
-    assert.deepEqual(allocate(updated, empty, new Set([...sampled].reverse()), resting), resting);
-    const borrowed = sources.find(node => !resting.has(node.id))!;
-    const focused = allocate(nodes, new Set([borrowed.id]), new Set([...sampled].slice(0, 1)), resting);
-    assert.ok(focused.has(borrowed.id));
-    assert.equal([...focused].filter(([id, slot]) => resting.get(id) === slot).length, resting.size - 1);
-    const overloaded = allocate(nodes, new Set([borrowed.id]), new Set(destinations.map(node => node.id)), resting);
-    assert.equal(overloaded.size, endpointPalette.length);
-    assert.ok(overloaded.has(borrowed.id));
+    assert.ok(destinations.every(node => resting.has(node.id)));
+    assert.ok(!resting.has(device.id));
+
+    const focused = allocate(nodes, new Set([device.id]), sampled, resting);
+    assert.equal(focused.get(device.id), colors[index]);
     assert.deepEqual(allocate(nodes, empty, sampled, resting), resting);
+
+    const hub = makeNode("out:direct:kernel", "outbound", "direct", "Direct");
+    const graph = computeTopologyLayout({
+      nodes: [...sources.map(node => node.id === device.id ? { ...node, download_rate_bps: 1_000_000 } : node), hub, ...destinations],
+      edges: [...sources.map(node => makeEdge(node.id, hub.id)), ...destinations.map(node => makeEdge(hub.id, node.id))],
+    }, { expandedColumns: new Set(["source", "destination"]), foldSubdomains: false });
+    const heavy = resolveCardThemeColors(graph, true, undefined, empty, sampled);
+    assert.ok(heavy.highWeightIds.has(device.id));
+    assert.equal(heavy.cardColors.get(device.id), colors[index], "promotion and focus use the same hue");
+    assert.equal(heavy.endpointColors.get(device.id), colors[index], "trace marker and card agree");
   });
 
   it("excludes unknown, ineligible and grouped nodes", () => {
@@ -3524,7 +3527,7 @@ describe("Review Checklist #17 & Topology Memory/CPU Overhaul (#131/#133)", () =
 describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbound traffic & probes", () => {
   it("keeps unknown interfaces distinct from devices literally named wan or other", () => {
     const interfaces = ["", "wan", "other"];
-    const peers = interfaces.flatMap((iface, index) => Array.from({ length: 3 }, (_, i) => {
+    const peers = interfaces.flatMap((iface, index) => Array.from({ length: 9 }, (_, i) => {
       const ip = `198.51.100.${index * 10 + i + 1}`;
       return makeNode(`in:wan:${iface ? iface + "/" : ""}${ip}`, "source", "inbound", ip, {
         interface: iface, origin: "wan", direction: "inbound", geo: { country_code: "CN" },
@@ -3535,7 +3538,9 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
     for (const iface of interfaces) {
       const group = layout.nodeById.get(`in:ipgroup:${iface}:CN`);
       assert.ok(group);
-      assert.deepEqual(new Set(group.collapsedIds), new Set(peers.filter(p => p.interface === iface).map(p => p.id)));
+      const members = peers.filter(peer => peer.interface === iface);
+      assert.deepEqual(new Set([...(group.collapsedIds ?? []), ...members.filter(peer => layout.nodeById.has(peer.id)).map(peer => peer.id)]),
+        new Set(members.map(peer => peer.id)));
     }
     const zones = layout.groups.filter(g => g.kind === "wan");
     assert.equal(new Set(zones.map(g => g.id)).size, interfaces.length);
@@ -3907,7 +3912,7 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
       `late-branching fan-out stem spans >= 52% of gutter before forking (stem=${stemSpan.toFixed(1)} / span=${gutterSpan.toFixed(1)})`,
     );
 
-    // 2. Busy P2P inbound peer capping in Col 0: 32 WAN peers on pppoe-wan cap cleanly to top 5 + 1 collapsed card (6 total at 1440px)
+    // A tall viewport leaves space for inbound peers even with a single destination.
     const wanPeers = Array.from({ length: 32 }, (_, i) =>
       makeNode(`in:wan:pppoe-wan/2001:db8::${i + 1}`, "source", "inbound", `2001:db8::${i + 1}`, {
         origin: "wan",
@@ -3938,12 +3943,12 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
       n => n.node.column === "source" && n.node.kind !== "collapsed" && n.node.origin === "wan",
     );
     const wanCollapsed = cappedLayout.nodes.find(n => n.node.id === "collapsed:wan:pppoe-wan")!;
-    assert.equal(visibleWanCards.length, 5, "default 1440px view caps 32 WAN peers to top 5 + 1 collapsed card (6 total)");
+    assert.equal(visibleWanCards.length, 15, "the 900px viewport fits 15 peers and one overflow card");
     assert.ok(wanCollapsed, "emits expandable collapsed:wan:pppoe-wan card");
-    assert.equal(wanCollapsed.node.collapsed_count, 27, "collapsed WAN card accounts for all 27 rolled-up peers");
+    assert.equal(wanCollapsed.node.collapsed_count, 32 - visibleWanCards.length);
     const wanFrame = cappedLayout.groups.find(g => g.kind === "wan" && g.interfaceName === "pppoe-wan")!;
     assert.ok(wanFrame, "WAN frame wraps capped peers + bottom collapsed card");
-    assert.equal(wanFrame.hiddenCount, 27);
+    assert.equal(wanFrame.hiddenCount, wanCollapsed.node.collapsed_count);
     assert.ok(
       wanCollapsed.y > Math.max(...visibleWanCards.map(c => c.y)),
       "collapsed WAN +N more card anchors at the bottom of the WAN zone frame",
@@ -3979,19 +3984,12 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
       ],
     });
     const theme = resolveCardThemeColors(dualLayout, true);
-    assert.ok(HIGH_WEIGHT_ACCENT_PALETTE.length >= 8);
+    assert.ok(endpointPalette.length >= 8);
     assert.ok(theme.highWeightIds.has(dualSrcA.id), "high-weight LAN card receives independent accent");
     assert.ok(theme.highWeightIds.has(dualDstA.id), "high-weight Destination card receives independent accent");
-    assert.notEqual(
-      theme.cardColors.get(dualSrcA.id),
-      theme.cardColors.get(dualDstA.id),
-      "high-weight source and destination cards never share the same accent hue",
-    );
-    assert.notEqual(
-      theme.cardColors.get(dualSrcB.id),
-      theme.cardColors.get(dualDstB.id),
-      "default LAN zone color contrasts against default Destination band color",
-    );
+    for (const node of [dualSrcA, dualSrcB, dualDstA, dualDstB]) {
+      assert.equal(theme.cardColors.get(node.id), selectEndpointColors([node], true).get(node.id));
+    }
     const dualPulses = collectDatapathPulses(
       dualLayout,
       computeHighlightedSubgraph(dualLayout, {}),
@@ -5305,19 +5303,18 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
       }),
     );
     const dnatMap = new Map([[dnatWanPeer.id, ":443 -> 10.0.0.2:443"]]);
-    const wanGroupLayout = computeTopologyLayout(
-      {
-        nodes: [headWanPeer, dnatWanPeer, ...cnLongTailWan, ...tinyLongTailWan, nas, outDirect, dstOne],
-        edges: [
-          ...[headWanPeer, dnatWanPeer, ...cnLongTailWan, ...tinyLongTailWan].map(p =>
-            makeEdge(p.id, nas.id, { direction: "inbound", verdict: "direct" }),
-          ),
-          makeEdge(nas.id, outDirect.id),
-          makeEdge(outDirect.id, dstOne.id),
-        ],
-      },
-      { availableWidth: 1600, availableHeight: 960, dnatBadgesByNodeId: dnatMap },
-    );
+    const otherHeads = [188, 189].map(i => ({ ...headWanPeer, id: `in:wan:pppoe-wan/198.51.100.${i}`, label: `198.51.100.${i}` }));
+    const allPeers = [headWanPeer, dnatWanPeer, ...otherHeads, ...cnLongTailWan, ...tinyLongTailWan];
+    const wanSnapshot = {
+      nodes: [...allPeers, nas, outDirect, dstOne],
+      edges: [
+        ...allPeers.map(p => makeEdge(p.id, nas.id, { direction: "inbound", verdict: "direct" })),
+        makeEdge(nas.id, outDirect.id), makeEdge(outDirect.id, dstOne.id),
+      ],
+    };
+    const roomy = computeTopologyLayout(wanSnapshot, { availableWidth: 1600, availableHeight: 960, dnatBadgesByNodeId: dnatMap });
+    assert.ok(allPeers.every(peer => roomy.nodeById.has(peer.id)), "even low-traffic inbound peers keep their cards when the zone has room");
+    const wanGroupLayout = computeTopologyLayout(wanSnapshot, { availableWidth: 1100, availableHeight: 500, dnatBadgesByNodeId: dnatMap });
     assert.ok(wanGroupLayout.nodeById.has(headWanPeer.id), "high-weight head WAN peer stays individual");
     assert.ok(wanGroupLayout.nodeById.has(dnatWanPeer.id), "DNAT-protected WAN peer is NEVER folded into in:ipgroup");
     const cnInBucket = wanGroupLayout.nodeById.get("in:ipgroup:pppoe-wan:CN");
@@ -5382,6 +5379,29 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
       has_domain: false,
     });
     assert.equal(layout.nodeById.get("collapsed:destination")?.node.collapsed_count, 2);
+  });
+
+  it("fills WAN slots with ranked peers before grouping the tail and preserves the server overflow separately", () => {
+    const peers = Array.from({ length: 43 }, (_, i) => {
+      const ip = `203.0.113.${i + 1}`;
+      return makeNode(`in:wan:wan0/${ip}`, "source", "inbound", ip, {
+        origin: "wan", interface: "wan0", direction: "inbound", geo: { country_code: "CN" },
+        total_flows: 1, upload_bytes: 60, download_bytes: 90, upload_rate_bps: 2,
+        download_rate_bps: i < 8 ? 20_000 - i : 6,
+      });
+    });
+    const tail = makeNode("collapsed:inbound", "source", "collapsed", "+207 more", { direction: "inbound", collapsed_count: 207 });
+    const nas = makeNode("src:ip:192.168.1.42", "source", "device", "NAS");
+    const layout = computeTopologyLayout({
+      nodes: [...peers, tail, nas],
+      edges: [...peers, tail].map(n => makeEdge(n.id, nas.id, { direction: "inbound" })),
+    }, { availableWidth: 1440, availableHeight: 900 });
+    const shown = peers.filter(peer => layout.nodeById.has(peer.id));
+    assert.equal(shown.length, 14, "eight busy peers and six quieter peers fill the individual slots");
+    const grouped = layout.nodeById.get("in:ipgroup:wan0:CN");
+    assert.equal(grouped?.node.collapsed_count, 29);
+    assert.deepEqual(new Set([...shown.map(p => p.id), ...(grouped?.collapsedIds ?? [])]), new Set(peers.map(p => p.id)));
+    assert.equal(layout.nodeById.get(tail.id)?.node.collapsed_count, 207);
   });
 
   it("caps WAN cards even when every peer has a DNAT badge", () => {

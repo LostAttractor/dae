@@ -14,7 +14,6 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { floating } from "../ui.ts";
-import { allocateEndpointSlots, endpointColor } from "./destination-color.ts";
 import { normalizeFilter } from "./filter.ts";
 import { collectCardRoutes } from "./topology-card-routes.ts";
 import { HubbleServiceCard, ZoneGroupFrameSvg } from "./topology-cards.tsx";
@@ -1174,36 +1173,18 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     () => collectTopologyPulses(layout, highlight, style => visualStyleColor(style, palette), spotlightArcs),
     [layout, highlight, palette, spotlightArcs],
   );
-  const previousSlots = useRef<ReadonlyMap<string, number>>(new Map());
-  const slots = useMemo(() => {
+  const previousTheme = useRef<ReturnType<typeof resolveCardThemeColors>>(undefined);
+  const cardTheme = useMemo(() => {
     const sampled = new Set<string>();
     for (const sample of pulseSamples) if (sample.destinationId) sampled.add(sample.destinationId);
-    return allocateEndpointSlots(
-      layout.nodes.map(item => item.node),
-      trackedEndpointIds,
-      sampled,
-      previousSlots.current,
-    );
-  }, [layout.nodes, trackedEndpointIds, pulseSamples]);
+    return resolveCardThemeColors(layout, isDark, previousTheme.current, trackedEndpointIds, sampled);
+  }, [layout, isDark, trackedEndpointIds, pulseSamples]);
   useEffect(() => {
-    if (!highlight.active && trackedEndpointIds.size === 0) previousSlots.current = slots;
-  }, [slots, highlight.active, trackedEndpointIds]);
-  const previousThemeSlots = useRef<ReadonlyMap<string, number>>(new Map());
-  const cardTheme = useMemo(() => {
-    const epColors = new Map<string, string>();
-    for (const id of slots.keys()) {
-      const c = endpointColor(slots, id, isDark);
-      if (c) epColors.set(id, c);
-    }
-    return resolveCardThemeColors(layout, isDark, previousThemeSlots.current, trackedEndpointIds, epColors);
-  }, [layout, isDark, trackedEndpointIds, slots]);
-  useEffect(() => {
-    if (!highlight.active && trackedEndpointIds.size === 0) {
-      previousThemeSlots.current = cardTheme.highWeightSlots;
-    }
-  }, [cardTheme.highWeightSlots, highlight.active, trackedEndpointIds]);
+    if (!highlight.active && !trackedEndpointIds.size) previousTheme.current = cardTheme;
+  }, [cardTheme, highlight.active, trackedEndpointIds]);
 
-  const pulseDescriptors = useMemo(() => colorTopologyPulses(pulseSamples, slots, isDark), [pulseSamples, slots, isDark]);
+  const { endpointColors } = cardTheme;
+  const pulseDescriptors = useMemo(() => colorTopologyPulses(pulseSamples, endpointColors), [pulseSamples, endpointColors]);
   const datapathPulses = useMemo(
     () =>
       collectDatapathPulses(
@@ -1217,8 +1198,8 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     [layout, highlight, palette.upload, palette.download, palette.block, spotlightArcs, cardTheme],
   );
   const tracedEndpoint = (item: LayoutEdge) => {
-    if (item.targetNode.node.column === "destination" && slots.has(item.edge.target)) return item.edge.target;
-    if (item.sourceNode.node.column === "source" && trackedEndpointIds.has(item.edge.source) && slots.has(item.edge.source)) {
+    if (item.targetNode.node.column === "destination" && endpointColors.has(item.edge.target)) return item.edge.target;
+    if (item.sourceNode.node.column === "source" && trackedEndpointIds.has(item.edge.source) && endpointColors.has(item.edge.source)) {
       return item.edge.source;
     }
   };
@@ -2205,7 +2186,6 @@ export const TopologyCanvas = memo(function TopologyCanvas({
           ? "#475569"
           : "#64748b"
         : cardTheme.cardColors.get(id) ??
-          endpointColor(slots, id, isDark) ??
           (item.node.kind === "block"
             ? palette.block
             : item.node.kind === "direct"
@@ -2239,7 +2219,6 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     activeFilterNodeIds,
     highlight,
     cardTheme,
-    slots,
     isDark,
     palette,
   ]);
@@ -2566,7 +2545,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                     isElevated && highlight.nodeIds.has(item.edge.target) && style !== "block"
                       ? tracedEndpoint(item)
                       : undefined;
-                  const traceColor = endpointId && endpointColor(slots, endpointId, isDark);
+                  const traceColor = endpointId && endpointColors.get(endpointId);
                   const thicknessNorm = Math.max(0, Math.min(1, (item.thickness - 1.5) / 8.0));
                   const restingOpacity = summaryBranch ? 0.46 : 0.42 + thicknessNorm * 0.14;
                   const baseOpacity = isFocused
@@ -2785,7 +2764,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                     key={item.node.id}
                     item={item}
                     routes={cardRoutes.get(item.node.id)}
-                    identityColor={endpointColor(slots, item.node.id, isDark)}
+                    identityColor={endpointColors.get(item.node.id)}
                     themeColor={cardTheme.cardColors.get(item.node.id)}
                     isHighWeight={cardTheme.highWeightIds.has(item.node.id)}
                     palette={palette}
@@ -2824,7 +2803,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                   const style = classifyEdgeVisualStyle(item.edge);
                   const semanticColor = visualStyleColor(style, palette);
                   const endpointId = style !== "block" ? tracedEndpoint(item) : undefined;
-                  const traceColor = endpointId && endpointColor(slots, endpointId, isDark);
+                  const traceColor = endpointId && endpointColors.get(endpointId);
                   return (
                     <g key={item.edge.id} data-spotlight-arc={item.edge.id}>
                       <path
@@ -3095,7 +3074,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
             <NodeTooltipContent
               item={hover.node}
               routes={cardRoutes.get(hover.node.node.id)}
-              identityColor={endpointColor(slots, hover.node.node.id, isDark)}
+              identityColor={endpointColors.get(hover.node.node.id)}
             />
           )}
           {hover.kind === "edge" && hover.edge && <EdgeTooltipContent item={hover.edge} />}

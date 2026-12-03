@@ -53,7 +53,7 @@ export interface TopologyPlacementCache {
     local: GridColLatch;
     wan: GridColLatch;
   };
-  /** Latched Col 0 Inbound WAN per-interface vertical slot budget (`6/8/12/16/20/24`) cooled via SHRINK_COOLDOWN_TICKS. */
+  /** Latched per-interface WAN slot budget with a shrink cooldown. */
   wanBudget?: {
     availableWidth: number;
     slots: number;

@@ -161,7 +161,6 @@ export function visualStyleColor(style: EdgeVisualStyle, palette: ThemePalette):
 }
 
 export {
-  HIGH_WEIGHT_ACCENT_PALETTE,
   resolveCardThemeColors,
   type CardThemeAssignment,
 } from "./topology-pulses.ts";

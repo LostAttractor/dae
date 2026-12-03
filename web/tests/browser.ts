@@ -1863,6 +1863,56 @@ try {
     window.clearTimeout = id => { if (!timers.delete(id)) clearTimer(id); };
   })()` });
 
+  await test("Live folds idle LAN devices and restores their cards when traffic resumes", async () => {
+    const mac = "02:00:00:00:00:45", printer = "02:00:00:00:00:ab";
+    fixture.knownDevices = [mac, printer].map((mac, index) => ({
+      mac, hostname: index ? "Printer" : "apple-tv", ips: [], client_sets: [], mitm_override: null,
+      active: false, active_flows: 0, upload_rate_bps: 0, download_rate_bps: 0,
+    }));
+    await page("#observe/topology");
+    const card = (id: string) => `document.querySelector('[data-node-id="src:dev:${id}"]')`;
+    const active = `${card(mac)}?.querySelector('[title="1 active flows"]')`;
+    const directory = 'document.querySelector("details[data-folded-lan-devices]")';
+    const row = (mac: string) => `${directory}?.querySelector('[data-device-address="${mac}"]')`;
+    const links = 'document.querySelector(".topology-canvas-wrap [data-edge-hit], .topology-canvas-wrap [data-trunk-hit]")';
+    await until(`${active} && ${directory}?.querySelector("summary").textContent.includes("1") && !!${links}`);
+    const accent = await js<string>(`${card(mac)}.dataset.endpointColor`);
+    assert.ok(accent);
+    assert.equal(await js(`${directory}.open`), false);
+    await js(`${directory}.querySelector("summary").click()`);
+    await until(`${row(printer)}?.checkVisibility() && ${row(printer)}.textContent.includes("Printer")`);
+    assert.ok(await js(`!${row(mac)}`));
+    const snapshot = await currentTopology();
+    const send = (seq: number, topology: TopologyResponse) => {
+      const timestamp = new Date(Date.now() + seq).toISOString();
+      observeMock.topology = { ...topology, observed_at: timestamp };
+      const event = { type: "topology", seq, timestamp, topology: observeMock.topology };
+      for (const stream of observeMock.activeStreams) stream.write(`id: ${seq}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    const deviceId = `src:dev:${mac}`;
+    send(9000, { ...snapshot, nodes: snapshot.nodes.filter(node => node.id !== deviceId),
+      edges: snapshot.edges.filter(edge => edge.source !== deviceId && edge.target !== deviceId),
+      contracted_edges: snapshot.contracted_edges?.filter(edge => edge.source !== deviceId && edge.target !== deviceId) });
+    await until(`${row(mac)} && !${card(mac)} && !!${links}`);
+    const quiet = { ...snapshot.nodes.find(node => node.id === deviceId)!, active_flows: 0, upload_rate_bps: 0, download_rate_bps: 0 };
+    send(9001, { ...snapshot, nodes: [quiet, { ...quiet, id: "collapsed:source", kind: "collapsed", active_flows: 1 }], edges: [], contracted_edges: [] });
+    await until(`${row(mac)} && ${directory}.querySelector("summary").textContent.includes("Other LAN devices")`);
+    const empty = { ...snapshot, nodes: [], edges: [], contracted_edges: [] };
+    send(9002, empty);
+    await until(`${directory}.querySelector("summary").textContent.includes("Idle LAN devices")`);
+    await until(`${row(mac)}?.textContent.includes("apple-tv") && ${row(printer)} && !${card(mac)} && !${links}`);
+    assert.ok(await js(`${row(mac)}.textContent.includes("${mac}")`));
+    assert.equal(await js(`document.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`), false);
+    send(9003, snapshot);
+    await until(`${active} && ${links} && !${row(mac)} && !!${row(printer)}`);
+    assert.equal(await js(`document.querySelectorAll('[data-node-id="src:dev:${mac}"]').length`), 1);
+    assert.equal(await js(`${card(mac)}.dataset.endpointColor`), accent);
+
+    observeMock.topology = empty;
+    await js('document.querySelector("#observe-filter-errors").click()');
+    await until(`location.hash.includes("err=1") && !${directory} && !${card(mac)}`);
+  });
+
   await test("Live topology holds a spotlight and its source frame across consecutive SSE snapshots", async () => {
     await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1100, deviceScaleFactor: 1, mobile: false });
     await page("#observe/topology");
@@ -6724,16 +6774,15 @@ try {
       await js('document.querySelector("#observe-traffic-tab").click()');
       await until('document.querySelector("#traffic-map-title")?.checkVisibility()');
       assert.equal(await js(`${loading}.checkVisibility()`), false);
+      const loadedDevices = 'performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === "/api/devices")';
+      assert.equal(await js(loadedDevices), false);
       await js('document.querySelector("#observe-live-tab").click()');
       await until(`${loading}.querySelector("button").checkVisibility()`);
       chunkResponse = null;
       await js(`${loading}.querySelector("button").click()`);
       await until('document.querySelector("#observe-live-workspace")?.checkVisibility()');
       assert.equal(await js('location.hash'), "#observe/topology");
-      assert.equal(await js('performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === "/api/devices")'), false);
-      await visit("overview");
-      await until('document.querySelector("#overview-device-picker-trigger")?.checkVisibility()');
-      await until('performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === "/api/devices")');
+      await until(loadedDevices);
     } finally {
       held.release.resolve();
       chunkResponse = null;

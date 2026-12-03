@@ -986,15 +986,12 @@ function isInboundWanPeerNode(node: TopologyNode): boolean {
   );
 }
 
-export const HIGH_WEIGHT_ACCENT_SLOT_COUNT = 12;
-
-/** Single source of truth for per-bucket high-weight accent promotion thresholds (shared with resolveCardThemeColors). */
-export const ACCENT_BUCKET_RULES = {
-  lan: { maxSlots: 3, minShare: 0.18, basePriority: 1 },
-  wan: { maxSlots: 2, minShare: 0.22, basePriority: 2 },
-  local: { maxSlots: 1, minShare: 0.28, basePriority: 3 },
-  destination: { maxSlots: 3, minShare: 0.16, basePriority: 1 },
-  outbound: { maxSlots: 1, minShare: 0.35, basePriority: 3 },
+const ACCENT_BUCKET_RULES = {
+  lan: { maxSlots: 3, minShare: 0.18 },
+  wan: { maxSlots: 2, minShare: 0.22 },
+  local: { maxSlots: 1, minShare: 0.28 },
+  destination: { maxSlots: 3, minShare: 0.16 },
+  outbound: { maxSlots: 1, minShare: 0.35 },
 } as const;
 
 export function nodeTrafficWeight(node: TopologyNode): number {
@@ -1011,95 +1008,57 @@ export interface ProtectedAccentOptions {
   previousAccentIds?: ReadonlySet<string>;
 }
 
-/**
- * Pre-identifies protected accent & semantic nodes BEFORE any folding, bare-IP bucketing, or Top-K truncation.
- * Mirrors `resolveCardThemeColors`'s `promoteBucket` rules (`lan`, `wan`, `local`, `destination`, `outbound`)
- * and always includes pinned, focused, DNAT-badged, MITM, and Blocked nodes so they are NEVER folded or hidden.
- */
+export function highWeightNodeIds(
+  nodes: readonly TopologyNode[],
+  previous?: ReadonlySet<string>,
+  tracked?: ReadonlySet<string>,
+): Set<string> {
+  type Bucket = keyof typeof ACCENT_BUCKET_RULES;
+  const buckets = new Map<Bucket, { id: string; weight: number }[]>();
+  for (const node of nodes) {
+    if (node.kind === "collapsed" || (node.column === "outbound" && node.kind === "block")) continue;
+    const bucket = node.column === "source" ? classifySourceZone(node) : node.column;
+    if (bucket === "policy" || bucket === "mitm") continue;
+    let entries = buckets.get(bucket);
+    if (!entries) {
+      entries = [];
+      buckets.set(bucket, entries);
+    }
+    entries.push({ id: node.id, weight: nodeTrafficWeight(node) });
+  }
+  const ids = new Set<string>();
+  for (const [bucket, entries] of buckets) {
+    const { maxSlots, minShare } = ACCENT_BUCKET_RULES[bucket];
+    entries.sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
+    const total = entries.reduce((sum, entry) => sum + entry.weight, 0);
+    let count = 0;
+    for (const { id, weight } of entries) {
+      const threshold = previous?.has(id) ? minShare * 0.6 : minShare;
+      if (!tracked?.has(id) && (entries.length < 2 || weight <= 0 || weight < total * threshold)) continue;
+      ids.add(id);
+      if (++count >= maxSlots) break;
+    }
+  }
+  return ids;
+}
+
+/** Keep busy cards and explicit inspection targets visible before folding and truncation. */
 export function identifyProtectedAccentNodes(
   nodes: readonly TopologyNode[],
   options?: ProtectedAccentOptions,
 ): Set<string> {
-  const protectedIds = new Set<string>();
-  const pinnedIds = options?.pinnedNodeIds;
-  const focusIds = options?.focusNodeIds;
-  const dnatBadges = options?.dnatBadgesByNodeId;
-  const previousAccentIds = options?.previousAccentIds;
-
-  const regularByBucket: Record<
-    "wan" | "lan" | "local" | "outbound" | "destination",
-    Array<{ id: string; weight: number }>
-  > = {
-    wan: [],
-    lan: [],
-    local: [],
-    outbound: [],
-    destination: [],
-  };
-
+  const protectedIds = highWeightNodeIds(nodes, options?.previousAccentIds);
   for (const node of nodes) {
     if (
-      pinnedIds?.has(node.id) ||
-      focusIds?.has(node.id) ||
-      dnatBadges?.has(node.id) ||
+      options?.pinnedNodeIds?.has(node.id) ||
+      options?.focusNodeIds?.has(node.id) ||
+      options?.dnatBadgesByNodeId?.has(node.id) ||
       (node.mitm_flows ?? 0) > 0 ||
       (node.blocked_flows ?? 0) > 0 ||
       node.kind === "mitm" ||
       node.kind === "block" ||
       node.column === "mitm"
-    ) {
-      protectedIds.add(node.id);
-    }
-    if (node.kind === "collapsed") continue;
-
-    if (node.column === "source") {
-      const zone = classifySourceZone(node);
-      regularByBucket[zone].push({ id: node.id, weight: nodeTrafficWeight(node) });
-    } else if (node.column === "outbound") {
-      if (node.kind !== "block") {
-        regularByBucket.outbound.push({ id: node.id, weight: nodeTrafficWeight(node) });
-      }
-    } else if (node.column === "destination") {
-      regularByBucket.destination.push({ id: node.id, weight: nodeTrafficWeight(node) });
-    }
-  }
-
-  const promoted: Array<{ id: string; priority: number; weight: number }> = [];
-  const promoteBucket = (
-    entries: Array<{ id: string; weight: number }>,
-    rule: { maxSlots: number; minShare: number; basePriority: number },
-  ) => {
-    if (entries.length === 0) return;
-    entries.sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
-    const totalW = entries.reduce((sum, e) => sum + e.weight, 0);
-    let picked = 0;
-    for (const entry of entries) {
-      if (picked >= rule.maxSlots) break;
-      const isIncumbent = Boolean(previousAccentIds?.has(entry.id));
-      const share = totalW > 0 ? entry.weight / totalW : 0;
-      const qualifies =
-        entries.length >= 2 &&
-        entry.weight > 0 &&
-        (share >= rule.minShare || (isIncumbent && share >= rule.minShare * 0.6));
-      if (!qualifies) continue;
-      promoted.push({
-        id: entry.id,
-        priority: isIncumbent ? rule.basePriority : rule.basePriority + 1,
-        weight: entry.weight,
-      });
-      picked++;
-    }
-  };
-
-  promoteBucket(regularByBucket.lan, ACCENT_BUCKET_RULES.lan);
-  promoteBucket(regularByBucket.wan, ACCENT_BUCKET_RULES.wan);
-  promoteBucket(regularByBucket.local, ACCENT_BUCKET_RULES.local);
-  promoteBucket(regularByBucket.destination, ACCENT_BUCKET_RULES.destination);
-  promoteBucket(regularByBucket.outbound, ACCENT_BUCKET_RULES.outbound);
-
-  promoted.sort((a, b) => a.priority - b.priority || b.weight - a.weight || a.id.localeCompare(b.id));
-  for (const winner of promoted.slice(0, HIGH_WEIGHT_ACCENT_SLOT_COUNT)) {
-    protectedIds.add(winner.id);
+    ) protectedIds.add(node.id);
   }
   return protectedIds;
 }
@@ -1235,51 +1194,23 @@ function selectWithTierHysteresis(
   return [...keptProtected, ...keptReserved, ...selectedUnpinned];
 }
 
-const WAN_BUDGET_TIERS = [6, 8, 12, 16, 20, 24] as const;
-
-/**
- * Computes calm, quantized Col 0 Inbound WAN per-interface card budget coupled to the right-side
- * (Outbound + Destination) vertical span so tall destination bands grant free vertical headroom
- * to WAN peers WITHOUT shrinking global `fitScale` or oscillating across minor 1-row ticks.
- */
+// Grow the WAN grid into available height, in small steps so live traffic stays readable.
 function computeHeightCoupledWanBudget(params: {
   availableWidth: number;
-  worldHeight: number;
-  estimatedRightHeight: number;
+  targetHeight: number;
   wanIfaceCount: number;
   rowGap: number;
   placementCache?: TopologyPlacementCache;
 }): number {
-  const { availableWidth, worldHeight, estimatedRightHeight, wanIfaceCount, rowGap, placementCache } = params;
+  const { availableWidth, targetHeight, wanIfaceCount, rowGap, placementCache } = params;
   const baseMinSlots = availableWidth >= 1800 ? 8 : 6;
   const ifaces = Math.max(1, wanIfaceCount);
   const rowPitch = CARD_HEIGHT_BASE + rowGap + 10;
   const frameOverhead = ZONE_FRAME_PAD_TOP + ZONE_FRAME_PAD_BOTTOM + 20;
-  // Only expand beyond baseMinSlots when the right side genuinely creates vertical headroom!
-  const rightHeadroom = Math.max(0, estimatedRightHeight);
-  const perIfaceBudgetHeight = Math.max(
-    0,
-    (rightHeadroom - (ifaces - 1) * INTER_ZONE_FRAME_GAP) / ifaces - frameOverhead,
-  );
-  const availRows = Math.floor(perIfaceBudgetHeight / rowPitch);
-  // Target column density that fits cleanly in Col 0 without bloating total width or shrinking fitScale.
-  const targetCols = availableWidth >= 1800 && availRows >= 7 ? 3 : availableWidth >= 1100 && availRows >= 5 ? 2 : 1;
-  // Reserve 1 row if a bottom `+N more` strip may appear, while keeping total WAN height <= rightHeadroom.
-  const rawSlots = availRows >= 5 ? availRows * targetCols : baseMinSlots;
-  const clamped = Math.max(baseMinSlots, Math.min(24, rawSlots));
-  // Quantize to calm discrete tiers (`6/8/12/16/20/24`) so small 1-row fluctuations never churn slots.
-  let quantized = baseMinSlots;
-  for (const tier of WAN_BUDGET_TIERS) {
-    if (tier >= baseMinSlots && tier <= clamped) quantized = tier;
-  }
-  // Never let WAN budget exceed what fits cleanly inside `max(worldHeight * 0.9, rightHeadroom)`!
-  const maxSafeHeight = Math.max(worldHeight * 0.9, rightHeadroom);
-  const maxSafeRows = Math.max(3, Math.floor(((maxSafeHeight - (ifaces - 1) * INTER_ZONE_FRAME_GAP) / ifaces - frameOverhead) / rowPitch));
-  const maxSafeSlots = Math.max(baseMinSlots, maxSafeRows * Math.max(1, targetCols));
-  while (quantized > baseMinSlots && quantized > maxSafeSlots) {
-    const prevTier = WAN_BUDGET_TIERS.filter(t => t < quantized && t >= baseMinSlots).at(-1);
-    quantized = prevTier ?? baseMinSlots;
-  }
+  const heightPerInterface = (targetHeight - (ifaces - 1) * INTER_ZONE_FRAME_GAP) / ifaces;
+  const rows = Math.floor((heightPerInterface - frameOverhead) / rowPitch);
+  const cols = availableWidth >= 1800 && rows >= 7 ? 3 : availableWidth >= 1100 && rows >= 5 ? 2 : 1;
+  const quantized = Math.max(baseMinSlots, Math.min(MAX_TOPOLOGY_COLUMN_NODES, Math.floor(rows * cols / 4) * 4));
 
   if (!placementCache) return quantized;
   const tick = placementCache.tick ?? 0;
@@ -1310,9 +1241,10 @@ function chooseAspectBalancedSourceCols(
   targetRows: number,
   availableWidth: number,
   wide3ColMinWidth: number,
+  allowWideGrid = true,
 ): number {
   if (cardCount <= 4) return 1;
-  if (cardCount > 24) {
+  if (cardCount > 24 && allowWideGrid) {
     return Math.min(6, Math.max(2, Math.ceil(Math.sqrt(cardCount * 0.65))));
   }
   const safeTargetRows = Math.max(3, targetRows);
@@ -2731,7 +2663,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
 
   const preWorldWidth = availableWidth / packingScale(availableWidth, zoomScale);
   const preWorldHeight = availableHeight / packingScale(availableWidth, zoomScale);
-  let estimatedRightHeight = 0;
+  let targetSourceHeight = preWorldHeight * 0.85;
 
   if (options.placementCache) {
     options.placementCache.tick = (options.placementCache.tick ?? 0) + 1;
@@ -3147,8 +3079,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
     };
 
     // 1c. Independent Col 0 (Inbound WAN) vs Col 1 (LAN/Local) budgeting:
-    // - Height-coupled dynamic WAN budget (`6/8/12/16/20/24` quantized & ratchet-cooled) mirrors
-    //   the natural vertical span of right-side Destinations without shrinking global `fitScale`.
+    // - The WAN grid can fill the viewport or match taller outbound/destination bands.
     // - Genuine long-tail inbound bare IPs aggregate calmly into `in:ipgroup:<iface>:<cc>` / `OTHER_PUBLIC`
     //   while strictly protecting accented/high-weight/MITM/Blocked/DNAT/pinned/head peers.
     // - Uses Tier + Hysteresis incumbency selection so live Tier-1 WAN peers IMMEDIATELY displace dead idle incumbents!
@@ -3193,7 +3124,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
       const estOutHeight =
         outRegularPre.length * (CARD_HEIGHT_BASE + rowGap) +
         Math.max(0, outRegularPre.length - 1) * 20;
-      estimatedRightHeight = Math.max(estDstHeight, estOutHeight);
+      targetSourceHeight = Math.max(targetSourceHeight, estDstHeight, estOutHeight);
 
       const wanByIface = new Map<string, TopologyNode[]>();
       const wanPreCollapsedByIface = new Map<string, TopologyNode[]>();
@@ -3235,8 +3166,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
       const allWanIfaces = new Set([...wanByIface.keys(), ...wanPreCollapsedByIface.keys()]);
       const maxWanPerIface = computeHeightCoupledWanBudget({
         availableWidth,
-        worldHeight: preWorldHeight,
-        estimatedRightHeight,
+        targetHeight: targetSourceHeight,
         wanIfaceCount: allWanIfaces.size,
         rowGap,
         placementCache: options.placementCache,
@@ -3252,7 +3182,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
         const preCollapsed = wanPreCollapsedByIface.get(iface) ?? [];
 
         // 1c-i. Genuine Long-Tail Inbound Bare-IP Aggregation (`in:ipgroup:<iface>:<cc>` / `OTHER_PUBLIC`):
-        if (!expandedColumns.has("source") && members.length >= 3) {
+        if (!expandedColumns.has("source") && members.length + preCollapsed.length > maxWanPerIface && members.length >= 3) {
           let wanRateSum = 0;
           let wanBytesSum = 0;
           for (const m of members) {
@@ -3273,8 +3203,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
               keptDirectWan.push(m);
             }
           }
-          const overflowWan = members.length > maxWanPerIface || preCollapsed.length > 0;
-          if (longTailWan.length >= 3 || (overflowWan && longTailWan.length >= 2)) {
+          if (longTailWan.length >= 2) {
             const byCountry = new Map<string, { cc?: string; members: TopologyNode[] }>();
             for (const m of longTailWan) {
               const cc = extractCountryCode(m);
@@ -3288,8 +3217,6 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
             }
             const mergedWanGroups: Array<{
               cc?: string;
-              isOtherPublic?: boolean;
-              countryCount?: number;
               members: TopologyNode[];
             }> = [];
             const tinyCountries: Array<{ cc: string; members: TopologyNode[] }> = [];
@@ -3317,11 +3244,8 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
               ...tinyCountries.flatMap(t => t.members),
               ...unknownCountryMembers,
             ];
-            if (combinedOtherMembers.length >= 3 || (overflowWan && combinedOtherMembers.length >= 2)) {
+            if (combinedOtherMembers.length >= 2) {
               mergedWanGroups.push({
-                cc: undefined,
-                isOtherPublic: true,
-                countryCount: tinyCountries.length + (unknownCountryMembers.length > 0 ? 1 : 0),
                 members: combinedOtherMembers,
               });
             } else {
@@ -3330,16 +3254,28 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
 
             if (mergedWanGroups.length > 0) {
               const nextMembers: TopologyNode[] = [...keptDirectWan];
+              // Reserve a card per country group and show individual peers in every remaining slot.
+              const freeSlots = maxWanPerIface - preCollapsed.length - keptDirectWan.length - mergedWanGroups.length;
+              if (freeSlots > 0) {
+                const candidates = mergedWanGroups.flatMap(g => g.members.toSorted(compareNodesByActivity).slice(0, -1));
+                const visible = selectWithTierHysteresis(candidates.sort(compareNodesByActivity), freeSlots, frozenRank, pinnedNodeIds, protectedAccentIds);
+                const visibleIds = new Set(visible.map(n => n.id));
+                nextMembers.push(...visible);
+                for (const g of mergedWanGroups) g.members = g.members.filter(n => !visibleIds.has(n.id));
+              }
               for (const g of mergedWanGroups) {
+                if (g.members.length === 1) {
+                  nextMembers.push(g.members[0]!);
+                  continue;
+                }
                 const bucketId = `in:ipgroup:${iface}:${g.cc ?? "OTHER_PUBLIC"}`;
                 const bucketLabel = g.cc
                   ? `${g.cc} · Inbound IPs (${g.members.length})`
                   : `Other · Inbound IPs (${g.members.length})`;
+                const regions = g.cc ? 1 : new Set(g.members.map(extractCountryCode)).size;
                 const bucketSublabel = g.cc
-                  ? `${g.members.length} long-tail IP${g.members.length === 1 ? "" : "s"}`
-                  : `${Math.max(1, g.countryCount ?? 1)} ${
-                      (g.countryCount ?? 1) === 1 ? "region" : "regions"
-                    } · ${g.members.length} IPs`;
+                  ? `${g.members.length} long-tail IPs`
+                  : `${regions} ${regions === 1 ? "region" : "regions"} · ${g.members.length} IPs`;
                 const bucketNode: TopologyNode = {
                   id: bucketId,
                   column: "source",
@@ -3397,7 +3333,7 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
         const keepCount = Math.max(1, maxWanPerIface - 1);
         const pinCount = members.filter(n => pinnedNodeIds.has(n.id)).length;
         const wanIpBuckets = sortedByActivity.filter(
-          n => n.id.startsWith("in:ipgroup:") && (n.collapsed_count ?? 0) >= 3 && !protectedAccentIds.has(n.id),
+          n => n.id.startsWith("in:ipgroup:") && (n.collapsed_count ?? 0) >= 3 && computeNodePriorityTier(n) > 0 && !protectedAccentIds.has(n.id),
         );
         const reservedWanBuckets = keepCount >= 6 ? wanIpBuckets.slice(0, 2) : [];
         const keptWan = selectWithTierHysteresis(
@@ -3878,15 +3814,14 @@ function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayout
 
   const worldWidth = availableWidth / packingScale(availableWidth, zoomScale);
   const worldHeight = availableHeight / packingScale(availableWidth, zoomScale);
-  const targetRightHeight = Math.max(worldHeight * 0.85, estimatedRightHeight);
   const sourceRowPitch = CARD_HEIGHT_BASE + rowGap + 10;
-  const targetWanRows = Math.max(4, Math.floor((targetRightHeight - 80) / sourceRowPitch));
+  const targetWanRows = Math.max(4, Math.floor((targetSourceHeight - 80) / sourceRowPitch));
   const estLocalRows = localNodes.length > 0 ? Math.min(4, Math.ceil(localNodes.length / 2)) + 1 : 0;
   const targetLanRows = Math.max(4, targetWanRows - estLocalRows);
 
   const rawMaxLanCols = chooseAspectBalancedSourceCols(lanNodes.length, targetLanRows, availableWidth, 1400);
   const rawMaxLocalCols = chooseAspectBalancedSourceCols(localNodes.length, Math.max(4, Math.floor(targetWanRows * 0.45)), availableWidth, 1600);
-  const rawMaxWanCols = chooseAspectBalancedSourceCols(wanNodes.length, targetWanRows, availableWidth, 1600);
+  const rawMaxWanCols = chooseAspectBalancedSourceCols(wanNodes.length, targetWanRows, availableWidth, 1600, expandedColumns.has("source"));
   let maxLanCols = rawMaxLanCols;
   let maxLocalCols = rawMaxLocalCols;
   let maxWanCols = rawMaxWanCols;

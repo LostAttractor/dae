@@ -114,10 +114,16 @@ and **Traffic & Map** (`#observe/traffic`). The `#observe/flows` and
   arcs communicate active throughput and pause automatically when the tab is
   hidden, when the user clicks **Pause**, or when `prefers-reduced-motion: reduce`
   is active.
-- Sources and destinations share ten distinct endpoint colors. Tracked endpoints
-  and the destinations sampled on live links have priority. Additional cards
-  use their route styling. Names and icons identify every endpoint at any density.
+- Each endpoint's canonical identity determines its light and dark accent colors.
+  Tracked endpoints, sampled destinations and high-traffic cards can display that
+  accent. Ranking and selection affect emphasis while the hue stays stable.
+  Different endpoints can share a hue. Names and icons identify each endpoint.
   The route remains visible on card borders and connector lines.
+- In the unfiltered Live graph, quiet connections stay on the map while open.
+  LAN devices with no active flows or throughput appear under **Idle LAN devices**.
+  Expanding the list shows their names and addresses from the router's device directory.
+  When a source group hides active connections, the list reads **Other LAN devices**
+  because individual activity is unknown. An active path brings its source card back.
 - Stationary arrows mark each active direction along a link. Upload arrows
   are purple and download arrows are blue. Dots travel along the center of the
   same link in both directions, with a thin outline and solid endpoint color, falling back to the route

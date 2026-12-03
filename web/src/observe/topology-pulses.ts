@@ -1,7 +1,7 @@
-import { endpointColor, endpointKey } from "./destination-color.ts";
+import { endpointKey, identityAccentColor, selectEndpointColors } from "./destination-color.ts";
 import type { TopologyNode } from "./types.ts";
 import {
-  ACCENT_BUCKET_RULES,
+  highWeightNodeIds,
   classifyEdgeVisualStyle,
   identifyProtectedAccentNodes,
   nodeTrafficWeight,
@@ -251,12 +251,12 @@ export function collectTopologyPulses(
   return pulses;
 }
 
-export function colorTopologyPulses(samples: readonly PulseDescriptor[], slots: ReadonlyMap<string, number>, isDark: boolean): PulseDescriptor[] {
+export function colorTopologyPulses(samples: readonly PulseDescriptor[], endpointColors: ReadonlyMap<string, string>): PulseDescriptor[] {
   return samples.map(sample => {
     const source = "edge" in sample.geom ? sample.geom.edge.source :
       sample.geom.kind === "zone_to_hub" && sample.geom.memberNodeIds.length === 1 ? sample.geom.memberNodeIds[0] : undefined;
     const id = sample.destinationId ?? source;
-    const color = id && endpointColor(slots, id, isDark);
+    const color = id && endpointColors.get(id);
     return color ? { ...sample, color } : sample;
   });
 }
@@ -684,61 +684,24 @@ export function collectDatapathPulses(
   return pulses;
 }
 
-/**
- * Curated high-contrast luminous accent pairs `[light, dark]` for high-weight topology cards.
- * Distinct OKLab hues ensure any two high-weight cards (e.g. a top LAN device and a top
- * destination host) carry unmistakable, contrasting packet colors along the single centerline.
- */
-export const HIGH_WEIGHT_ACCENT_PALETTE: readonly (readonly [string, string])[] = [
-  ["#0284c7", "#38bdf8"], // electric sky
-  ["#9333ea", "#c084fc"], // luminous orchid
-  ["#ea580c", "#fb923c"], // sunset coral
-  ["#059669", "#34d399"], // vivid emerald
-  ["#db2777", "#f472b6"], // radiant magenta
-  ["#ca8a04", "#facc15"], // warm gold
-  ["#0891b2", "#22d3ee"], // bright cyan
-  ["#4f46e5", "#818cf8"], // electric indigo
-  ["#65a30d", "#a3e635"], // crisp lime
-  ["#e11d48", "#fb7185"], // rose ruby
-] as const;
-
 export interface CardThemeAssignment {
-  /** Theme color for every visible node ID (used for card accent AND packet head/tail continuity). */
   cardColors: Map<string, string>;
-  /** Set of high-weight node IDs assigned their own independent luminous accent color. */
   highWeightIds: Set<string>;
-  /** Stable slot indices for high-weight cards (persist across ticks to prevent color flicker). */
-  highWeightSlots: Map<string, number>;
-  /** Default theme color per zone/group frame ID (fallback when a trunk has no single origin card). */
+  endpointColors: Map<string, string>;
   zoneColors: Map<string, string>;
 }
 
-function hashThemeKey(key: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < key.length; i++) {
-    h = Math.imul(h ^ key.charCodeAt(i), 16777619);
-  }
-  return h >>> 0;
-}
-
-/**
- * Per-Zone Default Theme Color + Stable Distinct Accent Colors for High-Weight Cards:
- * - Left-side source zones (`Inbound WAN` sky, `LAN` emerald, `Local` amber) and right-side
- *   destination bands (`proxy` indigo, `direct` coral-orange, `mitm` orchid) use contrasting hues
- *   so opposing traffic on the single centerline NEVER blends into the same color!
- * - High-weight cards in each tier receive their own independent, collision-free luminous accent
- *   color that persists across live ticks via `previousSlots`.
- */
 export function resolveCardThemeColors(
   layout: Pick<TopologyLayout, "nodes" | "groups">,
   isDark: boolean,
-  previousSlots?: ReadonlyMap<string, number>,
+  previous?: CardThemeAssignment,
   trackedIds?: ReadonlySet<string>,
-  endpointColors?: ReadonlyMap<string, string>,
+  sampledIds?: ReadonlySet<string>,
 ): CardThemeAssignment {
+  const nodes = layout.nodes.map(item => item.node);
+  const highWeightIds = highWeightNodeIds(nodes, previous?.highWeightIds, trackedIds);
+  const endpointColors = selectEndpointColors(nodes, isDark, trackedIds, sampledIds, previous?.endpointColors);
   const cardColors = new Map<string, string>();
-  const highWeightIds = new Set<string>();
-  const highWeightSlots = new Map<string, number>();
   const zoneColors = new Map<string, string>();
 
   const zoneDefaults = {
@@ -786,16 +749,7 @@ export function resolveCardThemeColors(
     }
   }
 
-  const regularByBucket: Record<"wan" | "lan" | "local" | "outbound" | "destination", Array<{ id: string; weight: number }>> = {
-    wan: [],
-    lan: [],
-    local: [],
-    outbound: [],
-    destination: [],
-  };
-
-  for (const item of layout.nodes) {
-    const { node } = item;
+  for (const node of nodes) {
     let defaultColor = zoneDefaults.destMixed;
     if (node.column === "source") {
       const gKind = nodeGroupKind.get(node.id);
@@ -817,12 +771,6 @@ export function resolveCardThemeColors(
           node.kind === "local" ||
           node.id.startsWith("src:local:"));
       defaultColor = isWan ? zoneDefaults.wan : isLocal ? zoneDefaults.local : zoneDefaults.lan;
-      if (node.kind !== "collapsed") {
-        const w = nodeTrafficWeight(node);
-        if (isWan) regularByBucket.wan.push({ id: node.id, weight: w });
-        else if (isLocal) regularByBucket.local.push({ id: node.id, weight: w });
-        else regularByBucket.lan.push({ id: node.id, weight: w });
-      }
     } else if (node.column === "policy") {
       defaultColor = zoneDefaults.policy;
     } else if (node.column === "mitm") {
@@ -832,9 +780,6 @@ export function resolveCardThemeColors(
       else if (node.id === "out:direct:userspace") defaultColor = zoneDefaults.outDirectUserspace;
       else if (node.kind === "direct") defaultColor = zoneDefaults.outDirectKernel;
       else defaultColor = zoneDefaults.outProxy;
-      if (node.kind !== "collapsed" && node.kind !== "block") {
-        regularByBucket.outbound.push({ id: node.id, weight: nodeTrafficWeight(node) });
-      }
     } else if (node.column === "destination") {
       const sem = nodeGroupSemantic.get(node.id);
       if (sem === "direct") defaultColor = zoneDefaults.destDirect;
@@ -842,109 +787,16 @@ export function resolveCardThemeColors(
       else if (sem === "block") defaultColor = zoneDefaults.destBlock;
       else if (sem === "proxy") defaultColor = zoneDefaults.destProxy;
       else defaultColor = zoneDefaults.destMixed;
-      if (node.kind !== "collapsed") {
-        regularByBucket.destination.push({ id: node.id, weight: nodeTrafficWeight(node) });
-      }
     }
-    cardColors.set(node.id, defaultColor);
-  }
-
-  const promoted: Array<{ id: string; priority: number; weight: number }> = [];
-  const promoteBucket = (
-    entries: Array<{ id: string; weight: number }>,
-    maxSlots: number,
-    minShare: number,
-    basePriority: number,
-  ) => {
-    if (entries.length === 0) return;
-    entries.sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
-    const totalW = entries.reduce((sum, e) => sum + e.weight, 0);
-    let picked = 0;
-    for (const entry of entries) {
-      if (picked >= maxSlots) break;
-      const isTracked = Boolean(trackedIds?.has(entry.id));
-      const isIncumbent = Boolean(previousSlots?.has(entry.id));
-      const share = totalW > 0 ? entry.weight / totalW : 0;
-      const qualifies =
-        isTracked ||
-        (entries.length >= 2 && entry.weight > 0 && (share >= minShare || (isIncumbent && share >= minShare * 0.6)));
-      if (!qualifies) continue;
-      promoted.push({
-        id: entry.id,
-        priority: isTracked ? 0 : isIncumbent ? basePriority : basePriority + 1,
-        weight: entry.weight,
-      });
-      picked++;
+    let accent = endpointColors.get(node.id);
+    if (!accent && highWeightIds.has(node.id)) {
+      const key = endpointKey(node);
+      accent = identityAccentColor(key ?? node.id, isDark);
+      if (key) endpointColors.set(node.id, accent);
     }
-  };
-
-  promoteBucket(
-    regularByBucket.lan,
-    ACCENT_BUCKET_RULES.lan.maxSlots,
-    ACCENT_BUCKET_RULES.lan.minShare,
-    ACCENT_BUCKET_RULES.lan.basePriority,
-  );
-  promoteBucket(
-    regularByBucket.wan,
-    ACCENT_BUCKET_RULES.wan.maxSlots,
-    ACCENT_BUCKET_RULES.wan.minShare,
-    ACCENT_BUCKET_RULES.wan.basePriority,
-  );
-  promoteBucket(
-    regularByBucket.local,
-    ACCENT_BUCKET_RULES.local.maxSlots,
-    ACCENT_BUCKET_RULES.local.minShare,
-    ACCENT_BUCKET_RULES.local.basePriority,
-  );
-  promoteBucket(
-    regularByBucket.destination,
-    ACCENT_BUCKET_RULES.destination.maxSlots,
-    ACCENT_BUCKET_RULES.destination.minShare,
-    ACCENT_BUCKET_RULES.destination.basePriority,
-  );
-  promoteBucket(
-    regularByBucket.outbound,
-    ACCENT_BUCKET_RULES.outbound.maxSlots,
-    ACCENT_BUCKET_RULES.outbound.minShare,
-    ACCENT_BUCKET_RULES.outbound.basePriority,
-  );
-
-  promoted.sort((a, b) => a.priority - b.priority || b.weight - a.weight || a.id.localeCompare(b.id));
-  const winners = promoted.slice(0, HIGH_WEIGHT_ACCENT_PALETTE.length);
-  const occupied = new Set<number>();
-
-  for (const w of winners) {
-    const prev = previousSlots?.get(w.id);
-    if (prev !== undefined && !occupied.has(prev) && prev < HIGH_WEIGHT_ACCENT_PALETTE.length) {
-      highWeightSlots.set(w.id, prev);
-      occupied.add(prev);
-    }
+    cardColors.set(node.id, accent ?? defaultColor);
   }
-  for (const w of winners) {
-    if (highWeightSlots.has(w.id)) continue;
-    let slot = hashThemeKey(w.id) % HIGH_WEIGHT_ACCENT_PALETTE.length;
-    while (occupied.has(slot)) {
-      slot = (slot + 1) % HIGH_WEIGHT_ACCENT_PALETTE.length;
-    }
-    highWeightSlots.set(w.id, slot);
-    occupied.add(slot);
-  }
-  for (const [id, slot] of highWeightSlots) {
-    const existingEndpointColor = endpointColors?.get(id);
-    const pair = HIGH_WEIGHT_ACCENT_PALETTE[slot];
-    if (!existingEndpointColor && !pair) continue;
-    cardColors.set(id, existingEndpointColor ?? pair![isDark ? 1 : 0]);
-    highWeightIds.add(id);
-  }
-  if (endpointColors) {
-    for (const [id, color] of endpointColors) {
-      if (cardColors.has(id)) {
-        cardColors.set(id, color);
-      }
-    }
-  }
-
-  return { cardColors, highWeightIds, highWeightSlots, zoneColors };
+  return { cardColors, endpointColors, highWeightIds, zoneColors };
 }
 
 const pulseRouteKeysCache = new WeakMap<object, readonly (string | undefined)[]>();

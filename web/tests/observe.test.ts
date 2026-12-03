@@ -35,6 +35,7 @@ import {
   applyDeviceSelectionToFilter,
   excludedDeviceKeysFromFilter,
   extractObservedDevices,
+  foldQuietLanSources,
   selectedDeviceKeysFromFilter,
   toggleDeviceExclusionInFilter,
 } from "../src/observe/device-helpers.ts";
@@ -1388,6 +1389,45 @@ test("ObserveStreamClient backs off exponentially on immediate HTTP 200 EOF with
     const gap2 = timestamps[2]! - timestamps[1]!;
     assert.ok(gap2 > gap1, `expected increasing backoff gap (${gap1}ms -> ${gap2}ms)`);
   }
+});
+
+test("idle LAN devices use live MAC or IP traffic before the directory sample", () => {
+  const device = { mac: "02:00:00:00:00:01", ips: ["10.0.0.1"], active: true };
+  const other = { mac: "02:00:00:00:00:02", active: false };
+  const counters = { active_flows: 0, total_flows: 4, upload_bytes: 100, download_bytes: 0,
+    upload_rate_bps: 0, download_rate_bps: 0 };
+  const source = { ...counters, column: "source" as const, kind: "device" as const, origin: "lan" as const,
+    id: `src:dev:${device.mac}`, label: "NAS" };
+  const edge = { ...counters, id: "old", source: source.id, target: "out:direct" };
+  const snapshot: TopologyResponse = { schema: 1, generation: 1, observed_at: new Date().toISOString(),
+    window: "1m", nodes: [source], edges: [edge], contracted_edges: [edge] };
+  const run = (nodes: TopologyResponse["nodes"]) =>
+    foldQuietLanSources({ ...snapshot, nodes }, [device, other], new Set());
+  const addresses = (result: ReturnType<typeof run>) => result.foldedDevices.map(row => row.address);
+  const folded = run([source]);
+  assert.deepEqual(addresses(folded), [device.mac, other.mac]);
+  assert.deepEqual(folded.topology?.nodes, []);
+  assert.deepEqual(folded.topology?.edges, []);
+  assert.deepEqual(folded.topology?.contracted_edges, []);
+  const ipSource = { ...source, id: "src:ip:10.0.0.1", label: "10.0.0.1" };
+  assert.deepEqual(addresses(run([{ ...ipSource, upload_rate_bps: 8 }])), [other.mac]);
+  assert.deepEqual(addresses(run([{ ...source, active_flows: 1 }])), [other.mac]);
+  const hidden = { ...source, id: "collapsed:source", kind: "collapsed" as const, active_flows: 1 };
+  for (const nodes of [[hidden], [source, hidden]]) {
+    const partial = run(nodes);
+    assert.equal(partial.hiddenTraffic, true);
+    assert.deepEqual(addresses(partial), [device.mac, other.mac]);
+  }
+  assert.equal(folded.hiddenTraffic, false);
+  assert.deepEqual(addresses(run([{ ...hidden, id: "collapsed:inbound" }])), [device.mac, other.mac]);
+  const shared = foldQuietLanSources({ ...snapshot, nodes: [{ ...ipSource, active_flows: 1 }] },
+    [device, { ...other, ips: device.ips }], new Set());
+  assert.deepEqual(shared.foldedDevices, []);
+  assert.equal(shared.topology?.nodes[0]?.id, ipSource.id);
+  const ipOnly = foldQuietLanSources({ ...snapshot, nodes: [ipSource] }, [], new Set([ipSource.id]));
+  assert.deepEqual(addresses(ipOnly), ["10.0.0.1"]);
+  assert.deepEqual(ipOnly.topology?.nodes, []);
+  assert.equal(foldQuietLanSources(snapshot, undefined, new Set()).topology, snapshot);
 });
 
 test("extractObservedDevices aggregates live throughput/flows sorted by activity and syncs multi-device selection", () => {
