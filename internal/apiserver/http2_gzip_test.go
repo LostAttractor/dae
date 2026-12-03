@@ -3,14 +3,17 @@
 package apiserver
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	jsonv1 "encoding/json"
 	json "encoding/json/v2"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,9 +21,10 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/component/ca"
+	"github.com/daeuniverse/dae/internal/webui"
 )
 
-func setupHTTP2TestServer(t *testing.T, opts Options) (*tls.Config, string) {
+func setupHTTP2TestServer(t *testing.T, opts Options, webDir string) (*tls.Config, string) {
 	t.Helper()
 	dir := t.TempDir()
 	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
@@ -47,21 +51,48 @@ func setupHTTP2TestServer(t *testing.T, opts Options) (*tls.Config, string) {
 	if opts.Certificates == nil {
 		opts.Certificates = &Certificates{Identity: authority.Identity(), Handler: authority.Handler()}
 	}
-	srv.Configure(NewHandler(opts), authority, t.TempDir())
+	apiHandler := NewHandler(opts)
+	var handler http.Handler = apiHandler
+	if webDir != "" {
+		handler = apiHandler.WithWeb(webui.Handler(webDir))
+	}
+	srv.Configure(handler, authority, t.TempDir())
 	return &tls.Config{RootCAs: roots}, srv.Addr().String()
 }
 
-func TestServerHTTP2ALPNAndGzipResponses(t *testing.T) {
+func TestServerHTTP2ALPNAndGzipSSEStreaming(t *testing.T) {
+	webDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(webDir, "dae-web.json"), []byte(`{"api_origin":""}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><html><body>dae panel</body></html>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	events := make(chan api.ObserveStreamEvent, 4)
+	subscribed := make(chan struct{}, 1)
+	store := &stubObserveStore{
+		subscribeFn: func(ctx context.Context, _ api.ObserveStreamRequest, _ string) (<-chan api.ObserveStreamEvent, error) {
+			select {
+			case subscribed <- struct{}{}:
+			default:
+			}
+			return events, nil
+		},
+	}
+
 	statusSnapshot := &api.StatusSnapshot{
 		Schema:  api.StatusSchemaVersion,
 		Version: "test-h2",
 	}
 	opts := Options{
 		AdminKey:      "admin-secret",
+		MoonEnabled:   true,
+		Observe:       store,
 		ResolveClient: verifiedTestLAN,
 		Status:        func() *api.StatusSnapshot { return statusSnapshot },
 	}
-	tlsCfg, addr := setupHTTP2TestServer(t, opts)
+	tlsCfg, addr := setupHTTP2TestServer(t, opts, webDir)
 
 	h2Transport := &http.Transport{
 		TLSClientConfig:    tlsCfg,
@@ -71,13 +102,30 @@ func TestServerHTTP2ALPNAndGzipResponses(t *testing.T) {
 	defer h2Transport.CloseIdleConnections()
 	client := &http.Client{Transport: h2Transport, Timeout: 5 * time.Second}
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/api/status", nil)
+	// 1. HTML shell over HTTPS negotiates HTTP/2 and uses Cache-Control: no-cache (BFCache-friendly).
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+		t.Fatalf("GET / got status=%d proto=%s, want 200 HTTP/2", resp.StatusCode, resp.Proto)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("GET / Cache-Control = %q, want no-cache", cc)
+	}
+
+	// 2. JSON API (/api/status) negotiates HTTP/2 and returns gzip-compressed response.
+	req, _ = http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/api/status", nil)
 	req.Header.Set("Accept-Encoding", "gzip, deflate")
 	req.Header.Set("Authorization", "Bearer admin-secret")
-	resp, err := client.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +157,95 @@ func TestServerHTTP2ALPNAndGzipResponses(t *testing.T) {
 		t.Fatalf("decoded /api/status invalid: err=%v parsed=%+v", err, parsedStatus)
 	}
 
-	// HTTP/1.1 fallback continues working on the same TLS listener.
+	// 3. Sensitive keylog endpoint stays uncompressed and Cache-Control: no-store.
+	req, _ = http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/api/moon/keylog", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET /api/moon/keylog got status=%d ce=%q cc=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"), resp.Header.Get("Cache-Control"))
+	}
+
+	// 4. SSE /api/moon/stream negotiates HTTP/2 + gzip and flushes each frame incrementally with zero stall.
+	streamCtx, cancelStream := context.WithCancel(t.Context())
+	defer cancelStream()
+	streamClient := &http.Client{Transport: h2Transport}
+	streamReq, _ := http.NewRequestWithContext(streamCtx, http.MethodPost, "https://"+addr+"/api/moon/stream", strings.NewReader(`{"channels":["flows"]}`))
+	streamReq.Header.Set("Content-Type", "application/json")
+	streamReq.Header.Set("Accept", "text/event-stream")
+	streamReq.Header.Set("Accept-Encoding", "gzip")
+	streamReq.Header.Set("Authorization", "Bearer admin-secret")
+	streamReq.Header.Set("X-Dae-API", "1")
+	streamResp, err := streamClient.Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusOK || streamResp.ProtoMajor != 2 || streamResp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("POST /api/moon/stream got status=%d proto=%s ce=%q", streamResp.StatusCode, streamResp.Proto, streamResp.Header.Get("Content-Encoding"))
+	}
+	select {
+	case <-subscribed:
+	case <-time.After(time.Second):
+		t.Fatal("Subscribe was not called")
+	}
+
+	streamGZR, err := gzip.NewReader(streamResp.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader(stream): %v", err)
+	}
+	defer streamGZR.Close()
+	reader := bufio.NewReader(streamGZR)
+
+	readFrame := func() string {
+		t.Helper()
+		done := make(chan string, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			var b strings.Builder
+			for {
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					errCh <- err
+					return
+				}
+				b.WriteString(line)
+				if line == "\n" {
+					done <- b.String()
+					return
+				}
+			}
+		}()
+		select {
+		case frame := <-done:
+			return frame
+		case err := <-errCh:
+			t.Fatalf("stream read failed: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for incrementally flushed gzip SSE frame")
+		}
+		return ""
+	}
+
+	// Push frame 1 and assert it arrives immediately before frame 2 is sent.
+	events <- api.ObserveStreamEvent{Seq: 1, Type: "flow_open", Timestamp: time.Now()}
+	frame1 := readFrame()
+	if !strings.Contains(frame1, "event: flow_open") || !strings.Contains(frame1, "id: 1") {
+		t.Fatalf("unexpected frame 1: %q", frame1)
+	}
+	events <- api.ObserveStreamEvent{Seq: 2, Type: "flow_close", Timestamp: time.Now()}
+	frame2 := readFrame()
+	if !strings.Contains(frame2, "event: flow_close") || !strings.Contains(frame2, "id: 2") {
+		t.Fatalf("unexpected frame 2: %q", frame2)
+	}
+	cancelStream()
+
+	// 5. HTTP/1.1 fallback continues working on the same TLS listener.
 	h1TLS := tlsCfg.Clone()
 	h1TLS.NextProtos = []string{"http/1.1"}
 	h1Transport := &http.Transport{TLSClientConfig: h1TLS, ForceAttemptHTTP2: false}
@@ -148,7 +284,7 @@ func TestCertificateChallengeOverHTTP2(t *testing.T) {
 			}
 		}),
 	}
-	tlsCfg, addr := setupHTTP2TestServer(t, opts)
+	tlsCfg, addr := setupHTTP2TestServer(t, opts, "")
 	newClient := func() *http.Client {
 		tr := &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true}
 		t.Cleanup(tr.CloseIdleConnections)

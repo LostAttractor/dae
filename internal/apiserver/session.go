@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/dae/api"
@@ -40,29 +41,55 @@ func sessionSignature(payload, host, key string) []byte {
 	_, _ = mac.Write([]byte("dae-session\x00" + host + "\x00" + payload))
 	return mac.Sum(nil)
 }
-func (s *Handler) sessionRole(token, host string) (accessRole, bool) {
+func (s *Handler) sessionRole(token, host string) (accessRole, time.Time, bool) {
 	payload, signature, ok := strings.CutLast(token, ".")
 	if !ok {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 	parts := strings.Split(payload, ".")
 	if len(parts) != 4 || parts[0] != "dae1" {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 	role := roleUser
 	if parts[1] == "admin" {
 		role = roleAdmin
 	} else if parts[1] != "user" {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 	key := s.sessionKey(role)
 	expires, err := strconv.ParseInt(parts[2], 10, 64)
 	if key == "" || err != nil || time.Now().Unix() >= expires {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 	signatureBytes, err := base64.RawURLEncoding.DecodeString(signature)
-	return role, err == nil && hmac.Equal(signatureBytes, sessionSignature(payload, host, key))
+	return role, time.Unix(expires, 0), err == nil && hmac.Equal(signatureBytes, sessionSignature(payload, host, key))
 }
+
+func (s *Handler) serveSession(w http.ResponseWriter, r *http.Request, who caller) {
+	if !apiBody(w, r, nil) {
+		return
+	}
+	admin := who.role == roleAdmin
+	result := api.SessionContext{
+		AuthMode:     who.mode,
+		AdminEnabled: admin,
+		Features:     api.SessionFeatures{Moon: admin && s.options.MoonEnabled && s.options.Observe != nil},
+	}
+	if result.Features.Moon && who.mode == "admin_key" {
+		credential := s.options.AdminKey
+		if !who.expires.IsZero() {
+			cookie, _ := r.Cookie(sessionCookieName) // verified by authorize
+			credential = cookie.Value
+		}
+		mac := hmac.New(sha256.New, []byte(observeCacheKey()))
+		_, _ = mac.Write([]byte(credential))
+		result.ObserveCacheScope = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+	writeAPI(w, result)
+}
+
+var observeCacheKey = sync.OnceValue(rand.Text)
+
 func (s *Handler) serveLogin(w http.ResponseWriter, r *http.Request, who caller) {
 	if !apiBody(w, r, nil) {
 		return

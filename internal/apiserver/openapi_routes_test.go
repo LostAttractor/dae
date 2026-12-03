@@ -38,7 +38,8 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 		return doc.Paths
 	}
 	diagnostics := read("diagnostics.json")
-	handler := NewHandler(Options{Certificates: &Certificates{}})
+	observe := read("observe.json")
+	handler := NewHandler(Options{Certificates: &Certificates{}, MoonEnabled: true})
 	policies := make(map[string]accessPolicy, len(handler.policies))
 	for pattern, policy := range handler.policies {
 		policies[strings.ReplaceAll(pattern, "...}", "}")] = policy
@@ -51,11 +52,17 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 	for path, item := range read("openapi.json") {
 		if raw, ok := item["$ref"]; ok {
 			var ref string
-			if err := json.Unmarshal(raw, &ref); err != nil || ref != "./diagnostics.json#/paths/"+strings.ReplaceAll(path, "/", "~1") || diagnostics[path] == nil {
+			escaped := strings.ReplaceAll(path, "/", "~1")
+			switch {
+			case json.Unmarshal(raw, &ref) == nil && ref == "./diagnostics.json#/paths/"+escaped && diagnostics[path] != nil:
+				item = diagnostics[path]
+				delete(diagnostics, path)
+			case json.Unmarshal(raw, &ref) == nil && ref == "./observe.json#/paths/"+escaped && observe[path] != nil:
+				item = observe[path]
+				delete(observe, path)
+			default:
 				t.Fatalf("invalid path reference for %s: %s", path, raw)
 			}
-			item = diagnostics[path]
-			delete(diagnostics, path)
 		}
 		for method, raw := range item {
 			if method == "parameters" {
@@ -128,6 +135,9 @@ func TestHandlerRoutesMatchOpenAPI(t *testing.T) {
 	}
 	if len(diagnostics) != 0 {
 		t.Errorf("unreferenced diagnostic paths: %v", slices.Sorted(maps.Keys(diagnostics)))
+	}
+	if len(observe) != 0 {
+		t.Errorf("unreferenced observe paths: %v", slices.Sorted(maps.Keys(observe)))
 	}
 
 	local := newLocalHandler(LocalServices{})

@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,20 +28,26 @@ import (
 )
 
 type Server struct {
-	raw           net.Listener
-	held          *handoff.Listener
-	binding       string
-	interfaces    *interfaceListener
-	listener      net.Listener
-	http          *http.Server
-	cancel        context.CancelFunc
-	initGate      sync.Once
-	planeRequests *semaphore.Weighted
-	mu            sync.RWMutex
-	handler       http.Handler
-	tls           *apiTLSIdentity
-	daemonMu      sync.RWMutex
-	daemonHandler *Handler
+	raw            net.Listener
+	held           *handoff.Listener
+	binding        string
+	interfaces     *interfaceListener
+	listener       net.Listener
+	http           *http.Server
+	cancel         context.CancelFunc
+	initGate       sync.Once
+	planeRequests  *semaphore.Weighted
+	mu             sync.RWMutex
+	handler        http.Handler
+	tls            *apiTLSIdentity
+	daemonMu       sync.RWMutex
+	daemonHandler  *Handler
+	observeStreams atomic.Int32
+	keylogStreams  atomic.Int32
+	streamPolicy   context.Context
+	revokeStreams  context.CancelFunc
+	streamAdminKey string
+	streamOrigins  []string
 }
 
 type tlsGenerationKey struct{}
@@ -237,6 +245,34 @@ func (s *Server) SetHandler(handler http.Handler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.handler = handler
+	if handler != nil {
+		s.updateStreamPolicy(handler, false)
+	}
+}
+
+// Embedded handlers expose the same stream authorization policy through the Web wrapper.
+func (h *Handler) observePolicy() (string, []string) {
+	if !h.options.MoonEnabled || h.options.Observe == nil {
+		return "", nil
+	}
+	return h.options.AdminKey, h.options.WebOrigins
+}
+
+func (s *Server) updateStreamPolicy(handler http.Handler, identityChanged bool) {
+	policy, ok := handler.(interface{ observePolicy() (string, []string) })
+	var key string
+	var origins []string
+	if ok {
+		key, origins = policy.observePolicy()
+	}
+	if s.streamPolicy != nil && !identityChanged && key == s.streamAdminKey && slices.Equal(origins, s.streamOrigins) {
+		return
+	}
+	if s.revokeStreams != nil {
+		s.revokeStreams()
+	}
+	s.streamPolicy, s.revokeStreams = context.WithCancel(context.Background())
+	s.streamAdminKey, s.streamOrigins = key, slices.Clone(origins)
 }
 
 // Pause drains plane requests without discarding the handler or its TLS state.
@@ -265,6 +301,7 @@ func (s *Server) Configure(handler http.Handler, authority *localca.Authority, d
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.handler = handler
+	oldTLS := s.tls
 	if authority == nil {
 		s.tls.retire()
 		s.tls = nil
@@ -272,6 +309,7 @@ func (s *Server) Configure(handler http.Handler, authority *localca.Authority, d
 		s.tls.retire()
 		s.tls = newAPITLSIdentity(authority, directory)
 	}
+	s.updateStreamPolicy(handler, oldTLS != s.tls)
 }
 
 func serveMonitoringLocked(unlock func(), handler any, w http.ResponseWriter, r *http.Request) bool {
@@ -288,6 +326,33 @@ func serveMonitoringLocked(unlock func(), handler any, w http.ResponseWriter, r 
 	unlock()
 	if target != nil {
 		target.ServeHTTP(w, r)
+	}
+	return true
+}
+
+func (s *Server) serveStreamLocked(unlock func(), handler any, w http.ResponseWriter, r *http.Request) bool {
+	streaming, ok := handler.(interface {
+		PrepareStream(http.ResponseWriter, *http.Request) (http.Handler, bool)
+	})
+	if !ok {
+		return false
+	}
+	target, matched := streaming.PrepareStream(w, r)
+	if !matched {
+		return false
+	}
+	if target != nil && !localAPISocket(r) && s.streamPolicy != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		stop := context.AfterFunc(s.streamPolicy, cancel)
+		defer stop()
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
+	unlock()
+	if target != nil {
+		ctx := context.WithValue(r.Context(), streamCounterKey{}, &s.observeStreams)
+		ctx = context.WithValue(ctx, keylogStreamCounterKey{}, &s.keylogStreams)
+		target.ServeHTTP(w, r.WithContext(ctx))
 	}
 	return true
 }
@@ -326,6 +391,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if serveMonitoringLocked(release, s.handler, w, r) {
+		return
+	}
+	if s.serveStreamLocked(release, s.handler, w, r) {
 		return
 	}
 	defer release()

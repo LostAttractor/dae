@@ -4,6 +4,7 @@ package apiserver
 
 import (
 	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"io"
 	"mime"
@@ -82,7 +83,7 @@ func requestOrigin(r *http.Request) string {
 func apiError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.MarshalWrite(w, map[string]string{"error": message})
+	_ = json.MarshalWrite(w, map[string]string{"error": message}, jsontext.AllowInvalidUTF8(true))
 }
 
 // A nil destination requires an empty body (membership changes and deletes).
@@ -146,7 +147,7 @@ func writeAPI(w http.ResponseWriter, value any) {
 func writeAPIStatus(w http.ResponseWriter, value any, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.MarshalWrite(w, value, jsonv1.FormatDurationAsNano(true))
+	_ = json.MarshalWrite(w, value, jsonv1.FormatDurationAsNano(true), jsontext.AllowInvalidUTF8(true))
 }
 
 func apiSaveError(w http.ResponseWriter, err error) {

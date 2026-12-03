@@ -766,6 +766,9 @@
         ],
         "type": "object"
       },
+      "ObserveStreamEvent": {
+        "$ref": "./observe.json#/components/schemas/ObserveStreamEvent"
+      },
       "Operation": {
         "type": "object",
         "properties": {
@@ -1580,6 +1583,150 @@
         ],
         "type": "object"
       },
+      "TrafficSeriesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "window": {
+            "enum": [
+              "1m",
+              "15m",
+              "1h",
+              "24h"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TrafficSeriesPoint": {
+        "properties": {
+          "active_connections": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "direct_download_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "direct_upload_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "download_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incomplete": {
+            "type": "boolean"
+          },
+          "proxy_download_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proxy_upload_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "upload_bps": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "timestamp",
+          "upload_bps",
+          "download_bps",
+          "direct_upload_bps",
+          "direct_download_bps",
+          "proxy_upload_bps",
+          "proxy_download_bps",
+          "active_connections"
+        ],
+        "type": "object"
+      },
+      "TrafficSeriesResponse": {
+        "properties": {
+          "active_connections": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "download_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "download_rate_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "peak_download_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peak_upload_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema": {
+            "const": 1,
+            "type": "integer"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/TrafficSeriesPoint"
+            },
+            "type": "array"
+          },
+          "step_seconds": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "total_connections": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "upload_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upload_rate_bps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "enum": [
+              "1m",
+              "15m",
+              "1h",
+              "24h"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "window",
+          "step_seconds",
+          "observed_at",
+          "upload_bytes",
+          "download_bytes",
+          "upload_rate_bps",
+          "download_rate_bps",
+          "peak_upload_bps",
+          "peak_download_bps",
+          "active_connections",
+          "total_connections",
+          "series"
+        ],
+        "type": "object"
+      },
       "ResourceRef": {
         "properties": {
           "owner_id": {
@@ -1746,6 +1893,46 @@
         ],
         "type": "object"
       },
+      "SessionContext": {
+        "type": "object",
+        "properties": {
+          "observe_cache_scope": {
+            "type": "string",
+            "description": "Opaque observation-cache scope for this authenticated administrator browser session and daemon process."
+          },
+          "auth_mode": {
+            "type": "string",
+            "enum": [
+              "user_key",
+              "admin_key",
+              "lan",
+              "unix"
+            ]
+          },
+          "admin_enabled": {
+            "type": "boolean"
+          },
+          "features": {
+            "$ref": "#/components/schemas/SessionFeatures"
+          }
+        },
+        "required": [
+          "auth_mode",
+          "admin_enabled",
+          "features"
+        ]
+      },
+      "SessionFeatures": {
+        "type": "object",
+        "properties": {
+          "moon": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "moon"
+        ]
+      },
       "Session": {
         "type": "object",
         "properties": {
@@ -1817,11 +2004,74 @@
     "/api/clients/{name}/members/{mac}": {
       "$ref": "./diagnostics.json#/paths/~1api~1clients~1{name}~1members~1{mac}"
     },
+    "/api/devices": {
+      "$ref": "./diagnostics.json#/paths/~1api~1devices"
+    },
     "/api/devices/{mac}": {
       "$ref": "./diagnostics.json#/paths/~1api~1devices~1{mac}"
     },
     "/api/devices/{mac}/mitm": {
       "$ref": "./diagnostics.json#/paths/~1api~1devices~1{mac}~1mitm"
+    },
+    "/api/moon/capabilities": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1capabilities"
+    },
+    "/api/moon/settings": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1settings"
+    },
+    "/api/moon/stream": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1stream"
+    },
+    "/api/moon/flows": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1flows"
+    },
+    "/api/moon/flows/query": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1flows~1query"
+    },
+    "/api/moon/flows/export": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1flows~1export"
+    },
+    "/api/moon/flows/{id}": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1flows~1{id}"
+    },
+    "/api/moon/flows/{id}/explain": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1flows~1{id}~1explain"
+    },
+    "/api/moon/stats": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1stats"
+    },
+    "/api/moon/topology": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1topology"
+    },
+    "/api/moon/l7": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1l7"
+    },
+    "/api/moon/l7/query": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1l7~1query"
+    },
+    "/api/moon/l7/export": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1l7~1export"
+    },
+    "/api/moon/l7/{id}": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1l7~1{id}"
+    },
+    "/api/moon/l7/{id}/body": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1l7~1{id}~1body"
+    },
+    "/api/moon/dns/query": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1dns~1query"
+    },
+    "/api/moon/inspect": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1inspect"
+    },
+    "/api/moon/keylog": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1keylog"
+    },
+    "/api/moon/keylog/export": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1keylog~1export"
+    },
+    "/api/moon/keylog/stream": {
+      "$ref": "./observe.json#/paths/~1api~1moon~1keylog~1stream"
     },
     "/api/certificate/tests": {
       "post": {
@@ -1982,6 +2232,60 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DeviceStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          },
+          {}
+        ],
+        "x-dae-access": "user",
+        "x-dae-connection": "device"
+      }
+    },
+    "/api/device/traffic/series": {
+      "post": {
+        "operationId": "getDeviceTrafficSeries",
+        "summary": "Read the direct LAN caller's multi-window traffic rate series",
+        "description": "Strictly scoped to the requesting LAN device's verified MAC address. Supports rolling 1m, 15m, 1h, and 24h windows with zero cross-device or flow PII.",
+        "parameters": [
+          {
+            "name": "X-Dae-API",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrafficSeriesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficSeriesResponse"
                 }
               }
             }
@@ -2750,6 +3054,36 @@
       }
     },
     "/api/session": {
+      "get": {
+        "operationId": "getSessionContext",
+        "summary": "Read the current management identity and available features",
+        "description": "The caller may authenticate with a key, a browser session, verified LAN access when configured, or Unix socket permissions. Feature flags report which optional APIs this caller can use. The response contains no credentials.",
+        "responses": {
+          "200": {
+            "description": "Current management identity and available features",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionContext"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          },
+          {}
+        ],
+        "x-dae-access": "user"
+      },
       "put": {
         "operationId": "login",
         "summary": "Create a browser session",
@@ -2845,6 +3179,59 @@
           {}
         ],
         "summary": "Read the runtime snapshot",
+        "x-dae-access": "user"
+      }
+    },
+    "/api/traffic/series": {
+      "post": {
+        "operationId": "getTrafficSeries",
+        "summary": "Read the process-wide multi-window traffic rate series",
+        "description": "Unix uses local socket permissions. TCP requires user or administrator credentials over HTTPS, or explicitly enabled anonymous verified LAN access. Supports rolling 1m, 15m, 1h, and 24h windows.",
+        "parameters": [
+          {
+            "name": "X-Dae-API",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrafficSeriesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficSeriesResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          },
+          {}
+        ],
         "x-dae-access": "user"
       }
     },

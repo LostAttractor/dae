@@ -95,7 +95,7 @@ func acceptsGzip(r *http.Request) bool {
 	if r == nil || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return false
 	}
-	if r.Header.Get("Range") != "" {
+	if r.Header.Get("Range") != "" || strings.HasPrefix(r.URL.Path, "/api/moon/keylog") {
 		return false
 	}
 	gzQ, idQ := httpencoding.Qualities(r.Header)

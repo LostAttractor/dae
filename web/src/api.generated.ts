@@ -643,6 +643,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/device/traffic/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the direct LAN caller's multi-window traffic rate series
+         * @description Strictly scoped to the requesting LAN device's verified MAC address. Supports rolling 1m, 15m, 1h, and 24h windows with zero cross-device or flow PII.
+         */
+        post: operations["getDeviceTrafficSeries"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List known LAN devices
+         * @description Management authorization required. Aggregates configured client-set members, saved MITM overrides, kernel LAN neighbors, and live Observe devices when attached.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Known LAN devices */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["KnownDevices"];
+                    };
+                };
+                default: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/devices/{mac}": {
         parameters: {
             query?: never;
@@ -820,6 +880,430 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/moon/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read active observability capabilities and runtime telemetry toggles
+         * @description Administrator access required. Reports GeoIP metadata, kernel telemetry support, permission and current activation, configured flow history capacity, Inspect state and TLS keylog state. Reading capabilities does not start collection.
+         */
+        get: operations["getObserveCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/dns/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query recently observed DNS queries and answers
+         * @description Administrator access and X-Dae-API: 1 required. Queries the bounded in-memory DNS query ring buffer with structured filters and cursor pagination (zero URL query parameters).
+         */
+        post: operations["queryObserveDNS"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/flows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Clear completed flow history and observed DNS records
+         * @description Administrator access, X-Dae-API: 1, and an empty request body required. Clears completed flows in the history ring and retained DNS records without disturbing active connections.
+         */
+        delete: operations["clearObserveFlows"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/flows/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed flow identifier. */
+                id: components["parameters"]["FlowID"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read a single flow with rule attribution, GeoIP metadata, and linked L7 summaries
+         * @description Administrator access required. Returns 404 if the flow ID has been evicted or does not exist.
+         */
+        get: operations["getObserveFlow"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/flows/{id}/explain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed flow identifier. */
+                id: components["parameters"]["FlowID"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replay an observed flow against the current routing policy alongside its original matched rule
+         * @description Administrator access and X-Dae-API: 1 required. Replays the flow's captured tuple, identity, SNI/HTTP, and DNS evidence into the current Explain engine, returning the historical rule, drift status, full ExplainResponse, and any recorded L7 plugin steps.
+         */
+        post: operations["explainObserveFlow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/flows/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export filtered flows as JSONL or CSV
+         * @description Administrator access and X-Dae-API: 1 required. Exports matching active and retained completed flows in NDJSON (default) or CSV format.
+         */
+        post: operations["exportObserveFlows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/flows/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query active and recently completed flows
+         * @description Administrator access and X-Dae-API: 1 required. Filters active flows and the bounded completed-flow ring buffer using structured fields and/or an optional routing-style predicate expression.
+         */
+        post: operations["queryObserveFlows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read current MITM L7 inspection scope and buffer budget status
+         * @description Administrator access required.
+         */
+        get: operations["getObserveInspect"];
+        /**
+         * Dynamically update MITM L7 inspection scope and body capture settings
+         * @description Administrator access and X-Dae-API: 1 required. Updates the supplied fields atomically without reloading the control plane. An enabled scope needs an allow rule.
+         */
+        put: operations["updateObserveInspect"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/keylog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read TLS keylog capture state, enabled legs, and ring buffer usage
+         * @description Administrator access required. Never exposes secret key material.
+         */
+        get: operations["getObserveKeylog"];
+        /**
+         * Enable, disable, or update captured TLS legs for the keylog manager
+         * @description Administrator access and X-Dae-API: 1 required. Takes effect immediately on subsequent TLS handshakes without rebuilding proxy dialers.
+         */
+        put: operations["updateObserveKeylog"];
+        post?: never;
+        /**
+         * Zero and clear all buffered TLS secrets in the in-memory keylog ring
+         * @description Administrator access, X-Dae-API: 1, and an empty request body required.
+         */
+        delete: operations["clearObserveKeylog"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/keylog/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export buffered TLS handshakes in NSS Key Log format
+         * @description Administrator access and X-Dae-API: 1 required. Accepts optional JSON filters (flow_id, conn_id, client_random, legs, since) with zero URL query parameters. Responds with Cache-Control: no-store and Content-Disposition: attachment; filename="dae-sslkeylog.txt".
+         */
+        post: operations["exportObserveKeylog"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/keylog/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stream live NSS TLS keylog lines for real-time Wireshark decryption
+         * @description Administrator access and X-Dae-API: 1 required. Streams buffered and live NSS TLS keylog lines over Server-Sent Events (default, with epoch-scoped Last-Event-ID '<epoch>:<seq>' resume) or raw text/plain NSS lines when Accept: text/plain is sent. Read-only by default; when auto_enable is true, acquires a daemon-managed capture lease that keeps requested legs enabled while active and restores base configuration cleanly on disconnect without clobbering concurrent admin edits. Survives configuration reloads.
+         */
+        post: operations["streamObserveKeylog"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/l7": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Clear captured L7 HTTP, WebSocket, and gRPC exchanges
+         * @description Administrator access, X-Dae-API: 1, and an empty request body required. Releases all retained L7 exchanges and body buffers.
+         */
+        delete: operations["clearObserveL7"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/l7/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed L7 exchange identifier. */
+                id: components["parameters"]["ExchangeID"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read detailed headers, timings, plugin mutations, and WS/gRPC metadata for an L7 exchange
+         * @description Administrator access required.
+         */
+        get: operations["getObserveL7Exchange"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/l7/{id}/body": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed L7 exchange identifier. */
+                id: components["parameters"]["ExchangeID"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read lazily decoded request and response bodies captured for an L7 exchange
+         * @description Administrator access required. Decompresses captured wire bytes on demand with bounded output limits.
+         */
+        get: operations["getObserveL7Body"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/l7/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export captured L7 exchanges as HAR 1.2 or JSONL
+         * @description Administrator access and X-Dae-API: 1 required. Exports matching captured L7 exchanges as HAR 1.2 (default) or NDJSON, optionally including lazily decompressed bodies while preserving header redaction.
+         */
+        post: operations["exportObserveL7"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/l7/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query captured L7 HTTP, WebSocket, and gRPC exchanges
+         * @description Administrator access and X-Dae-API: 1 required. Queries the bounded in-memory L7 exchange ring.
+         */
+        post: operations["queryObserveL7"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update runtime observability toggles such as kernel flow telemetry
+         * @description Administrator access and X-Dae-API: 1 required. Changes permission for eBPF flow telemetry without reloading the control plane. With zero history, kernel telemetry runs only while an eligible flow, topology or stats subscriber is connected.
+         */
+        put: operations["updateObserveSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read multi-window traffic time-series, GeoIP breakdown, node locations, and top-K tables
+         * @description Administrator access and X-Dae-API: 1 required. Supports 1m, 15m, 1h, 24h, and all windows with optional FlowFilter scoping.
+         */
+        post: operations["getObserveStats"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stream live flows, topology, stats, DNS and L7 metadata over Server-Sent Events
+         * @description Administrator access and X-Dae-API: 1 required. Accepts a JSON filter and channel subscription body (zero URL query parameters) and responds with text/event-stream frames whose data payload is an ObserveStreamEvent JSON object. Survives configuration reloads. Reconnecting starts a new live subscription. With zero history, flows, stats and topology subscribers share collection until the last disconnects. DNS and L7 metadata subscriptions are independent. Ordinary frames carry summaries. Captured bodies and TLS secrets use separate administrator endpoints. Retained records can be queried when explicit retention or scoped Inspect provides them.
+         */
+        post: operations["streamObserve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/moon/topology": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the live traffic topology graph snapshot
+         * @description Administrator access and X-Dae-API: 1 required. Returns a topology DAG (source -> policy -> [mitm] -> outbound -> destination) computed from active and recent flows.
+         */
+        post: operations["getObserveTopology"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/operations": {
         parameters: {
             query?: never;
@@ -991,7 +1475,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Read the current management identity and available features
+         * @description The caller may authenticate with a key, a browser session, verified LAN access when configured, or Unix socket permissions. Feature flags report which optional APIs this caller can use. The response contains no credentials.
+         */
+        get: operations["getSessionContext"];
         /**
          * Create a browser session
          * @description Exchange a raw user or administrator key over HTTPS for a seven-day HttpOnly Cookie session scoped to the API host and role. The response never exposes the credential to JavaScript. Existing sessions, anonymous LAN access and Unix socket identity cannot issue or renew a session. Key rotation invalidates sessions for that role.
@@ -1022,6 +1510,26 @@ export interface paths {
         get: operations["getStatus"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/traffic/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the process-wide multi-window traffic rate series
+         * @description Unix uses local socket permissions. TCP requires user or administrator credentials over HTTPS, or explicitly enabled anonymous verified LAN access. Supports rolling 1m, 15m, 1h, and 24h windows.
+         */
+        post: operations["getTrafficSeries"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1484,6 +1992,72 @@ export interface components {
             ip?: string;
             port?: number;
         };
+        DNSAnswerRecord: {
+            ttl: number;
+            type: string;
+            value: string;
+        };
+        DNSFilter: {
+            ip?: string;
+            mac?: string;
+            outbound?: string;
+            /** @enum {string} */
+            protocol?: "udp" | "tcp" | "doh" | "dot" | "doq" | "plugin";
+            qname?: string;
+            qtype?: string;
+            rcode?: string;
+            search?: string;
+            /** Format: date-time */
+            since?: string;
+            /** Format: date-time */
+            until?: string;
+            upstream?: string;
+            /** @enum {string} */
+            window?: "1m" | "15m" | "1h" | "24h" | "all";
+        };
+        DNSQueryRecord: {
+            answer_ips?: string[];
+            answers?: components["schemas"]["DNSAnswerRecord"][];
+            /** @description Observation omitted answers that exceeded its per-query count or size limit. */
+            answers_truncated?: boolean;
+            cache_hit?: boolean;
+            client_ip?: string;
+            client_mac?: string;
+            cnames?: string[];
+            /** @description Up to 64 validated destination IPs in answer order and their effective TTLs in seconds from response completion, including CNAME limits. An absent address provides no client-side correlation evidence. */
+            correlation_ttls?: {
+                [key: string]: number;
+            };
+            /** Format: double */
+            duration_ms: number;
+            error?: string;
+            hostname?: string;
+            id: string;
+            outbound?: string;
+            /** @enum {string} */
+            protocol: "udp" | "tcp" | "doh" | "dot" | "doq" | "plugin";
+            qname: string;
+            qtype: string;
+            rcode: string;
+            rule_summary?: string;
+            /** Format: date-time */
+            timestamp: string;
+            upstream?: string;
+        };
+        DNSQueryRequest: {
+            cursor?: string;
+            filter?: components["schemas"]["DNSFilter"];
+            limit?: number;
+        };
+        DNSQueryResponse: {
+            next_cursor?: string;
+            /** Format: date-time */
+            observed_at: string;
+            queries: components["schemas"]["DNSQueryRecord"][];
+            /** @constant */
+            schema: 1;
+            total: number;
+        };
         DomainEvidence: {
             domain: string;
             ip: string;
@@ -1491,6 +2065,16 @@ export interface components {
             /** Format: date-time */
             retain_until?: string;
             source: string;
+        };
+        DomainEvidenceRecord: {
+            domain: string;
+            ip: string;
+            /** Format: date-time */
+            last_seen: string;
+            sources?: string[];
+            stale: boolean;
+            /** Format: int64 */
+            ttl_seconds: number;
         };
         ExplainCondition: {
             actual: string;
@@ -1611,6 +2195,299 @@ export interface components {
             resource: components["schemas"]["ResourceRef"];
             scope: string;
         };
+        FlowClearResponse: {
+            cleared_dns: number;
+            cleared_flows: number;
+            /** @constant */
+            schema: 1;
+        };
+        FlowDetailResponse: {
+            dns_queries?: components["schemas"]["DNSQueryRecord"][];
+            domain_evidence?: components["schemas"]["DomainEvidenceRecord"][];
+            flow: components["schemas"]["FlowRecord"];
+            generation: number;
+            keylog?: components["schemas"]["FlowKeylogSummary"];
+            l7_exchanges?: components["schemas"]["L7Exchange"][];
+            network?: components["schemas"]["FlowNetworkContext"];
+            /** Format: date-time */
+            observed_at: string;
+            related_flows?: components["schemas"]["FlowRecord"][];
+            /** @constant */
+            schema: 1;
+        };
+        FlowExplainRequest: {
+            compare?: components["schemas"]["DiagnosticAssumptions"];
+            /** @enum {string} */
+            detail?: "rules" | "predicates";
+        };
+        FlowExplainResponse: {
+            current_generation: number;
+            drifted: boolean;
+            explain?: components["schemas"]["ExplainResponse"];
+            flow: components["schemas"]["FlowRecord"];
+            flow_id: string;
+            l7_plugin_steps?: components["schemas"]["L7PluginStep"][];
+            original_generation: number;
+            original_rule?: components["schemas"]["FlowRuleAttribution"];
+            /** @constant */
+            schema: 1;
+        };
+        FlowExportRequest: {
+            filter?: components["schemas"]["FlowFilter"];
+            /** @enum {string} */
+            format?: "jsonl" | "csv";
+            limit?: number;
+            /** @enum {string} */
+            order?: "desc" | "asc";
+            /** @enum {string} */
+            sort_by?: "updated_at" | "started_at" | "bytes" | "upload_bytes" | "download_bytes" | "duration_ms";
+        };
+        FlowFilter: {
+            active_only?: boolean;
+            asns?: number[];
+            bridge_ports?: string[];
+            close_reasons?: string[];
+            countries?: string[];
+            datapaths?: ("kernel" | "userspace" | "mitm")[];
+            dest_ips?: string[];
+            dest_ports?: number[];
+            /** @description Matches the source MAC or IP of outbound flows, or the LAN destination MAC or IP of forwarded inbound flows. */
+            device_ids?: string[];
+            directions?: ("outbound" | "inbound")[];
+            domains?: string[];
+            effective_outbounds?: string[];
+            egress_interfaces?: string[];
+            exclude?: components["schemas"]["FlowFilterExclude"];
+            /** @description Exclude a flow when it matches all dimensions of any path. */
+            exclude_paths?: components["schemas"]["FlowFilterExclude"][];
+            expr?: string;
+            /** @description Additional predicate expressions combined with expr using AND. L7 predicates are evaluated against the same exchange. */
+            expressions?: string[];
+            has_domain?: boolean;
+            has_error?: boolean;
+            has_keylog?: boolean;
+            /** @description Whether the flow has a source MAC address. */
+            has_mac?: boolean;
+            ingress_interfaces?: string[];
+            l7_protocols?: ("http" | "h2" | "h3" | "ws" | "grpc")[];
+            macs?: string[];
+            min_bytes?: number;
+            /** Format: int64 */
+            min_duration_ms?: number;
+            mitm_only?: boolean;
+            nodes?: string[];
+            outbounds?: string[];
+            ports?: number[];
+            processes?: string[];
+            protocols?: ("tcp" | "udp")[];
+            rule?: components["schemas"]["FlowRuleSelector"];
+            search?: string;
+            /** @description Additional search terms, each of which must match the flow. */
+            search_terms?: string[];
+            /** Format: date-time */
+            since?: string;
+            source_ips?: string[];
+            /** Format: date-time */
+            until?: string;
+            verdicts?: ("direct" | "proxy" | "block" | "mitm")[];
+            /** @enum {string} */
+            window?: "1m" | "15m" | "1h" | "24h" | "all";
+        };
+        FlowFilterExclude: {
+            asns?: number[];
+            bridge_ports?: string[];
+            close_reasons?: string[];
+            countries?: string[];
+            datapaths?: ("kernel" | "userspace" | "mitm")[];
+            dest_ips?: string[];
+            dest_ports?: number[];
+            /** @description Matches the source MAC or IP of outbound flows, or the LAN destination MAC or IP of forwarded inbound flows. */
+            device_ids?: string[];
+            directions?: ("outbound" | "inbound")[];
+            domains?: string[];
+            effective_outbounds?: string[];
+            egress_interfaces?: string[];
+            has_domain?: boolean;
+            has_error?: boolean;
+            has_keylog?: boolean;
+            /** @description Whether the flow has a source MAC address. */
+            has_mac?: boolean;
+            ingress_interfaces?: string[];
+            l7_protocols?: ("http" | "h2" | "h3" | "ws" | "grpc")[];
+            macs?: string[];
+            mitm_only?: boolean;
+            nodes?: string[];
+            outbounds?: string[];
+            ports?: number[];
+            processes?: string[];
+            protocols?: ("tcp" | "udp")[];
+            rule?: components["schemas"]["FlowRuleSelector"];
+            search?: string;
+            /** @description Additional search terms. Any matching term excludes a flow in exclude. In exclude_paths all terms in the same path must match. */
+            search_terms?: string[];
+            source_ips?: string[];
+            verdicts?: ("direct" | "proxy" | "block" | "mitm")[];
+        };
+        FlowKeylogSummary: {
+            available: boolean;
+            client_randoms?: string[];
+            handshake_count: number;
+            legs?: ("mitm_downstream" | "mitm_upstream" | "proxy_outbound" | "dns_upstream")[];
+        };
+        FlowNetworkContext: {
+            bridge_port?: string;
+            bridge_port_ifindex?: number;
+            bridge_vlan?: number;
+            dial_target?: string;
+            /** @enum {string} */
+            direction?: "outbound" | "inbound";
+            dscp?: number;
+            egress_ifindex?: number;
+            egress_interface?: string;
+            failover?: boolean;
+            ifindex?: number;
+            in_interface?: string;
+            /** @enum {integer} */
+            ip_version?: 4 | 6;
+            mark?: number;
+            nat_dest_ip?: string;
+            nat_dest_port?: number;
+            /** @enum {string} */
+            origin?: "lan" | "local" | "daemon" | "wan";
+            original_outbound?: string;
+            phys_in_interface?: string;
+            physinif?: number;
+        };
+        FlowQueryRequest: {
+            cursor?: string;
+            filter?: components["schemas"]["FlowFilter"];
+            limit?: number;
+            /** @enum {string} */
+            order?: "desc" | "asc";
+            /** @enum {string} */
+            sort_by?: "updated_at" | "started_at" | "bytes" | "upload_bytes" | "download_bytes" | "duration_ms";
+        };
+        FlowQueryResponse: {
+            active: number;
+            flows: components["schemas"]["FlowRecord"][];
+            generation: number;
+            next_cursor?: string;
+            /** Format: date-time */
+            observed_at: string;
+            /** @constant */
+            schema: 1;
+            total: number;
+        };
+        FlowRecord: {
+            alpn?: string;
+            bridge_port?: string;
+            bridge_port_ifindex?: number;
+            bridge_vlan?: number;
+            client_sets?: string[];
+            /** @enum {string} */
+            close_reason?: "fin" | "rst" | "udp_timeout" | "error" | "evicted" | "state_lost";
+            /** Format: date-time */
+            closed_at?: string;
+            /** @description Process-wide sequence when this terminal flow was committed to the flow table. */
+            completion_seq?: number;
+            /** @enum {string} */
+            datapath: "kernel" | "userspace" | "mitm";
+            dest_geo?: components["schemas"]["GeoLocation"];
+            dest_ip: string;
+            dest_port: number;
+            /** Format: double */
+            dial_ms?: number;
+            /** @enum {string} */
+            direction?: "outbound" | "inbound";
+            dns_count?: number;
+            /** Format: double */
+            dns_ms?: number;
+            dns_rcode?: string;
+            dns_upstream?: string;
+            domain?: string;
+            download_bytes: number;
+            download_rate_bps?: number;
+            dscp?: number;
+            /** Format: int64 */
+            duration_ms: number;
+            egress_ifindex?: number;
+            egress_interface?: string;
+            error?: string;
+            flow_id: string;
+            has_keylog?: boolean;
+            hostname?: string;
+            id: string;
+            ifindex?: number;
+            ingress_ifindex?: number;
+            ingress_interface?: string;
+            interface?: string;
+            /** @enum {integer} */
+            ip_version: 4 | 6;
+            l7_count?: number;
+            /** @enum {string} */
+            l7_protocol?: "http" | "h2" | "h3" | "ws" | "grpc";
+            mac?: string;
+            mark?: number;
+            mitm?: boolean;
+            nat_dest_ip?: string;
+            nat_dest_port?: number;
+            node_geo?: components["schemas"]["GeoLocation"];
+            node_id?: string;
+            node_name?: string;
+            /** @enum {string} */
+            origin?: "lan" | "local" | "daemon" | "wan";
+            original_outbound?: string;
+            outbound?: string;
+            physical_ifindex?: number;
+            pid?: number;
+            process_name?: string;
+            /** @enum {string} */
+            protocol: "tcp" | "udp";
+            reason?: string;
+            rule?: components["schemas"]["FlowRuleAttribution"];
+            sni?: string;
+            source_ip: string;
+            source_port: number;
+            /** Format: date-time */
+            started_at: string;
+            /** @enum {string} */
+            state: "active" | "closed" | "blocked";
+            tls_cipher?: string;
+            tls_version?: string;
+            /** Format: double */
+            ttfb_ms?: number;
+            /** Format: date-time */
+            updated_at: string;
+            upload_bytes: number;
+            upload_rate_bps?: number;
+            /** @enum {string} */
+            verdict: "direct" | "proxy" | "block" | "mitm";
+        };
+        FlowRuleAttribution: {
+            expression?: string;
+            generation: number;
+            policy?: string;
+            rule_id?: string;
+            sources?: components["schemas"]["DiagnosticSource"][];
+        };
+        FlowRuleSelector: {
+            expression?: string;
+            generation: number;
+            id?: string;
+            policy: string;
+        };
+        GeoLocation: {
+            as_org?: string;
+            asn?: number;
+            city?: string;
+            continent_code?: string;
+            country_code?: string;
+            country_name?: string;
+            /** Format: double */
+            latitude?: number;
+            /** Format: double */
+            longitude?: number;
+        };
         GroupAvailability: {
             alive: boolean;
             /** Format: date-time */
@@ -1663,6 +2540,328 @@ export interface components {
             stats: components["schemas"]["PathStats"];
             /** @enum {string} */
             target_kind: "group" | "node" | "builtin";
+        };
+        InboundProbeSummary: {
+            budget_dropped?: number;
+            by_interface?: {
+                [key: string]: number;
+            };
+            tcp_syn_no_local_listener?: number;
+            udp_no_local_listener?: number;
+        };
+        InspectConfig: {
+            capture_body: boolean;
+            enabled: boolean;
+            hosts?: string[];
+            /** Format: int64 */
+            max_body_bytes?: number;
+            ports?: number[];
+            redact_headers?: boolean;
+        };
+        InspectStatus: {
+            active: boolean;
+            /** Format: int64 */
+            budget_limit: number;
+            /** Format: int64 */
+            budget_used: number;
+            /** Format: int64 */
+            captured_count: number;
+            config: components["schemas"]["InspectConfig"];
+            dropped_count: number;
+            mitm_enabled: boolean;
+            /** @description Destination IP candidates waiting for a slot in the kernel inspection table. */
+            omitted_candidates?: number;
+            /** @constant */
+            schema: 1;
+        };
+        InspectUpdateRequest: {
+            add_hosts?: string[];
+            capture_body?: boolean;
+            enabled?: boolean;
+            hosts?: string[];
+            /** Format: int64 */
+            max_body_bytes?: number;
+            ports?: number[];
+            redact_headers?: boolean;
+            remove_hosts?: string[];
+        };
+        KeylogExportRequest: {
+            client_random?: string;
+            conn_id?: string;
+            flow_id?: string;
+            legs?: ("mitm_downstream" | "mitm_upstream" | "proxy_outbound" | "dns_upstream")[];
+            /** Format: date-time */
+            since?: string;
+        };
+        KeylogStatus: {
+            active_leases?: number;
+            active_streams?: number;
+            dropped_total: number;
+            enabled: boolean;
+            file_active?: boolean;
+            file_configured: boolean;
+            /** @description Keylog lines dropped from the file queue because it was full. The in-memory ring and live stream are unaffected. */
+            file_dropped_total?: number;
+            /** @description Keylog file write, rotation, or close failures. */
+            file_errors_total?: number;
+            file_path?: string;
+            handshakes_total: number;
+            last_error?: string;
+            legs: ("mitm_downstream" | "mitm_upstream" | "proxy_outbound" | "dns_upstream")[];
+            lines_total: number;
+            /** Format: int64 */
+            ring_bytes: number;
+            ring_capacity: number;
+            /** Format: int64 */
+            ring_max_bytes: number;
+            ring_used: number;
+            /** @constant */
+            schema: 1;
+        };
+        KeylogStreamRequest: {
+            auto_enable?: boolean;
+            backfill?: boolean;
+            client_random?: string;
+            conn_id?: string;
+            flow_id?: string;
+            hosts?: string[];
+            legs?: ("mitm_downstream" | "mitm_upstream" | "proxy_outbound" | "dns_upstream")[];
+            purge_on_exit?: boolean;
+            /** Format: date-time */
+            since?: string;
+        };
+        KeylogUpdateRequest: {
+            enabled?: boolean;
+            legs?: ("mitm_downstream" | "mitm_upstream" | "proxy_outbound" | "dns_upstream")[];
+            purge?: boolean;
+        };
+        KnownDevice: {
+            active: boolean;
+            active_flows: number;
+            client_sets: string[];
+            download_rate_bps: number;
+            hostname?: string;
+            ips: string[];
+            /** Format: date-time */
+            last_seen?: string;
+            mac: string;
+            mitm_override: boolean | null;
+            upload_rate_bps: number;
+        };
+        KnownDevices: {
+            devices: components["schemas"]["KnownDevice"][];
+        };
+        L7BodyPayload: {
+            /** Format: int64 */
+            captured_bytes: number;
+            content_encoding?: string;
+            content_type?: string;
+            data: string;
+            decoded?: boolean;
+            /** @enum {string} */
+            encoding: "utf8" | "base64";
+            omitted_reason?: string;
+            /** Format: int64 */
+            raw_bytes: number;
+            truncated?: boolean;
+        };
+        L7BodyResponse: {
+            id: string;
+            request?: components["schemas"]["L7BodyPayload"];
+            response?: components["schemas"]["L7BodyPayload"];
+            /** @constant */
+            schema: 1;
+        };
+        L7ClientInfo: {
+            hostname?: string;
+            ifindex?: number;
+            mac?: string;
+            pid?: number;
+            process_name?: string;
+            source_ip?: string;
+            source_port?: number;
+        };
+        L7Exchange: {
+            alpn?: string;
+            client?: components["schemas"]["L7ClientInfo"];
+            coalesced?: boolean;
+            connection_host?: string;
+            connection_id?: string;
+            content_type?: string;
+            /** Format: double */
+            duration_ms: number;
+            error?: string;
+            flow_id: string;
+            has_request_body?: boolean;
+            has_response_body?: boolean;
+            host: string;
+            id: string;
+            /** @enum {string} */
+            kind: "http" | "websocket" | "grpc";
+            local_response?: boolean;
+            method: string;
+            /** @enum {string} */
+            outcome: "ok" | "error" | "aborted" | "local_response" | "upgraded";
+            path: string;
+            plugin_mutated?: boolean;
+            protocol: string;
+            request_authority?: string;
+            /** Format: int64 */
+            request_bytes: number;
+            request_id?: string;
+            /** Format: int64 */
+            response_bytes: number;
+            scheme: string;
+            sni?: string;
+            /** Format: date-time */
+            started_at: string;
+            status: number;
+            tls_client_random?: string;
+            upstream?: components["schemas"]["L7Upstream"];
+            url: string;
+        };
+        L7ExchangeDetail: {
+            exchange: components["schemas"]["L7Exchange"];
+            grpc?: components["schemas"]["L7GRPCInfo"];
+            plugin_steps?: components["schemas"]["L7PluginStep"][];
+            request_body_omitted?: string;
+            request_body_truncated?: boolean;
+            /** @description The captured request target, method, or headers are incomplete. */
+            request_head_incomplete?: boolean;
+            request_headers: components["schemas"]["L7Header"][];
+            response_body_omitted?: string;
+            response_body_truncated?: boolean;
+            response_headers: components["schemas"]["L7Header"][];
+            response_trailers?: components["schemas"]["L7Header"][];
+            /** @constant */
+            schema: 1;
+            timings: components["schemas"]["L7Timings"];
+            ws_frames?: components["schemas"]["L7WSFrame"][];
+            ws_rx_bytes?: number;
+            ws_rx_frames?: number;
+            ws_tx_bytes?: number;
+            ws_tx_frames?: number;
+        };
+        L7ExportRequest: {
+            /** @description Exports retained exchanges in the supplied order. An empty array exports no entries. An unavailable selected exchange returns HTTP 409. */
+            exchange_ids?: string[];
+            filter?: components["schemas"]["L7Filter"];
+            /** @enum {string} */
+            format?: "har" | "jsonl";
+            include_bodies?: boolean;
+            limit?: number;
+        };
+        L7Filter: {
+            flow_id?: string;
+            hosts?: string[];
+            methods?: string[];
+            mutated_only?: boolean;
+            outbounds?: string[];
+            plugins?: string[];
+            protocols?: ("http" | "h2" | "h3" | "websocket" | "grpc")[];
+            search?: string;
+            /** Format: date-time */
+            since?: string;
+            status_max?: number;
+            status_min?: number;
+            statuses?: number[];
+            /** Format: date-time */
+            until?: string;
+            /** @enum {string} */
+            window?: "1m" | "15m" | "1h" | "24h" | "all";
+        };
+        L7GRPCInfo: {
+            encoding?: string;
+            message?: string;
+            method?: string;
+            request_frames: number;
+            request_lengths?: number[];
+            response_frames: number;
+            response_lengths?: number[];
+            service?: string;
+            status?: string;
+        };
+        L7Header: {
+            length?: number;
+            name: string;
+            redacted?: boolean;
+            value: string;
+        };
+        L7HeaderDiff: {
+            /** @enum {string} */
+            action: "add" | "modify" | "remove";
+            name: string;
+            /** @enum {string} */
+            side: "request" | "response";
+        };
+        L7PluginStep: {
+            /** @enum {string} */
+            action: "pass" | "rewrite" | "local_response" | "abort" | "error";
+            /** @enum {string} */
+            body_action?: "none" | "replaced" | "transformed";
+            /** Format: double */
+            duration_ms: number;
+            error?: string;
+            header_changes?: components["schemas"]["L7HeaderDiff"][];
+            instance_id: string;
+            local_status?: number;
+            matched_scope?: string;
+            rewritten_url?: string;
+            type: string;
+        };
+        L7QueryRequest: {
+            cursor?: string;
+            filter?: components["schemas"]["L7Filter"];
+            limit?: number;
+        };
+        L7QueryResponse: {
+            exchanges: components["schemas"]["L7Exchange"][];
+            next_cursor?: string;
+            /** Format: date-time */
+            observed_at: string;
+            /** @constant */
+            schema: 1;
+            total: number;
+        };
+        L7Timings: {
+            /** Format: double */
+            dial_ms?: number;
+            /** Format: double */
+            plugin_req_ms?: number;
+            /** Format: double */
+            plugin_resp_ms?: number;
+            /** Format: double */
+            tls_ms?: number;
+            /** Format: double */
+            transfer_ms?: number;
+            /** Format: double */
+            ttfb_ms?: number;
+        };
+        L7Upstream: {
+            dialer?: string;
+            direct?: boolean;
+            mark?: number;
+            original_outbound?: string;
+            outbound?: string;
+            policy?: string;
+            reused?: boolean;
+            target?: string;
+        };
+        L7WSFrame: {
+            /** @enum {string} */
+            direction: "tx" | "rx";
+            /** @enum {string} */
+            encoding?: "utf8" | "base64";
+            fin: boolean;
+            /** @enum {string} */
+            opcode: "continuation" | "text" | "binary" | "close" | "ping" | "pong";
+            /** Format: int64 */
+            payload_len: number;
+            preview?: string;
+            seq: number;
+            /** Format: date-time */
+            timestamp: string;
+            truncated?: boolean;
         };
         /** @description Successful probe durations only. Failures and selection offsets are excluded; average_10 uses the last ten successful samples. */
         LatencyStats: {
@@ -1724,6 +2923,14 @@ export interface components {
             ipversion: 0 | 4 | 6;
             mark: number;
         };
+        NodeGeo: {
+            address?: string;
+            location: components["schemas"]["GeoLocation"];
+            node_id: string;
+            node_name: string;
+            outbound?: string;
+            resolved_ip?: string;
+        };
         /**
          * @description Canonical observation state shared by status and selectors. Probe activity and physical dormancy are separate.
          * @enum {string}
@@ -1758,6 +2965,299 @@ export interface components {
             subtag: string;
             /** @description Network order: tcp4, tcp6, udp4, udp6. */
             support: ("unknown" | "confirmed" | "unsupported")[];
+        };
+        ObserveCapabilities: {
+            /** @description Configured completed-flow capacity. The default of zero uses on-demand collection and streams completed flows without retaining them. A positive capacity keeps bounded observation history between subscribers. */
+            flow_history_size: number;
+            generation: number;
+            geoip: components["schemas"]["ObserveGeoIPCapability"];
+            inspect_enabled: boolean;
+            /** @description Configuration or a runtime administrator setting permits kernel telemetry when flow collection is active. */
+            kernel_flow_events_configured: boolean;
+            /** @description Kernel flow telemetry is currently enabled on the active control plane. */
+            kernel_flow_events_enabled: boolean;
+            /** @description Current failure applying kernel flow capture or running its event reader. */
+            kernel_flow_events_error?: string;
+            /** @description The active control plane supports kernel flow telemetry. */
+            kernel_flow_events_supported: boolean;
+            keylog_enabled: boolean;
+            mitm_enabled: boolean;
+            /** @constant */
+            schema: 1;
+            windows: ("1m" | "15m" | "1h" | "24h" | "all")[];
+        };
+        ObserveDNSSummary: {
+            /** Format: double */
+            avg_ms?: number;
+            by_rcode?: {
+                [key: string]: number;
+            };
+            by_upstream?: {
+                [key: string]: number;
+            };
+            cache_hits: number;
+            errors: number;
+            /** Format: double */
+            p95_ms?: number;
+            queries: number;
+        };
+        ObserveGeoCityStat: {
+            /** Format: int64 */
+            active_flows: number;
+            city?: string;
+            download_bytes: number;
+            flows: number;
+            /** Format: double */
+            latitude: number;
+            /** Format: double */
+            longitude: number;
+            target_count?: number;
+            top_targets?: components["schemas"]["ObserveGeoTarget"][];
+            upload_bytes: number;
+        };
+        ObserveGeoIPCapability: {
+            available: boolean;
+            build_epoch?: number;
+            database_type?: string;
+            has_asn: boolean;
+            has_city: boolean;
+            has_coords: boolean;
+            /** @enum {string} */
+            source: "mmdb" | "geoip_dat" | "none";
+        };
+        ObserveGeoStat: {
+            /** Format: int64 */
+            active_flows: number;
+            blocked_flows: number;
+            cities?: components["schemas"]["ObserveGeoCityStat"][];
+            continent_code?: string;
+            country_code: string;
+            country_name: string;
+            direct_flows: number;
+            download_bytes: number;
+            flows: number;
+            /** Format: double */
+            latitude: number;
+            /** Format: double */
+            longitude: number;
+            proxy_flows: number;
+            target_count?: number;
+            top_targets?: components["schemas"]["ObserveGeoTarget"][];
+            upload_bytes: number;
+        };
+        ObserveGeoTarget: {
+            /** Format: int64 */
+            active_flows: number;
+            bytes: number;
+            flows: number;
+            label: string;
+            /** @enum {string} */
+            verdict?: "direct" | "proxy" | "block";
+        };
+        /** @description Unfiltered traffic counters from the Store. Finite windows include only whole sampled intervals within the window. Without until the bytes are process totals. */
+        ObserveGlobalBytes: {
+            download_bytes: number;
+            /** @description Some counters are unavailable within the returned interval. */
+            incomplete?: boolean;
+            /** Format: date-time */
+            since?: string;
+            /** Format: date-time */
+            until?: string;
+            upload_bytes: number;
+        };
+        ObserveSeriesPoint: {
+            /** Format: int64 */
+            active_connections: number;
+            blocked_flows: number;
+            direct_download_bps: number;
+            direct_upload_bps: number;
+            download_bps: number;
+            error_flows?: number;
+            incomplete?: boolean;
+            mitm_download_bps?: number;
+            mitm_upload_bps?: number;
+            new_flows: number;
+            proxy_download_bps: number;
+            proxy_upload_bps: number;
+            /** Format: date-time */
+            timestamp: string;
+            upload_bps: number;
+        };
+        ObserveSettingsRequest: {
+            /** @description Allow kernel flow telemetry during demand-driven or explicitly retained collection. False disables kernel telemetry even with eligible subscribers. */
+            kernel_flow_events?: boolean;
+        };
+        ObserveStatsRequest: {
+            filter?: components["schemas"]["FlowFilter"];
+            top_k?: number;
+            /** @enum {string} */
+            window?: "1m" | "15m" | "1h" | "24h" | "all";
+        };
+        ObserveStatsResponse: {
+            arcs?: components["schemas"]["ObserveTrafficArc"][];
+            /** @description Last flow completion at the snapshot boundary. Present only when the snapshot excludes completed flows. */
+            completed_through?: number;
+            dns?: components["schemas"]["ObserveDNSSummary"];
+            generation: number;
+            geo: components["schemas"]["ObserveGeoStat"][];
+            global_bytes?: components["schemas"]["ObserveGlobalBytes"];
+            inbound_probes?: components["schemas"]["InboundProbeSummary"];
+            /**
+             * Format: date-time
+             * @description Start of continuous kernel flow event collection. Omitted while collection is off.
+             */
+            kernel_flow_events_since?: string;
+            local_origin?: components["schemas"]["GeoLocation"];
+            node_locations: components["schemas"]["NodeGeo"][];
+            /** Format: date-time */
+            observed_at: string;
+            /** @constant */
+            schema: 1;
+            series: components["schemas"]["ObserveSeriesPoint"][];
+            series_scoped?: boolean;
+            step_seconds: number;
+            summary: components["schemas"]["ObserveStatsSummary"];
+            top_devices: components["schemas"]["ObserveTopEntry"][];
+            top_domains: components["schemas"]["ObserveTopEntry"][];
+            top_nodes: components["schemas"]["ObserveTopEntry"][];
+            top_outbounds: components["schemas"]["ObserveTopEntry"][];
+            top_processes: components["schemas"]["ObserveTopEntry"][];
+            top_rules?: components["schemas"]["ObserveTopEntry"][];
+            /** @enum {string} */
+            window: "1m" | "15m" | "1h" | "24h" | "all";
+            /** @description Some flow records or byte increments covering the requested window are no longer retained. */
+            window_bytes_incomplete?: boolean;
+        };
+        /** @description Flow byte totals and breakdowns describe retained observations. See global_bytes for unfiltered Store totals. */
+        ObserveStatsSummary: {
+            /** Format: int64 */
+            active_connections: number;
+            active_devices: number;
+            /** Format: double */
+            avg_dial_ms?: number;
+            /** Format: double */
+            avg_dns_ms?: number;
+            blocked_flows: number;
+            countries: number;
+            direct_download_bytes: number;
+            direct_flows: number;
+            direct_upload_bytes: number;
+            dns_cache_hits?: number;
+            dns_errors?: number;
+            dns_queries?: number;
+            download_bytes: number;
+            download_rate_bps: number;
+            error_flows?: number;
+            /** Format: int64 */
+            inbound_active_flows?: number;
+            inbound_download_bytes?: number;
+            inbound_download_rate_bps?: number;
+            inbound_flows?: number;
+            inbound_upload_bytes?: number;
+            inbound_upload_rate_bps?: number;
+            mitm_download_bytes?: number;
+            mitm_flows: number;
+            mitm_upload_bytes?: number;
+            proxy_download_bytes: number;
+            proxy_flows: number;
+            proxy_upload_bytes: number;
+            total_flows: number;
+            upload_bytes: number;
+            upload_rate_bps: number;
+        };
+        ObserveStreamEvent: {
+            dns?: components["schemas"]["DNSQueryRecord"];
+            dropped?: number;
+            flow?: components["schemas"]["FlowRecord"];
+            /** @description For flow_remove, the retained flow whose corrected metadata no longer matches this subscription. */
+            flow_id?: string;
+            /** @description When true the snapshot includes every matching active flow. */
+            flow_snapshot_active_complete?: boolean;
+            flows?: components["schemas"]["FlowRecord"][];
+            generation?: number;
+            /** @description Recording state and counters for the Capture panel. */
+            keylog_status?: components["schemas"]["KeylogStatus"];
+            l7?: components["schemas"]["L7Exchange"];
+            /** @description For flow_batch, retained flow IDs whose corrected metadata no longer matches this subscription. */
+            removed_flow_ids?: string[];
+            seq: number;
+            stats?: components["schemas"]["ObserveStatsResponse"];
+            /** Format: date-time */
+            timestamp: string;
+            topology?: components["schemas"]["TopologyResponse"];
+            /** @enum {string} */
+            type: "flow_open" | "flow_update" | "flow_close" | "flow_remove" | "flow_batch" | "flow_snapshot" | "topology" | "stats" | "l7" | "dns" | "keylog_status" | "reload" | "heartbeat" | "dropped";
+        };
+        ObserveStreamRequest: {
+            /** @description Optional server-side coalescing window in milliseconds for flow events. Zero sends immediate per-event frames. */
+            batch_ms?: number;
+            channels?: ("flows" | "topology" | "stats" | "l7" | "dns" | "keylog_status")[];
+            dns_filter?: components["schemas"]["DNSFilter"];
+            filter?: components["schemas"]["FlowFilter"];
+            l7_filter?: components["schemas"]["L7Filter"];
+            snapshot?: boolean;
+            throttle_ms?: number;
+            /** @description Maximum entries per stats breakdown (default 10). */
+            top_k?: number;
+            topology_column_limits?: {
+                [key: string]: number;
+            };
+            topology_max_nodes?: number;
+            /**
+             * @description Statistics and topology window, and default for flow, DNS, and L7 filters when their windows are omitted.
+             * @enum {string}
+             */
+            window?: "1m" | "15m" | "1h" | "24h" | "all";
+        };
+        ObserveTopEntry: {
+            /** Format: int64 */
+            active_flows: number;
+            blocked_flows?: number;
+            client_sets?: string[];
+            country_code?: string;
+            download_bytes: number;
+            download_rate_bps?: number;
+            flows: number;
+            key: string;
+            label: string;
+            rule?: components["schemas"]["FlowRuleSelector"];
+            sublabel?: string;
+            upload_bytes: number;
+            upload_rate_bps?: number;
+        };
+        /** @description Endpoints are in connection order. Upload and download byte counts are relative to the router. */
+        ObserveTrafficArc: {
+            /** Format: int64 */
+            active_flows: number;
+            dest_city?: string;
+            dest_country: string;
+            /** Format: double */
+            dest_lat: number;
+            /** Format: double */
+            dest_lon: number;
+            /** @enum {string} */
+            direction: "outbound" | "inbound";
+            download_bytes: number;
+            flows: number;
+            source_city?: string;
+            source_country?: string;
+            /** Format: double */
+            source_lat: number;
+            /** Format: double */
+            source_lon: number;
+            target_count?: number;
+            top_targets?: components["schemas"]["ObserveGeoTarget"][];
+            upload_bytes: number;
+            /** @enum {string} */
+            verdict: "direct" | "proxy" | "block";
+            via_city?: string;
+            via_country?: string;
+            /** Format: double */
+            via_lat?: number;
+            /** Format: double */
+            via_lon?: number;
+            via_node_id?: string;
+            via_node_name?: string;
         };
         Operation: {
             error?: string;
@@ -1970,6 +3470,17 @@ export interface components {
             /** @enum {string} */
             role: "user" | "admin";
         };
+        SessionContext: {
+            admin_enabled: boolean;
+            /** @enum {string} */
+            auth_mode: "user_key" | "admin_key" | "lan" | "unix";
+            features: components["schemas"]["SessionFeatures"];
+            /** @description Opaque observation-cache scope for this authenticated administrator browser session and daemon process. */
+            observe_cache_scope?: string;
+        };
+        SessionFeatures: {
+            moon: boolean;
+        };
         SessionStatus: {
             accepting: boolean;
             /** Format: int64 */
@@ -2097,6 +3608,122 @@ export interface components {
              */
             pairs: number;
         };
+        /** @description Byte counts sum the lifetime counters of the flows selected by the window. */
+        TopologyEdge: {
+            /** Format: int64 */
+            active_flows: number;
+            blocked_flows?: number;
+            bridge_port?: string;
+            /** @enum {string} */
+            datapath?: "kernel" | "userspace" | "mitm" | "mixed";
+            /** @enum {string} */
+            direction?: "outbound" | "inbound" | "mixed";
+            download_bytes: number;
+            download_rate_bps: number;
+            egress_interface?: string;
+            id: string;
+            interface?: string;
+            /** Format: double */
+            latency_ms?: number;
+            mitm_flows?: number;
+            ports?: components["schemas"]["TopologyPort"][];
+            rules?: string[];
+            source: string;
+            target: string;
+            total_flows: number;
+            upload_bytes: number;
+            upload_rate_bps: number;
+            /** @enum {string} */
+            verdict?: "direct" | "proxy" | "block" | "mitm" | "mixed";
+        };
+        TopologyInterface: {
+            /** Format: int64 */
+            active_flows?: number;
+            bridge_ports?: number[];
+            download_bytes?: number;
+            download_rate_bps?: number;
+            ifindex: number;
+            inbound_flows?: number;
+            /** @enum {string} */
+            kind: "bridge" | "ethernet" | "wifi" | "veth" | "vlan" | "wireguard" | "ppp" | "tun" | "bond" | "loopback" | "macvlan" | "ipvlan" | "vxlan" | "gre" | "gretap" | "ip6gre" | "ip6tnl" | "sit" | "xfrm" | "dummy" | "other";
+            master_ifindex?: number;
+            master_name?: string;
+            name: string;
+            /** @enum {string} */
+            role?: "lan" | "wan" | "local";
+            total_flows?: number;
+            up?: boolean;
+            upload_bytes?: number;
+            upload_rate_bps?: number;
+        };
+        /** @description Byte counts sum the lifetime counters of the flows selected by the window. */
+        TopologyNode: {
+            /** Format: int64 */
+            active_flows: number;
+            blocked_flows?: number;
+            bridge_port?: string;
+            bridge_vlan?: number;
+            collapsed_count?: number;
+            /** @enum {string} */
+            column: "source" | "policy" | "mitm" | "outbound" | "destination";
+            /** @enum {string} */
+            direction?: "outbound" | "inbound" | "mixed";
+            download_bytes: number;
+            download_rate_bps: number;
+            egress_interface?: string;
+            geo?: components["schemas"]["GeoLocation"];
+            /** @enum {string} */
+            health?: "healthy" | "warning" | "degraded" | "unknown";
+            id: string;
+            interface?: string;
+            /** @enum {string} */
+            kind: "device" | "process" | "policy" | "rule" | "mitm" | "outbound" | "node" | "direct" | "block" | "inbound" | "local" | "domain" | "country" | "ip" | "collapsed";
+            label: string;
+            mitm_flows?: number;
+            /** @enum {string} */
+            origin?: "lan" | "local" | "daemon" | "wan";
+            ports?: components["schemas"]["TopologyPort"][];
+            rule?: components["schemas"]["FlowRuleSelector"];
+            sublabel?: string;
+            tags?: string[];
+            total_flows: number;
+            upload_bytes: number;
+            upload_rate_bps: number;
+        };
+        TopologyPort: {
+            /** Format: int64 */
+            active_flows?: number;
+            flows: number;
+            l7?: string;
+            port: number;
+            /** @enum {string} */
+            protocol: "tcp" | "udp";
+        };
+        TopologyRequest: {
+            column_limits?: {
+                [key: string]: number;
+            };
+            filter?: components["schemas"]["FlowFilter"];
+            max_nodes?: number;
+            /** @enum {string} */
+            window?: "1m" | "15m" | "1h" | "24h" | "all";
+        };
+        TopologyResponse: {
+            /** @description Source edges aggregated from the same flows without the policy hop. Use these in place of edges incident to a policy node. */
+            contracted_edges?: components["schemas"]["TopologyEdge"][];
+            edges: components["schemas"]["TopologyEdge"][];
+            generation: number;
+            inbound_probes?: components["schemas"]["InboundProbeSummary"];
+            /** @description Linux network interfaces and bridge member ports with observed traffic totals. */
+            interfaces?: components["schemas"]["TopologyInterface"][];
+            nodes: components["schemas"]["TopologyNode"][];
+            /** Format: date-time */
+            observed_at: string;
+            /** @constant */
+            schema: 1;
+            /** @enum {string} */
+            window: "1m" | "15m" | "1h" | "24h" | "all";
+        };
         TrafficHistory: {
             /** @description Oldest first; completed 5-second averages in bytes/second. Both directions have equal length, 0–12 samples. */
             download_bytes_per_second: number[];
@@ -2104,6 +3731,43 @@ export interface components {
             incomplete_samples?: boolean[];
             /** @description Oldest first; completed 5-second averages in bytes/second. Both directions have equal length, 0–12 samples. */
             upload_bytes_per_second: number[];
+        };
+        TrafficSeriesPoint: {
+            /** Format: int64 */
+            active_connections: number;
+            direct_download_bps: number;
+            direct_upload_bps: number;
+            download_bps: number;
+            incomplete?: boolean;
+            proxy_download_bps: number;
+            proxy_upload_bps: number;
+            /** Format: date-time */
+            timestamp: string;
+            upload_bps: number;
+        };
+        TrafficSeriesRequest: {
+            /** @enum {string} */
+            window?: "1m" | "15m" | "1h" | "24h";
+        };
+        TrafficSeriesResponse: {
+            /** Format: int64 */
+            active_connections: number;
+            download_bytes: number;
+            download_rate_bps: number;
+            /** Format: date-time */
+            observed_at: string;
+            peak_download_bps: number;
+            peak_upload_bps: number;
+            /** @constant */
+            schema: 1;
+            series: components["schemas"]["TrafficSeriesPoint"][];
+            step_seconds: number;
+            /** Format: int64 */
+            total_connections: number;
+            upload_bytes: number;
+            upload_rate_bps: number;
+            /** @enum {string} */
+            window: "1m" | "15m" | "1h" | "24h";
         };
         TrafficStats: {
             /** @description Unsigned 64-bit count; JavaScript clients must account for integer precision above 2^53-1. */
@@ -2128,6 +3792,10 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Opaque observed L7 exchange identifier. */
+        ExchangeID: string;
+        /** @description Opaque observed flow identifier. */
+        FlowID: string;
         /** @description Nonzero unicast Ethernet MAC. */
         MAC: string;
         Name: string;
@@ -2406,6 +4074,627 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getDeviceTrafficSeries: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TrafficSeriesRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrafficSeriesResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Observability capabilities */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObserveCapabilities"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    queryObserveDNS: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DNSQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Matching DNS query records */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DNSQueryResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    clearObserveFlows: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Count of cleared records */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowClearResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveFlow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed flow identifier. */
+                id: components["parameters"]["FlowID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Flow detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowDetailResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    explainObserveFlow: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path: {
+                /** @description Opaque observed flow identifier. */
+                id: components["parameters"]["FlowID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["FlowExplainRequest"];
+            };
+        };
+        responses: {
+            /** @description Historical rule attribution and live policy explanation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowExplainResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    exportObserveFlows: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["FlowExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Exported flow records */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                    "text/csv": string;
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    queryObserveFlows: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FlowQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Matching flows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowQueryResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveInspect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description MITM L7 inspect status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InspectStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    updateObserveInspect: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InspectUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated MITM L7 inspect status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InspectStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveKeylog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description TLS keylog status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeylogStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    updateObserveKeylog: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KeylogUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated TLS keylog status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeylogStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    clearObserveKeylog: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cleared TLS keylog status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeylogStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    exportObserveKeylog: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["KeylogExportRequest"];
+            };
+        };
+        responses: {
+            /** @description NSS Key Log formatted secrets */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    "Content-Disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    streamObserveKeylog: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["KeylogStreamRequest"];
+            };
+        };
+        responses: {
+            /** @description Live NSS TLS keylog stream */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                    "text/plain": string;
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    clearObserveL7: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Updated MITM L7 inspect status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InspectStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveL7Exchange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed L7 exchange identifier. */
+                id: components["parameters"]["ExchangeID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description L7 exchange detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["L7ExchangeDetail"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveL7Body: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque observed L7 exchange identifier. */
+                id: components["parameters"]["ExchangeID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Captured request and response body payloads */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["L7BodyResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    exportObserveL7: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["L7ExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Exported L7 exchanges */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string;
+                    "application/x-ndjson": string;
+                };
+            };
+            409: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    queryObserveL7: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["L7QueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Matching L7 exchanges */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["L7QueryResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    updateObserveSettings: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ObserveSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated observability capabilities */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObserveCapabilities"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveStats: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ObserveStatsRequest"];
+            };
+        };
+        responses: {
+            /** @description Multi-window observability statistics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObserveStatsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    streamObserve: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ObserveStreamRequest"];
+            };
+        };
+        responses: {
+            /** @description Server-Sent Events stream of ObserveStreamEvent JSON frames */
+            200: {
+                headers: {
+                    /** @description Daemon timestamp at the start of this subscription, used to filter pre-subscription flow history. */
+                    "X-Dae-Stream-Started-At"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getObserveTopology: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TopologyRequest"];
+            };
+        };
+        responses: {
+            /** @description Topology graph snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TopologyResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     submitOperation: {
         parameters: {
             query?: never;
@@ -2653,6 +4942,27 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getSessionContext: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current management identity and available features */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionContext"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     login: {
         parameters: {
             query?: never;
@@ -2713,6 +5023,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StatusSnapshot"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getTrafficSeries: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Dae-API": "1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TrafficSeriesRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrafficSeriesResponse"];
                 };
             };
             default: components["responses"]["Error"];
