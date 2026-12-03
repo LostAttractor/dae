@@ -36,6 +36,9 @@ api {
     # mitm_test_ipv6: '2001:db8:ffff::254'
 }
 
+# Moon is enabled by default for the CLI and the Pancake Observe page.
+# observability { enabled: false }
+
 global {
     # Network-first cache for HTTP/HTTPS subscriptions, Surge modules and dependencies.
     # Failed downloads/validation reuse the last complete validated snapshot.

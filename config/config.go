@@ -151,16 +151,17 @@ type RoutingInterface struct {
 }
 
 type Config struct {
-	API          API            `mapstructure:"api"`
-	Global       Global         `mapstructure:"global" required:""`
-	Certificate  Certificate    `mapstructure:"certificate"`
-	MITM         MITM           `mapstructure:"mitm"`
-	Plugins      Plugins        `mapstructure:"plugins"`
-	Subscription []Subscription `mapstructure:"subscription"`
-	Node         []Node         `mapstructure:"node"`
-	Group        []Group        `mapstructure:"group"`
-	Client       []Client       `mapstructure:"client"`
-	Routing      Routing        `mapstructure:"routing" required:""`
+	API           API            `mapstructure:"api"`
+	Global        Global         `mapstructure:"global" required:""`
+	Observability Observability  `mapstructure:"observability"`
+	Certificate   Certificate    `mapstructure:"certificate"`
+	MITM          MITM           `mapstructure:"mitm"`
+	Plugins       Plugins        `mapstructure:"plugins"`
+	Subscription  []Subscription `mapstructure:"subscription"`
+	Node          []Node         `mapstructure:"node"`
+	Group         []Group        `mapstructure:"group"`
+	Client        []Client       `mapstructure:"client"`
+	Routing       Routing        `mapstructure:"routing" required:""`
 }
 
 // New params from sections. This func assumes merging (section "include") and deduplication for section names has been executed.
@@ -175,7 +176,11 @@ func New(sections []*config_parser.Section) (conf *Config, err error) {
 		nameToSection[section.Name] = &Section{Val: section}
 	}
 
-	conf = &Config{Global: Global{DNSRegistryMemoryLimit: consts.DefaultDNSRegistryMemoryLimit}}
+	conf = &Config{
+		Global:        Global{DNSRegistryMemoryLimit: consts.DefaultDNSRegistryMemoryLimit},
+		Observability: DefaultObservability(),
+		MITM:          MITM{Inspect: DefaultMITMInspect()},
+	}
 	if _, present := nameToSection["api"]; !present {
 		nameToSection["api"] = &Section{Val: &config_parser.Section{Name: "api"}}
 	}
@@ -223,6 +228,9 @@ func New(sections []*config_parser.Section) (conf *Config, err error) {
 		return nil, fmt.Errorf("certificate: ca_cert and ca_key must be configured together")
 	}
 	if err = conf.API.Validate(); err != nil {
+		return nil, err
+	}
+	if err = conf.Observability.Validate(); err != nil {
 		return nil, err
 	}
 	if _, _, lan, _ := conf.API.Endpoint(); lan && len(conf.Global.LanInterface) == 0 {
