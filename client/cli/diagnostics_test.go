@@ -212,7 +212,7 @@ func TestExplainPortValidationAndRendering(t *testing.T) {
 			},
 			Steps: []api.ExplainStep{{
 				Status:     "evaluated",
-				Stage:      "route",
+				Stage:      "ro\x00ute",
 				Expression: "domain(example.com\x1b[31m) -> proxy",
 				Match:      "match",
 				Sources:    []api.DiagnosticSource{{Expression: "domain(example.com) -> proxy"}},
@@ -245,7 +245,7 @@ func TestExplainPortValidationAndRendering(t *testing.T) {
 			t.Fatalf("explain output missing %q:\n%s", want, text)
 		}
 	}
-	for _, unwanted := range []string{"\x1b", "[31m", "mark=0", "must=false", ":0:0", "actual=", "(match; )"} {
+	for _, unwanted := range []string{"\x1b", "\x00", "[31m", "mark=0", "must=false", ":0:0", "actual=", "(match; )"} {
 		if strings.Contains(text, unwanted) {
 			t.Fatalf("explain output contained %q:\n%s", unwanted, text)
 		}

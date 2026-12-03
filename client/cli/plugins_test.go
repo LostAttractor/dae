@@ -144,7 +144,7 @@ func TestPluginsVerboseForwardsColorAndFormatsFallbackDetails(t *testing.T) {
 		CompiledPlugins: []string{"custom", "youtube"},
 		Plugins: []api.PluginInstanceStatus{
 			{ID: "c1", Type: "custom", Enabled: true, State: "active"},
-			{ID: "yt", Type: "youtube", Enabled: true, State: "active", Details: []byte(`{"operations":[{"operation":"player","unit":"request","outcomes":[{"outcome":"rewritten","count":3}]}]}`)},
+			{ID: "yt", Type: "youtube", Enabled: true, State: "active", Details: []byte(`{"operations":[{"operation":"play` + "\u0085" + `er","unit":"request","outcomes":[{"outcome":"rewritten","count":3}]}]}`)},
 			{ID: "empty", Type: "youtube", Enabled: true, State: "active", Details: []byte(`null`)},
 		},
 	}

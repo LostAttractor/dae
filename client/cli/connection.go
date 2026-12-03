@@ -14,6 +14,7 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/api/client"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/spf13/pflag"
 )
 
@@ -42,12 +43,24 @@ func (c *Connection) Bind(flags *pflag.FlagSet) {
 	}
 }
 
-// wrapError adds actionable local-socket hints while preserving wrapped errors.
+type remoteDisplayError struct {
+	text  string
+	cause error
+}
+
+func (e *remoteDisplayError) Error() string { return e.text }
+func (e *remoteDisplayError) Unwrap() error { return e.cause }
+
+// wrapError prepares remote messages and local socket hints for the CLI.
 func (c *Connection) wrapError(err error) error {
 	if err == nil {
 		return nil
 	}
 	if _, ok := errors.AsType[*client.Error](err); ok {
+		message := err.Error()
+		if line := terminaltext.Line(message); line != message {
+			return &remoteDisplayError{text: line, cause: err}
+		}
 		return err
 	}
 	endpoint := cmp.Or(c.endpoint, client.DefaultEndpoint)

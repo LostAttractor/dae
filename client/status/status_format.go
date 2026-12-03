@@ -14,6 +14,7 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/pkg/clitable"
+	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/text"
 )
 
@@ -59,7 +60,7 @@ func NodeHealthLabel(health api.NodeHealth) string {
 	case api.NodeHealthUnhealthy:
 		return nodeHealthUnhealthy
 	default:
-		return string(health)
+		return terminaltext.Compact(string(health))
 	}
 }
 

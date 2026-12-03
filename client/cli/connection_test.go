@@ -107,4 +107,8 @@ func TestConnectionErrorsAndHints(t *testing.T) {
 	if got := unixConn.wrapError(apiErr); got != apiErr {
 		t.Fatalf("wrapError altered API error: %v", got)
 	}
+	apiErr.Message = "unauthorized\x07"
+	if got := unixConn.wrapError(apiErr); !errors.Is(got, apiErr) || strings.ContainsRune(got.Error(), '\a') {
+		t.Fatalf("wrapError lost the API error or emitted a control character: %q", got)
+	}
 }

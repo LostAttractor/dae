@@ -844,7 +844,7 @@ func printHeader(out io.Writer, snapshot *api.StatusSnapshot, verbose, recent bo
 		healthStyle = theme.Error
 	}
 	line1 := fmt.Sprintf("dae %s  %s  up %s",
-		snapshot.Version,
+		terminaltext.Line(snapshot.Version),
 		healthStyle(strings.ToUpper(string(health))),
 		formatUptime(snapshot.Uptime),
 	)
