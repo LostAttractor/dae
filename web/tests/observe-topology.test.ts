@@ -4,13 +4,26 @@ import { allocateEndpointSlots, endpointColor, endpointKey, endpointPalette } fr
 import { matchesFlow } from "../src/observe/filter.ts";
 import { collectCardRoutes } from "../src/observe/topology-card-routes.ts";
 import {
+  buildActiveFilamentDescriptors,
+  sameFilaments,
+  computeDirectionalLaneOffset,
+  computeTaperedRibbonPolygon,
+  createHubTransitState,
+  HUB_TRANSIT_MAX_WAVES,
+  HUB_WAVE_DURATION_MS,
+  RIBBON_SAMPLES,
+  stepHubTransitState,
+  triggerHubTransitEntry,
+  triggerHubTransitExit,
+} from "../src/observe/topology-pulse-geometry.ts";
+import {
   collectDatapathPulses,
   collectTopologyPulses,
   HIGH_WEIGHT_ACCENT_PALETTE,
+  HUB_TRANSIT_MS,
   pulseRouteIdentityKeys,
-  recordContinuousPulsePhase,
+  transferPulsePhases,
   resolveCardThemeColors,
-  resolveContinuousPulsePhase,
 } from "../src/observe/topology-pulses.ts";
 import {
   SHRINK_COOLDOWN_TICKS,
@@ -19,16 +32,11 @@ import {
   evaluateCameraFlight,
   hitTestLayoutNode,
   latchGridCols,
-  MAX_ZOOM_DOM_CARDS,
   prunePlacementCache,
   rememberKnownLabel,
-  resolveCardLodMode,
-  selectZoomedDomCardIds,
+  needsCanvasCardOverview,
   shouldSpawnExitingCards,
-  CANVAS_CARD_LOD_DENSE_COUNT,
-  CANVAS_CARD_LOD_MAX_OVERVIEW_SCALE,
   CANVAS_CARD_LOD_THRESHOLD,
-  ZOOM_DOM_MIN_SCALE,
   type TopologyPlacementCache,
 } from "../src/observe/topology-placement.ts";
 import {
@@ -76,6 +84,7 @@ import {
   mergeTopologyWithGraceCache,
   MIN_CARD_CLEARANCE,
   nodeToFilterPatch,
+  prepareTopologyLayout,
   projectFlowPaths,
   stripLocalDnsSuffix,
   toggleExcludeFilterPatch,
@@ -618,7 +627,10 @@ describe("topology-layout: 2D Hub-Clustered Free-Canvas Service Map", () => {
       ],
     };
 
-    const layout = computeTopologyLayout(graph, { availableWidth: 920, availableHeight: 660 });
+    const placementCache: TopologyPlacementCache = {};
+    const options = { availableWidth: 920, availableHeight: 660, geometryCache: {}, placementCache };
+    const place = prepareTopologyLayout(graph, options);
+    const layout = place();
     assert.equal(layout.showPolicy, false);
     assert.deepEqual(layout.activeColumns, ["source", "outbound", "destination"]);
     assert.equal(layout.nodes.some(n => n.node.column === "policy"), false, "policy tier contracted by default");
@@ -648,6 +660,30 @@ describe("topology-layout: 2D Hub-Clustered Free-Canvas Service Map", () => {
     assert.equal(countCardOverlaps(layout, 0), 0);
     assert.equal(countCardOverlaps(layout, MIN_CARD_CLEARANCE), 0);
     assert.equal(countEdgeCardIntersections(layout), 0, "compound hub-cluster layout must have 0 edge-card intersections");
+
+    const source = layout.nodeById.get(graph.nodes[0]!.id)!;
+    const manualPositions = new Map([[source.node.id, { x: source.x, y: source.y + 50 }]]);
+    const anchors = new Set([source.node.id]);
+    const savedCache = structuredClone(placementCache);
+    const moved = place(manualPositions, anchors);
+    const arc = layout.logicalEdges.find(e => e.edge.target === dstCards[0]!.node.id)!;
+    assert.equal(moved.logicalEdgeById.get(arc.edge.id)!.segments, arc.segments, "unaffected spotlight arc keeps its geometry");
+    assert.notDeepEqual(moved.edges[0]!.segments, layout.edges[0]!.segments, "the moved source still reroutes its wire");
+
+    // Move the whole destination frame while keeping the source in its previous manual position.
+    for (const item of dstCards) manualPositions.set(item.node.id, { x: item.x - 50, y: item.y + 30 });
+    const groupPreview = place(manualPositions, new Set(clusterFrame.nodeIds));
+    const expected = computeTopologyLayout(graph, {
+      ...options, placementCache: structuredClone(savedCache), geometryCache: {},
+      anchorNodeIds: new Set(clusterFrame.nodeIds), manualPositions,
+    });
+    assert.deepEqual(groupPreview, expected, "dragging updates cards, frames, routed wires and arrows together");
+    assert.deepEqual(placementCache, savedCache, "previews leave sticky placement and snapshot ticks intact");
+    assert.deepEqual(place(), layout, "cancelling restores the committed geometry");
+    const originalMembers = [...clusterFrame.nodeIds];
+    groupPreview.groups.find(g => g.id === clusterFrame.id)!.nodeIds.pop();
+    assert.deepEqual(place().groups.find(g => g.id === clusterFrame.id)!.nodeIds, originalMembers,
+      "each preview owns its returned group membership");
   });
 
   it("supports optional 4-tier policy cluster mode with ZERO overlaps and ZERO edge-card intersections", () => {
@@ -3140,6 +3176,29 @@ describe("end-to-end coherent datapath pulse engine", () => {
     assert.equal(spot.find(p => p.reverse)?.arrivalNodeId, src.id);
   });
 
+  it("tapers the wake and separates opposing packets along a curved link", () => {
+    const n = RIBBON_SAMPLES;
+    const x = Float32Array.from({ length: n }, (_, i) => i * 90 / (n - 1));
+    const y = x.map(v => 100 + v / 2 + Math.sin(v / 90 * Math.PI) * 12);
+    const wake = (reverse: boolean) => {
+      const out = {
+        leftX: new Float32Array(n), leftY: new Float32Array(n),
+        rightX: new Float32Array(n), rightY: new Float32Array(n), headX: 0, headY: 0,
+      };
+      computeTaperedRibbonPolygon(reverse ? x.toReversed() : x, reverse ? y.toReversed() : y,
+        reverse, computeDirectionalLaneOffset(reverse, 5), 0.25, 2, out);
+      return out;
+    };
+    const up = wake(false), down = wake(true);
+    const widths = up.leftX.map((vx, i) => Math.hypot(vx - up.rightX[i]!, up.leftY[i]! - up.rightY[i]!));
+    assert.ok(widths.every((w, i) => i === 0 || w > widths[i-1]!));
+    assert.ok(Math.abs(widths[0]! - 0.5) < 0.01 && Math.abs(widths.at(-1)! - 4) < 0.01);
+    for (const [a, b] of [[up, down], [down, up]] as const) {
+      const tailX = (a.leftX[0]! + a.rightX[0]!) / 2, tailY = (a.leftY[0]! + a.rightY[0]!) / 2;
+      const separation = Math.hypot(tailX - b.headX, tailY - b.headY);
+      assert.ok(Math.abs(separation - 2 * computeDirectionalLaneOffset(true, 5)) < 0.01);
+    }
+  });
 });
 
 describe("rendering bug fixes (#122: zero disconnected trunks, site_subframe clearance, smooth curvature)", () => {
@@ -4286,57 +4345,12 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
     assert.equal(hit?.node.id, sample.node.id, "AABB hitTestLayoutNode resolves exact card at world center");
     assert.equal(hitTestLayoutNode(expanded.nodes, -500, -500), null, "AABB hitTestLayoutNode returns null on empty canvas");
 
-    // Verify zoomed-in hybrid LOD selection (scale >= 0.42) prioritizes interactive + strictly on-screen cards up to 80!
-    assert.equal(ZOOM_DOM_MIN_SCALE, 0.42);
-    assert.equal(MAX_ZOOM_DOM_CARDS, 80);
-    assert.equal(CANVAS_CARD_LOD_DENSE_COUNT, 150);
-    assert.equal(CANVAS_CARD_LOD_MAX_OVERVIEW_SCALE, 0.38);
-
-    // P0 regression guard (#288): default 2560x1440 unexpanded view (~125 cards at 48% zoom) MUST stay in crisp DOM mode!
-    assert.equal(
-      resolveCardLodMode({ strictlyOnScreenCount: 125, visibleCount: 125, scale: 0.48, defaultFitScale: 0.48 }),
-      "dom",
-      "125 cards at 48% default zoom stays in crisp readable HTML DOM mode",
-    );
-    assert.equal(
-      resolveCardLodMode({ strictlyOnScreenCount: 125, visibleCount: 125, scale: 0.30, defaultFitScale: 0.30 }),
-      "canvas",
-      "125 cards at distant 30% zoom engages Canvas LOD",
-    );
-    assert.equal(
-      resolveCardLodMode({ strictlyOnScreenCount: 160, visibleCount: 160, scale: 0.48, defaultFitScale: 0.48 }),
-      "canvas",
-      "160+ cards at fitted overview engages Canvas LOD",
-    );
-    assert.equal(
-      resolveCardLodMode({ strictlyOnScreenCount: 221, visibleCount: 221, scale: 0.23, defaultFitScale: 0.23 }),
-      "canvas",
-      "221-node fitted overview engages Canvas LOD",
-    );
-    assert.equal(
-      resolveCardLodMode({ strictlyOnScreenCount: 90, visibleCount: 130, scale: 0.64, defaultFitScale: 0.23 }),
-      "hybrid",
-      "zooming into dense expanded graph past 42% engages hybrid DOM+Canvas mode",
-    );
-    assert.equal(
-      resolveCardLodMode({ strictlyOnScreenCount: 40, visibleCount: 65, scale: 1.1, defaultFitScale: 0.23 }),
-      "dom",
-      "deep zoom with <=100 visible cards switches cleanly to pure DOM mode",
-    );
-
-    const interactive = new Set([outDirect.id]);
-    const hybridDom = selectZoomedDomCardIds(
-      expanded.nodes,
-      sample.x - 100,
-      sample.y - 100,
-      sample.x + 500,
-      sample.y + 400,
-      interactive,
-      20,
-    );
-    assert.equal(hybridDom.size, 20, "zoomed-in hybrid LOD caps mounted HTML cards cleanly to budget");
-    assert.ok(hybridDom.has(outDirect.id), "interactive card always mounted in DOM");
-    assert.ok(hybridDom.has(sample.node.id), "strictly on-screen center card mounts as readable HTML card");
+    assert.equal(needsCanvasCardOverview(125, 0.48), false, "a typical fit keeps full cards");
+    assert.equal(needsCanvasCardOverview(125, 0.30), true, "a distant dense view shows compact cards throughout");
+    assert.equal(needsCanvasCardOverview(160, 0.48), true);
+    assert.equal(needsCanvasCardOverview(221, 0.23), true);
+    assert.equal(needsCanvasCardOverview(90, 0.64), false, "zooming in restores all visible cards together");
+    assert.equal(needsCanvasCardOverview(40, 1.1), false);
   });
 
   it("Relayout continuity & layout tweaks: preserves in-flight pulse phase across trunk regrouping, separates parallel same-gutter stems, and minimizes 4-column crossings (#277/#278)", () => {
@@ -4391,17 +4405,43 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
     const afterPulses = collectDatapathPulses(afterLayout, noHighlight, colors, []);
     assert.ok(beforePulses.length > 0 && afterPulses.length > 0, "pulses active before and after relayout");
 
-    const phaseByKey = new Map<string, number>();
-    const phaseByRoute = new Map<string, number>();
     const beforeUp = beforePulses.find(p => p.direction === "upload" && p.arrivalNodeId === "dst:domain:chatgpt.com")!;
     assert.ok(beforeUp, "upload pulse to chatgpt.com exists before trunk regrouping");
-    recordContinuousPulsePhase(beforeUp, 0.63, phaseByKey, phaseByRoute);
 
     const afterUp = afterPulses.find(p => p.direction === "upload" && p.arrivalNodeId === "dst:domain:chatgpt.com")!;
     assert.ok(afterUp, "upload pulse to chatgpt.com exists after trunk regrouping");
     assert.notEqual(afterUp.key, beforeUp.key, "relayout regroups LAN into a zone trunk, changing exact connector key");
-    const remappedPhase = resolveContinuousPulsePhase(afterUp, phaseByKey, phaseByRoute);
-    assert.equal(remappedPhase, 0.63, "in-flight pulse seamlessly preserves exact 0.63 progress across trunk regrouping");
+
+    const regrouped = { desc: afterUp, phase: undefined as number | undefined };
+    transferPulsePhases([{ desc: beforeUp, phase: 0.63 }], [regrouped]);
+    assert.equal(regrouped.phase, 0.63, "progress survives regrouping into a new connector key");
+
+    const newcomer = { desc: { ...afterUp, key: "new", phaseOffset: 0.6 }, phase: undefined };
+    transferPulsePhases([regrouped], [regrouped, newcomer]);
+    assert.equal(regrouped.phase, 0.63);
+    assert.equal(newcomer.phase, undefined, "a new packet on a shared hop starts at its own staggered phase");
+
+    const sibling = { desc: { ...newcomer.desc, key: "second-new" }, phase: undefined };
+    transferPulsePhases([regrouped], [newcomer, sibling]);
+    assert.equal(newcomer.phase, 0.63);
+    assert.equal(sibling.phase, undefined, "splitting a route transfers the old light to just one new packet");
+
+    const newDestination = { desc: { ...newcomer.desc, arrivalNodeId: "new-destination" }, phase: undefined };
+    transferPulsePhases([{ desc: beforeUp, phase: 0.63 }], [newDestination, regrouped]);
+    assert.equal(regrouped.phase, 0.63, "the original endpoints keep their light when a new route sorts first");
+    assert.equal(newDestination.phase, undefined);
+
+    const afterFilaments = buildActiveFilamentDescriptors(afterPulses, false, true);
+    assert.ok(afterFilaments.length > 0, "active living-fiber filaments survive relayout with zero dark drop");
+    assert.ok(afterFilaments.every(f => f.alpha <= 0.25), "resting living-fiber stays calm so bi-chromatic pulses pop");
+
+    const copy = structuredClone(afterFilaments);
+    assert.ok(sameFilaments(afterFilaments, copy));
+    copy[0]!.speedPxPerSec++;
+    assert.equal(sameFilaments(afterFilaments, copy), false);
+    copy[0]!.speedPxPerSec = afterFilaments[0]!.speedPxPerSec;
+    copy[0]!.segments[0]!.cx1 += 0.01;
+    assert.equal(sameFilaments(afterFilaments, copy), false);
 
     // 2. Parallel same-gutter late-branching shared stems maintain >= 12px horizontal fork/merge separation!
     const stemGraph = makeGraph(4);
@@ -4567,6 +4607,34 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
       if (!occupiedSlots.has(s)) interiorHoles++;
     }
     assert.ok(interiorHoles <= 1, `at most 1 reusable interior slot left (got ${interiorHoles}, zero multi-cell Swiss-cheese holes)`);
+  });
+
+  it("carries opposing hub sweeps independently and lights the exit port on departure", () => {
+    const upload = [0.2, 0.83, 0.6] as const, download = [0.51, 0.55, 0.97] as const;
+    const state = createHubTransitState({r: upload[0], g: upload[1], b: upload[2]});
+    triggerHubTransitEntry(state, 1, ...upload, 380);
+    assert.ok(state.leftPortEnergy > 0 && state.rightPortEnergy === 0);
+    stepHubTransitState(state, 60, 380);
+    const phase = state.waves[0]!.progress;
+    assert.ok(phase > 0 && phase < 1);
+    triggerHubTransitEntry(state, -1, ...download, 380);
+    assert.deepEqual(state.waves.map(w => [w.dir, w.progress]), [[1, phase], [-1, 0]]);
+    assert.ok(state.rightPortEnergy > 0);
+
+    stepHubTransitState(state, HUB_TRANSIT_MS - 60, 380);
+    const previous = state.rightPortEnergy;
+    triggerHubTransitExit(state, 1, ...upload, 380);
+    assert.ok(state.rightPortEnergy > previous);
+    assert.deepEqual([state.rightR, state.rightG, state.rightB], upload);
+
+    const oldest = state.waves[0]!, opposing = state.waves[1]!;
+    for (let i = 2; i < HUB_TRANSIT_MAX_WAVES; i++) triggerHubTransitEntry(state, 1, ...upload, 380);
+    triggerHubTransitEntry(state, -1, ...download, 380);
+    assert.equal(state.waves.length, HUB_TRANSIT_MAX_WAVES);
+    assert.ok(!state.waves.includes(oldest) && state.waves.includes(opposing));
+    stepHubTransitState(state, HUB_WAVE_DURATION_MS, 380);
+    assert.equal(state.waves.length, 0);
+    assert.equal(stepHubTransitState(state, 5000, 380), false);
   });
 
   it("pins cluster:shared (Multi-path) cleanly at the bottom without re-splicing mid-column on contributor churn (#384)", () => {

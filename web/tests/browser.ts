@@ -1145,19 +1145,43 @@ try {
     };
   })()` });
 
+  await test("Live waits for the initial fallback snapshot after a stream disconnect", async () => {
+    await page("#observe/topology");
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const world = `${canvas}.querySelector(".hubble-world")`;
+    await until(`window.closedInitialStream && window.releaseSnapshot && ${canvas}?.textContent.includes("Loading live topology…") && !!${world}`);
+    assert.equal(await js(`${world}.checkVisibility({ visibilityProperty: true })`), false,
+      "flow rows alone cannot reveal a partial first scene while REST is pending");
+    await js("window.releaseSnapshot()");
+    await until(`${world}?.checkVisibility({ visibilityProperty: true })`);
+  }, { init: `(() => {
+    const fetch = window.fetch;
+    window.fetch = function(url, options) {
+      if (String(url).includes("/api/moon/topology")) {
+        return new Promise(resolve => { window.releaseSnapshot = () => resolve(fetch.call(this, url, options)); });
+      }
+      if (String(url).endsWith("/api/moon/stream") && JSON.parse(options.body).channels.includes("topology")) {
+        window.closedInitialStream = true;
+        return Promise.resolve(new Response("", { headers: { "Content-Type": "text/event-stream" } }));
+      }
+      return fetch.call(this, url, options);
+    };
+  })()` });
+
   await test("Live topology waits for fresh rates after a disconnect and recovers from a failed fallback", async () => {
     await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await page("#observe/topology");
     const canvas = 'document.querySelector(".topology-canvas-wrap")';
-    const animates = `${canvas}?.querySelector('[data-pulse-layer="base"]')?.dataset.pulseAnimating === "true"`;
+    const animates = `${canvas}?.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`;
     const status = `${canvas}.querySelector('[role=status]').textContent`;
+    const graphVisible = `${canvas}.querySelector(".hubble-world")?.checkVisibility({ visibilityProperty: true })`;
     const failed = 'document.querySelector("#observe-live-workspace").textContent.includes("Topology snapshot refresh failed")';
     await until(`${canvas}?.textContent.includes("Loading live topology…") && !!document.querySelector("tr[data-flow-id]")`);
     assert.equal(await js(`${canvas}.querySelectorAll('[data-node-id]').length`), 0);
-    await until(`typeof window.releaseFirstRead === "function" && ${canvas}.querySelector('[data-node-id]') && ${status} === "Loading live traffic…"`);
+    await until(`typeof window.releaseFirstRead === "function" && ${canvas}.querySelector('[data-node-id]') && ${canvas}.textContent.includes("Loading live topology…") && !${graphVisible}`);
     assert.equal(await js(animates), false, "cards derived from flow history cannot replay their cached rates");
     await js("window.releaseFirstRead(); window.openTopology()");
-    await until(animates);
+    await until(`(${animates}) && ${graphVisible}`);
     const topology = await currentTopology();
     await js(`${canvas}.querySelector('[aria-label="Zoom in"]').click()`);
     const zoom = await js<string>(`${canvas}.dataset.scale`);
@@ -1170,7 +1194,7 @@ try {
     await until(failed);
     assert.equal(await js(status), "Live traffic disconnected");
     assert.equal(await js(animates), false);
-    assert.ok(await js(`Boolean(${canvas}.querySelector('[data-node-id]'))`), "the previous graph stays visible");
+    assert.ok(await js(graphVisible), "the previous graph stays visible");
     assert.equal(await js(`${canvas}.dataset.scale`), zoom, "resizing and reconnection preserve manual zoom");
     const timestamp = new Date().toISOString();
     const recovered = { type: "topology", seq: 9001, timestamp, topology: { ...topology, observed_at: timestamp } };
@@ -1284,13 +1308,21 @@ try {
     await move(410, -130);
     await until(`${cardLeft} > ${left + 350} && window.edgeRedraws > ${redraws}`);
     await checkPixels();
-    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "middle", clickCount: 1, x: start.x + 410, y: start.y - 130 });
+    const scale = await js<number>(`Number(${graph}.dataset.scale)`);
+    await call("Input.dispatchMouseEvent", { type: "mouseWheel", buttons: 4, x: start.x + 410, y: start.y - 130, deltaX: 0, deltaY: -100 });
+    await until(`Number(${graph}.dataset.scale) > ${scale}`);
+    const zoomedLeft = await js<number>(cardLeft);
+    await move(420, -130);
+    await until(`Math.abs(${cardLeft} - ${zoomedLeft + 10}) < 1`);
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "middle", clickCount: 1, x: start.x + 440, y: start.y - 130 });
+    await until(`!${world}.style.transform && Math.abs(${cardLeft} - ${zoomedLeft + 30}) < 1`);
   });
 
   await test("Dense topology mounts newly visible cards while dragging and zooming", async () => {
     const flows = Array.from({ length: 110 }, (_, i) => ({
       ...observeMock.flows[0]!, id: `dense-${i}`, flow_id: String(1000 + i),
-      source_ip: `192.168.9.${i + 1}`, domain: `host${i}.example`, sni: `host${i}.example`,
+      source_ip: `192.168.9.${i + 1}`, domain: i === 0 ? "a-very-long-service-hostname-for-the-dense-overview.example" : `host${i}.example`,
+      sni: undefined,
       mac: undefined, hostname: undefined, process_name: undefined, node_id: undefined, node_name: undefined,
       verdict: "direct" as const, datapath: "kernel" as const, mitm: false, outbound: "direct",
     }));
@@ -1298,7 +1330,23 @@ try {
     await page("#observe/topology", () => { observeMock.topology = deriveTopologyFromFlows(flows, "15m", 1); });
     const canvas = 'document.querySelector(".topology-canvas-wrap")';
     const expand = `${canvas}?.querySelector('[aria-label="Expand all hidden nodes"]')`;
-    await until(`Boolean(${expand})`);
+    await until(`Boolean(${expand}) && ${canvas}.querySelector(".hubble-world")?.checkVisibility({ visibilityProperty: true })`);
+    const recordProxyPaint = () => js(`(() => {
+      const ctx = ${canvas}.querySelector("[data-edge-canvas]").getContext("2d");
+      const clear = ctx.clearRect.bind(ctx), rect = ctx.roundRect.bind(ctx), text = ctx.fillText.bind(ctx);
+      window.proxyPaint = { cards: 0, fonts: [], titles: [], ellipsized: false, overflow: false };
+      ctx.clearRect = (...args) => { window.proxyPaint = { cards: 0, fonts: [], titles: [], ellipsized: false, overflow: false }; clear(...args); };
+      ctx.roundRect = (...args) => { window.proxyPaint.cards++; window.proxyPaint.box = args.slice(0, 4); rect(...args); };
+      ctx.fillText = (...args) => {
+        const p = window.proxyPaint;
+        p.fonts.push(ctx.font);
+        p.ellipsized ||= args[0].endsWith("…");
+        p.overflow ||= ctx.measureText(args[0]).width > p.box[2] - 26;
+        if (ctx.font.startsWith("600 ")) p.titles.push({ label: args[0], box: p.box });
+        text(...args);
+      };
+    })()`);
+    await recordProxyPaint();
     await js(`${expand}.click()`);
     const world = `${canvas}.querySelector(".hubble-world")`;
     const zoom = `${canvas}.querySelector('[aria-label="Zoom in"]')`;
@@ -1326,11 +1374,42 @@ try {
       return r ? { x: r.left + r.width * 0.25, y: r.top + Math.min(r.height * 0.25, 42) } : null;
     })()`);
     assert.ok(lanHit, "LAN zone frame is visible in fitted Canvas LOD overview");
+    await js(`(() => {
+      const surface = ${world}.querySelector("[data-edge-canvas]");
+      const bounds = surface.getBoundingClientRect(), ctx = surface.getContext("2d");
+      const dx = surface.width / bounds.width, dy = surface.height / bounds.height;
+      const pixels = ctx.getImageData(0, 0, surface.width, surface.height);
+      window.proxyRowContrast = (card, top, bottom) => {
+        const box = card.getBoundingClientRect();
+        let min = 255, max = 0;
+        for (let y = Math.ceil((box.top + box.height * top - bounds.top) * dy); y < (box.top + box.height * bottom - bounds.top) * dy; y++) {
+          for (let x = Math.ceil((box.left + box.width * 0.12 - bounds.left) * dx); x < (box.left + box.width * 0.70 - bounds.left) * dx; x++) {
+            const green = pixels.data[(y * pixels.width + x) * 4 + 1];
+            min = Math.min(min, green); max = Math.max(max, green);
+          }
+        }
+        return max - min;
+      };
+    })()`);
     await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: lanHit.x, y: lanHit.y });
     await until(`${canvas}.querySelectorAll('[data-node-id]').length >= 1`);
     await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: lanHit.x, y: lanHit.y });
     await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: lanHit.x, y: lanHit.y });
     await until(`${canvas}.querySelector('[data-node-id][data-selected="true"]') !== null`);
+    const selected = `${canvas}.querySelector('[data-node-id][data-selected="true"]')`;
+    await until(`${selected}?.checkVisibility({ visibilityProperty: true }) && !${canvas}.textContent.includes("Loading live topology…")`);
+    if (process.env.SCREENSHOT_DIR) {
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.SCREENSHOT_DIR, "dense-overview-selected-card.png"), Buffer.from(shot.data, "base64"));
+    }
+    assert.ok(await js(`(() => {
+      const { cards, fonts } = window.proxyPaint;
+      return cards > 100 && fonts.length === 2 * cards && new Set(fonts).size === 2 &&
+        ${selected}.hasAttribute("data-canvas-face") && !${selected}.querySelector("span.flex-1.truncate");
+    })()`), "every compact card retains its two painted labels when an interaction target mounts");
+    assert.ok(await js("window.proxyPaint.ellipsized && !window.proxyPaint.overflow"), "long labels end in an ellipsis inside the card");
+    assert.ok(await js(`window.proxyRowContrast(${selected}, 0.18, 0.47) > 12 && window.proxyRowContrast(${selected}, 0.50, 0.80) > 12`),
+      "the fitted canvas paints a title and a summary inside the card before hover mounts its HTML");
     // Clear selection via Escape before zoom/pan test.
     await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
     await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
@@ -1339,6 +1418,7 @@ try {
     // Zooming in reduces visible cards <= 100, automatically switching back to rich HTML DOM cards.
     for (let i = 0; i < 10; i++) await js(`${zoom}.click()`);
     await until(`Number(${canvas}.dataset.scale) > 1 && ${canvas}.dataset.cardLod === "dom" && ${settled}`);
+    assert.ok(await js(`Array.from(${world}.querySelectorAll('[data-node-id]:not([data-node-kind="collapsed"])')).every(el => el.querySelector("[data-traffic-basis]") && !el.hasAttribute("data-canvas-face"))`), "zoomed cards restore the full face across the viewport");
     const zoomed = await js<string[]>(visible);
     assert.ok(zoomed.length > 0 && zoomed.length <= 100, "zoomed-in region mounts crisp HTML cards while leaving offscreen cards culled");
 
@@ -1411,6 +1491,81 @@ try {
     await until('document.activeElement.id === "observe-inspector-pane"');
     await key("Escape", 27);
     await until(`${focusedId} === ${JSON.stringify(first)}`);
+
+    await call("Emulation.setDeviceMetricsOverride", { width: 1200, height: 700, deviceScaleFactor: 1, mobile: false });
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await page("#observe/topology");
+    await until(`Boolean(${expand}) && ${canvas}.querySelector(".hubble-world")?.checkVisibility({ visibilityProperty: true })`);
+    await recordProxyPaint();
+    await js(`${expand}.click()`);
+    await until(`Number(${canvas}.dataset.scale) < 0.27 && ${canvas}.dataset.cardLod === "canvas" && ${settled}`);
+    await until(`window.proxyPaint.cards > 100 && window.proxyPaint.fonts.length === 2 * window.proxyPaint.cards`);
+    await until(`${world}.checkVisibility({ visibilityProperty: true })`);
+    const destinationCenters = () => js<{ label: string; x: number; y: number }[]>(`(() => {
+      const canvas = ${world}.querySelector("[data-edge-canvas]"), ctx = canvas.getContext("2d");
+      const bounds = canvas.getBoundingClientRect(), matrix = ctx.getTransform(), viewport = ${canvas}.getBoundingClientRect();
+      window.paintedCardAt = (x, y) => {
+        const p = new DOMPoint((x - bounds.x) * canvas.width / bounds.width, (y - bounds.y) * canvas.height / bounds.height).matrixTransform(matrix.inverse());
+        return window.proxyPaint.titles.findLast(({box: [l, t, w, h]}) => p.x >= l && p.y >= t && p.x <= l+w && p.y <= t+h)?.label;
+      };
+      return window.proxyPaint.titles.filter(t => /^host[0-9]+/.test(t.label)).map(({ label, box: [x,y,w,h] }) => {
+        const pt = new DOMPoint(x + w/2, y + h/2).matrixTransform(matrix);
+        return { label, x: bounds.x + pt.x * bounds.width / canvas.width, y: bounds.y + pt.y * bounds.height / canvas.height };
+      }).filter(p => p.x > viewport.left+20 && p.x < viewport.right-20 && p.y > viewport.top+55 && p.y < viewport.bottom-50).slice(0,2);
+    })()`);
+    try {
+      await until(`${world}.checkVisibility({ visibilityProperty: true }) && ${settled}`);
+      const [touch] = await destinationCenters();
+      assert.ok(touch, "a destination card is visible for first contact");
+      assert.ok(await js(`!document.elementFromPoint(${touch.x}, ${touch.y})?.closest("[data-node-id]")`), "first contact starts on a painted card");
+      await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: touch.x, y: touch.y }] });
+      await until(`${canvas}.querySelector("[data-topology-context-menu]")?.textContent.includes(${JSON.stringify(touch.label)})`);
+      await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await key("Escape", 27);
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+    // Overlap two resting destinations. The upper painted label must receive input.
+    await until(`${world}.checkVisibility({ visibilityProperty: true }) && ${settled}`);
+    const [from, to] = await destinationCenters();
+    assert.ok(from && to, "two destination cards are visible");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x, y: from.y });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: from.x, y: from.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, x: to.x, y: to.y });
+    try {
+      await until(`${canvas}.dataset.dragging && window.paintedCardAt(${to.x}, ${to.y}) === ${JSON.stringify(from.label)} &&
+        document.elementFromPoint(${to.x}, ${to.y})?.closest("[data-node-id]")?.dataset.nodeId === ${canvas}.dataset.dragging`);
+      const move = (dx: number) => call("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, x: to.x + dx, y: to.y });
+      await js(`(() => {
+        const el = ${world}.querySelector("[data-edge-canvas]"), ctx = el.getContext("2d");
+        window.readCardPixels = () => ctx.getImageData(0, 0, el.width, el.height).data;
+        const draw = ctx.drawImage.bind(ctx);
+        ctx.drawImage = (bitmap, ...args) => { window.dragBitmap = bitmap; draw(bitmap, ...args); };
+      })()`);
+      await move(3);
+      await until("Boolean(window.dragBitmap)");
+      await js(`window.cachedCardPixels = window.readCardPixels();
+        window.dragBitmap.getContext("2d").isContextLost = () => true;
+        window.proxyPaint.cards = 0;`);
+      await move(0);
+      await until("window.proxyPaint.cards > 100");
+      await js("window.proxyPaint.cards = 0");
+      await move(3);
+      await until("window.proxyPaint.cards > 100");
+      assert.ok(await js(`(() => {
+        const cached = window.cachedCardPixels, direct = window.readCardPixels();
+        if (cached.length !== direct.length) return false;
+        for (let i = 0; i < cached.length; i += 4) {
+          const a = cached[i+3], b = direct[i+3];
+          if (Math.abs(a-b) > 2) return false;
+          // Compositing a transparent 8-bit bitmap rounds premultiplied channels once more.
+          for (let c = 0; c < 3; c++) if (Math.abs(cached[i+c]*a - direct[i+c]*b) > 3*255) return false;
+        }
+        return true;
+      })()`), "stationary card pixels and the overlapping dragged card match a direct repaint after cache loss");
+    } finally {
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: to.x, y: to.y });
+    }
   });
 
   await test("Fitting a dense topology animates into its viewport and zoom paints at native resolution", async () => {
@@ -1511,33 +1666,53 @@ try {
     assert.deepEqual(await js("window.repackFrames"), { moved: true, overlapping: false, settledOverlap: false });
   });
 
-  await test("Live paints traffic alongside its cards before the first intersection notification", async () => {
+  await test("Live reveals the fitted graph only when the first traffic draw is ready", async () => {
     observeCacheEpoch++;
     await page("#observe/topology");
-    await until("window.firstLiveFrame !== undefined");
-    assert.ok(await js("window.firstLiveFrame"), "a moving traffic marker is visible on the first card frame");
-    assert.equal(await js('performance.getEntriesByType("resource").some(e => /\\/(topology-webgl|three(?:-core)?)-/.test(e.name))'),
-      false, "an ordinary Live graph needs no WebGL download");
+    const root = 'document.querySelector(".topology-canvas-wrap")';
+    const world = `${root}.querySelector(".hubble-world")`;
+    const visible = '.checkVisibility({ visibilityProperty: true, opacityProperty: true })';
+    await until("window.waitedForTrafficDraw === true");
+    await js(`(async () => {
+      const edges = ${root}.querySelector("[data-edge-canvas]");
+      edges.dispatchEvent(new Event("contextlost"));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    })()`);
+    assert.equal(await js(`${world}${visible}`), false, "a failed edge layer still waits for the traffic frame");
+    await js(`${root}.querySelector("[data-edge-canvas]").dispatchEvent(new Event("contextrestored"))`);
+    assert.ok(await js(`${root}.textContent.includes("Loading live topology…") && !${world}${visible} &&
+      !${root}.querySelector("canvas[data-pulse-canvas=base]")${visible}`),
+      "cards, wires and the traffic canvas stay hidden while the GPU is preparing the first frame");
+    await elementShot(".topology-canvas-wrap", "live-first-frame-loading");
+    await js("window.releaseTrafficDraw = true");
+    await until("window.firstVisibleGraph !== undefined");
+    assert.ok(await js("window.firstVisibleGraph"), "the first visible graph includes fitted cards, rasterized edges and measured traffic");
+    await elementShot(".topology-canvas-wrap", "live-first-frame-complete");
     assert.equal(await js('document.querySelector("#status-view").childElementCount'), 0, "a direct Live visit defers the Overview panel");
     assert.equal(await js('document.querySelector("#diagnostic-view").childElementCount'), 0, "a direct Live visit defers the Explain form");
     await js(`document.querySelector('#page-navigation a[href="#overview"]').click()`);
     await until('document.getElementById("device-tab")?.checkVisibility()');
   }, { init: `(() => {
+    const wait = WebGL2RenderingContext.prototype.clientWaitSync;
+    WebGL2RenderingContext.prototype.clientWaitSync = function(...args) {
+      if (this.canvas.dataset.pulseCanvas === "base" && !window.releaseTrafficDraw) {
+        window.waitedForTrafficDraw = true;
+        return this.TIMEOUT_EXPIRED;
+      }
+      return wait.apply(this, args);
+    };
     function sample() {
-      const card = document.querySelector(".topology-canvas-wrap [data-node-id]");
-      if (!card?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+      const root = document.querySelector(".topology-canvas-wrap");
+      const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+      if (!visible(root?.querySelector("[data-node-id]"))) {
         requestAnimationFrame(sample);
         return;
       }
-      const viewport = card.closest(".topology-canvas-wrap").getBoundingClientRect();
-      const packets = document.querySelectorAll('[data-pulse-layer="base"] .topology-packet');
-      window.firstLiveFrame = [...packets].some(packet => {
-        const box = packet.getBoundingClientRect();
-        return box.right > viewport.left && box.left < viewport.right && box.bottom > viewport.top && box.top < viewport.bottom &&
-          packet.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
-          packet.getAnimations().some(animation => animation.playState === "running") &&
-          getComputedStyle(packet).transform !== "none" && getComputedStyle(packet).backgroundImage.includes("radial-gradient");
-      });
+      const edges = root.querySelector("[data-edge-canvas]");
+      const traffic = root.querySelector("[data-pulse-canvas=base]");
+      window.firstVisibleGraph = window.releaseTrafficDraw === true && visible(traffic) &&
+        traffic.dataset.renderer === "webgl2" && Number(traffic.dataset.pulseCount) > 0 &&
+        visible(edges) && parseFloat(edges.style.width) > 0 && !root.textContent.includes("Loading live topology…");
     }
     requestAnimationFrame(sample);
     window.IntersectionObserver = class extends IntersectionObserver {
@@ -1546,6 +1721,43 @@ try {
       }
     };
   })()` });
+
+  await test("Live keeps the initial graph interactive when WebGL2 is unavailable", async () => {
+    await page("#observe/topology");
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    await until(`${canvas}?.textContent.includes("Traffic drawing unavailable") &&
+      ${canvas}.querySelector("[data-node-id]")?.checkVisibility({ visibilityProperty: true })`);
+    const card = `${canvas}.querySelector('[data-node-id] button[aria-pressed]')`;
+    await js(`${card}.click()`);
+    await until(`Number(${canvas}.dataset.selectedNodesCount) > 0`);
+  }, { init: `(() => {
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+      if (type === "webgl2" && this.dataset.pulseCanvas) return null;
+      return get.call(this, type, ...args);
+    };
+  })()` });
+
+  // Preserve the production framebuffer for pixel samples taken between animation frames.
+  const sampleTrafficPixels = `(() => {
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, options, ...rest) {
+      if (type === "webgl2" && this.dataset.pulseCanvas) options = {...options, preserveDrawingBuffer: true};
+      return get.call(this, type, options, ...rest);
+    };
+    window.trafficAlpha = (canvas, points) => {
+      const gl = canvas.getContext("webgl2"), bounds = canvas.getBoundingClientRect();
+      const xy = points.map(([x, y]) => [
+        Math.floor((x - bounds.left) * gl.drawingBufferWidth / bounds.width),
+        gl.drawingBufferHeight - 1 - Math.floor((y - bounds.top) * gl.drawingBufferHeight / bounds.height),
+      ]);
+      const left = Math.min(...xy.map(p => p[0])), bottom = Math.min(...xy.map(p => p[1]));
+      const w = Math.max(...xy.map(p => p[0])) - left + 1, h = Math.max(...xy.map(p => p[1])) - bottom + 1;
+      const rgba = new Uint8Array(w * h * 4);
+      gl.readPixels(left, bottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      return xy.map(([x,y]) => rgba[((y-bottom)*w + x-left)*4 + 3]);
+    };
+  })()`;
 
   await test("Live topology shows the first active pulse before the coalescing timer", async () => {
     const now = Date.now();
@@ -1565,7 +1777,7 @@ try {
     observeMock.topology = idle;
     observeMock.flows = [];
     await page("#observe/topology");
-    const pulse = `document.querySelector('[data-pulse-layer="base"]')?.dataset.pulseAnimating === "true"`;
+    const pulse = `document.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`;
     const refresh = `document.querySelector('[aria-label="Refresh topology"]')`;
     const label = (text: string) => `document.querySelector('[data-node-id="${source}"]')?.textContent.includes("${text}")`;
     await until(`${label("Idle fixture")} && ${refresh} && !${refresh}.disabled && !(${pulse})`);
@@ -1588,8 +1800,9 @@ try {
     };
     const expectImmediatePulse = async (seq: number, text: string, edge: Partial<TopologyResponse["edges"][number]>) => {
       send(seq, text, edge);
-      await until(`(${pulse}) || window.topologyCoalesceTimers.size > 0`);
-      assert.ok(await js(`(${pulse}) && ${label(text)}`), `${text} first pulse bypasses coalescing`);
+      await until(`(${label(text)}) || window.topologyCoalesceTimers.size > 0`);
+      assert.ok(await js(label(text)), `${text} first pulse bypasses coalescing`);
+      await until(pulse);
     };
     const expectBuffered = async (seq: number, text: string, edge: Partial<TopologyResponse["edges"][number]>, animates: boolean) => {
       send(seq, text, edge);
@@ -1602,8 +1815,14 @@ try {
       await until(`${label(text)} && (${pulse}) === ${animates}`);
     };
 
+    const litWire = `[...document.querySelectorAll("[data-edge-hit],[data-trunk-hit]")].some(path => {
+      const points = [0.3, 0.5, 0.7].map(t => path.getPointAtLength(path.getTotalLength() * t).matrixTransform(path.getScreenCTM()));
+      const canvas = document.querySelector('[data-pulse-canvas="base"]');
+      return window.trafficAlpha(canvas, points.map(p => [p.x, p.y])).some(a => a > 8);
+    })`;
     await expectImmediatePulse(9000, "Active fixture", { upload_rate_bps: 1234 });
-    assert.equal(await js(`${status}.textContent`), "");
+    await until(litWire);
+    await until(`${status}.textContent === ""`);
     const edgeLayer = `document.querySelector('[data-edge-canvas="retained"]')`;
     await js(`${edgeLayer}.dispatchEvent(new Event("contextlost"))`);
     await until(`${status}.textContent === "Traffic drawing unavailable" && ${status}.checkVisibility()`);
@@ -1618,23 +1837,20 @@ try {
     await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     try {
       await until(`${status}.textContent.includes("Reduced motion") && ${status}.checkVisibility() && !(${pulse})`);
-      await js("window.rejectPacketAnimations = true");
     } finally { await call("Emulation.setEmulatedMedia", { features: [] }); }
-    await until(`${status}.textContent === "Traffic drawing unavailable" && ${status}.checkVisibility() && !(${pulse})`);
-    assert.equal(await js('document.querySelectorAll(".topology-packet").length'), 0);
-    await js("window.rejectPacketAnimations = false");
-    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-    try { await until(`${status}.textContent.includes("Reduced motion")`); }
-    finally { await call("Emulation.setEmulatedMedia", { features: [] }); }
     await until(`${status}.textContent === "" && (${pulse})`);
+    await js(`(() => {
+      const gl = document.querySelector('[data-pulse-canvas="base"]').getContext("webgl2");
+      window.trafficContext = gl.getExtension("WEBGL_lose_context");
+      window.trafficContext.loseContext();
+    })()`);
+    await until(`${status}.textContent === "Traffic drawing unavailable" && ${status}.checkVisibility() && !(${pulse})`);
+    await js("window.trafficContext.restoreContext()");
+    await until(`${status}.textContent === "" && (${pulse})`);
+    await until(litWire);
     for (const stream of observeMock.activeStreams) stream.end();
     await until(`${status}.textContent.includes("disconnected") && ${status}.checkVisibility() && !(${pulse})`);
-  }, { init: `(() => {
-    const animate = Element.prototype.animate;
-    Element.prototype.animate = function (...args) {
-      if (window.rejectPacketAnimations && this.classList.contains("topology-packet")) throw new Error("animation unavailable");
-      return animate.apply(this, args);
-    };
+  }, { init: `${sampleTrafficPixels}; (() => {
     Object.defineProperty(performance, "now", { value: () => 1000 });
     const timers = window.topologyCoalesceTimers = new Map();
     const setTimer = window.setTimeout.bind(window), clearTimer = window.clearTimeout.bind(window);
@@ -1669,6 +1885,7 @@ try {
     };
     await js("document.fonts.ready.then(() => true)");
     await until('!document.querySelector(".hubble-world").getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")');
+    await until(`document.querySelector('${card}')?.checkVisibility({ visibilityProperty: true })`);
     const original = await read();
     const x = original.card[0]! + original.card[2]! / 2, y = original.card[1]! + original.card[3]! / 2;
     await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
@@ -1720,11 +1937,21 @@ try {
     await until(`Math.abs(document.querySelector('${card}').getBoundingClientRect().left - ${original.card[0]! + 27}) <= 1`);
     assert.notEqual(await wires(), initialWires, "attached wires follow the held card before the drop");
     await refresh(4);
-    await call("Input.dispatchMouseEvent", { type: "mouseReleased", ...dragEnd, button: "left", clickCount: 1 });
+    const finishZoomedDrag = async (point: { x: number; y: number }, selector: string) => {
+      const scale = 'Number(document.querySelector(".topology-canvas-wrap").dataset.scale)';
+      const before = await js<number>(scale);
+      await call("Input.dispatchMouseEvent", { type: "mouseWheel", ...point, buttons: 1, deltaX: 0, deltaY: -100 });
+      await until(`${scale} > ${before}`);
+      const rect = `document.querySelector('${selector}').getBoundingClientRect()`;
+      const held = await js<{x: number; y: number}>(`${rect}.toJSON()`);
+      await call("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, x: point.x + 9, y: point.y + 7 });
+      await until(`Math.abs(${rect}.x - ${held.x + 9}) <= 1 && Math.abs(${rect}.y - ${held.y + 7}) <= 1`);
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: point.x + 19, y: point.y + 15 });
+      await until(`Math.abs(${rect}.x - ${held.x + 19}) <= 1 && Math.abs(${rect}.y - ${held.y + 15}) <= 1`);
+    };
+    await finishZoomedDrag(dragEnd, card);
     await until('document.querySelector(".topology-canvas-wrap").dataset.manualPositions === "true"');
     const dropped = await read();
-    assert.ok(Math.abs(dropped.card[0]! - original.card[0]! - 27) <= 1);
-    assert.ok(Math.abs(dropped.card[1]! - original.card[1]! - 31) <= 1);
     await refresh(5);
     await stationary(dropped);
 
@@ -1744,10 +1971,8 @@ try {
     const heldGroup = await read();
     await refresh(6);
     await stationary(heldGroup);
-    await call("Input.dispatchMouseEvent", { type: "mouseReleased", ...moved, button: "left", clickCount: 1 });
+    await finishZoomedDrag(moved, frame);
     const afterGroupDrop = await read();
-    assert.ok(Math.abs(afterGroupDrop.frame[0]! - dropped.frame[0]! - 18) <= 1);
-    assert.ok(Math.abs(afterGroupDrop.frame[1]! - dropped.frame[1]! - 23) <= 1);
     await refresh(7);
     await stationary(afterGroupDrop);
     if (process.env.SCREENSHOT_DIR) {
@@ -2265,7 +2490,7 @@ try {
       call("Input.dispatchTouchEvent", { type, touchPoints: points });
     try {
       await page("#observe/topology");
-      await until(`Boolean(${canvas}) && Boolean(${node}) && Number(${canvas}.dataset.scale) < 1 && Number(${canvas}.dataset.scale) >= 0.5`);
+      await until(`Boolean(${canvas}) && ${node}?.checkVisibility({ visibilityProperty: true }) && Number(${canvas}.dataset.scale) < 1 && Number(${canvas}.dataset.scale) >= 0.5`);
       await js(`${canvas}.scrollIntoView({block:"center"})`);
       await until(`!${world}.getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")`);
       assert.ok(await js(`(() => {
@@ -2276,6 +2501,10 @@ try {
       })()`), "fit shrinks the complete card, including its protocol label");
       const a = { id: 1, ...await center() };
       const b = { id: 2, x: a.x + 45, y: a.y };
+      // A press that leaves before capture must release ownership for the next touch.
+      await call("Input.dispatchMouseEvent", { type: "mousePressed", x: a.x, y: a.y, button: "left", buttons: 1, clickCount: 1 });
+      await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1, buttons: 1 });
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", x: 1, y: 1, button: "left", clickCount: 1 });
       const before = await js<number>(`Number(${canvas}.dataset.scale)`);
       await touch("touchStart", [a]);
       await touch("touchStart", [a,b]);
@@ -2295,6 +2524,13 @@ try {
       await touch("touchStart", [a]);
       await touch("touchMove", [{...a,x:a.x+25,y:a.y+12}]);
       await until(`Boolean(${canvas}.dataset.dragging)`);
+      await js(`(() => {
+        for (const type of ["pointerdown", "pointerup"]) {
+          ${node}.dispatchEvent(new PointerEvent(type, {bubbles:true, cancelable:true, pointerType:"pen",
+            pointerId:200, button:0, buttons:type === "pointerdown" ? 1 : 0}));
+        }
+      })()`);
+      assert.equal(await js(`${canvas}.dataset.dragging`), await js(`${node}.dataset.nodeId`), "a pen tap preserves the active touch drag");
       await delay(600);
       assert.equal(await js('document.querySelector("[data-topology-context-menu]")'), null, "dragging cancels the hold");
       await touch("touchCancel", []);
@@ -2374,14 +2610,42 @@ try {
     }
   });
 
+  await test("Live lights the opposite hub port when a one-way packet leaves", async () => {
+    await page("#observe/topology", () => {
+      const flow = { ...observeMock.flows[0]!, upload_rate_bps: 100_000, download_rate_bps: 0 };
+      observeMock.topology = deriveTopologyFromFlows([flow], "15m", observeMock.capabilities.generation);
+    });
+    await until(`document.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`);
+    const frames = await js<number[][]>(`(async () => {
+      const layer = document.querySelector('[data-pulse-canvas="base"]');
+      const card = document.querySelector('[data-node-column="outbound"]');
+      const start = performance.now(), frames = [];
+      do {
+        await new Promise(requestAnimationFrame);
+        const r = card.getBoundingClientRect(), mid = r.top + r.height / 2;
+        frames.push([performance.now(), ...window.trafficAlpha(layer, [
+          [r.left + 3, mid], [r.right - 3, mid], [r.left + r.width / 2, r.top],
+        ])]);
+      } while (performance.now() - start < 3200);
+      return frames;
+    })()`);
+    const transit = frames.some(([time, left, right], i) => {
+      if (left! < 45 || left! <= right! + 20) return false;
+      const near = frames.slice(i + 1).filter(f => f[0]! - time! <= 320);
+      return near.some(([, l, r]) => r! > 45 && r! > l! + 20) && near.some(f => f[3]! > 35)
+        && frames.slice(i + near.length + 1).some(f => f[3]! < 15);
+    });
+    assert.ok(transit, "upload lights the incoming port, crosses the card, lights the outgoing port and lets the rim fade");
+  }, { init: sampleTrafficPixels });
+
   await test("destination transfer markers and keyboard traces follow the same endpoints in live and static views", async () => {
     await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1100, deviceScaleFactor: 1, mobile: false });
     await page("#observe/topology");
     const canvas = 'document.querySelector(".topology-canvas-wrap")';
-    const basePulseLayer = `${canvas}.querySelector('[data-pulse-layer="base"]')`;
-    const spotlightPulseLayer = `${canvas}.querySelector('[data-pulse-layer="spotlight"]')`;
+    const basePulseLayer = `${canvas}.querySelector('[data-pulse-canvas="base"]')`;
+    const spotlightPulseLayer = `${canvas}.querySelector('[data-pulse-canvas="spotlight"]')`;
     const activePulseTotal = `(Number(${basePulseLayer}?.dataset.pulseCount || 0) + Number(${spotlightPulseLayer}?.dataset.pulseCount || 0))`;
-    await until(`Boolean(${canvas}) && Boolean(${basePulseLayer}) && ${activePulseTotal} > 0 && Boolean(${canvas}.querySelector('[data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]'))`);
+    await until(`Boolean(${canvas}) && ${basePulseLayer}?.dataset.pulseAnimating === "true" && ${activePulseTotal} > 0 && Boolean(${canvas}.querySelector('[data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]'))`);
     const marks = await js(`(async () => {
       await new Promise(requestAnimationFrame);
       const trunk = "trunk:out:proxy_jp->cluster:out:proxy_jp";
@@ -2413,8 +2677,22 @@ try {
     await key("Tab", 9);
     await js(`${button}.focus()`);
     await until(`${trace}?.getAttribute("stroke") === ${card}.dataset.destinationColor && ${described}?.getAttribute("role") === "tooltip"`);
-    await until(`Number(${spotlightPulseLayer}?.dataset.pulseCount || 0) >= 2`);
-    assert.equal(await js(`${basePulseLayer}.dataset.pulseAnimating`), "false", "an empty base layer stops drawing during a spotlight trace");
+    await until(`Number(${spotlightPulseLayer}?.dataset.pulseCount || 0) >= 2 && ${spotlightPulseLayer}.dataset.pulseAnimating === "true"`);
+    assert.notEqual(await js(`${basePulseLayer}.dataset.pulseAnimating`), "true", "an empty base layer stops drawing during a spotlight trace");
+    const light = await js<number[][]>(`(async () => {
+      const samples = [], start = performance.now(), line = ${trace};
+      do {
+        await new Promise(requestAnimationFrame);
+        const p = line.getPointAtLength(line.getTotalLength() / 2).matrixTransform(line.getScreenCTM());
+        const r = ${card}.getBoundingClientRect();
+        samples.push(window.trafficAlpha(${spotlightPulseLayer}, [[p.x,p.y], [r.left + r.width/2, r.top], [r.left + r.width/2, r.top + r.height/2]]));
+      } while (performance.now() - start < 2400);
+      return samples;
+    })()`);
+    const range = (i: number) => Math.max(...light.map(f => f[i]!)) - Math.min(...light.map(f => f[i]!));
+    assert.ok(range(0) > 10 && range(1) > 20 && range(2) > 4,
+      `the focused fiber, destination rim and card interior all carry moving light: ${JSON.stringify(light)}`);
+
     assert.ok(await js(`(() => {
       const line = ${trace}, scale = line.getScreenCTM().a;
       return Number(line.getAttribute("stroke-width")) * scale >= 1.74 &&
@@ -2422,8 +2700,12 @@ try {
     })()`), "the fitted canvas keeps both destination and route strokes legible in screen pixels");
 
     await js('document.querySelector("#observe-pause-toggle").click()');
-    await until(`${activePulseTotal} === 0 && ${basePulseLayer}?.dataset.pulseAnimating === "false" && Boolean(${trace})`);
-    assert.equal(await js(`${canvas}.querySelectorAll(".topology-packet").length`), 0, "pausing removes every moving marker");
+    await until(`${activePulseTotal} === 0 && ${basePulseLayer}?.dataset.pulseAnimating !== "true" && ${spotlightPulseLayer}?.dataset.pulseAnimating !== "true" && Boolean(${trace})`);
+    assert.ok(await js(`[${basePulseLayer}, ${spotlightPulseLayer}].every(canvas => {
+      const gl = canvas.getContext("webgl2"), pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+      gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return !pixels.some(v => v !== 0);
+    })`), "pausing clears every packet and card highlight from both canvases");
     await js('document.querySelector("#observe-pause-toggle").click()');
     await until(`${spotlightPulseLayer}?.dataset.pulseAnimating === "true"`);
 
@@ -2452,12 +2734,48 @@ try {
     await js(`${canvas}.focus()`);
     const trunkId = "trunk:out:proxy_jp->cluster:out:proxy_jp";
     const trunk = `${canvas}.querySelector('[data-trunk-hit="${trunkId}"]')`;
-    await js(`(() => {
+    // Read the actual instance buffer and camera used for an orb draw. Project the head's
+    // 2.15-radius tangent half-axis into CSS pixels while the viewport is moving.
+    const sampleHead = `(minScale => new Promise(resolve => {
+      const layer = ${basePulseLayer}, gl = layer.getContext("webgl2"), draw = gl.drawElementsInstanced;
+      const capture = function(...args) {
+        draw.apply(this, args);
+        const program = gl.getParameter(gl.CURRENT_PROGRAM);
+        if (gl.getAttribLocation(program, "aSpotlight") < 0) return;
+        const matrix = gl.getUniform(program, gl.getUniformLocation(program, "projectionMatrix"));
+        const scale = Math.abs(matrix[0]) * layer.clientWidth / 2;
+        if (scale < minScale) return;
+        const attr = gl.getAttribLocation(program, "aRadius"), radius = new Float32Array(1);
+        const previous = gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, gl.getVertexAttrib(attr, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING));
+        gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, radius);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, previous);
+        clearTimeout(timeout);
+        gl.drawElementsInstanced = draw;
+        resolve({ scale, width: radius[0] * scale * 4.3 });
+      };
+      const timeout = setTimeout(() => { gl.drawElementsInstanced = draw; resolve(null); }, 3000);
+      gl.drawElementsInstanced = capture;
+    }))`;
+    const checkHead = (head: {scale: number; width: number} | null) => {
+      assert.ok(head, "a visible packet head was drawn");
+      const diameter = 4.3 * Math.max(4.5, Math.min(5.8, 5.1 * Math.sqrt(head.scale)));
+      assert.ok(head.width >= diameter * 0.959 && head.width <= diameter * 1.121,
+        `projected head spans ${head.width}px at zoom ${head.scale}, expected ${diameter}px scaled by transfer rate`);
+    };
+    const fit = await js<{scale: number; width: number}>(`${sampleHead}(0)`);
+    checkHead(fit);
+    assert.ok(fit.scale < 1, "the fitted overview exercises a zoomed-out head");
+    const zoom = await js<{scale: number; width: number}>(`(() => {
+      const sampled = ${sampleHead}(2);
       const path = ${trunk}, mid = path.getPointAtLength(path.getTotalLength()/2).matrixTransform(path.getScreenCTM());
       for (let i = 0; i < 7; i++) ${canvas}.dispatchEvent(new WheelEvent("wheel", {
         clientX: mid.x, clientY: mid.y, deltaY: -80, ctrlKey: true, cancelable: true
       }));
+      return sampled;
     })()`);
+    checkHead(zoom);
+
     await until(`Number(${canvas}.dataset.scale) > 2`);
     await delay(280);
     const largestArrow = await js<number>(`Math.max(...[...${canvas}.querySelectorAll("[data-edge-arrow]")].map(p => {
@@ -2466,6 +2784,7 @@ try {
     }))`);
     assert.ok(largestArrow > 4 && largestArrow < 36, "direction arrows remain legible and bounded at maximum zoom");
     assert.equal(await js(`${basePulseLayer}?.dataset.pulseAnimating`), "true", "traffic keeps animating at maximum zoom");
+    checkHead(await js(`${sampleHead}(2)`));
     if (process.env.PANCAKE_SCREENSHOT_DIR) {
       const clip = await js<{x: number; y: number; width: number; height: number}>(`(() => {
         const root = ${canvas}.getBoundingClientRect(), path = ${trunk};
@@ -2481,7 +2800,7 @@ try {
       }
       await call("Emulation.setEmulatedMedia", { features: [] });
     }
-  });
+  }, { init: sampleTrafficPixels });
 
   await test("Traffic Log double-click inspects without checking a flow and animates both pane sizes", async () => {
     await call("Emulation.setDeviceMetricsOverride", { width: 1680, height: 960, deviceScaleFactor: 1, mobile: false });
@@ -2606,7 +2925,7 @@ try {
     await page("#observe/topology");
     const graph = 'document.querySelector(".topology-canvas-wrap")';
     const button = `${graph}.querySelector('[data-node-id] button[aria-pressed]')`;
-    await until(`!!${graph}?.querySelector('[data-node-id] button[aria-pressed]')`);
+    await until(`${button}?.checkVisibility({ visibilityProperty: true })`);
     for (let i = 0; i < 12 && await js(`Number(${graph}.dataset.scale) >= 0.52`); i++)
       await js(`${graph}.querySelector('[aria-label="Zoom out"]').click()`);
     await until(`Number(${graph}.dataset.scale) < 0.52`);
@@ -2627,7 +2946,7 @@ try {
   await test("keyboard inspection restores the topology node", async () => {
     await page("#observe/topology");
     const node = '.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"] > button[aria-pressed]';
-    await until(`Boolean(document.querySelector(${JSON.stringify(node)}))`);
+    await until(`document.querySelector(${JSON.stringify(node)})?.checkVisibility({ visibilityProperty: true })`);
     await js('document.querySelector(".topology-canvas-wrap").focus()');
     await key("Tab", 9);
     assert.equal(await js('document.activeElement.textContent'), "Jump to traffic log");
@@ -6686,7 +7005,7 @@ try {
       const canvas = tip.closest(".topology-canvas-wrap");
       const viewport = canvas.getBoundingClientRect();
       const rows = [...tip.querySelectorAll("[data-sample-destination]")];
-      const baseLayer = canvas.querySelector('[data-pulse-layer="base"]');
+      const baseLayer = canvas.querySelector('[data-pulse-canvas="base"]');
       const samplesMatch = rows.length > 0 && Number(baseLayer?.dataset.pulseCount || 0) >= rows.length && rows.every(row => {
         const id = row.dataset.sampleDestination;
         const card = canvas.querySelector('[data-node-id="' + CSS.escape(id) + '"]');
@@ -8081,6 +8400,7 @@ try {
     const highlighted = 'document.querySelectorAll("tr[data-flow-highlighted=true]")';
     const card = (id: string) => `document.querySelector('[data-node-id="${id}"] > button[aria-pressed]')`;
     const clickCard = async (id: string, clickCount = 1) => {
+      await until(`${card(id)}?.checkVisibility({ visibilityProperty: true })`);
       const point = await js<{ x: number; y: number }>(`(() => {
         const el = ${card(id)}.parentElement, r = el.getBoundingClientRect();
         const x = r.left + r.width / 2, y = r.top + r.height / 2;

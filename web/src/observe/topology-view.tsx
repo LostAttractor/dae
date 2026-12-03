@@ -38,7 +38,7 @@ import {
   classifyEdgeVisualStyle,
   clearTopologyGraceCache,
   collectDnatBadgesFromFlows,
-  computeTopologyLayout,
+  prepareTopologyLayout,
   computeViewportItemBudget,
   createTopologyGraceCache,
   deriveTopologyFromFlows,
@@ -147,7 +147,6 @@ export default function TopologyView({
   const [uncontrolledShowPolicy, setUncontrolledShowPolicy] = useState(false);
   const [uncontrolledDestGroupBy, setUncontrolledDestGroupBy] = useState<TopologyDestGroupBy>("outbound");
   const [manualPositions, setManualPositions] = useState<Map<string, Point2D>>(() => new Map());
-  const [dragPositions, setDragPositions] = useState<ReadonlyMap<string, Point2D> | null>(null);
   const [uncontrolledSplitMode, setUncontrolledSplitMode] = useState<SplitMode>("side");
   const [splitWidth, setSplitWidth] = useState(0);
   const [userLogWidthPx, setUserLogWidthPx] = useState<number | null>(null);
@@ -875,9 +874,12 @@ export default function TopologyView({
     resetKey: string; order: Partial<Record<TopologyColumn, string[]>>; placement: TopologyPlacementCache;
   } | null>(null);
   const lastLayout = useRef<TopologyLayout | null>(null);
-  const layout = useMemo(() => {
+  const { layout, layoutForDrag } = useMemo(() => {
     // The log resolves selected nodes, edges and trunks against the last visible layout.
-    if (!canvasActive && lastLayout.current) return lastLayout.current;
+    if (!canvasActive && lastLayout.current) {
+      const layout = lastLayout.current;
+      return { layout, layoutForDrag: () => layout };
+    }
     // Inspecting retained traffic may introduce an entire missing branch.
     // Its temporary positions and ordering belong to this preview alone.
     if (!projection.pinned.size) temporaryLayout.current = null;
@@ -887,7 +889,7 @@ export default function TopologyView({
     }
     const temporary = temporaryLayout.current;
     const order = temporary?.order ?? stickyColumnOrderRef.current;
-    const computed = computeTopologyLayout(projection.topology, {
+    const place = prepareTopologyLayout(projection.topology, {
       showPolicy,
       destGroupBy,
       availableWidth: layoutBaseline.width,
@@ -905,9 +907,9 @@ export default function TopologyView({
       frozenColumnOrder: order,
       placementCache: temporary?.placement ?? placementCacheRef.current,
       anchorNodeIds: layoutAnchorsRef.current,
-      manualPositions: dragPositions ? new Map([...manualPositions, ...dragPositions]) : manualPositions,
       geometryCache: geometryCacheRef.current,
     });
+    const computed = place(manualPositions);
     if (computed.nodes.length > 0) {
       const nextOrder: Partial<Record<TopologyColumn, string[]>> = {};
       for (const col of computed.activeColumns) {
@@ -928,7 +930,11 @@ export default function TopologyView({
       stickyColumnOrderRef.current = {};
     }
     lastLayout.current = computed;
-    return computed;
+    return {
+      layout: computed,
+      layoutForDrag: (positions: ReadonlyMap<string, Point2D>) =>
+        place(manualPositions.size ? new Map([...manualPositions, ...positions]) : positions, layoutAnchorsRef.current),
+    };
   }, [
     canvasActive,
     projection,
@@ -946,7 +952,6 @@ export default function TopologyView({
     hideInbound,
     pinnedNodeIds,
     coolingNodeIds,
-    dragPositions,
     manualPositions,
   ]);
 
@@ -1352,15 +1357,7 @@ export default function TopologyView({
     [effectiveColumnLimits],
   );
 
-  const handleNodePositionChange = useCallback((nodeId: string, pos: Point2D) => {
-    setManualPositions(prev => {
-      const next = new Map(prev);
-      next.set(nodeId, pos);
-      return next;
-    });
-  }, []);
-
-  const handleGroupPositionChange = useCallback((updates: ReadonlyMap<string, Point2D>) => {
+  const handlePositionsChange = useCallback((updates: ReadonlyMap<string, Point2D>) => {
     setManualPositions(prev => {
       const next = new Map(prev);
       for (const [id, pos] of updates) {
@@ -1902,7 +1899,7 @@ export default function TopologyView({
                 hoveredFlow={hoveredFlow}
                 active={canvasActive}
                 paused={state.paused}
-                loading={loading || (state.topologyStreamStatus === "waiting" && !state.topology && !fetchError)}
+                loading={loading || (awaitingTopology && loadedScope !== snapshotScope && !fetchError)}
                 topologyStreamStatus={state.topologyStreamStatus}
                 selectedNodeIds={selectedNodeIds}
                 selectedEdgeIds={selectedEdgeIds}
@@ -1911,13 +1908,13 @@ export default function TopologyView({
                 hasExpandedLimits={Object.keys(columnLimits).length > 0 || layoutBaseline.zoomScale < 0.85}
                 hasManualPositions={manualPositions.size > 0}
                 layoutDiverged={layoutDiverged}
-                onDragPositionsChange={setDragPositions}
-                onNodePositionChange={handleNodePositionChange}
-                onGroupPositionChange={handleGroupPositionChange}
+                layoutForDrag={layoutForDrag}
+                onPositionsChange={handlePositionsChange}
                 onRelayout={handleRelayout}
                 onResetManualPositions={handleRelayout}
                 fitTrigger={fitTrigger}
                 loadedScope={loadedScope}
+                sceneScope={graceResetKey}
                 onViewportResize={handleViewportResize}
                 onZoomScaleChange={handleZoomScaleChange}
                 onToggleExpandColumn={toggleExpandColumn}

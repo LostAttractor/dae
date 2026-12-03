@@ -70,14 +70,12 @@ import {
   computeGpuGestureTransform,
   evaluateCameraFlight,
   hitTestLayoutNode,
-  MAX_ZOOM_DOM_CARDS,
-  resolveCardLodMode,
-  selectZoomedDomCardIds,
+  needsCanvasCardOverview,
   shouldSpawnExitingCards,
   type CameraFlightState,
 } from "./topology-placement.ts";
 import { TopologyEdgeCanvas, type CardProxyInput } from "./topology-edge-canvas.tsx";
-import { TopologyPulseLayer } from "./topology-pulse-layer.tsx";
+import { TopologyPulseCanvas, type PulseRenderState } from "./topology-pulse-canvas.tsx";
 import { collectDatapathPulses, collectTopologyPulses, colorTopologyPulses } from "./topology-pulses.ts";
 import { bindTouchHold } from "./touch-hold.ts";
 import type { FlowFilter, FlowRecord, TopologyEdge, TopologyNode, TopologyStreamStatus } from "./types.ts";
@@ -108,13 +106,13 @@ export interface TopologyCanvasProps {
   hasExpandedLimits?: boolean;
   hasManualPositions?: boolean;
   layoutDiverged?: boolean;
-  onDragPositionsChange: (positions: ReadonlyMap<string, Point2D> | null) => void;
-  onNodePositionChange?: (nodeId: string, pos: Point2D) => void;
-  onGroupPositionChange?: (updates: ReadonlyMap<string, Point2D>) => void;
+  layoutForDrag: (positions: ReadonlyMap<string, Point2D>) => TopologyLayout;
+  onPositionsChange: (positions: ReadonlyMap<string, Point2D>) => void;
   onRelayout?: () => void;
   onResetManualPositions?: () => void;
   fitTrigger?: number;
   loadedScope: string;
+  sceneScope: string;
   onViewportResize?: (size: { width: number; height: number }) => void;
   onZoomScaleChange?: (scale: number, userInteracted: boolean) => void;
   onToggleExpandColumn: (column: TopologyColumn) => void;
@@ -156,6 +154,35 @@ interface ResolvedHover {
 const CARD_CULL_OVERSCAN_PX = 320;
 const CARD_CULL_MIN_NODES = 60;
 const EMPTY_CARD_PROXIES: readonly CardProxyInput[] = [];
+
+interface ItemDrag {
+  target: LayoutNode | LayoutGroupFrame;
+  cards: readonly LayoutNode[];
+  pointerId: number;
+  integerOrigins: boolean;
+  offset: Point2D | null;
+  startX: number;
+  startY: number;
+  left: number;
+  top: number;
+  worldX: number;
+  worldY: number;
+}
+
+function dragWorldOffset(origin: ItemDrag, event: { clientX: number; clientY: number }, camera: Transform): Point2D {
+  return {
+    x: (event.clientX - origin.left - camera.x) / camera.scale - origin.worldX,
+    y: (event.clientY - origin.top - camera.y) / camera.scale - origin.worldY,
+  };
+}
+
+function translatedCards(drag: ItemDrag, offset: Point2D): Map<string, Point2D> {
+  const positions = new Map<string, Point2D>();
+  for (const card of drag.cards) {
+    positions.set(card.node.id, { x: card.x + offset.x, y: card.y + offset.y });
+  }
+  return positions;
+}
 
 function touchPair(points: ReadonlyMap<number, Point2D>) {
   const [a, b] = points.values();
@@ -251,7 +278,7 @@ function EndpointTrace({
 export const TopologyCanvas = memo(function TopologyCanvas({
   paneNavigation,
   topControls,
-  layout,
+  layout: settledLayout,
   filter,
   flowPaths,
   pathsByFlowId,
@@ -268,13 +295,13 @@ export const TopologyCanvas = memo(function TopologyCanvas({
   hasExpandedLimits = false,
   hasManualPositions = false,
   layoutDiverged = false,
-  onDragPositionsChange,
-  onNodePositionChange,
-  onGroupPositionChange,
+  layoutForDrag,
+  onPositionsChange,
   onRelayout,
   onResetManualPositions,
   fitTrigger = 0,
   loadedScope,
+  sceneScope,
   onViewportResize,
   onZoomScaleChange,
   onToggleExpandColumn,
@@ -300,6 +327,11 @@ export const TopologyCanvas = memo(function TopologyCanvas({
   onLayoutAnchorsChange,
   onPointerActiveChange,
 }: TopologyCanvasProps) {
+  const [dragPositions, setDragPositions] = useState<ReadonlyMap<string, Point2D> | null>(null);
+  const layout = useMemo(
+    () => dragPositions ? layoutForDrag(dragPositions) : settledLayout,
+    [dragPositions, layoutForDrag, settledLayout],
+  );
   const containerRef = useRef<HTMLDivElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
   const topHudRef = useRef<HTMLDivElement>(null);
@@ -318,8 +350,13 @@ export const TopologyCanvas = memo(function TopologyCanvas({
 
   const [size, setSize] = useState({ width: 0, height: 0, diagramHeight: 0, topInset: 12 });
   const [edgesUnavailable, setEdgesUnavailable] = useState(false);
-  const [pulsesUnavailable, setPulsesUnavailable] = useState(false);
-  const [spotlightUnavailable, setSpotlightUnavailable] = useState(false);
+  const [baseRenderState, setBaseRenderState] = useState<PulseRenderState>("pending");
+  const [spotlightRenderState, setSpotlightRenderState] = useState<PulseRenderState>("pending");
+  const [revealedScope, setRevealedScope] = useState<string>();
+  const sceneVisible = revealedScope === sceneScope;
+  const awaitingSample = topologyStreamStatus === "waiting";
+  const disconnected = topologyStreamStatus === "disconnected";
+  const awaitingSnapshot = !paused && topologyStreamStatus !== "live" && loading;
   const [inViewport, setInViewport] = useState(false);
   const [transform, setTransform] = useState<Transform>({ x: 0, y: 0, scale: 1 });
   const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
@@ -327,8 +364,9 @@ export const TopologyCanvas = memo(function TopologyCanvas({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [panning, setPanning] = useState(false);
   const [zooming, setZooming] = useState(false);
-  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
-  const [draggingGroupId, setDraggingGroupId] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<ItemDrag["target"] | null>(null);
+  const draggingNodeId = dragging && "node" in dragging ? dragging.node.id : null;
+  const draggingGroupId = dragging && "nodeIds" in dragging ? dragging.id : null;
 
   // Follow the gesture without committing the camera on every frame.
   const transformRef = useRef<Transform>(transform);
@@ -384,40 +422,16 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     }
     if (!gestureActiveRef.current) return;
     gestureActiveRef.current = false;
-    if (worldRef.current) {
-      worldRef.current.style.transform = "";
-    }
+    if (worldRef.current) worldRef.current.style.transform = "";
     const settled = transformRef.current;
     setGestureCardTransform(null);
     setTransform(settled);
   }, []);
 
-  const dragFrame = useRef<number | null>(null);
-  const pendingPositions = useRef<ReadonlyMap<string, Point2D> | null>(null);
-  const previewPositions = useCallback(
-    (positions: ReadonlyMap<string, Point2D>) => {
-      pendingPositions.current = positions;
-      if (dragFrame.current === null) {
-        dragFrame.current = requestAnimationFrame(() => {
-          dragFrame.current = null;
-          onDragPositionsChange(pendingPositions.current);
-        });
-      }
-    },
-    [onDragPositionsChange],
-  );
-  const clearDragPreview = useCallback(() => {
-    if (dragFrame.current !== null) cancelAnimationFrame(dragFrame.current);
-    dragFrame.current = null;
-    pendingPositions.current = null;
-    onDragPositionsChange(null);
-  }, [onDragPositionsChange]);
-  useEffect(() => clearDragPreview, [clearDragPreview]);
-
   const zoomEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userInteractedRef = useRef(false);
   const pointerInsideRef = useRef(false);
-  const hasInitialFitRef = useRef(false);
+  const fittedScene = useRef<string>(undefined);
   const lastFitTriggerRef = useRef(fitTrigger);
   const lastLoadedScope = useRef(loadedScope);
   const lastShowPolicyRef = useRef(layout.showPolicy);
@@ -490,33 +504,30 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     origY: number;
   }>({ active: false, moved: false, button: 0, pointerId: -1, startX: 0, startY: 0, origX: 0, origY: 0 });
 
-  const nodeDragRef = useRef<{
-    pointerId: number;
-    nodeId: string;
-    item: LayoutNode;
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-    moved: boolean;
-  } | null>(null);
-
-  const groupDragRef = useRef<{
-    pointerId: number;
-    groupId: string;
-    startX: number;
-    startY: number;
-    origPositions: Map<string, Point2D>;
-    moved: boolean;
-  } | null>(null);
+  const itemDrag = useRef<ItemDrag | null>(null);
+  const dragFrame = useRef<number | null>(null);
+  const beginItemDrag = useCallback((target: ItemDrag["target"], cards: LayoutNode[], event: ReactPointerEvent) => {
+    setContextMenu(null);
+    event.stopPropagation();
+    const { left, top } = containerRef.current!.getBoundingClientRect();
+    const camera = transformRef.current;
+    itemDrag.current = {
+      target, cards, pointerId: event.pointerId, offset: null,
+      integerOrigins: cards.every(card => Number.isInteger(card.x) && Number.isInteger(card.y)),
+      startX: event.clientX, startY: event.clientY, left, top,
+      worldX: (event.clientX - left - camera.x) / camera.scale,
+      worldY: (event.clientY - top - camera.y) / camera.scale,
+    };
+  }, []);
 
   const cancelItemDrag = useCallback(() => {
-    nodeDragRef.current = null;
-    groupDragRef.current = null;
-    setDraggingNodeId(null);
-    setDraggingGroupId(null);
-    clearDragPreview();
-  }, [clearDragPreview]);
+    if (dragFrame.current !== null) cancelAnimationFrame(dragFrame.current);
+    dragFrame.current = null;
+    itemDrag.current = null;
+    setDragging(null);
+    setDragPositions(null);
+  }, []);
+  useEffect(() => cancelItemDrag, [cancelItemDrag]);
 
   useLayoutEffect(() => {
     const el = containerRef.current;
@@ -687,7 +698,8 @@ export const TopologyCanvas = memo(function TopologyCanvas({
 
   useLayoutEffect(() => {
     if (!active || !layout.nodes.length || !size.width || !size.height) return;
-    const initial = !hasInitialFitRef.current;
+    if (!sceneVisible && awaitingSnapshot) return;
+    const initial = fittedScene.current !== sceneScope;
     const explicit =
       fitTrigger !== lastFitTriggerRef.current ||
       layout.showPolicy !== lastShowPolicyRef.current ||
@@ -716,22 +728,24 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       hoveredFlow ||
       (selected && !pageArrived) ||
       panning ||
-      nodeDragRef.current ||
-      groupDragRef.current;
+      itemDrag.current;
     if (!initial && !explicit && (locked || (!resized && !pageArrived && !severelyOversized))) return;
     lastFitTriggerRef.current = fitTrigger;
     lastShowPolicyRef.current = layout.showPolicy;
     lastDestGroupByRef.current = layout.destGroupBy;
     lastFitViewportRef.current = size;
-    hasInitialFitRef.current = true;
+    fittedScene.current = sceneScope;
     userInteractedRef.current = false;
-    moveCamera(defaultFitTransform, !initial);
+    moveCamera(defaultFitTransform, !initial && sceneVisible);
   }, [
     active,
     layout,
     size,
     fitTrigger,
     loadedScope,
+    sceneScope,
+    sceneVisible,
+    awaitingSnapshot,
     defaultFitTransform,
     moveCamera,
     hasManualPositions,
@@ -782,8 +796,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       !panning &&
       !zooming &&
       !hasManualPositions &&
-      !nodeDragRef.current &&
-      !groupDragRef.current
+      !itemDrag.current
     ) {
       animateTopologyReflow(worldRef.current, before, layout);
     }
@@ -893,8 +906,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       if (
         panDragRef.current.active ||
         touches.current.size >= 2 ||
-        nodeDragRef.current?.moved ||
-        groupDragRef.current?.moved
+        itemDrag.current?.offset
       ) {
         event.preventDefault();
       }
@@ -1223,15 +1235,36 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     size.height > 0 &&
     datapathPulses.length > 0;
 
-  const disconnected = topologyStreamStatus === "disconnected";
-  const awaitingSample = topologyStreamStatus === "waiting";
+  const animateBase = shouldAnimate && datapathPulses.some(pulse => !pulse.spotlight);
+  const animateSpotlight = shouldAnimate && datapathPulses.some(pulse => pulse.spotlight);
+  const drawingUnavailable = edgesUnavailable || (animateBase && baseRenderState === "unavailable") ||
+    (animateSpotlight && spotlightRenderState === "unavailable");
+  const awaitingDraw = (animateBase && baseRenderState === "pending") ||
+    (animateSpotlight && spotlightRenderState === "pending");
+  const hasGraph = layout.nodes.length > 0;
+  const preparingScene = hasGraph && !sceneVisible;
+  const readyToReveal = preparingScene && active && inViewport && !tabHidden && size.width > 0 && size.height > 0 &&
+    !awaitingSnapshot && !awaitingDraw;
+  useLayoutEffect(() => {
+    if (!hasGraph) {
+      fittedScene.current = undefined;
+      setRevealedScope(undefined);
+      setBaseRenderState("pending");
+      setSpotlightRenderState("pending");
+      return;
+    }
+    if (!readyToReveal) return;
+    // The fitted camera and retained card/edge canvas commit in layout effects before this frame.
+    const frame = requestAnimationFrame(() => setRevealedScope(sceneScope));
+    return () => cancelAnimationFrame(frame);
+  }, [hasGraph, readyToReveal, sceneScope]);
+
   let motionStatus = "";
   if (paused) motionStatus = "Live traffic paused";
   else if (disconnected) motionStatus = "Live traffic disconnected";
-  else if (edgesUnavailable || pulsesUnavailable || (spotlightArcs.length > 0 && spotlightUnavailable)) {
-    motionStatus = "Traffic drawing unavailable";
-  } else if (reducedMotion) motionStatus = "Animation off · Reduced motion";
-  else if (loading && (awaitingSample || !datapathPulses.length)) motionStatus = "Loading live traffic…";
+  else if (drawingUnavailable) motionStatus = "Traffic drawing unavailable";
+  else if (reducedMotion) motionStatus = "Animation off · Reduced motion";
+  else if (awaitingDraw || awaitingSnapshot) motionStatus = "Loading live traffic…";
   else if (awaitingSample) motionStatus = "Waiting for live traffic…";
   else if (!datapathPulses.length) motionStatus = "No measured traffic on visible routes";
 
@@ -1239,11 +1272,11 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     const ids = new Set<string>();
     if (!shouldAnimate) return ids;
     for (const p of datapathPulses) {
-      if (p.spotlight ? spotlightUnavailable : pulsesUnavailable) continue;
+      if ((p.spotlight ? spotlightRenderState : baseRenderState) !== "ready") continue;
       for (const hop of p.hops) ids.add(hop.id);
     }
     return ids;
-  }, [shouldAnimate, datapathPulses, pulsesUnavailable, spotlightUnavailable]);
+  }, [shouldAnimate, datapathPulses, baseRenderState, spotlightRenderState]);
 
   // Native non-passive wheel zoom around cursor with GPU-composited RAF batching.
   useEffect(() => {
@@ -1295,6 +1328,11 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         sizeRef.current.width,
         sizeRef.current.height,
       );
+      const pan = panDragRef.current;
+      if (pan.active) {
+        pan.origX += next.x - prev.x;
+        pan.origY += next.y - prev.y;
+      }
       applyGpuGestureTransform(next);
     };
 
@@ -1322,37 +1360,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     [clearHoverImmediately],
   );
 
-  const handleViewportPointerDownCapture = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("[data-topology-context-menu]")) return;
-      if (event.button !== 1 && target?.closest(".topology-footer")) return;
-      stopCamera();
-      if (event.pointerType === "touch") {
-        if (target?.closest("button, [role='group']") && !worldRef.current?.contains(target)) return;
-        touches.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-        if (touches.current.size < 2) return;
-        event.preventDefault();
-        event.stopPropagation();
-        for (const id of touches.current.keys()) event.currentTarget.setPointerCapture(id);
-        cancelItemDrag();
-        clearHoverImmediately();
-        setContextMenu(null);
-        panDragRef.current.active = false;
-        userInteractedRef.current = true;
-        setPanning(true);
-        return;
-      }
-      if (event.button !== 1) return;
-      event.preventDefault();
-      event.stopPropagation();
-      beginViewportPan(event);
-    },
-    [beginViewportPan, stopCamera, cancelItemDrag, clearHoverImmediately],
-  );
-
-  const layoutNodesRef = useRef(layout.nodes);
-  layoutNodesRef.current = layout.nodes;
+  const hitTestNodesRef = useRef<readonly LayoutNode[]>([]);
   const hasProxyCardsRef = useRef(false);
 
   const hitTestProxyCardAtClientPoint = useCallback((clientX: number, clientY: number): LayoutNode | null => {
@@ -1364,8 +1372,60 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     const rect = container.getBoundingClientRect();
     const worldX = (clientX - rect.left - tr.x) / tr.scale;
     const worldY = (clientY - rect.top - tr.y) / tr.scale;
-    return hitTestLayoutNode(layoutNodesRef.current, worldX, worldY);
+    return hitTestLayoutNode(hitTestNodesRef.current, worldX, worldY);
   }, []);
+
+  const handleCardPointerDown = useCallback((item: LayoutNode, event: ReactPointerEvent<Element>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("[data-card-action]")) return;
+    beginItemDrag(item, [item], event);
+  }, [beginItemDrag]);
+
+  const handleViewportPointerDownCapture = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("[data-topology-context-menu]")) return;
+      if (event.button !== 1 && target?.closest(".topology-footer")) return;
+      const pan = panDragRef.current;
+      const owner = itemDrag.current?.pointerId ?? (pan.active ? pan.pointerId : touches.current.keys().next().value);
+      if (owner !== undefined && owner !== event.pointerId && !(event.pointerType === "touch" && touches.current.has(owner))) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      stopCamera();
+      if (event.pointerType === "touch") {
+        if (target?.closest("button, [role='group']") && !worldRef.current?.contains(target)) return;
+        touches.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (touches.current.size >= 2) {
+          event.preventDefault();
+          event.stopPropagation();
+          for (const id of touches.current.keys()) event.currentTarget.setPointerCapture(id);
+          cancelItemDrag();
+          clearHoverImmediately();
+          setContextMenu(null);
+          panDragRef.current.active = false;
+          userInteractedRef.current = true;
+          setPanning(true);
+          return;
+        }
+      }
+      if (event.button === 0 && hasProxyCardsRef.current && !target?.closest("[data-node-id], .topology-top-hud, button")) {
+        const card = hitTestProxyCardAtClientPoint(event.clientX, event.clientY);
+        if (card) {
+          // Native touchstart resolves the long-press target immediately after pointerdown.
+          if (event.pointerType === "touch") flushSync(() => setHoverTarget({ kind: "node", id: card.node.id }));
+          return handleCardPointerDown(card, event);
+        }
+      }
+      if (event.button !== 1) return;
+      event.preventDefault();
+      event.stopPropagation();
+      beginViewportPan(event);
+    },
+    [beginViewportPan, stopCamera, cancelItemDrag, clearHoverImmediately, hitTestProxyCardAtClientPoint, handleCardPointerDown],
+  );
 
   const handleViewportPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1378,54 +1438,32 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       ) {
         return;
       }
-      if (hasProxyCardsRef.current) {
-        const hit = hitTestProxyCardAtClientPoint(event.clientX, event.clientY);
-        if (hit) {
-          setContextMenu(null);
-          nodeDragRef.current = {
-            pointerId: event.pointerId,
-            nodeId: hit.node.id,
-            item: hit,
-            startX: event.clientX,
-            startY: event.clientY,
-            origX: hit.x,
-            origY: hit.y,
-            moved: false,
-          };
-          return;
-        }
-      }
       beginViewportPan(event);
     },
-    [beginViewportPan, hitTestProxyCardAtClientPoint],
+    [beginViewportPan],
   );
+
+  const updatePan = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const pan = panDragRef.current;
+    if (pan.pointerId !== event.pointerId) return;
+    const dx = event.clientX - pan.startX;
+    const dy = event.clientY - pan.startY;
+    if (!pan.moved) {
+      if (Math.hypot(dx, dy) <= (pan.button === 1 ? 2 : 4)) return;
+      pan.moved = true;
+      userInteractedRef.current = true;
+    }
+    const current = transformRef.current;
+    const next = clampTopologyTransform(
+      { scale: current.scale, x: pan.origX + dx, y: pan.origY + dy },
+      layoutBoundsRef.current, sizeRef.current.width, sizeRef.current.height,
+    );
+    if (next.x !== current.x || next.y !== current.y) applyGpuGestureTransform(next);
+  }, [applyGpuGestureTransform]);
 
   const handleViewportPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (panDragRef.current.active) {
-        if (panDragRef.current.pointerId !== event.pointerId) return;
-        const dx = event.clientX - panDragRef.current.startX;
-        const dy = event.clientY - panDragRef.current.startY;
-        const threshold = panDragRef.current.button === 1 ? 2 : 4;
-        if (!panDragRef.current.moved && Math.hypot(dx, dy) > threshold) {
-          panDragRef.current.moved = true;
-          userInteractedRef.current = true;
-        }
-        if (panDragRef.current.moved) {
-          const next = clampTopologyTransform(
-            {
-              scale: transformRef.current.scale,
-              x: panDragRef.current.origX + dx,
-              y: panDragRef.current.origY + dy,
-            },
-            layoutBoundsRef.current,
-            sizeRef.current.width,
-            sizeRef.current.height,
-          );
-          applyGpuGestureTransform(next);
-        }
-        return;
-      }
+      if (panDragRef.current.active) return updatePan(event);
 
       if (event.pointerType === "touch") return;
       const rect = event.currentTarget.getBoundingClientRect();
@@ -1448,7 +1486,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       };
       if (active) suppressHoverUntilMoveRef.current = false;
 
-      if (!active || nodeDragRef.current?.moved || groupDragRef.current?.moved || contextMenu) return;
+      if (!active || itemDrag.current?.offset || contextMenu) return;
       const target = event.target as HTMLElement | null;
       const nodeEl = target?.closest<HTMLElement>("[data-node-id]");
       if (nodeEl?.dataset.nodeId) {
@@ -1456,6 +1494,19 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         cancelHoverClear();
         setHoverTarget(prev => (prev?.kind === "node" && prev.id === id ? prev : { kind: "node", id }));
         return;
+      }
+      if (hasProxyCardsRef.current && !target?.closest("[data-topology-context-menu], .topology-top-hud, .topology-footer")) {
+        const tr = evaluateCameraFlight(cameraFlightRef.current, performance.now()) ?? transformRef.current;
+        if (tr.scale > 0) {
+          const worldX = (sx - tr.x) / tr.scale;
+          const worldY = (sy - tr.y) / tr.scale;
+          const hit = hitTestLayoutNode(hitTestNodesRef.current, worldX, worldY);
+          if (hit) {
+            cancelHoverClear();
+            setHoverTarget(prev => (prev?.kind === "node" && prev.id === hit.node.id ? prev : { kind: "node", id: hit.node.id }));
+            return;
+          }
+        }
       }
       const edgeEl = target?.closest<HTMLElement>("[data-edge-hit]");
       if (edgeEl?.dataset.edgeHit) {
@@ -1471,30 +1522,18 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         setHoverTarget(prev => (prev?.kind === "trunk" && prev.id === id ? prev : { kind: "trunk", id }));
         return;
       }
-      if (hasProxyCardsRef.current && !target?.closest("[data-topology-context-menu], .topology-top-hud, .topology-footer")) {
-        const tr = evaluateCameraFlight(cameraFlightRef.current, performance.now()) ?? transformRef.current;
-        if (tr.scale > 0) {
-          const worldX = (sx - tr.x) / tr.scale;
-          const worldY = (sy - tr.y) / tr.scale;
-          const hit = hitTestLayoutNode(layoutNodesRef.current, worldX, worldY);
-          if (hit) {
-            cancelHoverClear();
-            setHoverTarget(prev => (prev?.kind === "node" && prev.id === hit.node.id ? prev : { kind: "node", id: hit.node.id }));
-            return;
-          }
-        }
-      }
       if (!target?.closest("[data-topology-context-menu]")) {
         clearHoverImmediately();
       }
     },
-    [active, applyGpuGestureTransform, cancelHoverClear, clearHoverImmediately, contextMenu],
+    [active, updatePan, cancelHoverClear, clearHoverImmediately, contextMenu],
   );
 
   const handleViewportPointerUp = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (!panDragRef.current.active) return;
-      if (panDragRef.current.pointerId !== -1 && panDragRef.current.pointerId !== event.pointerId) return;
+      if (panDragRef.current.pointerId !== event.pointerId) return;
+      if (event.type !== "pointercancel") updatePan(event);
       const wasMoved = panDragRef.current.moved;
       const wasMiddle = panDragRef.current.button === 1;
       panDragRef.current.active = false;
@@ -1511,155 +1550,70 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         onClearSelection?.();
       }
     },
-    [clearHoverImmediately, commitGpuGestureTransform, onClearSelection],
+    [clearHoverImmediately, commitGpuGestureTransform, onClearSelection, updatePan],
   );
 
-  const handleCardPointerDown = useCallback((item: LayoutNode, event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    const target = event.target as HTMLElement | null;
-    if (target?.closest("[data-card-action]")) return;
-    setContextMenu(null);
-    event.stopPropagation();
-    nodeDragRef.current = {
-      pointerId: event.pointerId,
-      nodeId: item.node.id,
-      item,
-      startX: event.clientX,
-      startY: event.clientY,
-      origX: item.x,
-      origY: item.y,
-      moved: false,
-    };
-  }, []);
-
-  const handleCardPointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const drag = nodeDragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      const dx = event.clientX - drag.startX;
-      const dy = event.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) > 5) {
-        containerRef.current?.setPointerCapture(event.pointerId);
-        drag.moved = true;
-        setDraggingNodeId(drag.nodeId);
-        clearHoverImmediately();
-      }
-      if (drag.moved && onNodePositionChange) {
-        const scale = transformRef.current.scale;
-        previewPositions(new Map([[drag.nodeId, { x: drag.origX + dx / scale, y: drag.origY + dy / scale }]]));
-      }
+  const handleGroupPointerDown = useCallback(
+    (group: LayoutGroupFrame, event: ReactPointerEvent<SVGElement>) => {
+      if (event.button !== 0 || !group.nodeIds.length) return;
+      const cards = group.nodeIds.map(id => layout.nodeById.get(id)).filter(card => card !== undefined);
+      if (!cards.length) return;
+      event.preventDefault();
+      containerRef.current?.setPointerCapture(event.pointerId);
+      beginItemDrag(group, cards, event);
     },
-    [clearHoverImmediately, onNodePositionChange, previewPositions],
+    [beginItemDrag, layout.nodeById],
   );
 
-  const handleCardPointerUp = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const drag = nodeDragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      nodeDragRef.current = null;
-      setDraggingNodeId(null);
-      clearDragPreview();
-      if (containerRef.current?.hasPointerCapture(event.pointerId)) {
-        containerRef.current.releasePointerCapture(event.pointerId);
-      }
-      if (event.type === "pointercancel") return;
-      if (drag.moved) {
-        const scale = transformRef.current.scale;
-        onNodePositionChange?.(drag.nodeId, {
-          x: drag.origX + (event.clientX - drag.startX) / scale,
-          y: drag.origY + (event.clientY - drag.startY) / scale,
-        });
-        return;
-      }
-      const { node } = drag.item;
+  function moveItem(drag: ItemDrag, event: ReactPointerEvent<HTMLDivElement>) {
+    if (drag.pointerId !== event.pointerId) return;
+    if (!drag.offset) {
+      const card = "node" in drag.target;
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <= (card ? 5 : 4)) return;
+      if (card) event.currentTarget.setPointerCapture(event.pointerId);
+      setDragging(drag.target);
+      clearHoverImmediately();
+    }
+    const offset = dragWorldOffset(drag, event, transformRef.current);
+    // With integer origins the layout rounds every translated card by the same amount.
+    if (drag.integerOrigins) {
+      offset.x = Math.round(offset.x);
+      offset.y = Math.round(offset.y);
+    }
+    if (offset.x === drag.offset?.x && offset.y === drag.offset.y) return;
+    drag.offset = offset;
+    if (dragFrame.current === null) {
+      dragFrame.current = requestAnimationFrame(() => {
+        dragFrame.current = null;
+        if (itemDrag.current?.offset) setDragPositions(translatedCards(itemDrag.current, itemDrag.current.offset));
+      });
+    }
+  }
+
+  function endItem(drag: ItemDrag, event: ReactPointerEvent<HTMLDivElement>) {
+    if (drag.pointerId !== event.pointerId) return;
+    cancelItemDrag();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.type === "pointercancel") return;
+    if (drag.offset) {
+      onPositionsChange(translatedCards(drag, dragWorldOffset(drag, event, transformRef.current)));
+    } else if ("node" in drag.target) {
+      const { node } = drag.target;
       if (node.kind === "collapsed") {
         // Expanding can put a different card under the stationary pointer.
         lastPointerRef.current = { x: event.clientX, y: event.clientY, moved: false, movedAt: 0 };
         onToggleExpandColumn(node.column as TopologyColumn);
       } else if (event.altKey && onExcludeNode) {
-        onExcludeNode(drag.item);
+        onExcludeNode(drag.target);
       } else {
         onSelectNode(node, event.ctrlKey || event.metaKey);
       }
-    },
-    [onToggleExpandColumn, onExcludeNode, onSelectNode, onNodePositionChange, clearDragPreview],
-  );
-
-  const handleGroupPointerDown = useCallback(
-    (group: LayoutGroupFrame, event: ReactPointerEvent<SVGElement>) => {
-      if (event.button !== 0) return;
-      if (!onGroupPositionChange || group.nodeIds.length === 0) return;
+    } else {
+      clearHoverImmediately();
       setContextMenu(null);
-      event.stopPropagation();
-      event.preventDefault();
-      const origPositions = new Map<string, Point2D>();
-      for (const id of group.nodeIds) {
-        const ln = layout.nodeById.get(id);
-        if (ln) origPositions.set(id, { x: ln.x, y: ln.y });
-      }
-      if (origPositions.size === 0) return;
-      containerRef.current?.setPointerCapture(event.pointerId);
-      groupDragRef.current = {
-        pointerId: event.pointerId,
-        groupId: group.id,
-        startX: event.clientX,
-        startY: event.clientY,
-        origPositions,
-        moved: false,
-      };
-    },
-    [layout.nodeById, onGroupPositionChange],
-  );
-
-  const handleGroupPointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const drag = groupDragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      const dx = event.clientX - drag.startX;
-      const dy = event.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) > 4) {
-        drag.moved = true;
-        setDraggingGroupId(drag.groupId);
-        clearHoverImmediately();
-      }
-      if (drag.moved && onGroupPositionChange) {
-        const scale = transformRef.current.scale;
-        const positions = new Map<string, Point2D>();
-        for (const [id, origin] of drag.origPositions) {
-          positions.set(id, { x: origin.x + dx / scale, y: origin.y + dy / scale });
-        }
-        previewPositions(positions);
-      }
-    },
-    [clearHoverImmediately, onGroupPositionChange, previewPositions],
-  );
-
-  const handleGroupPointerUp = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const drag = groupDragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      groupDragRef.current = null;
-      setDraggingGroupId(null);
-      clearDragPreview();
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      if (event.type === "pointercancel") return;
-      if (drag.moved) {
-        const scale = transformRef.current.scale;
-        const dx = (event.clientX - drag.startX) / scale;
-        const dy = (event.clientY - drag.startY) / scale;
-        const updates = new Map<string, Point2D>();
-        for (const [id, orig] of drag.origPositions) updates.set(id, { x: orig.x + dx, y: orig.y + dy });
-        onGroupPositionChange?.(updates);
-      } else {
-        clearHoverImmediately();
-        setContextMenu(null);
-        onClearSelection?.();
-      }
-    },
-    [clearHoverImmediately, clearDragPreview, onClearSelection, onGroupPositionChange],
-  );
+      onClearSelection?.();
+    }
+  }
 
   function movePointer(event: ReactPointerEvent<HTMLDivElement>) {
     const points = touches.current;
@@ -1689,25 +1643,15 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       }
     }
     if (event.pointerType === "mouse" && event.buttons === 0) {
-      if (nodeDragRef.current) {
-        nodeDragRef.current = null;
-        setDraggingNodeId(null);
-        clearDragPreview();
-      }
-      if (groupDragRef.current) {
-        groupDragRef.current = null;
-        setDraggingGroupId(null);
-        clearDragPreview();
-      }
-      if (panDragRef.current.active) {
+      if (itemDrag.current?.pointerId === event.pointerId) cancelItemDrag();
+      if (panDragRef.current.active && panDragRef.current.pointerId === event.pointerId) {
         panDragRef.current.active = false;
         panDragRef.current.moved = false;
         setPanning(false);
         commitGpuGestureTransform();
       }
     }
-    if (nodeDragRef.current) handleCardPointerMove(event);
-    else if (groupDragRef.current) handleGroupPointerMove(event);
+    if (itemDrag.current) moveItem(itemDrag.current, event);
     else handleViewportPointerMove(event);
   }
 
@@ -1729,12 +1673,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       }
       return;
     }
-    if (points.size === 0 && gestureActiveRef.current) {
-      commitGpuGestureTransform();
-      setPanning(false);
-    }
-    if (nodeDragRef.current) handleCardPointerUp(event);
-    else if (groupDragRef.current) handleGroupPointerUp(event);
+    if (itemDrag.current) endItem(itemDrag.current, event);
     else handleViewportPointerUp(event);
   }
 
@@ -1763,7 +1702,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
       viewport,
       "[data-node-id]:not([data-node-kind='collapsed']), [data-edge-hit], [data-trunk-hit], [data-card-action]",
       (element, x, y) => {
-        if (nodeDragRef.current?.moved || groupDragRef.current?.moved || touches.current.size !== 1) return false;
+        if (itemDrag.current?.offset || touches.current.size !== 1) return false;
         const { nodeId, edgeHit, trunkHit } = (element as HTMLElement | SVGElement).dataset;
         const current = renderedLayout.current;
         const node = nodeId && current.nodeById.get(nodeId);
@@ -1932,7 +1871,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
 
   const handleHoverNodeEnter = useCallback(
     (nodeId: string, event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!active || nodeDragRef.current?.moved || panDragRef.current.moved || contextMenu) return;
+      if (!active || itemDrag.current?.offset || panDragRef.current.moved || contextMenu) return;
       if (event.pointerType === "touch" || !isGenuinePointerMoveEnter(event.clientX, event.clientY)) return;
       cancelHoverClear();
       setHoverTarget(prev => (prev?.kind === "node" && prev.id === nodeId ? prev : { kind: "node", id: nodeId }));
@@ -1942,7 +1881,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
 
   const handleHoverEdgeEnter = useCallback(
     (edgeId: string, event: ReactPointerEvent<SVGPathElement>) => {
-      if (!active || nodeDragRef.current?.moved || panDragRef.current.moved || contextMenu) return;
+      if (!active || itemDrag.current?.offset || panDragRef.current.moved || contextMenu) return;
       if (event.pointerType === "touch" || !isGenuinePointerMoveEnter(event.clientX, event.clientY)) return;
       cancelHoverClear();
       setHoverTarget(prev => (prev?.kind === "edge" && prev.id === edgeId ? prev : { kind: "edge", id: edgeId }));
@@ -1952,7 +1891,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
 
   const handleHoverTrunkEnter = useCallback(
     (trunkId: string, event: ReactPointerEvent<SVGPathElement>) => {
-      if (!active || nodeDragRef.current?.moved || panDragRef.current.moved || contextMenu) return;
+      if (!active || itemDrag.current?.offset || panDragRef.current.moved || contextMenu) return;
       if (event.pointerType === "touch" || !isGenuinePointerMoveEnter(event.clientX, event.clientY)) return;
       cancelHoverClear();
       setHoverTarget(prev => (prev?.kind === "trunk" && prev.id === trunkId ? prev : { kind: "trunk", id: trunkId }));
@@ -2108,7 +2047,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     return placements.filter(p => p.edge.edge.id !== spotlightPillEdge.edge.id);
   }, [layout, hover, primarySelectedEdgeId, highlight, trunkPills, spotlightPill, spotlightPillEdge]);
 
-  const disableHighlightMotion = panning || zooming || Boolean(draggingNodeId) || Boolean(draggingGroupId) || reducedMotion;
+  const disableHighlightMotion = panning || zooming || Boolean(dragging) || reducedMotion;
   const dragGroup = draggingGroupId ? layout.groups.find(group => group.id === draggingGroupId) : undefined;
   useLayoutEffect(() => {
     const anchors = new Set<string>();
@@ -2157,14 +2096,13 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     edgeCanvasRedrawRef.current?.(true);
   }, [transform]);
 
-  const { visibleLayoutNodes, strictlyOnScreenCount, viewBounds } = useMemo(() => {
+  const { visibleLayoutNodes, strictlyOnScreenCount } = useMemo(() => {
     const all = layout.nodes;
     const { x, y, scale } = cardTransform;
     if (!cullCards || size.width <= 0 || size.height <= 0 || scale <= 0) {
       return {
         visibleLayoutNodes: all,
         strictlyOnScreenCount: all.length,
-        viewBounds: { minX: 0, minY: 0, maxX: layout.bounds.width, maxY: layout.bounds.height },
       };
     }
     const overscanWorld = CARD_CULL_OVERSCAN_PX / scale;
@@ -2215,7 +2153,6 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     return {
       visibleLayoutNodes: filtered,
       strictlyOnScreenCount: strictCount,
-      viewBounds: { minX: viewMinX, minY: viewMinY, maxX: viewMaxX, maxY: viewMaxY },
     };
   }, [
     layout.nodes,
@@ -2232,62 +2169,32 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     activeFilterNodeIds,
     highlight,
   ]);
-  const cardLodMode = resolveCardLodMode({
-    strictlyOnScreenCount,
-    visibleCount: visibleLayoutNodes.length,
-    scale: cardTransform.scale,
-    defaultFitScale: defaultFitTransform.scale,
-  });
-  const isCanvasOverview = cardLodMode === "canvas";
-  const isHybridZoomLod = cardLodMode === "hybrid";
-  const pruneDenseSvgHits = isCanvasOverview || isHybridZoomLod;
-  const denseLod = pruneDenseSvgHits || cardTransform.scale < 0.52;
+  const isCanvasOverview = !edgesUnavailable && needsCanvasCardOverview(strictlyOnScreenCount, cardTransform.scale);
+  const denseLod = isCanvasOverview || cardTransform.scale < 0.52;
 
-  const { domLayoutNodes, cardProxies } = useMemo(() => {
-    if (!isCanvasOverview && !isHybridZoomLod) {
-      return { domLayoutNodes: visibleLayoutNodes, cardProxies: EMPTY_CARD_PROXIES };
+  const { domLayoutNodes, cardProxies, hitTestNodes } = useMemo(() => {
+    if (!isCanvasOverview) {
+      return { domLayoutNodes: visibleLayoutNodes, cardProxies: EMPTY_CARD_PROXIES, hitTestNodes: visibleLayoutNodes };
     }
     const hoveredNodeId = hover?.kind === "node" ? hover.node?.node.id : null;
     const mountHighlightSubgraph = highlight.active && highlight.nodeIds.size <= 32;
-    const interactiveIds = new Set<string>();
-    for (let i = 0; i < visibleLayoutNodes.length; i++) {
-      const item = visibleLayoutNodes[i]!;
+    const resting: LayoutNode[] = [], mounted: LayoutNode[] = [], elevated: LayoutNode[] = [];
+    const dragging: LayoutNode[] = [], controls: LayoutNode[] = [];
+    for (const item of visibleLayoutNodes) {
       const id = item.node.id;
-      if (
-        id === hoveredNodeId ||
-        id === retainedId ||
-        id === draggingNodeId ||
-        item.node.kind === "collapsed" ||
-        Boolean(selectedNodeIds?.has(id)) ||
-        activeFilterNodeIds.has(id) ||
-        (mountHighlightSubgraph && highlight.nodeIds.has(id))
-      ) {
-        interactiveIds.add(id);
-      }
+      if (item.node.kind === "collapsed") controls.push(item);
+      else if (id === draggingNodeId) dragging.push(item);
+      else if (id === hoveredNodeId || selectedNodeIds?.has(id) || activeFilterNodeIds.has(id)) elevated.push(item);
+      else if (id === retainedId || (mountHighlightSubgraph && highlight.nodeIds.has(id))) mounted.push(item);
+      else resting.push(item);
     }
-
-    const domIdSet = isHybridZoomLod
-      ? selectZoomedDomCardIds(
-          visibleLayoutNodes,
-          viewBounds.minX,
-          viewBounds.minY,
-          viewBounds.maxX,
-          viewBounds.maxY,
-          interactiveIds,
-          MAX_ZOOM_DOM_CARDS,
-        )
-      : interactiveIds;
-
-    const domNodes: LayoutNode[] = [];
+    // Paint, hit-test and stack the interaction targets in the same order when cards overlap.
+    const domNodes = [...mounted, ...elevated, ...dragging, ...controls];
+    const ordered = [...resting, ...domNodes];
     const proxies: CardProxyInput[] = [];
-
-    for (let i = 0; i < visibleLayoutNodes.length; i++) {
-      const item = visibleLayoutNodes[i]!;
+    for (const item of ordered) {
+      if (item.node.kind === "collapsed") continue;
       const id = item.node.id;
-      if (domIdSet.has(id)) {
-        domNodes.push(item);
-        continue;
-      }
       const isHighlighted = !highlight.active || highlight.nodeIds.has(id);
       const up = item.node.upload_bytes || item.node.upload_rate_bps || 0;
       const down = item.node.download_bytes || item.node.download_rate_bps || 0;
@@ -2311,6 +2218,9 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         y: item.y,
         width: item.width,
         height: item.height,
+        title: item.displayLabel,
+        summary: item.displaySublabel || (isCooling ? "idle" : item.node.active_flows
+          ? `${item.node.active_flows} live` : `${item.node.total_flows} total`),
         accentColor,
         opacity: isHighlighted ? (isCooling ? 0.52 : 1) : isCooling ? 0.14 : 0.24,
         uploadRatio: isCooling ? -1 : total > 0 ? Math.max(0.06, Math.min(0.94, up / total)) : -1,
@@ -2318,12 +2228,10 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         isHighWeight: !isCooling && cardTheme.highWeightIds.has(id),
       });
     }
-    return { domLayoutNodes: domNodes, cardProxies: proxies };
+    return { domLayoutNodes: domNodes, cardProxies: proxies, hitTestNodes: ordered };
   }, [
     isCanvasOverview,
-    isHybridZoomLod,
     visibleLayoutNodes,
-    viewBounds,
     hover,
     retainedId,
     draggingNodeId,
@@ -2335,11 +2243,14 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     isDark,
     palette,
   ]);
-  hasProxyCardsRef.current = cardProxies.length > 0;
+  hitTestNodesRef.current = hitTestNodes;
+  hasProxyCardsRef.current = sceneVisible && cardProxies.length > 0;
 
   // Paint the dense overview at its displayed size. Rich cards retain their full-size layout when fitted.
   const shrinkCards = transform.scale < 1 && !isCanvasOverview;
   const paintZoom = shrinkCards ? 1 : transform.scale;
+
+  const showLoading = preparingScene || (loading && !paused);
 
   return (
     <div
@@ -2405,7 +2316,11 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         pointerInsideRef.current = true;
         onPointerActiveChangeRef.current?.(true);
       }}
-      onPointerLeave={() => {
+      onPointerLeave={event => {
+        const drag = itemDrag.current;
+        if (drag?.pointerId === event.pointerId && !drag.offset && !event.currentTarget.hasPointerCapture(event.pointerId)) {
+          cancelItemDrag();
+        }
         pointerInsideRef.current = false;
         cancelHoverClear();
         setHoverTarget(null);
@@ -2428,7 +2343,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         }
       }}
       onKeyDown={e => {
-        if (cullCards && (e.key === "ArrowDown" || e.key === "ArrowUp") && !(e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {
+        if (sceneVisible && cullCards && (e.key === "ArrowDown" || e.key === "ArrowUp") && !(e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {
           const card = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-node-id]") : null;
           if (!card && e.target !== e.currentTarget) return;
           e.preventDefault();
@@ -2464,7 +2379,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
           </span>
         )}
         <div role="status" className="mr-auto empty:hidden">
-          {motionStatus && (layout.nodes.length > 0 || paused || disconnected) && (
+          {!preparingScene && motionStatus && (layout.nodes.length > 0 || paused || disconnected) && (
             <span className="inline-flex items-center gap-1.5 rounded-md bg-kumo-control px-2 py-1 text-xs text-kumo-subtle ring ring-kumo-hairline">
               {motionStatus === "Loading live traffic…" &&
                 <CircleNotchIcon size={13} className="motion-safe:animate-spin" aria-hidden />}
@@ -2478,19 +2393,20 @@ export const TopologyCanvas = memo(function TopologyCanvas({
           </div>
         )}
       </div>
-      {layout.nodes.length === 0 ? (
-        <div className="grid h-full place-content-center p-4">
+      {(!hasGraph || preparingScene) && (
+        <div role="status" className="pointer-events-none absolute inset-0 grid place-content-center p-4">
           <Empty
             size="sm"
-            icon={loading && !paused && !disconnected
+            icon={showLoading
               ? <CircleNotchIcon size={32} className="motion-safe:animate-spin" aria-hidden />
               : <ShareNetworkIcon size={32} className="text-kumo-subtle" aria-hidden />}
-            title={loading && !paused && !disconnected ? "Loading live topology…" : "No topology traffic yet"}
-            description={loading ? undefined : "Active and recent flows appear here."}
+            title={showLoading ? "Loading live topology…" : "No topology traffic yet"}
+            description={showLoading ? undefined : "Active and recent flows appear here."}
           />
         </div>
-      ) : (
-        <>
+      )}
+      {hasGraph && (
+        <div className={`pointer-events-none absolute inset-0 ${preparingScene ? "invisible" : ""}`} inert={preparingScene}>
           <div
             ref={worldRef}
             className="hubble-world pointer-events-none absolute z-[2]"
@@ -2523,6 +2439,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
               liveTransformRef={transformRef}
               cameraFlightRef={cameraFlightRef}
               cardProxies={cardProxies}
+              dragging={Boolean(dragging)}
               redrawRef={edgeCanvasRedrawRef}
             />
             {/* Layer 1: Crisp Vector SVG (Zone & Cluster Frames, Bold Hubble Trunks & Direct Connectors, Pills) */}
@@ -2548,7 +2465,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                       dimmed={frameDimmed}
                       isDragging={draggingGroupId === group.id}
                       disableMotion={disableHighlightMotion}
-                      onPointerDown={onGroupPositionChange ? handleGroupPointerDown : undefined}
+                      onPointerDown={handleGroupPointerDown}
                       onToggleExpandSite={onToggleExpandSite}
                       onToggleExpandBridge={onToggleExpandBridge}
                       onFilterGroup={onFilterGroup}
@@ -2572,7 +2489,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                     !isFocused &&
                     spotlightArcs.some(a => trunk.memberEdgeIds.includes(a.edge.id));
                   const isElevated = isFocused || retainedId === trunk.id || (isInSubgraph && !dimmedBySpotlight);
-                  if (pruneDenseSvgHits && !isElevated) return null;
+                  if (isCanvasOverview && !isElevated) return null;
                   const thicknessNorm = Math.max(0, Math.min(1, (trunk.thickness - 1.5) / 8.5));
                   const restingOpacity = 0.42 + thicknessNorm * 0.14;
                   const baseOpacity = isFocused
@@ -2637,7 +2554,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                     (hover?.kind === "edge" && hover.edge?.edge.id === item.edge.id) ||
                     Boolean(selectedEdgeIds?.has(item.edge.id));
                   const isElevated = isFocused || retainedId === item.edge.id || isInSubgraph;
-                  if (pruneDenseSvgHits && !isElevated) {
+                  if (isCanvasOverview && !isElevated) {
                     return null;
                   }
                   if (denseLod && orderedEdges.length > 80 && !isElevated && edgeIndex < orderedEdges.length - 60) {
@@ -2878,7 +2795,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                     isSelected={isSelected}
                     isDragging={isDragging}
                     disableMotion={disableHighlightMotion}
-                    denseLod={denseLod && retainedId !== item.node.id}
+                    canvasFace={isCanvasOverview}
                     onPointerDown={handleCardPointerDown}
                     onDoubleClick={handleCardDoubleClick}
                     onPointerEnter={handleHoverNodeEnter}
@@ -2982,23 +2899,38 @@ export const TopologyCanvas = memo(function TopologyCanvas({
                 })()}
               </svg>
             )}
-            <TopologyPulseLayer
-              shouldAnimate={shouldAnimate}
-              pulses={datapathPulses}
-              isDark={palette.isDark}
-              scale={transform.scale}
-              onUnavailableChange={setPulsesUnavailable}
-            />
-            {spotlightArcs.length > 0 && <TopologyPulseLayer
-              shouldAnimate={shouldAnimate}
-              pulses={datapathPulses}
-              isDark={palette.isDark}
-              scale={transform.scale}
-              onUnavailableChange={setSpotlightUnavailable}
-              spotlightLayer
-            />}
           </div>
-        </>
+          <TopologyPulseCanvas
+            width={size.width}
+            height={size.height}
+            shouldAnimate={animateBase}
+            pulses={datapathPulses}
+            nodeById={layout.nodeById}
+            palette={palette}
+            liveTransformRef={transformRef}
+            cameraFlightRef={cameraFlightRef}
+            onRenderStateChange={setBaseRenderState}
+            spotlightLayer={false}
+            highlightActive={highlight.active}
+            className="z-[5]"
+          />
+          {spotlightArcs.length > 0 && (
+            <TopologyPulseCanvas
+              width={size.width}
+              height={size.height}
+              shouldAnimate={animateSpotlight}
+              pulses={datapathPulses}
+              nodeById={layout.nodeById}
+              palette={palette}
+              liveTransformRef={transformRef}
+              cameraFlightRef={cameraFlightRef}
+              onRenderStateChange={setSpotlightRenderState}
+              spotlightLayer
+              highlightActive={highlight.active}
+              className="z-[26]"
+            />
+          )}
+        </div>
       )}
 
       <div ref={footerRef} className="topology-footer pointer-events-none absolute inset-x-3 bottom-2.5 z-30 flex min-w-0 items-end gap-2">
@@ -3151,7 +3083,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
         </div>
       </div>
 
-      {hover && tooltipStyle && !draggingNodeId && !draggingGroupId && !contextMenu && (
+      {hover && tooltipStyle && !dragging && !contextMenu && (
         <div
           ref={tooltipRef}
           id={tooltipId}

@@ -240,24 +240,6 @@ label, [data-kumo-component="Empty"] * { user-select: text; }
   transition: opacity 220ms ease;
 }
 
-.topology-packet {
-  position: absolute;
-  top: calc(-6 * var(--packet-size));
-  left: calc(-26 * var(--packet-size));
-  width: calc(32 * var(--packet-size));
-  height: calc(12 * var(--packet-size));
-  transform-origin: calc(26 * var(--packet-size)) 50%;
-  will-change: transform, opacity;
-  --tail-alpha: calc(var(--packet-opacity) * 100%);
-  background:
-    radial-gradient(circle, white 0 13%, var(--packet-head) 17% 40%, transparent 72%)
-      right center / calc(12 * var(--packet-size)) 100% no-repeat,
-    radial-gradient(ellipse farthest-side at right center,
-      color-mix(in srgb, var(--packet-head) var(--tail-alpha), transparent),
-      color-mix(in srgb, var(--packet-tail) var(--tail-alpha), transparent) 50%, transparent)
-      left center / calc(26 * var(--packet-size)) calc(5 * var(--packet-size)) no-repeat;
-}
-
 /* Crisp GPU-composited micro-motion for tab switches, popovers, filter chips, live rows & bars (CSP-safe). */
 @keyframes uiPageEnter {
   from { opacity: 0; transform: translate3d(0, 6px, 0); }

@@ -2523,6 +2523,23 @@ function formatTrunkSummaryPill(
   return `${memberCount} hosts`;
 }
 
+type TopologyLayoutInput = Pick<TopologyResponse, "nodes" | "edges" | "contracted_edges" | "interfaces" | "inbound_probes"> | null | undefined;
+
+export function computeTopologyLayout(
+  response: TopologyLayoutInput,
+  options: TopologyLayoutOptions = {},
+): TopologyLayout {
+  return prepareTopologyLayout(response, options)(options.manualPositions);
+}
+
+// Grid membership and automatic slots depend on traffic, filters and the viewport. A pointer move only changes coordinates.
+export function prepareTopologyLayout(response: TopologyLayoutInput, options: TopologyLayoutOptions = {}):
+  (manualPositions?: ReadonlyMap<string, Point2D>, dragAnchors?: ReadonlySet<string>) => TopologyLayout {
+  const plan = planTopologyGrid(response, options);
+  if (plan.empty) return () => plan.empty;
+  return (positions, dragAnchors) => positionTopologyGrid(plan, positions, dragAnchors);
+}
+
 /**
  * Deterministic Hubble Compound Cluster Topology Layout:
  * - Zero wires slicing through card grids!
@@ -2535,10 +2552,7 @@ function formatTrunkSummaryPill(
  * - Dominant rule deduplication: omits redundant cluster-dominant rule footers from member cards.
  * - Mathematical 2D AABB overlap-separation pass guaranteeing >= 14px clearance between ALL non-dragged cards.
  */
-export function computeTopologyLayout(
-  response: Pick<TopologyResponse, "nodes" | "edges" | "contracted_edges" | "interfaces" | "inbound_probes"> | null | undefined,
-  options: TopologyLayoutOptions = {},
-): TopologyLayout {
+function planTopologyGrid(response: TopologyLayoutInput, options: TopologyLayoutOptions) {
   const showPolicy = options.showPolicy ?? false;
   const destGroupBy: TopologyDestGroupBy = options.destGroupBy ?? "outbound";
 
@@ -2598,7 +2612,7 @@ export function computeTopologyLayout(
       emptyActiveColumns.reduce((sum, col) => sum + colWidths[col], 0) +
       Math.max(0, emptyActiveColumns.length - 1) * emptyChannelGap;
 
-    return {
+    const empty: TopologyLayout = {
       showPolicy,
       destGroupBy,
       rowGap,
@@ -2619,6 +2633,7 @@ export function computeTopologyLayout(
       occupied: { x: 0, y: 0, width: 0, height: 0 },
       bounds: { width: totalW, height: paddingY * 2 + 180 },
     };
+    return { empty };
   }
 
   const filteredResponse = options.hideInbound
@@ -6064,19 +6079,16 @@ export function computeTopologyLayout(
     }
   }
 
-  // 4g. Materialize LayoutNode list with preserved SSE positions + manual drag overrides, then run 2D AABB overlap-separation!
-  const layoutNodes: LayoutNode[] = [];
-  const nodeById = new Map<string, LayoutNode>();
+  // Keep labels, tags and automatic grid coordinates with the snapshot.
+  const gridCards: LayoutNode[] = [];
 
   for (let colIdx = 0; colIdx < activeColumns.length; colIdx++) {
     const list = orderByCol[colIdx]!;
     list.forEach((node, rowIndex) => {
       const meta = cardMeta.get(node.id)!;
       const autoPos = placedCoords.get(node.id) ?? { x: paddingX, y: cardsTopY, gridRow: rowIndex, gridCol: 0 };
-      const manual = options.manualPositions?.get(node.id);
-      const preserved = !manual && node.kind !== "collapsed" ? options.preservePositions?.get(node.id) : undefined;
-      const finalX = Math.round((preserved ?? autoPos).x);
-      const finalY = Math.round((preserved ?? autoPos).y);
+      const finalX = Math.round(autoPos.x);
+      const finalY = Math.round(autoPos.y);
       const { displayLabel, displaySublabel } = formatDisplay(node);
       const sourceCount = node.column === "destination" && node.kind === "collapsed"
         ? new Set(incoming.get(node.id)?.map(link => link.neighbor)).size
@@ -6119,13 +6131,157 @@ export function computeTopologyLayout(
         ...(meta.dnatBadge ? { dnatBadge: meta.dnatBadge } : {}),
         ...(meta.bridgePortBadge ? { bridgePortBadge: meta.bridgePortBadge } : {}),
         ...(meta.egressInterfaceBadge ? { egressInterfaceBadge: meta.egressInterfaceBadge } : {}),
-        ...(manual ? { isManuallyPositioned: true } : {}),
         ...(coolingNodeIds?.has(node.id) ? { cooling: true } : {}),
       };
-      layoutNodes.push(ln);
-      nodeById.set(node.id, ln);
+      gridCards.push(ln);
     });
   }
+
+  // Group membership and paint order belong to the traffic snapshot. Only bounds change during a drag.
+  const framePlans: GroupFramePlan[] = [];
+  const framesById = new Map<string, GroupFramePlan>();
+  const visibleIds = new Set(gridCards.map(card => card.node.id));
+  function planFrame(attributes: Omit<GroupFramePlan["frame"], "nodeIds">, members: readonly TopologyNode[]) {
+    const frame = { ...attributes, nodeIds: members.map(n => n.id).filter(id => visibleIds.has(id)) };
+    const plan: GroupFramePlan = { frame, children: [] };
+    if (frame.parentGroupId) {
+      const parent = framesById.get(frame.parentGroupId);
+      if (!parent) return;
+      parent.children.push(plan);
+    } else {
+      framePlans.push(plan);
+    }
+    framesById.set(frame.id, plan);
+  }
+
+  for (const zone of lanZonePlans) {
+    planFrame({
+      id: zone.id, kind: "lan", label: zone.label,
+      ...(zone.interfaceName && { interfaceName: zone.interfaceName }),
+      ...(zone.interfaceKind && { interfaceKind: zone.interfaceKind }),
+      ...(zone.isBridge && { isBridge: true }),
+      ...(zone.bridgePortCount !== undefined && { bridgePortCount: zone.bridgePortCount }),
+      ...(zone.bridgeExpanded !== undefined && { bridgeExpanded: zone.bridgeExpanded }),
+    }, zone.nodes);
+  }
+  const local = gridCards.filter(({ node }) =>
+    node.column === "source" && node.kind !== "collapsed" && classifySourceZone(node) === "local");
+  planFrame({ id: "zone:local", label: "Local", kind: "local" }, local.map(card => card.node));
+  for (const zone of wanZonePlans) {
+    planFrame({
+      id: zone.id, kind: "wan", label: zone.label,
+      ...(zone.interfaceName && { interfaceName: zone.interfaceName }),
+      ...(zone.interfaceKind && { interfaceKind: zone.interfaceKind }),
+      ...(zone.hiddenCount && { hiddenCount: zone.hiddenCount }),
+    }, zone.collapsedNode ? [...zone.nodes, zone.collapsedNode] : zone.nodes);
+  }
+  if (showPolicy) {
+    const rules = gridCards.filter(({ node }) => node.column === "policy" && node.kind !== "collapsed");
+    planFrame({ id: "zone:policy", label: "Rules", kind: "policy" }, rules.map(card => card.node));
+  }
+  for (const zone of geoClusterPlans) {
+    planFrame({ id: zone.id, label: zone.label, kind: "dest_geo", geoCode: zone.geoCode, semantic: zone.semantic }, zone.members);
+  }
+  for (const zone of destClusterPlans) {
+    if (!zone.framed) continue;
+    planFrame({
+      id: zone.frameId, label: zone.label, kind: "dest_cluster", semantic: zone.semantic,
+      ...(zone.hubId && { hubId: zone.hubId }),
+      ...(zone.dominantRule && { dominantRule: zone.dominantRule }),
+      ...(zone.egressInterface && { egressInterface: zone.egressInterface }),
+      ...(zone.hiddenCount > 0 && { hiddenCount: zone.hiddenCount }),
+    }, [...zone.members, ...zone.collapsedNodes]);
+  }
+  for (const port of plannedBridgePortSubFrames) {
+    planFrame({
+      id: port.id, parentGroupId: port.parentGroupId, kind: "bridge_port_subframe",
+      label: port.bridgePortName || "Other ports", interfaceName: port.interfaceName, bridgePortName: port.bridgePortName,
+      ...(port.interfaceKind && { interfaceKind: port.interfaceKind }),
+    }, port.members);
+  }
+  for (const geo of plannedGeoSubFrames) {
+    planFrame({ id: geo.id, parentGroupId: geo.parentGroupId, label: geo.label, kind: "geo_subframe", geoCode: geo.geoCode }, geo.members);
+  }
+  for (const site of plannedSiteSubFrames) {
+    planFrame({ id: site.id, parentGroupId: site.parentGroupId, label: site.siteName, kind: "site_subframe", siteName: site.siteName }, site.members);
+  }
+
+  return {
+    options, showPolicy, destGroupBy, activeColumns, orderByCol, colWidths, colTotals, rowGap,
+    sourceColIdx, dstColIdx, srcCols, maxDstSubCols, hasInboundColumn, paddingX, paddingY, cardsTopY,
+    gridCards, cardMeta, localDomainSuffix,
+    framePlans,
+    activeEdges, mergedPolicyLabels, destToGeoFrameId, destToClusterId, sourceNodeToZoneId, trunkedSourceZoneIds, attachmentRange,
+  };
+}
+
+type FrameBox = Pick<LayoutGroupFrame, "x" | "y" | "width" | "height">;
+interface GroupFramePlan {
+  frame: Omit<LayoutGroupFrame, keyof FrameBox | "inPort" | "outPort">;
+  children: GroupFramePlan[];
+}
+
+function measureGroupFrames(plans: readonly GroupFramePlan[], nodes: ReadonlyMap<string, LayoutNode>) {
+  const groups: LayoutGroupFrame[] = [];
+  const groupById = new Map<string, LayoutGroupFrame>();
+  function measure({ frame, children }: GroupFramePlan): LayoutGroupFrame | undefined {
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    const include = (box: FrameBox) => {
+      left = Math.min(left, box.x);
+      top = Math.min(top, box.y);
+      right = Math.max(right, box.x + box.width);
+      bottom = Math.max(bottom, box.y + box.height);
+    };
+    for (const id of frame.nodeIds) include(nodes.get(id)!);
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = measure(children[i]!);
+      if (child) include(child);
+    }
+    if (left === Infinity) return;
+
+    const nested = Boolean(frame.parentGroupId);
+    const padX = nested ? SUBFRAME_PAD_X : ZONE_FRAME_PAD_X;
+    const padTop = frame.kind === "site_subframe" ? SITE_SUBFRAME_PAD_TOP : nested ? SUBFRAME_PAD_TOP : ZONE_FRAME_PAD_TOP;
+    const padBottom = nested ? SUBFRAME_PAD_BOTTOM : ZONE_FRAME_PAD_BOTTOM;
+    const x = Math.round(left - padX), y = Math.round(top - padTop);
+    const width = Math.round(right - left + 2 * padX), height = Math.round(bottom - top + padTop + padBottom);
+    const midY = Math.round(y + padTop + (height - padTop - padBottom) / 2);
+    const measured = { ...frame, nodeIds: [...frame.nodeIds], x, y, width, height, inPort: { x, y: midY }, outPort: { x: x + width, y: midY } };
+    groups.push(measured);
+    groupById.set(frame.id, measured);
+    return measured;
+  }
+  // Measure from the leaves up, then paint parents before children in their original sibling order.
+  for (let i = plans.length - 1; i >= 0; i--) measure(plans[i]!);
+  return { groups: groups.reverse(), groupById };
+}
+
+function positionTopologyGrid(
+  plan: Exclude<ReturnType<typeof planTopologyGrid>, { empty: TopologyLayout }>,
+  manualPositions: ReadonlyMap<string, Point2D> | undefined,
+  dragAnchors: ReadonlySet<string> | undefined,
+): TopologyLayout {
+  const {
+    options, showPolicy, destGroupBy, activeColumns, orderByCol, colWidths, colTotals, rowGap,
+    sourceColIdx, dstColIdx, srcCols, maxDstSubCols, hasInboundColumn, paddingX, paddingY, cardsTopY,
+    gridCards, cardMeta, localDomainSuffix,
+    framePlans,
+    activeEdges, mergedPolicyLabels, destToGeoFrameId, destToClusterId, sourceNodeToZoneId, trunkedSourceZoneIds, attachmentRange,
+  } = plan;
+  const nodeById = new Map<string, LayoutNode>();
+  const layoutNodes = gridCards.map(card => {
+    const id = card.node.id;
+    const manual = manualPositions?.has(id);
+    const preserved = !manual && card.node.kind !== "collapsed" ? options.preservePositions?.get(id) : undefined;
+    const placed = { ...card };
+    if (manual) placed.isManuallyPositioned = true;
+    else if (preserved) {
+      placed.x = Math.round(preserved.x);
+      placed.y = Math.round(preserved.y);
+    }
+    nodeById.set(id, placed);
+    return placed;
+  });
 
   // Mathematical Zero-Overlap Guarantee: >= 14px vertical/horizontal clearance between ANY two non-dragged cards!
   // Anchor preserved existing nodes so newly arriving SSE nodes slot cleanly around them without shifting existing cards.
@@ -6134,354 +6290,21 @@ export function computeTopologyLayout(
     : undefined;
   enforceZeroCardOverlap(layoutNodes, cardsTopY, MIN_CARD_CLEARANCE, preservedIdSet);
 
-  // 4h. Compute dashed Zone & Destination Cluster Frames ONLY where they genuinely group homogeneous cards:
-  // `LAN · N`, `Local · N`, optional `Rules · N`, and `via <hub>` Destination Cluster Frames (NO Outbounds box!).
-  const groups: LayoutGroupFrame[] = [];
-  const groupById = new Map<string, LayoutGroupFrame>();
-
-  const buildFrame = (
-    id: string,
-    label: string,
-    kind: LayoutGroupFrame["kind"],
-    cards: LayoutNode[],
-    extra?: Partial<
-      Pick<
-        LayoutGroupFrame,
-        | "hubId"
-        | "parentGroupId"
-        | "geoCode"
-        | "interfaceName"
-        | "interfaceKind"
-        | "bridgePortName"
-        | "isBridge"
-        | "bridgePortCount"
-        | "bridgeExpanded"
-        | "egressInterface"
-        | "dominantRule"
-        | "hiddenCount"
-        | "semantic"
-      >
-    >,
-    childBoxes?: readonly LayoutGroupFrame[],
-  ): LayoutGroupFrame | null => {
-    if (!cards.length && !childBoxes?.length) return null;
-    let minX = Number.POSITIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
-    for (const c of cards) {
-      if (c.x < minX) minX = c.x;
-      if (c.y < minY) minY = c.y;
-      if (c.x + c.width > maxX) maxX = c.x + c.width;
-      if (c.y + c.height > maxY) maxY = c.y + c.height;
-    }
-    if (childBoxes?.length) {
-      for (const b of childBoxes) {
-        if (b.x < minX) minX = b.x;
-        if (b.y < minY) minY = b.y;
-        if (b.x + b.width > maxX) maxX = b.x + b.width;
-        if (b.y + b.height > maxY) maxY = b.y + b.height;
-      }
-    }
-    const isSubFrame = kind === "geo_subframe" || kind === "bridge_port_subframe";
-    const padX = isSubFrame ? SUBFRAME_PAD_X : ZONE_FRAME_PAD_X;
-    const padTop = isSubFrame ? SUBFRAME_PAD_TOP : ZONE_FRAME_PAD_TOP;
-    const padBottom = isSubFrame ? SUBFRAME_PAD_BOTTOM : ZONE_FRAME_PAD_BOTTOM;
-    const x = Math.round(minX - padX);
-    const y = Math.round(minY - padTop);
-    const width = Math.round(maxX - minX + padX * 2);
-    const height = Math.round(maxY - minY + padTop + padBottom);
-    const midY = Math.round(y + padTop + (height - padTop - padBottom) / 2);
-    const frame: LayoutGroupFrame = {
-      id,
-      label,
-      kind,
-      x,
-      y,
-      width,
-      height,
-      nodeIds: cards.map(c => c.node.id),
-      inPort: { x, y: midY },
-      outPort: { x: x + width, y: midY },
-      ...extra,
-    };
-    groups.push(frame);
-    groupById.set(id, frame);
-    return frame;
-  };
-
-  const measureGroups = () => {
-    groups.length = 0;
-    groupById.clear();
-
-    // Pre-compute nested Linux bridge port subframes so parent bridge `lan` frames wrap them cleanly.
-    const bridgeSubFramesByParent = new Map<string, LayoutGroupFrame[]>();
-    for (const bsf of plannedBridgePortSubFrames) {
-      const cards = bsf.members.map(n => nodeById.get(n.id)).filter((c): c is LayoutNode => Boolean(c));
-      if (!cards.length) continue;
-      let minX = Number.POSITIVE_INFINITY;
-      let minY = Number.POSITIVE_INFINITY;
-      let maxX = Number.NEGATIVE_INFINITY;
-      let maxY = Number.NEGATIVE_INFINITY;
-      for (const c of cards) {
-        if (c.x < minX) minX = c.x;
-        if (c.y < minY) minY = c.y;
-        if (c.x + c.width > maxX) maxX = c.x + c.width;
-        if (c.y + c.height > maxY) maxY = c.y + c.height;
-      }
-      const x = Math.round(minX - SUBFRAME_PAD_X);
-      const y = Math.round(minY - SUBFRAME_PAD_TOP);
-      const width = Math.round(maxX - minX + SUBFRAME_PAD_X * 2);
-      const height = Math.round(maxY - minY + SUBFRAME_PAD_TOP + SUBFRAME_PAD_BOTTOM);
-      const midY = Math.round(y + SUBFRAME_PAD_TOP + (height - SUBFRAME_PAD_TOP - SUBFRAME_PAD_BOTTOM) / 2);
-      const subFrame: LayoutGroupFrame = {
-        id: bsf.id,
-        label: bsf.bridgePortName || "Other ports",
-        kind: "bridge_port_subframe",
-        parentGroupId: bsf.parentGroupId,
-        interfaceName: bsf.interfaceName,
-        bridgePortName: bsf.bridgePortName,
-        ...(bsf.interfaceKind ? { interfaceKind: bsf.interfaceKind } : {}),
-        x,
-        y,
-        width,
-        height,
-        nodeIds: cards.map(c => c.node.id),
-        inPort: { x, y: midY },
-        outPort: { x: x + width, y: midY },
-      };
-      let list = bridgeSubFramesByParent.get(bsf.parentGroupId);
-      if (!list) {
-        list = [];
-        bridgeSubFramesByParent.set(bsf.parentGroupId, list);
-      }
-      list.push(subFrame);
-    }
-
-    for (const plan of lanZonePlans) {
-      const cards = plan.nodes.map(n => nodeById.get(n.id)).filter((c): c is LayoutNode => Boolean(c));
-      const childPortFrames = bridgeSubFramesByParent.get(plan.id);
-      buildFrame(
-        plan.id,
-        plan.label,
-        "lan",
-        cards,
-        {
-          ...(plan.interfaceName ? { interfaceName: plan.interfaceName } : {}),
-          ...(plan.interfaceKind ? { interfaceKind: plan.interfaceKind } : {}),
-          ...(plan.isBridge ? { isBridge: true } : {}),
-          ...(plan.bridgePortCount !== undefined ? { bridgePortCount: plan.bridgePortCount } : {}),
-          ...(plan.bridgeExpanded !== undefined ? { bridgeExpanded: plan.bridgeExpanded } : {}),
-        },
-        childPortFrames,
-      );
-      if (childPortFrames?.length) {
-        for (const bsf of childPortFrames) {
-          groups.push(bsf);
-          groupById.set(bsf.id, bsf);
-        }
-      }
-    }
-
-    buildFrame(
-      "zone:local",
-      "Local",
-      "local",
-      layoutNodes.filter(
-        ln => ln.node.column === "source" && ln.node.kind !== "collapsed" && classifySourceZone(ln.node) === "local",
-      ),
-    );
-
-    for (const plan of wanZonePlans) {
-      const wanMemberNodes = plan.collapsedNode ? [...plan.nodes, plan.collapsedNode] : plan.nodes;
-      const cards = wanMemberNodes.map(n => nodeById.get(n.id)).filter((c): c is LayoutNode => Boolean(c));
-      buildFrame(plan.id, plan.label, "wan", cards, {
-        ...(plan.interfaceName ? { interfaceName: plan.interfaceName } : {}),
-        ...(plan.interfaceKind ? { interfaceKind: plan.interfaceKind } : {}),
-        ...(plan.hiddenCount ? { hiddenCount: plan.hiddenCount } : {}),
-      });
-    }
-    if (showPolicy) {
-      buildFrame(
-        "zone:policy",
-        "Rules",
-        "policy",
-        layoutNodes.filter(ln => ln.node.column === "policy" && ln.node.kind !== "collapsed"),
-      );
-    }
-    // Pre-compute nested dashed `site_subframe` boxes for explicitly expanded sites so parent frames
-    // wrap them cleanly and SVG layering draws parent -> geo_subframe -> site_subframe in exact order!
-    const siteSubFramesByParent = new Map<string, LayoutGroupFrame[]>();
-    for (const ssf of plannedSiteSubFrames) {
-      const cards = ssf.members.map(n => nodeById.get(n.id)).filter((c): c is LayoutNode => Boolean(c));
-      if (!cards.length) continue;
-      let minX = Number.POSITIVE_INFINITY;
-      let minY = Number.POSITIVE_INFINITY;
-      let maxX = Number.NEGATIVE_INFINITY;
-      let maxY = Number.NEGATIVE_INFINITY;
-      for (const c of cards) {
-        if (c.x < minX) minX = c.x;
-        if (c.y < minY) minY = c.y;
-        if (c.x + c.width > maxX) maxX = c.x + c.width;
-        if (c.y + c.height > maxY) maxY = c.y + c.height;
-      }
-      const x = Math.round(minX - SUBFRAME_PAD_X);
-      const y = Math.round(minY - SITE_SUBFRAME_PAD_TOP);
-      const width = Math.round(maxX - minX + SUBFRAME_PAD_X * 2);
-      const height = Math.round(maxY - minY + SITE_SUBFRAME_PAD_TOP + SUBFRAME_PAD_BOTTOM);
-      const midY = Math.round(y + SITE_SUBFRAME_PAD_TOP + (height - SITE_SUBFRAME_PAD_TOP - SUBFRAME_PAD_BOTTOM) / 2);
-      const siteFrame: LayoutGroupFrame = {
-        id: ssf.id,
-        label: ssf.siteName,
-        kind: "site_subframe",
-        parentGroupId: ssf.parentGroupId,
-        siteName: ssf.siteName,
-        x,
-        y,
-        width,
-        height,
-        nodeIds: cards.map(c => c.node.id),
-        inPort: { x, y: midY },
-        outPort: { x: x + width, y: midY },
-      };
-      let list = siteSubFramesByParent.get(ssf.parentGroupId);
-      if (!list) {
-        list = [];
-        siteSubFramesByParent.set(ssf.parentGroupId, list);
-      }
-      list.push(siteFrame);
-    }
-
-    if (destGroupBy === "geo") {
-      for (const plan of geoClusterPlans) {
-        const cards = plan.members.map(n => nodeById.get(n.id)).filter((c): c is LayoutNode => Boolean(c));
-        const childSiteFrames = siteSubFramesByParent.get(plan.id);
-        buildFrame(
-          plan.id,
-          plan.label,
-          "dest_geo",
-          cards,
-          {
-            geoCode: plan.geoCode,
-            semantic: plan.semantic,
-          },
-          childSiteFrames,
-        );
-        if (childSiteFrames?.length) {
-          for (const ssf of childSiteFrames) {
-            groups.push(ssf);
-            groupById.set(ssf.id, ssf);
-          }
-        }
-      }
-    } else {
-      // Pre-compute Level-2 Geo sub-frame bounds so Level-1 `dest_cluster` frames cleanly wrap their child sub-frames
-      // while keeping Level-1 frames ordered BEFORE Level-2/3 sub-frames in `groups` for crisp SVG layering!
-      const subFramesByParent = new Map<string, LayoutGroupFrame[]>();
-      for (const sf of plannedGeoSubFrames) {
-        const cards = sf.members.map(n => nodeById.get(n.id)).filter((c): c is LayoutNode => Boolean(c));
-        const childSiteFrames = siteSubFramesByParent.get(sf.id);
-        if (!cards.length && !childSiteFrames?.length) continue;
-        let minX = Number.POSITIVE_INFINITY;
-        let minY = Number.POSITIVE_INFINITY;
-        let maxX = Number.NEGATIVE_INFINITY;
-        let maxY = Number.NEGATIVE_INFINITY;
-        for (const c of cards) {
-          if (c.x < minX) minX = c.x;
-          if (c.y < minY) minY = c.y;
-          if (c.x + c.width > maxX) maxX = c.x + c.width;
-          if (c.y + c.height > maxY) maxY = c.y + c.height;
-        }
-        if (childSiteFrames?.length) {
-          for (const b of childSiteFrames) {
-            if (b.x < minX) minX = b.x;
-            if (b.y < minY) minY = b.y;
-            if (b.x + b.width > maxX) maxX = b.x + b.width;
-            if (b.y + b.height > maxY) maxY = b.y + b.height;
-          }
-        }
-        const x = Math.round(minX - SUBFRAME_PAD_X);
-        const y = Math.round(minY - SUBFRAME_PAD_TOP);
-        const width = Math.round(maxX - minX + SUBFRAME_PAD_X * 2);
-        const height = Math.round(maxY - minY + SUBFRAME_PAD_TOP + SUBFRAME_PAD_BOTTOM);
-        const midY = Math.round(y + SUBFRAME_PAD_TOP + (height - SUBFRAME_PAD_TOP - SUBFRAME_PAD_BOTTOM) / 2);
-        const subFrame: LayoutGroupFrame = {
-          id: sf.id,
-          label: sf.label,
-          kind: "geo_subframe",
-          parentGroupId: sf.parentGroupId,
-          geoCode: sf.geoCode,
-          x,
-          y,
-          width,
-          height,
-          nodeIds: cards.map(c => c.node.id),
-          inPort: { x, y: midY },
-          outPort: { x: x + width, y: midY },
-        };
-        let list = subFramesByParent.get(sf.parentGroupId);
-        if (!list) {
-          list = [];
-          subFramesByParent.set(sf.parentGroupId, list);
-        }
-        list.push(subFrame);
-      }
-
-      for (const plan of destClusterPlans) {
-        if (!plan.framed) continue;
-        const clusterId = plan.frameId;
-        const memberIds = [...plan.members, ...plan.collapsedNodes].map(n => n.id);
-        const cards = memberIds.map(id => nodeById.get(id)).filter((c): c is LayoutNode => Boolean(c));
-        const childGeoFrames = subFramesByParent.get(clusterId) ?? [];
-        const directSiteFrames = siteSubFramesByParent.get(clusterId) ?? [];
-        const allChildBoxes = [...childGeoFrames, ...directSiteFrames];
-        buildFrame(
-          clusterId,
-          plan.label,
-          "dest_cluster",
-          cards,
-          {
-            ...(plan.hubId ? { hubId: plan.hubId } : {}),
-            ...(plan.dominantRule ? { dominantRule: plan.dominantRule } : {}),
-            ...(plan.egressInterface ? { egressInterface: plan.egressInterface } : {}),
-            ...(plan.hiddenCount > 0 ? { hiddenCount: plan.hiddenCount } : {}),
-            semantic: plan.semantic,
-          },
-          allChildBoxes.length > 0 ? allChildBoxes : undefined,
-        );
-        for (const sf of childGeoFrames) {
-          groups.push(sf);
-          groupById.set(sf.id, sf);
-          const nestedSites = siteSubFramesByParent.get(sf.id);
-          if (nestedSites?.length) {
-            for (const ssf of nestedSites) {
-              groups.push(ssf);
-              groupById.set(ssf.id, ssf);
-            }
-          }
-        }
-        for (const ssf of directSiteFrames) {
-          groups.push(ssf);
-          groupById.set(ssf.id, ssf);
-        }
-      }
-    }
-  };
-  measureGroups();
-
-  let moved = options.placementCache && stabilizeTopologyPlacement(
-    layoutNodes, groups, options.placementCache, options.anchorNodeIds, MIN_CARD_CLEARANCE, worldHeight,
+  let { groups, groupById } = measureGroupFrames(framePlans, nodeById);
+  const placement = options.placementCache;
+  let moved = placement && stabilizeTopologyPlacement(
+    layoutNodes, groups, placement, dragAnchors ?? options.anchorNodeIds, MIN_CARD_CLEARANCE, !dragAnchors,
   );
-  if (options.manualPositions?.size) {
+  if (manualPositions?.size) {
     for (const card of layoutNodes) {
-      const manual = options.manualPositions.get(card.node.id);
+      const manual = manualPositions.get(card.node.id);
       if (!manual) continue;
       card.x = Math.round(manual.x);
       card.y = Math.round(manual.y);
       moved = true;
     }
   }
-  if (moved) measureGroups();
+  if (moved) ({ groups, groupById } = measureGroupFrames(framePlans, nodeById));
 
   // Sync inPort, outPort, and portAnchors after AABB separation!
   for (const ln of layoutNodes) {
@@ -6977,7 +6800,7 @@ export function computeTopologyLayout(
     }
     obstacles = `${layoutNodes.length}:${groups.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
   }
-  const previousPaths = cache?.obstacles === obstacles ? cache?.paths : undefined;
+  const previousRoutedPaths = cache?.obstacles === obstacles ? cache?.paths : undefined;
   const paths = cache ? new Map<string, { geometry: HubbleEdgeGeometry; slots: number }>() : undefined;
   const buildStreamPath = (
     x1: number, y1: number, x2: number, y2: number,
@@ -7001,7 +6824,7 @@ export function computeTopologyLayout(
     } else {
       key = `${x1}|${y1}|${x2}|${y2}|${bundle.mode}|${bundle.joinX ?? ""}`;
     }
-    const found = previousPaths?.get(key);
+    const found = (excluded ? previousRoutedPaths : cache?.paths)?.get(key);
     if (found) {
       corridorSlotCounter += found.slots;
       paths.set(key, found);
@@ -8081,7 +7904,7 @@ export function computeTopologyLayout(
   const totalWidth = Math.max(600, Math.round(maxBoundX + paddingX));
   const totalHeight = Math.max(320, Math.round(maxBoundY + paddingY + 12));
 
-  if (options.placementCache) {
+  if (options.placementCache && !dragAnchors) {
     prunePlacementCache(options.placementCache, new Set(groups.map(g => g.id)));
   }
 

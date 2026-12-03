@@ -1,4 +1,4 @@
-import type { LayoutGroupFrame, LayoutNode, Point2D, TopologyColumn } from "./topology-layout.ts";
+import type { LayoutGroupFrame, LayoutNode, Point2D } from "./topology-layout.ts";
 
 interface Box extends Point2D {
   width: number;
@@ -81,10 +81,8 @@ export interface TopologyPlacementCache {
   wanOffset?: number;
   /** Signature of explicitly expanded eTLD+1 sites so toggling expand/collapse triggers a clean neighbor reflow. */
   expandedSitesKey?: string;
-  /** Previous frame/block positions used strictly for stationary anchor locking (zero cumulative drift). */
-  blocks?: Map<string, Point2D>;
+  /** Last committed card positions used for anchor locking. */
   cards?: Map<string, Point2D & { block: string; region?: string }>;
-  lanes?: Map<TopologyColumn, number>;
   frameOrder?: Map<string, number>;
   /** Remember promoted standalone geo shelf codes per parent cluster frame to prevent threshold oscillation. */
   standaloneGeo?: Map<string, Set<string>>;
@@ -128,10 +126,6 @@ export const CANVAS_CARD_LOD_THRESHOLD = 100;
 export const CANVAS_CARD_LOD_DENSE_COUNT = 150;
 /** Zoom scale below which medium-dense views (>100 on-screen cards) engage pure Canvas proxy LOD. */
 export const CANVAS_CARD_LOD_MAX_OVERVIEW_SCALE = 0.38;
-/** Minimum zoom scale at which dense expanded graphs transition on-screen cards to readable HTML DOM cards. */
-export const ZOOM_DOM_MIN_SCALE = 0.42;
-/** Maximum non-interactive on-screen HTML cards mounted in zoomed-in hybrid LOD mode (keeps DOM <= ~2,500 nodes). */
-export const MAX_ZOOM_DOM_CARDS = 80;
 const MAX_REFLOW_EXIT_GRAPH_NODES = 100;
 
 /**
@@ -157,38 +151,11 @@ export function shouldSpawnExitingCards(params: {
   );
 }
 
-export type CardLodMode = "dom" | "hybrid" | "canvas";
-
-/**
- * Classifies card rendering mode across default widescreen loads, dense expanded overviews,
- * and zoomed-in exploration:
- * - `"dom"`: normal views & default `2560px` loads (`<= 150` on-screen cards at `scale >= 0.38`)
- *   render 100% crisp readable HTML cards (never blank wireframes on initial load).
- * - `"canvas"`: genuinely dense (`> 150` on-screen cards) or distant (`> 100` cards at `scale < 0.38`)
- *   overview graphs render resting cards via Canvas card proxies.
- * - `"hybrid"`: zooming into a dense graph (`scale >= 0.42` past fit) mounts up to `80` strictly
- *   on-screen cards closest to viewport center as readable HTML cards while peripheral cards stay Canvas proxies.
- */
-export function resolveCardLodMode(params: {
-  strictlyOnScreenCount: number;
-  visibleCount: number;
-  scale: number;
-  defaultFitScale: number;
-}): CardLodMode {
-  const { strictlyOnScreenCount, visibleCount, scale, defaultFitScale } = params;
-  const isFittedOverview = defaultFitScale > 0 && scale <= defaultFitScale * 1.08;
-  const isZoomedIn = scale >= ZOOM_DOM_MIN_SCALE && !isFittedOverview;
-  const qualifiesForCanvasOverview =
-    strictlyOnScreenCount > CANVAS_CARD_LOD_DENSE_COUNT ||
-    (strictlyOnScreenCount > CANVAS_CARD_LOD_THRESHOLD && scale < CANVAS_CARD_LOD_MAX_OVERVIEW_SCALE);
-
-  if (qualifiesForCanvasOverview && !isZoomedIn) {
-    return "canvas";
-  }
-  if (visibleCount > CANVAS_CARD_LOD_DENSE_COUNT || (isZoomedIn && visibleCount > CANVAS_CARD_LOD_THRESHOLD)) {
-    return "hybrid";
-  }
-  return "dom";
+// Pick one presentation for the visible graph. Overscan and distance from the viewport center
+// must not make adjacent cards show different information.
+export function needsCanvasCardOverview(onScreenCount: number, scale: number): boolean {
+  return onScreenCount > CANVAS_CARD_LOD_DENSE_COUNT ||
+    (onScreenCount > CANVAS_CARD_LOD_THRESHOLD && scale < CANVAS_CARD_LOD_MAX_OVERVIEW_SCALE);
 }
 
 export interface CameraFlightTransform {
@@ -222,6 +189,10 @@ function evaluateCubicBezierEase(t: number, x1: number, y1: number, x2: number, 
   const by = 3 * (y2 - y1) - cy;
   const ay = 1 - cy - by;
   return ((ay * u + by) * u + cy) * u;
+}
+
+export function evaluateReflowEase(t: number): number {
+  return evaluateCubicBezierEase(t, 0.22, 1, 0.36, 1);
 }
 
 /** Exact analytical evaluator for `moveCamera`'s `cubic-bezier(0.22, 0.68, 0.18, 1)` flight curve. */
@@ -270,55 +241,6 @@ export function hitTestLayoutNode(
     }
   }
   return null;
-}
-
-/**
- * Selects up to `maxDomCards` readable HTML cards for zoomed-in hybrid LOD mode (`scale >= 0.42`),
- * prioritizing interactive cards first, then cards strictly intersecting the viewport sorted by
- * distance to the viewport center so every card in focus shows crisp labels while peripheral cards
- * stay lightweight Canvas proxies.
- */
-export function selectZoomedDomCardIds(
-  nodes: readonly LayoutNode[],
-  viewMinX: number,
-  viewMinY: number,
-  viewMaxX: number,
-  viewMaxY: number,
-  interactiveIds: ReadonlySet<string>,
-  maxDomCards = MAX_ZOOM_DOM_CARDS,
-): Set<string> {
-  const selected = new Set<string>(interactiveIds);
-  const centerX = (viewMinX + viewMaxX) * 0.5;
-  const centerY = (viewMinY + viewMaxY) * 0.5;
-  const candidates: Array<{ id: string; onScreen: boolean; distSq: number }> = [];
-
-  for (let i = 0; i < nodes.length; i++) {
-    const item = nodes[i]!;
-    const id = item.node.id;
-    if (selected.has(id)) continue;
-    const onScreen =
-      item.x + item.width >= viewMinX &&
-      item.x <= viewMaxX &&
-      item.y + item.height >= viewMinY &&
-      item.y <= viewMaxY;
-    const cx = item.x + item.width * 0.5;
-    const cy = item.y + item.height * 0.5;
-    const dx = cx - centerX;
-    const dy = cy - centerY;
-    candidates.push({ id, onScreen, distSq: dx * dx + dy * dy });
-  }
-
-  candidates.sort((a, b) => {
-    if (a.onScreen !== b.onScreen) return a.onScreen ? -1 : 1;
-    return a.distSq - b.distSq;
-  });
-
-  const remainingBudget = Math.max(0, maxDomCards - selected.size);
-  const limit = Math.min(remainingBudget, candidates.length);
-  for (let i = 0; i < limit; i++) {
-    selected.add(candidates[i]!.id);
-  }
-  return selected;
 }
 
 /** Convert screen displacement into the world's committed coordinates so release preserves the gesture pose. */
@@ -594,8 +516,9 @@ export function stabilizeTopologyPlacement(
   cache: TopologyPlacementCache,
   anchors: ReadonlySet<string> | undefined,
   gap: number,
-  _viewportHeight: number,
+  commit: boolean,
 ): boolean {
+  if (!commit && (!anchors?.size || !cache.cards)) return false;
   const frames = new Map<string, LayoutGroupFrame>();
   const regions = new Map<string, string>();
   for (const group of groups) {
@@ -604,39 +527,30 @@ export function stabilizeTopologyPlacement(
       else frames.set(id, group);
     }
   }
-  const lanes = new Map<TopologyColumn, number>();
-  const blocks = new Map<string, { box: Box; nodes: LayoutNode[]; column: TopologyColumn }>();
+  const rememberPositions = () => {
+    if (!commit) return;
+    cache.cards = new Map(nodes.map(card => [card.node.id, {
+      x: card.x, y: card.y, block: frames.get(card.node.id)?.id ?? card.node.id, region: regions.get(card.node.id),
+    }]));
+    cache.frameOrder = new Map(groups.map((frame, i) => [frame.id, i]));
+  };
+  if (!anchors?.size || !cache.cards) {
+    rememberPositions();
+    return false;
+  }
+
+  const blocks = new Map<string, { box: Box; nodes: LayoutNode[] }>();
   for (const card of nodes) {
     const frame = frames.get(card.node.id);
     const key = frame?.id ?? card.node.id;
-    const column = card.node.column;
-    lanes.set(column, Math.min(lanes.get(column) ?? Infinity, card.x));
     const block = blocks.get(key);
     if (block) block.nodes.push(card);
-    else blocks.set(key, { box: frame ?? card, nodes: [card], column });
-  }
-
-  const hasActiveAnchors = Boolean(anchors?.size && cache.blocks && cache.cards);
-  if (!hasActiveAnchors) {
-    // Steady-state live update: record fresh anchored positions without cumulative block drift.
-    const nextBlocks = new Map<string, Point2D>();
-    const nextCards: NonNullable<TopologyPlacementCache["cards"]> = new Map();
-    for (const [key, block] of blocks) {
-      nextBlocks.set(key, { x: block.box.x, y: block.box.y });
-      for (const card of block.nodes) {
-        nextCards.set(card.node.id, { x: card.x, y: card.y, block: key, region: regions.get(card.node.id) });
-      }
-    }
-    cache.blocks = nextBlocks;
-    cache.cards = nextCards;
-    cache.lanes = lanes;
-    cache.frameOrder = new Map(groups.map((frame, i) => [frame.id, i]));
-    return false;
+    else blocks.set(key, { box: frame ?? card, nodes: [card] });
   }
 
   // Active inspection / selection / drag: pin anchored blocks strictly to their previous coordinates
   // and keep non-anchored blocks at their natural positions (resolving collisions around pinned blocks).
-  const ranks = new Map(Array.from(anchors ?? [], (id, i) => [id, i]));
+  const ranks = new Map(Array.from(anchors, (id, i) => [id, i]));
   const plans = Array.from(blocks, ([key, block]) => {
     const { box } = block;
     let x = box.x;
@@ -682,23 +596,17 @@ export function stabilizeTopologyPlacement(
     }
   }
 
-  const nextBlocks = new Map<string, Point2D>();
-  const nextCards: NonNullable<TopologyPlacementCache["cards"]> = new Map();
   let moved = false;
-  for (const { key, box, nodes: members, x, y } of plans) {
+  for (const { box, nodes: members, x, y } of plans) {
     const dx = x - box.x;
     const dy = y - box.y;
-    nextBlocks.set(key, { x, y });
+    if (!dx && !dy) continue;
+    moved = true;
     for (const card of members) {
       card.x += dx;
       card.y += dy;
-      nextCards.set(card.node.id, { x: card.x, y: card.y, block: key, region: regions.get(card.node.id) });
     }
-    if (dx || dy) moved = true;
   }
-  cache.blocks = nextBlocks;
-  cache.cards = nextCards;
-  cache.lanes = lanes;
-  cache.frameOrder = new Map(groups.map((frame, i) => [frame.id, i]));
+  rememberPositions();
   return moved;
 }

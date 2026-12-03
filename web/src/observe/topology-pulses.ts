@@ -947,82 +947,66 @@ export function resolveCardThemeColors(
   return { cardColors, highWeightIds, highWeightSlots, zoneColors };
 }
 
-const pulseRouteKeysCache = new WeakMap<object, readonly string[]>();
+const pulseRouteKeysCache = new WeakMap<object, readonly (string | undefined)[]>();
 
-/**
- * Returns ordered logical route-identity keys for an in-flight pulse so that when a re-layout
- * regroups trunk IDs or late-branching bundles, the pulse remaps smoothly onto the updated
- * curve geometry while preserving its exact `[0, 1)` travel progress.
- * Results are cached per pulse object in a WeakMap so 120Hz RAF loops allocate 0 strings/arrays.
- */
+// Match relaid-out connectors by endpoints first, then shared hubs and hops.
 export function pulseRouteIdentityKeys(
   pulse: Pick<DatapathPulse, "spotlight" | "direction" | "originNodeId" | "arrivalNodeId" | "passThroughNodeIds" | "hops">,
-): readonly string[] {
+): readonly (string | undefined)[] {
   const cached = pulseRouteKeysCache.get(pulse);
   if (cached) return cached;
   const layer = pulse.spotlight ? "spot" : "base";
   const prefix = `${layer}:${pulse.direction}`;
-  const keys: string[] = [];
   const firstHop = pulse.hops[0];
   const lastHop = pulse.hops[pulse.hops.length - 1];
   const origin = pulse.originNodeId ?? (pulse.direction === "download" ? lastHop?.toNodeId : firstHop?.fromNodeId);
   const arrival = pulse.arrivalNodeId ?? (pulse.direction === "download" ? firstHop?.fromNodeId : lastHop?.toNodeId);
 
-  if (origin && arrival) {
-    keys.push(`${prefix}:ep:${origin}->${arrival}`);
-  }
-  if (pulse.passThroughNodeIds.length > 0 && arrival) {
-    keys.push(`${prefix}:hub:${pulse.passThroughNodeIds.join("|")}->${arrival}`);
-  }
-  if (origin && pulse.passThroughNodeIds.length > 0) {
-    keys.push(`${prefix}:src:${origin}->${pulse.passThroughNodeIds[0]!}`);
-  }
-  if (firstHop?.fromNodeId && firstHop?.toNodeId) {
-    keys.push(`${prefix}:hop0:${firstHop.fromNodeId}->${firstHop.toNodeId}`);
-  }
-  if (lastHop && lastHop !== firstHop && lastHop.fromNodeId && lastHop.toNodeId) {
-    keys.push(`${prefix}:hopN:${lastHop.fromNodeId}->${lastHop.toNodeId}`);
-  }
+  const hubs = pulse.passThroughNodeIds;
+  // Keep the same priority slots even when a grouped route lacks one of its endpoints.
+  const keys = [
+    origin && arrival ? `${prefix}:ep:${origin}->${arrival}` : undefined,
+    hubs.length && arrival ? `${prefix}:hub:${hubs.join("|")}->${arrival}` : undefined,
+    origin && hubs.length ? `${prefix}:src:${origin}->${hubs[0]}` : undefined,
+    firstHop?.fromNodeId && firstHop.toNodeId ? `${prefix}:hop0:${firstHop.fromNodeId}->${firstHop.toNodeId}` : undefined,
+    lastHop && lastHop !== firstHop && lastHop.fromNodeId && lastHop.toNodeId
+      ? `${prefix}:hopN:${lastHop.fromNodeId}->${lastHop.toNodeId}` : undefined,
+  ] as const;
   pulseRouteKeysCache.set(pulse, keys);
   return keys;
 }
 
-/**
- * Looks up a pulse's existing continuous travel progress `[0, 1)`, checking exact connector key
- * first and falling back to logical route-identity keys when trunk IDs regroup across relayouts.
- */
-export function resolveContinuousPulsePhase(
-  pulse: Pick<
-    DatapathPulse,
-    "key" | "spotlight" | "direction" | "originNodeId" | "arrivalNodeId" | "passThroughNodeIds" | "hops" | "phaseOffset"
-  >,
-  phaseByKey: ReadonlyMap<string, number>,
-  phaseByRoute: ReadonlyMap<string, number>,
-): number | undefined {
-  const exact = phaseByKey.get(pulse.key);
-  if (exact !== undefined) return exact;
-  const routeKeys = pulseRouteIdentityKeys(pulse);
-  for (let i = 0; i < routeKeys.length; i++) {
-    const remapped = phaseByRoute.get(routeKeys[i]!);
-    if (remapped !== undefined) return remapped;
-  }
-  return undefined;
-}
-
-/** Duration (ms) a multi-hop light pulse glides across an intermediate hub card before launching out the far port. */
 export const HUB_TRANSIT_MS = 140;
 
-/** Records a pulse's updated continuous progress under both its exact key and logical route keys. */
-export function recordContinuousPulsePhase(
-  pulse: Pick<
-    DatapathPulse,
-    "key" | "spotlight" | "direction" | "originNodeId" | "arrivalNodeId" | "passThroughNodeIds" | "hops"
-  >,
-  phase: number,
-  phaseByKey: Map<string, number>,
-  phaseByRoute: Map<string, number>,
-): void {
-  phaseByKey.set(pulse.key, phase);
-  const routeKeys = pulseRouteIdentityKeys(pulse);
-  for (const routeKey of routeKeys) phaseByRoute.set(routeKey, phase);
+interface TimedPacket {
+  desc: DatapathPulse;
+  phase: number | undefined;
+}
+
+// Transfer progress once per snapshot. A new packet cannot inherit another new packet's phase.
+export function transferPulsePhases(previous: readonly TimedPacket[], next: readonly TimedPacket[]) {
+  const available = new Set(previous.filter(packet => packet.phase !== undefined));
+  const matches = new Map<TimedPacket, number>();
+  const priorities = next.length ? pulseRouteIdentityKeys(next[0]!.desc).length : 0;
+  for (let i = -1; i < priorities && available.size; i++) {
+    const keyFor = (packet: TimedPacket) => i === -1 ? packet.desc.key : pulseRouteIdentityKeys(packet.desc)[i];
+    const candidates = new Map<string, TimedPacket[]>();
+    for (const donor of available) {
+      const key = keyFor(donor);
+      if (!key) continue;
+      const group = candidates.get(key);
+      if (group) group.push(donor);
+      else candidates.set(key, [donor]);
+    }
+    for (const packet of next) {
+      if (matches.has(packet)) continue;
+      const key = keyFor(packet);
+      const donor = key && candidates.get(key)?.pop();
+      if (donor) {
+        matches.set(packet, donor.phase!);
+        available.delete(donor);
+      }
+    }
+  }
+  for (const packet of next) packet.phase = matches.get(packet);
 }

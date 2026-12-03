@@ -82,11 +82,63 @@ export interface CardProxyInput {
   y: number;
   width: number;
   height: number;
+  title: string;
+  summary: string;
   accentColor: string;
   opacity: number;
   uploadRatio: number;
   isLive: boolean;
   isHighWeight: boolean;
+}
+
+// A dragged card is painted above the resting cards. A dragged group may occupy any part of the stack.
+function longestUnchangedCardRun(before: readonly CardProxyInput[], after: readonly CardProxyInput[]) {
+  let start = 0, end = 0, run = 0;
+  for (let i = 0; i < after.length; i++) {
+    const a = before[i], b = after[i]!;
+    if (!a || a.x !== b.x || a.y !== b.y || a.width !== b.width || a.height !== b.height ||
+      a.title !== b.title || a.summary !== b.summary || a.accentColor !== b.accentColor ||
+      a.opacity !== b.opacity || a.uploadRatio !== b.uploadRatio || a.isLive !== b.isLive ||
+      a.isHighWeight !== b.isHighWeight) {
+      run = i + 1;
+    } else if (i + 1 - run > end - start) {
+      start = run;
+      end = i + 1;
+    }
+  }
+  return { start, end };
+}
+
+interface DragCardRaster {
+  key: string;
+  previous: readonly CardProxyInput[];
+  start: number;
+  end: number;
+  context: CanvasRenderingContext2D | null;
+}
+
+const compactTitleFont = "600 14.5px system-ui, sans-serif";
+const compactSummaryFont = "11.5px system-ui, sans-serif";
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function fitCardLabel(ctx: CanvasRenderingContext2D, text: string, width: number, cache: Map<string, string>) {
+  const key = `${ctx.font}:${width}:${text}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  let label = text;
+  if (ctx.measureText(text).width > width) {
+    const ends = Array.from(graphemes.segment(text), part => part.index + part.segment.length);
+    let lo = 0, hi = ends.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(text.slice(0, ends[mid - 1]) + "…").width <= width) lo = mid;
+      else hi = mid - 1;
+    }
+    label = text.slice(0, lo ? ends[lo - 1] : 0) + "…";
+  }
+  if (cache.size >= 2048) cache.clear();
+  cache.set(key, label);
+  return label;
 }
 
 interface RasterWindow {
@@ -111,6 +163,7 @@ export interface TopologyEdgeCanvasProps {
   liveTransformRef: RefObject<Transform>;
   cameraFlightRef?: RefObject<CameraFlightState | null>;
   cardProxies?: readonly CardProxyInput[];
+  dragging: boolean;
   /** Populated with an imperative redraw hook for 120–240Hz zero-React-render pan/zoom gestures. */
   redrawRef?: MutableRefObject<((force?: boolean) => void) | null>;
 }
@@ -132,16 +185,29 @@ export const TopologyEdgeCanvas = memo(function TopologyEdgeCanvas({
   liveTransformRef,
   cameraFlightRef,
   cardProxies,
+  dragging,
   redrawRef,
 }: TopologyEdgeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const contextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const labelCache = useRef(new Map<string, string>());
+  const dragRaster = useRef<DragCardRaster | null>(null);
   const raster = useRef<RasterWindow | null>(null);
   const draw = useCallback((force = false) => {
     const canvas = canvasRef.current;
     const ctx = contextRef.current;
-    if (!canvas || !ctx || ctx.isContextLost?.()) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const overscan = 128;
+    // Keep a viewport-sized backing store even on a long camera flight or a high-density display.
+    const pxW = Math.max(1, Math.min(4096, Math.round((width + 2 * overscan) * dpr)));
+    const pxH = Math.max(1, Math.min(4096, Math.round((height + 2 * overscan) * dpr)));
+    // Keep at most one extra 16 MiB bitmap while moving items in the dense overview.
+    const cacheCards = dragging && cardProxies?.length && width > 0 && height > 0 && pxW * pxH <= 4 * 1024 * 1024;
+    if (!cacheCards && dragRaster.current) {
+      if (dragRaster.current.context) dragRaster.current.context.canvas.width = 0;
+      dragRaster.current = null;
+    }
+    if (!canvas || !ctx || ctx.isContextLost?.()) return;
     if (width <= 0 || height <= 0) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       return;
@@ -161,13 +227,9 @@ export const TopologyEdgeCanvas = memo(function TopologyEdgeCanvas({
       scale >= old.scale * 0.8 && scale <= old.scale * 1.25 &&
       left >= old.left && right <= old.right && top >= old.top && bottom <= old.bottom) return;
 
-    const overscan = 128;
     const margin = overscan / scale;
     const x = left - margin, y = top - margin;
     const worldW = right - left + 2 * margin, worldH = bottom - top + 2 * margin;
-    // Keep a viewport-sized backing store even on a long camera flight or a high-density display.
-    const pxW = Math.max(1, Math.min(4096, Math.round((width + 2 * overscan) * dpr)));
-    const pxH = Math.max(1, Math.min(4096, Math.round((height + 2 * overscan) * dpr)));
     if (canvas.width !== pxW || canvas.height !== pxH) {
       canvas.width = pxW;
       canvas.height = pxH;
@@ -320,40 +382,97 @@ export const TopologyEdgeCanvas = memo(function TopologyEdgeCanvas({
       const bg = pal.isDark ? "#131926" : "#ffffff";
       const border = pal.isDark ? "#334155" : "#cbd5e1";
       const liveDot = pal.isDark ? "#34d399" : "#059669";
-      ctx.setLineDash(DASH_SOLID);
-      ctx.lineWidth = Math.max(1, 1 / Math.max(0.2, scale));
-      for (let i = 0; i < cardProxies.length; i++) {
-        const p = cardProxies[i]!;
-        if (p.x + p.width < visMinX || p.x > visMaxX || p.y + p.height < visMinY || p.y > visMaxY) continue;
-        ctx.globalAlpha = p.opacity * 0.96;
-        ctx.fillStyle = bg;
-        ctx.strokeStyle = p.isHighWeight ? p.accentColor : border;
-        ctx.beginPath();
-        ctx.roundRect(p.x, p.y, p.width, p.height, 7);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = p.accentColor;
-        ctx.fillRect(p.x + 1, p.y + 3, 3.5, Math.max(2, p.height - 6));
-        if (p.uploadRatio >= 0) {
-          const x = p.x + 7, y = p.y + p.height - 3, barWidth = p.width - 14;
-          const uploadWidth = barWidth * p.uploadRatio;
-          ctx.fillRect(x, y, uploadWidth, 2);
-          ctx.fillStyle = liveDot;
-          ctx.fillRect(x + uploadWidth, y, barWidth - uploadWidth, 2);
-        }
-        if (p.isLive) {
-          ctx.fillStyle = liveDot;
+      const ink = pal.isDark ? "#e2e8f0" : "#1e293b";
+      const secondaryInk = pal.isDark ? "#94a3b8" : "#475569";
+      const paint = (ctx: CanvasRenderingContext2D, start: number, end: number) => {
+        ctx.setLineDash(DASH_SOLID);
+        ctx.lineWidth = Math.max(1, 1 / Math.max(0.2, scale));
+        for (let i = start; i < end; i++) {
+          const p = cardProxies[i]!;
+          if (p.x + p.width < visMinX || p.x > visMaxX || p.y + p.height < visMinY || p.y > visMaxY) continue;
+          ctx.globalAlpha = p.opacity * 0.96;
+          ctx.fillStyle = bg;
+          ctx.strokeStyle = p.isHighWeight ? p.accentColor : border;
           ctx.beginPath();
-          ctx.arc(p.x + p.width - 10, p.y + 11, 3, 0, Math.PI * 2);
+          ctx.roundRect(p.x, p.y, p.width, p.height, 7);
           ctx.fill();
+          ctx.fillStyle = p.accentColor;
+          ctx.globalAlpha = p.opacity * (p.isHighWeight ? 0.16 : 0.09);
+          ctx.fill();
+          ctx.globalAlpha = p.opacity;
+          ctx.stroke();
+          ctx.fillRect(p.x + 1, p.y + 3, 3.5, Math.max(2, p.height - 6));
+          const textX = p.x + 10, textWidth = p.width - 27;
+          ctx.fillStyle = ink;
+          ctx.font = compactTitleFont;
+          ctx.fillText(fitCardLabel(ctx, p.title, textWidth, labelCache.current), textX, p.y + p.height * 0.45);
+          ctx.fillStyle = secondaryInk;
+          ctx.font = compactSummaryFont;
+          ctx.fillText(fitCardLabel(ctx, p.summary, textWidth, labelCache.current), textX, p.y + p.height * 0.79);
+          if (p.uploadRatio >= 0) {
+            const x = p.x + 7, y = p.y + p.height - 3, barWidth = p.width - 14;
+            const uploadWidth = barWidth * p.uploadRatio;
+            ctx.fillStyle = p.accentColor;
+            ctx.fillRect(x, y, uploadWidth, 2);
+            ctx.fillStyle = liveDot;
+            ctx.fillRect(x + uploadWidth, y, barWidth - uploadWidth, 2);
+          }
+          if (p.isLive) {
+            ctx.fillStyle = liveDot;
+            ctx.beginPath();
+            ctx.arc(p.x + p.width - 10, p.y + 11, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
+      };
+      if (cacheCards) {
+        const key = `${x}:${y}:${dx}:${dy}:${pxW}:${pxH}:${scale}:${pal.isDark}`;
+        const cache = dragRaster.current ??= { key, previous: [], start: 0, end: 0, context: null };
+        const { start, end } = key === cache.key ? longestUnchangedCardRun(cache.previous, cardProxies) : { start: 0, end: 0 };
+        if (cache.context?.isContextLost?.()) {
+          cache.start = cache.end = 0;
+        } else if (cache.start < start || cache.end > end || cache.end === cache.start || cache.key !== key) {
+          cache.start = cache.end = 0;
+          if (end - start > 1) {
+            if (!cache.context) {
+              const bitmap = document.createElement("canvas");
+              cache.context = bitmap.getContext("2d", { willReadFrequently: true });
+              bitmap.addEventListener("contextlost", () => { cache.start = cache.end = 0; });
+            }
+            const buf = cache.context;
+            if (buf) {
+              if (buf.canvas.width !== pxW) buf.canvas.width = pxW;
+              if (buf.canvas.height !== pxH) buf.canvas.height = pxH;
+              buf.resetTransform();
+              buf.clearRect(0, 0, pxW, pxH);
+              buf.setTransform(dx, 0, 0, dy, -x * dx, -y * dy);
+              buf.lineJoin = "round";
+              paint(buf, start, end);
+              cache.start = start;
+              cache.end = end;
+            }
+          }
+        }
+        cache.key = key;
+        cache.previous = cardProxies;
+        paint(ctx, 0, cache.start);
+        if (cache.end > cache.start) {
+          ctx.save();
+          ctx.resetTransform();
+          ctx.globalAlpha = 1;
+          ctx.drawImage(cache.context!.canvas, 0, 0);
+          ctx.restore();
+        }
+        paint(ctx, cache.end, cardProxies.length);
+      } else {
+        paint(ctx, 0, cardProxies.length);
       }
     }
 
     ctx.globalAlpha = 1;
     ctx.setLineDash(DASH_SOLID);
   }, [width, height, layout, orderedTrunks, orderedEdges, highlight, spotlightArcs, palette, hoveredEdgeId,
-    hoveredTrunkId, selectedEdgeIds, selectedTrunkIds, cardProxies, liveTransformRef, cameraFlightRef]);
+    hoveredTrunkId, selectedEdgeIds, selectedTrunkIds, cardProxies, dragging, liveTransformRef, cameraFlightRef]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;

@@ -1,4 +1,6 @@
 import type { LayoutNode, TopologyLayout } from "./topology-layout.ts";
+import { evaluateReflowEase } from "./topology-placement.ts";
+
 // Calm, eye-trackable glide duration (540ms) with smooth deceleration so users can easily
 // follow where cards settle during live compaction or arrival updates.
 export const REFLOW_DURATION_MS = 540;
@@ -11,11 +13,50 @@ const MAX_ANIMATED_ENTER_NODES = 24;
 const MAX_REFLOW_GRAPH_NODES = 100;
 const MAX_CLEARANCE_PASSES = 3;
 
+interface ActiveCardGlide {
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  startMs: number;
+  durationMs: number;
+}
+
 // Track active topology reflow WAAPI animations without calling `el.getAnimations()`
 // across 200+ DOM nodes (which forced ~14.5s of synchronous Blink RecalcStyle per minute).
 const activeReflowAnimations = new WeakMap<Element, Animation>();
 const activeAnimatedElements = new Set<Element>();
+// Mirror active card glides purely mathematically so the WebGL2 card-tint & port-warmth
+// layer stays locked 0.00px to gliding HTML cards with ZERO DOM reads per frame.
+const activeCardGlides = new Map<string, ActiveCardGlide>();
+
+export function resolveAnimatedCardPosition(
+  nodeId: string,
+  targetX: number,
+  targetY: number,
+  nowMs: number,
+  out: { x: number; y: number },
+): void {
+  const track = activeCardGlides.get(nodeId);
+  if (!track) {
+    out.x = targetX;
+    out.y = targetY;
+    return;
+  }
+  const rawT = (nowMs - track.startMs) / track.durationMs;
+  if (rawT >= 1 || Math.abs(track.toX - targetX) > 2 || Math.abs(track.toY - targetY) > 2) {
+    if (rawT >= 1) activeCardGlides.delete(nodeId);
+    out.x = targetX;
+    out.y = targetY;
+    return;
+  }
+  const p = evaluateReflowEase(Math.max(0, rawT));
+  out.x = track.fromX + (track.toX - track.fromX) * p;
+  out.y = track.fromY + (track.toY - track.fromY) * p;
+}
+
 export function cancelTopologyReflowAnimations(world: HTMLElement) {
+  if (activeCardGlides.size > 0) activeCardGlides.clear();
   if (activeAnimatedElements.size === 0) return;
   for (const el of activeAnimatedElements) {
     if (!world.contains(el)) continue;
@@ -108,6 +149,7 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
   // Phase 1 (DOM READS ONLY): collect moved & newly entering elements before any animation writes.
   interface PendingAnimation {
     el: HTMLElement | SVGElement;
+    nodeId?: string;
     fromX: number;
     fromY: number;
     toX: number;
@@ -131,6 +173,7 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
         const isCooling = el.dataset.cooling === "true";
         pending.push({
           el,
+          nodeId,
           fromX: to.x,
           fromY: to.y,
           toX: to.x,
@@ -153,6 +196,7 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
     const fadeTargetOpacity = !canSlide && el.dataset.dimmed !== "true" ? (isCooling ? 0.58 : 1) : null;
     pending.push({
       el,
+      nodeId,
       fromX: from.x,
       fromY: from.y,
       toX: to.x,
@@ -164,6 +208,7 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
   }
 
   // Phase 2 (DOM WRITES ONLY): cancel prior WeakMap-tracked animation and start new GPU-composited animation.
+  const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
   for (const item of pending) {
     const prevAnim = activeReflowAnimations.get(item.el);
     if (prevAnim) {
@@ -171,8 +216,10 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
       activeReflowAnimations.delete(item.el);
       activeAnimatedElements.delete(item.el);
     }
+    if (item.nodeId) activeCardGlides.delete(item.nodeId);
 
     let anim: Animation | undefined;
+    let glideEntry: ActiveCardGlide | undefined;
     if (item.isEntering) {
       const targetOpacity = item.fadeTargetOpacity ?? 1;
       anim = item.el.animate(
@@ -190,6 +237,17 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
         ],
         { ...timing, id: "topology-placement" },
       );
+      if (item.nodeId) {
+        glideEntry = {
+          fromX: item.fromX,
+          fromY: item.fromY,
+          toX: item.toX,
+          toY: item.toY,
+          startMs: nowMs,
+          durationMs: REFLOW_DURATION_MS,
+        };
+        activeCardGlides.set(item.nodeId, glideEntry);
+      }
     } else if (item.fadeTargetOpacity !== null) {
       anim = item.el.animate([{ opacity: 0.55 }, { opacity: item.fadeTargetOpacity }], {
         ...timing,
@@ -201,10 +259,15 @@ export function animateTopologyReflow(world: HTMLElement, before: TopologyLayout
       activeReflowAnimations.set(item.el, anim);
       activeAnimatedElements.add(item.el);
       const tracked = anim;
+      const trackedNodeId = item.nodeId;
+      const trackedGlide = glideEntry;
       const clearTracked = () => {
         if (activeReflowAnimations.get(item.el) === tracked) {
           activeReflowAnimations.delete(item.el);
           activeAnimatedElements.delete(item.el);
+        }
+        if (trackedNodeId && trackedGlide && activeCardGlides.get(trackedNodeId) === trackedGlide) {
+          activeCardGlides.delete(trackedNodeId);
         }
       };
       tracked.onfinish = clearTracked;

@@ -453,7 +453,7 @@ export interface HubbleServiceCardProps {
   isSelected: boolean;
   isDragging: boolean;
   disableMotion: boolean;
-  denseLod?: boolean;
+  canvasFace?: boolean;
   onPointerDown: (item: LayoutNode, event: ReactPointerEvent<HTMLDivElement>) => void;
   onDoubleClick: (item: LayoutNode, event: ReactMouseEvent<HTMLDivElement>) => void;
   onPointerEnter: (nodeId: string, event: ReactPointerEvent<HTMLDivElement>) => void;
@@ -625,7 +625,7 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
   isSelected,
   isDragging,
   disableMotion,
-  denseLod = false,
+  canvasFace = false,
   onPointerDown,
   onDoubleClick,
   onPointerEnter,
@@ -677,7 +677,7 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
         onPointerDown={e => onPointerDown(item, e)}
         onPointerEnter={e => onPointerEnter(node.id, e)}
         onPointerLeave={onPointerLeave}
-        className={`pointer-events-auto absolute box-border flex cursor-pointer items-center justify-between gap-2.5 overflow-hidden rounded-lg border-[1.5px] border-dashed border-kumo-line bg-kumo-recessed/90 px-3 py-1.5 text-left transition-colors hover:border-kumo-brand hover:bg-kumo-control ${highlightMotion} ${
+        className={`${canvasFace ? "z-40" : ""} pointer-events-auto absolute box-border flex cursor-pointer items-center justify-between gap-2.5 overflow-hidden rounded-lg border-[1.5px] border-dashed border-kumo-line bg-kumo-recessed/90 px-3 py-1.5 text-left transition-colors hover:border-kumo-brand hover:bg-kumo-control ${highlightMotion} ${
           isHighlighted ? "opacity-100" : "opacity-[0.12]"
         }`}
       >
@@ -706,14 +706,13 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
     );
   }
 
-  const leanCard = denseLod && !isHovered && !isSelected && !isDragging;
-  const visiblePorts = (node.ports ?? []).slice(0, leanCard ? 1 : 2);
+  const visiblePorts = (node.ports ?? []).slice(0, 2);
   const preferRate = totalRate > 0;
   const upload = (preferRate ? node.upload_rate_bps : node.upload_bytes) || 0;
   const download = (preferRate ? node.download_rate_bps : node.download_bytes) || 0;
   const total = upload + download;
   const formatTraffic = preferRate ? rate : bytes;
-  const showBoth = !leanCard && visiblePorts.length === 0 && preferRate && upload > 0 && download > 0;
+  const showBoth = visiblePorts.length === 0 && preferRate && upload > 0 && download > 0;
   const downloadLeads = download >= upload;
   const primaryRoute = routes?.styles[0];
   const routeColor = primaryRoute && visualStyleColor(primaryRoute, palette);
@@ -741,9 +740,26 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
         : "opacity-[0.62]"
       : "opacity-100";
 
+  const excludeButton = onExclude && (
+    <button
+      type="button"
+      data-card-action="exclude"
+      aria-label={`Exclude ${item.displayLabel}`}
+      title={`Exclude ${item.displayLabel} from view`}
+      onClick={e => {
+        e.stopPropagation();
+        onExclude(item);
+      }}
+      className="pointer-events-none absolute right-0 inline-flex size-4.5 cursor-pointer items-center justify-center rounded bg-kumo-recessed text-kumo-subtle opacity-0 ring-1 ring-kumo-hairline transition-opacity hover:text-kumo-danger focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
+    >
+      <ProhibitIcon size={11} aria-hidden />
+    </button>
+  );
+
   return (
     <div
       data-node-id={node.id}
+      data-canvas-face={canvasFace || undefined}
       data-node-column={node.column}
       data-node-kind={node.kind}
       data-ip-group={node.id.startsWith("in:ipgroup:") || node.id.startsWith("dst:ipgroup:") ? "true" : undefined}
@@ -775,12 +791,12 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
           "--node-endpoint": identityColor,
           "--node-theme": themeColor,
           "--node-destination": node.column === "destination" ? identityColor : undefined,
-          backgroundColor: isCooling
+          backgroundColor: canvasFace ? "transparent" : isCooling
             ? coolingBg
             : surfaceColor
               ? `color-mix(in srgb, ${surfaceColor} ${tint}%, var(--color-kumo-base))`
               : undefined,
-          borderColor: isCooling
+          borderColor: canvasFace ? "transparent" : isCooling
             ? coolingBorder
             : isHighWeight && themeColor
               ? `color-mix(in srgb, ${themeColor} 58%, var(--color-kumo-line))`
@@ -807,7 +823,7 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
             ? "z-20 cursor-pointer shadow-md ring-2 ring-kumo-brand"
             : isHovered
               ? "z-20 cursor-pointer shadow-sm ring-1 ring-kumo-brand/75"
-              : leanCard
+              : canvasFace
                 ? "z-10 cursor-pointer"
                 : isMitmGateway
                   ? "z-10 cursor-pointer border-violet-500/50 shadow-sm hover:ring-1 hover:ring-violet-400"
@@ -816,7 +832,7 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
                     : "z-10 cursor-pointer shadow-xs hover:ring-1 hover:ring-kumo-brand/70"
       } ${restingOpacityClass}`}
     >
-      {themeColor && !leanCard && (
+      {themeColor && !canvasFace && (
         <span
           aria-hidden
           className="pointer-events-none absolute inset-y-0 left-0 w-[3px] transition-colors duration-500"
@@ -836,155 +852,143 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
         onKeyDown={e => onKeyDown(e, { kind: "node", item })}
         onClick={() => onActivate(node)}
       />
-      <div className="flex min-h-0 flex-1 flex-col justify-between px-2.5 py-1.5">
-        <div className="flex h-5 min-w-0 items-center gap-1.5">
-          <span className={isCooling ? "inline-flex shrink-0 grayscale opacity-55 transition-all duration-500" : "inline-flex shrink-0"}>
-            {renderCardIcon(node, isCooling ? undefined : primaryRoute, isCooling ? undefined : identityColor, isCooling ? undefined : isHighWeight ? themeColor : undefined)}
-          </span>
-          {isMitmGateway && (
-            <span
-              data-mitm-intercept-badge="true"
-              className="shrink-0 rounded bg-violet-500/20 px-1 py-0.5 font-mono text-[8.5px] font-bold tracking-wider text-violet-700 uppercase ring-1 ring-inset ring-violet-500/35 dark:text-violet-200"
-            >
-              Intercept
+      {canvasFace ? (
+        <div className="absolute inset-x-2 top-1.5 z-20">{excludeButton}</div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col justify-between px-2.5 py-1.5">
+          <div className="flex h-5 min-w-0 items-center gap-1.5">
+            <span className={isCooling ? "inline-flex shrink-0 grayscale opacity-55 transition-all duration-500" : "inline-flex shrink-0"}>
+              {renderCardIcon(node, isCooling ? undefined : primaryRoute, isCooling ? undefined : identityColor, isCooling ? undefined : isHighWeight ? themeColor : undefined)}
             </span>
-          )}
-          {!isMitmGateway &&
-            (node.kind === "inbound" ||
-              Boolean(item.dnatBadge && node.column === "source") ||
-              (node.direction === "inbound" && node.column === "destination")) && (
-            <span
-              data-inbound-badge="true"
-              className="shrink-0 rounded bg-sky-500/18 px-1 py-0.5 font-mono text-[8.5px] font-bold tracking-wider text-sky-700 uppercase ring-1 ring-inset ring-sky-500/35 dark:text-sky-200"
-            >
-              {node.id.includes(":dnat") || item.dnatBadge ? "DNAT" : "IN"}
+            {isMitmGateway && (
+              <span
+                data-mitm-intercept-badge="true"
+                className="shrink-0 rounded bg-violet-500/20 px-1 py-0.5 font-mono text-[8.5px] font-bold tracking-wider text-violet-700 uppercase ring-1 ring-inset ring-violet-500/35 dark:text-violet-200"
+              >
+                Intercept
+              </span>
+            )}
+            {!isMitmGateway &&
+              (node.kind === "inbound" ||
+                Boolean(item.dnatBadge && node.column === "source") ||
+                (node.direction === "inbound" && node.column === "destination")) && (
+              <span
+                data-inbound-badge="true"
+                className="shrink-0 rounded bg-sky-500/18 px-1 py-0.5 font-mono text-[8.5px] font-bold tracking-wider text-sky-700 uppercase ring-1 ring-inset ring-sky-500/35 dark:text-sky-200"
+              >
+                {node.id.includes(":dnat") || item.dnatBadge ? "DNAT" : "IN"}
+              </span>
+            )}
+            {node.health && node.health !== "unknown" && (
+              <span
+                className={`inline-block size-1.5 shrink-0 rounded-full ${
+                  node.health === "healthy"
+                    ? "bg-kumo-success"
+                    : node.health === "degraded"
+                      ? "bg-kumo-danger"
+                      : "bg-kumo-warning"
+                }`}
+                title={`Health: ${node.health}`}
+                aria-hidden
+              />
+            )}
+            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-snug text-kumo-default group-data-[overview]/map:text-[14.5px]">
+              {item.displayLabel}
             </span>
-          )}
-          {node.health && node.health !== "unknown" && (
-            <span
-              className={`inline-block size-1.5 shrink-0 rounded-full ${
-                node.health === "healthy"
-                  ? "bg-kumo-success"
-                  : node.health === "degraded"
-                    ? "bg-kumo-danger"
-                    : "bg-kumo-warning"
-              }`}
-              title={`Health: ${node.health}`}
-              aria-hidden
-            />
-          )}
-          <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-snug text-kumo-default group-data-[overview]/map:text-[14.5px]">
-            {item.displayLabel}
-          </span>
-          <div className="relative flex shrink-0 items-center">
-            <span
-              title={
-                isCooling
-                  ? "Cooling down — recently active"
-                  : node.active_flows > 0
-                    ? `${node.active_flows} active flows`
-                    : `${node.total_flows} total flows`
-              }
-              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums transition-opacity ${
-                onExclude ? "group-hover:opacity-0" : ""
-              } ${
-                isCooling
-                  ? "bg-slate-500/15 text-slate-400 dark:bg-slate-400/12 dark:text-slate-400"
-                  : node.active_flows > 0
-                    ? "bg-emerald-500/14 text-emerald-700 dark:text-emerald-300"
-                    : "bg-kumo-recessed text-kumo-subtle"
-              }`}
-            >
+            <div className="relative flex shrink-0 items-center">
+              <span
+                title={
+                  isCooling
+                    ? "Cooling down — recently active"
+                    : node.active_flows > 0
+                      ? `${node.active_flows} active flows`
+                      : `${node.total_flows} total flows`
+                }
+                className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums transition-opacity ${
+                  onExclude ? "group-hover:opacity-0" : ""
+                } ${
+                  isCooling
+                    ? "bg-slate-500/15 text-slate-400 dark:bg-slate-400/12 dark:text-slate-400"
+                    : node.active_flows > 0
+                      ? "bg-emerald-500/14 text-emerald-700 dark:text-emerald-300"
+                      : "bg-kumo-recessed text-kumo-subtle"
+                }`}
+              >
+                {isCooling ? (
+                  <>
+                    <span className="inline-block size-1.5 rounded-full bg-slate-500/75" aria-hidden />
+                    <span>idle</span>
+                  </>
+                ) : (
+                  <>
+                    {node.active_flows > 0 && (
+                      <span className="inline-block size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                    )}
+                    {node.active_flows > 0 ? (
+                      <span>
+                        {node.active_flows}
+                        <span className="group-data-[overview]/map:sr-only"> live</span>
+                      </span>
+                    ) : (
+                      node.total_flows
+                    )}
+                  </>
+                )}
+              </span>
+              {excludeButton}
+            </div>
+          </div>
+
+          <div className="flex h-4.5 min-w-0 items-center justify-between gap-1.5 overflow-hidden">
+            {routes && routes.styles.length > 1 && (
+              <span data-route-swatches="" title={routeLabels} aria-hidden className="inline-flex shrink-0 gap-0.5">
+                {routes.styles.map(style => (
+                  <span
+                    key={style}
+                    className="size-1.5 rounded-full"
+                    style={{ backgroundColor: visualStyleColor(style, palette) }}
+                  />
+                ))}
+              </span>
+            )}
+            {visiblePorts.length > 0 ? (
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+                {visiblePorts.map(p => (
+                  <span
+                    key={`${p.protocol}:${p.port}:${p.l7 || ""}`}
+                    data-port-row={`${p.port}/${p.protocol}`}
+                    className="inline-flex shrink-0 items-center rounded bg-kumo-recessed px-1 py-0.5 font-mono text-[10px] font-medium leading-none text-kumo-subtle ring-1 ring-kumo-hairline/80 group-data-[overview]/map:text-[11px] group-data-[overview]/map:not-first:hidden"
+                  >
+                    {p.port}/{p.protocol.toUpperCase()}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="min-w-0 flex-1 truncate text-[10.5px] leading-snug text-kumo-subtle group-data-[overview]/map:text-[11.5px]">
+                {item.displaySublabel || node.geo?.country_code || routeSummary || "\u00A0"}
+              </span>
+            )}
+            <span className="ml-auto flex shrink-0 gap-1 font-mono text-[10.5px] font-medium leading-none tabular-nums group-data-[overview]/map:text-[11px]">
               {isCooling ? (
-                <>
-                  <span className="inline-block size-1.5 rounded-full bg-slate-500/75" aria-hidden />
-                  <span>idle</span>
-                </>
+                <span className="text-slate-500 dark:text-slate-400">0 B/s</span>
               ) : (
                 <>
-                  {node.active_flows > 0 && (
-                    <span className="inline-block size-1.5 rounded-full bg-emerald-500" aria-hidden />
-                  )}
-                  {node.active_flows > 0 ? (
-                    <span>
-                      {node.active_flows}
-                      <span className="group-data-[overview]/map:sr-only"> live</span>
+                  {(showBoth || upload > download) && (
+                    <span className={`text-violet-700 dark:text-violet-300 ${downloadLeads ? "group-data-[overview]/map:hidden" : ""}`}>
+                      ↑{formatTraffic(upload)}
                     </span>
-                  ) : (
-                    node.total_flows
                   )}
+                  {(showBoth || (downloadLeads && download > 0)) && (
+                    <span className={`text-blue-700 dark:text-sky-300 ${downloadLeads ? "" : "group-data-[overview]/map:hidden"}`}>
+                      ↓{formatTraffic(download)}
+                    </span>
+                  )}
+                  {total === 0 && <span className="text-kumo-subtle">0 B</span>}
                 </>
               )}
             </span>
-            {onExclude && !leanCard && (
-              <button
-                type="button"
-                data-card-action="exclude"
-                aria-label={`Exclude ${item.displayLabel}`}
-                title={`Exclude ${item.displayLabel} from view`}
-                onClick={e => {
-                  e.stopPropagation();
-                  onExclude(item);
-                }}
-                className="pointer-events-none absolute right-0 inline-flex size-4.5 cursor-pointer items-center justify-center rounded bg-kumo-recessed text-kumo-subtle opacity-0 ring-1 ring-kumo-hairline transition-opacity hover:text-kumo-danger focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
-              >
-                <ProhibitIcon size={11} aria-hidden />
-              </button>
-            )}
           </div>
-        </div>
 
-        <div className="flex h-4.5 min-w-0 items-center justify-between gap-1.5 overflow-hidden">
-          {!leanCard && routes && routes.styles.length > 1 && (
-            <span data-route-swatches="" title={routeLabels} aria-hidden className="inline-flex shrink-0 gap-0.5">
-              {routes.styles.map(style => (
-                <span
-                  key={style}
-                  className="size-1.5 rounded-full"
-                  style={{ backgroundColor: visualStyleColor(style, palette) }}
-                />
-              ))}
-            </span>
-          )}
-          {visiblePorts.length > 0 ? (
-            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-              {visiblePorts.map(p => (
-                <span
-                  key={`${p.protocol}:${p.port}:${p.l7 || ""}`}
-                  data-port-row={`${p.port}/${p.protocol}`}
-                  className="inline-flex shrink-0 items-center rounded bg-kumo-recessed px-1 py-0.5 font-mono text-[10px] font-medium leading-none text-kumo-subtle ring-1 ring-kumo-hairline/80 group-data-[overview]/map:text-[11px] group-data-[overview]/map:not-first:hidden"
-                >
-                  {p.port}/{p.protocol.toUpperCase()}
-                </span>
-              ))}
-            </div>
-          ) : (
-            <span className="min-w-0 flex-1 truncate text-[10.5px] leading-snug text-kumo-subtle group-data-[overview]/map:text-[11.5px]">
-              {item.displaySublabel || node.geo?.country_code || routeSummary || "\u00A0"}
-            </span>
-          )}
-          <span className="ml-auto flex shrink-0 gap-1 font-mono text-[10.5px] font-medium leading-none tabular-nums group-data-[overview]/map:text-[11px]">
-            {isCooling ? (
-              <span className="text-slate-500 dark:text-slate-400">0 B/s</span>
-            ) : (
-              <>
-                {(showBoth || upload > download) && (
-                  <span className={`text-violet-700 dark:text-violet-300 ${downloadLeads ? "group-data-[overview]/map:hidden" : ""}`}>
-                    ↑{formatTraffic(upload)}
-                  </span>
-                )}
-                {(showBoth || (downloadLeads && download > 0)) && (
-                  <span className={`text-blue-700 dark:text-sky-300 ${downloadLeads ? "" : "group-data-[overview]/map:hidden"}`}>
-                    ↓{formatTraffic(download)}
-                  </span>
-                )}
-                {total === 0 && <span className="text-kumo-subtle">0 B</span>}
-              </>
-            )}
-          </span>
-        </div>
-
-        {!leanCard && (
           <div
             data-traffic-basis={preferRate ? "rate" : "bytes"}
             aria-hidden="true"
@@ -998,10 +1002,10 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
             )}
             {isCooling && <div className="h-full w-full bg-slate-500/25" />}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {!leanCard && item.foldedSite && item.foldedSubdomains && item.foldedSubdomains.length >= 2 ? (
+      {item.foldedSite && item.foldedSubdomains && item.foldedSubdomains.length >= 2 ? (
         <button
           type="button"
           data-card-action="expand-site"
@@ -1016,15 +1020,17 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
             e.stopPropagation();
             onToggleExpandSite?.(item.foldedSite!);
           }}
-          className="relative z-20 flex h-[20px] w-full shrink-0 cursor-pointer items-center justify-between gap-1.5 overflow-hidden border-t border-sky-500/25 bg-sky-500/[0.08] px-2.5 text-left font-mono text-[10px] leading-snug text-sky-700 transition-colors hover:bg-sky-500/[0.16] group-data-[distant]/map:hidden dark:border-sky-400/25 dark:bg-sky-400/[0.1] dark:text-sky-200 dark:hover:bg-sky-400/[0.18]"
+          className={canvasFace
+            ? "pointer-events-none absolute right-2 bottom-1 z-20 rounded bg-kumo-control px-1.5 text-[10px] text-kumo-default opacity-0 focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+            : "relative z-20 flex h-[20px] w-full shrink-0 cursor-pointer items-center justify-between gap-1.5 overflow-hidden border-t border-sky-500/25 bg-sky-500/[0.08] px-2.5 text-left font-mono text-[10px] leading-snug text-sky-700 transition-colors hover:bg-sky-500/[0.16] group-data-[distant]/map:hidden dark:border-sky-400/25 dark:bg-sky-400/[0.1] dark:text-sky-200 dark:hover:bg-sky-400/[0.18]"}
         >
-          <span className="min-w-0 flex-1 truncate">{item.foldedSubdomainPreview || item.foldedSite}</span>
+          {!canvasFace && <span className="min-w-0 flex-1 truncate">{item.foldedSubdomainPreview || item.foldedSite}</span>}
           <span className="shrink-0 font-semibold tabular-nums opacity-90">
             {item.foldedSubdomains.length} ▾
           </span>
         </button>
       ) : (
-        !leanCard && item.footerTag && (
+        !canvasFace && item.footerTag && (
           <div
             className="flex h-[20px] shrink-0 items-center overflow-hidden border-t border-kumo-hairline bg-kumo-recessed/70 px-2.5 group-data-[distant]/map:hidden"
             title={item.footerTagTitle ?? item.footerTag}
@@ -1044,7 +1050,7 @@ export const HubbleServiceCard = memo(function HubbleServiceCard({
     prev.isSelected !== next.isSelected ||
     prev.isDragging !== next.isDragging ||
     prev.disableMotion !== next.disableMotion ||
-    prev.denseLod !== next.denseLod ||
+    prev.canvasFace !== next.canvasFace ||
     prev.identityColor !== next.identityColor ||
     prev.themeColor !== next.themeColor ||
     prev.isHighWeight !== next.isHighWeight ||
