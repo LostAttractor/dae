@@ -3,13 +3,17 @@
 package control
 
 import (
+	"cmp"
 	"container/heap"
 	"maps"
+	"math"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 )
 
@@ -17,6 +21,7 @@ import (
 // create evidence. Rule bitmaps belong to domains, not individual pairs.
 type domainPair struct {
 	retainUntil time.Time
+	lastSeen    time.Time
 	ordinal     uint32 // position in the persisted baseline and journal
 	listed      uint32 // persistence renewal window that last listed this pair
 	record      *domainRecord
@@ -66,6 +71,8 @@ type DomainRegistry struct {
 	activityBatch domainActivityBatch // reusable drain buffers, owned by mu
 	persist       *domainLog          // nil unless this registry owns the files
 	persistWake   chan struct{}       // asks the worker for writes mutations left to it
+
+	inspect *inspectProjection
 
 	closed     bool
 	stopCh     chan struct{}
@@ -141,6 +148,9 @@ func (g *DomainRegistry) observeDNS(observations []domainObservation, at time.Ti
 			ip = ip.Unmap()
 			if r != nil {
 				if pair := r.addresses[ip]; pair != nil {
+					if at.After(pair.lastSeen) {
+						pair.lastSeen = at
+					}
 					s := g.byIP[ip]
 					if g.extend(r, s, pair, deadline) && g.mayEnterProjection(ip, s.priority) {
 						reconsider = true
@@ -162,7 +172,7 @@ func (g *DomainRegistry) observeDNS(observations []domainObservation, at time.Ti
 				g.byName[observation.name] = r
 				g.memoryUsed += domainNameMemory(r.name, r.bitmap)
 			}
-			pair := &domainPair{retainUntil: deadline}
+			pair := &domainPair{retainUntil: deadline, lastSeen: at}
 			g.addPair(r, ip, pair)
 			if g.persist != nil {
 				g.persist.add(r.name, ip, pair)
@@ -291,6 +301,74 @@ func (g *DomainRegistry) dnsHint(ip netip.Addr) string {
 		return pair.record.name
 	}
 	return ""
+}
+
+// EvidenceForIP returns a read-only snapshot of all domains currently mapped to
+// ip in the registry (including shared-IP CDN siblings).
+func (g *DomainRegistry) EvidenceForIP(ip netip.Addr, now time.Time) []api.DomainEvidenceRecord {
+	if g == nil || !ip.IsValid() {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	ip = ip.Unmap()
+	ipStr := ip.String()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := g.byIP[ip]
+	if s == nil || len(s.pairs) == 0 {
+		return nil
+	}
+	_, inKernel := g.kernel.resident[ip]
+	out := make([]api.DomainEvidenceRecord, 0, len(s.pairs))
+	for _, pair := range s.pairs {
+		if pair == nil || pair.record == nil {
+			continue
+		}
+		stale := !pair.retainUntil.After(now)
+		var ttlSec int64
+		if !stale {
+			ttlSec = int64(math.Ceil(pair.retainUntil.Sub(now).Seconds()))
+		}
+		lastSeen := pair.lastSeen
+		if lastSeen.IsZero() {
+			if g.window > 0 {
+				lastSeen = pair.retainUntil.Add(-g.window)
+			} else {
+				lastSeen = pair.retainUntil
+			}
+		}
+		sources := []string{"dns"}
+		if inKernel {
+			sources = append(sources, "kernel")
+		}
+		if pair.record.bitmap != nil {
+			sources = append(sources, "routing_rule")
+		}
+		out = append(out, api.DomainEvidenceRecord{
+			Domain:     strings.TrimSuffix(pair.record.name, "."),
+			IP:         ipStr,
+			LastSeen:   lastSeen,
+			TTLSeconds: ttlSec,
+			Stale:      stale,
+			Sources:    sources,
+		})
+	}
+	slices.SortFunc(out, func(a, b api.DomainEvidenceRecord) int {
+		if a.Stale != b.Stale {
+			if !a.Stale {
+				return -1
+			}
+			return 1
+		}
+		if c := b.LastSeen.Compare(a.LastSeen); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Domain, b.Domain)
+	})
+	return out
 }
 
 // Verify is read-only. A capacity-evicted pair remains evidence until GC.

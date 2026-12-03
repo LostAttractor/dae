@@ -13,8 +13,9 @@ import (
 // Pair details are limited to the requested IPs and name; family counts retain
 // registration evidence outside that selection for loose verification.
 type domainRegistrySnapshot struct {
-	names  map[string]domainNameSnapshot
-	kernel map[netip.Addr]domainBitmaps
+	names   map[string]domainNameSnapshot
+	kernel  map[netip.Addr]domainBitmaps
+	inspect *inspectProjection
 }
 
 type domainNameSnapshot struct {
@@ -44,6 +45,9 @@ func (g *DomainRegistry) Snapshot(ips []netip.Addr, name string) domainRegistryS
 		wanted[ip.Unmap()] = true
 	}
 	result := domainRegistrySnapshot{names: make(map[string]domainNameSnapshot, len(g.byName)), kernel: make(map[netip.Addr]domainBitmaps, len(wanted))}
+	if p := g.inspect; p != nil && len(wanted) != 0 {
+		result.inspect = &inspectProjection{scope: p.scope, config: p.config, resident: make(map[netip.Addr]uint32)}
+	}
 	for domain, record := range g.byName {
 		entry := domainNameSnapshot{}
 		for ip, pair := range record.addresses {
@@ -64,6 +68,11 @@ func (g *DomainRegistry) Snapshot(ips []netip.Addr, name string) domainRegistryS
 	for ip := range wanted {
 		if installed, resident := g.kernel.resident[ip]; resident {
 			result.kernel[ip] = domainBitmaps{slices.Clone(installed.bump), slices.Clone(installed.routing)}
+		}
+		if result.inspect != nil {
+			if mask, resident := g.inspect.resident[ip]; resident {
+				result.inspect.resident[ip] = mask
+			}
 		}
 	}
 	return result

@@ -42,19 +42,39 @@ type domainDirectClock struct {
 	ns int64
 }
 
+func readKernelMonotonicClock() (domainDirectClock, error) {
+	before := time.Now()
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+		return domainDirectClock{}, err
+	}
+	return domainDirectClock{at: before.Add(time.Since(before) / 2), ns: mono.Nano()}, nil
+}
+
+func (c domainDirectClock) eventTime(ns uint64) time.Time {
+	if c.at.IsZero() || ns == 0 || ns > math.MaxInt64 {
+		return time.Time{}
+	}
+	return c.at.Add(time.Duration(int64(ns) - c.ns))
+}
+
 // Preserve the monotonic mapping but use a recent wall clock for persisted
 // deadlines after suspend or an NTP step. Deduplication uses the raw stamp.
 func (c domainDirectClock) anchored(now time.Time) domainDirectClock {
+	if c.at.IsZero() {
+		return c
+	}
 	return domainDirectClock{at: now, ns: c.ns + now.Sub(c.at).Nanoseconds()}
 }
 
 func (c domainDirectClock) observation(key [16]byte, value domainDirectSlot) domainDirectObservation {
-	if value.Token == 0 || value.LastSeen == 0 || value.LastSeen > math.MaxInt64 {
+	at := c.eventTime(value.LastSeen)
+	if value.Token == 0 || at.IsZero() {
 		return domainDirectObservation{}
 	}
 	return domainDirectObservation{
 		ip: netip.AddrFrom16(key).Unmap(), token: value.Token, stamp: value.LastSeen,
-		at: c.at.Add(time.Duration(int64(value.LastSeen) - c.ns)),
+		at: at,
 	}
 }
 
@@ -83,13 +103,11 @@ func newDomainDirectFeed(slots, events, losses *ebpf.Map) (*domainDirectFeed, er
 		events.Type() != ebpf.RingBuf || !validKernelEventLosses(losses) {
 		return nil, errors.New("domain direct activity map ABI mismatch")
 	}
-	before := time.Now()
-	var mono unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+	clock, err := readKernelMonotonicClock()
+	if err != nil {
 		return nil, fmt.Errorf("read domain activity clock: %w", err)
 	}
-	return &domainDirectFeed{slots: slots, events: events, losses: losses,
-		clock: domainDirectClock{at: before.Add(time.Since(before) / 2), ns: mono.Nano()}}, nil
+	return &domainDirectFeed{slots: slots, events: events, losses: losses, clock: clock}, nil
 }
 
 // Install only a new token (or changed membership). Updating an unchanged

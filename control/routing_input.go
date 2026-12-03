@@ -72,7 +72,7 @@ func retrieveRoutingResult(m *ebpf.Map, src, dst netip.AddrPort, l4proto uint8) 
 	} else if !live {
 		return nil, fmt.Errorf("routing handoff expired")
 	}
-	return &routingResult{bpfRoutingResult: handoff.Result, Pname: handoff.Pname}, nil
+	return &routingResult{bpfRoutingResult: handoff.Result, Pid: handoff.Result.OwnerPid, Pname: handoff.Pname}, nil
 }
 
 // routingInput carries the flow properties shared by routing and destination
@@ -92,11 +92,17 @@ type routingInput struct {
 	// Tests can model the kernel's uncertain domain matches explicitly.
 	domainBumpBitmap []uint32
 	kernel           bool
+	skipUDPInspect   bool // Explain evaluates the route without assuming QUIC.
 	// The destination has already been selected. Skip ingress spans, keeping
 	// API bypass and destination capture tied to the original ingress tuple.
 	stage             routingStage
 	trace             *routingExecution
 	diagnosticDomains []string
+	diagnosticInspect *inspectProjection
+}
+
+func (input routingInput) kernelUDP() bool {
+	return input.kernel && input.l4proto&consts.L4ProtoType_UDP != 0
 }
 
 type routingStage uint8

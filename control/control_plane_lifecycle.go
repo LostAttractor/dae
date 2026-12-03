@@ -127,6 +127,9 @@ func (c *ControlPlane) commitKernelState() error {
 	if err := c.publishObserveConfigLocked(); err != nil {
 		return err
 	}
+	if err := c.publishInspectConfigLocked(); err != nil {
+		return err
+	}
 	// An exec successor reaches kernel preparation only after the old writer exits.
 	return c.restoreDomainRegistry()
 }

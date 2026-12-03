@@ -136,7 +136,7 @@ func TestRoutingThreeValuedExpressions(t *testing.T) {
 				{outbound: consts.OutboundControlPlaneRouting},
 				{outbound: consts.OutboundBlock, mark: 37},
 			}[truth]
-			if err != nil || got != want {
+			if err != nil || !got.sameDecision(want) {
 				t.Fatalf("NOT=%03b values=%d: %+v, %v; want %+v", not, values, got, err, want)
 			}
 		}

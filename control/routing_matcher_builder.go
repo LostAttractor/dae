@@ -27,6 +27,7 @@ type RoutingMatcherBuilder struct {
 	clientSetSlots       map[string]int
 	apiIngressSlot       *uint32
 	apiSetSlot           *uint32
+	inspectCapture       bool
 	kernelLpmLen         int
 	routing              RoutingProgram
 	outboundName2Id      map[string]uint8

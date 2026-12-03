@@ -127,6 +127,8 @@ func diagnosticField(kind consts.MatchType, input routingInput) (field, actual s
 	switch kind {
 	case consts.MatchType_HTTPClient:
 		return "mitm_client_identity", "HTTP client admission"
+	case consts.MatchType_HTTPInspect:
+		return "mitm_inspect", "MITM inspect gate"
 	case consts.MatchType_SourceIpSet:
 		return "source_ip", input.src.Addr().String()
 	case consts.MatchType_IpSet, consts.MatchType_IpVersion:
@@ -169,9 +171,10 @@ func (m *RoutingMatcher) explainClause(predicates *routingPredicates, start, end
 	for i := start; i <= end; i++ {
 		match := &m.matches[i]
 		metadata := m.matchMetadata[i]
-		field, value := diagnosticField(consts.MatchType(match.Type), predicates.input)
+		kind := consts.MatchType(match.Type)
+		field, value := diagnosticField(kind, predicates.input)
 		fieldUnknown := missing[field]
-		if consts.MatchType(match.Type) == consts.MatchType_IfIndex {
+		if kind == consts.MatchType_IfIndex {
 			index := binary.LittleEndian.Uint32(match.Value[:])
 			knownHit := index != 0 && (!missing["ifindex"] && predicates.input.ifindex == index || !missing["physical_ifindex"] && predicates.input.physinif == index)
 			fieldUnknown = (missing["ifindex"] || missing["physical_ifindex"]) && index != 0 && !knownHit
@@ -183,18 +186,25 @@ func (m *RoutingMatcher) explainClause(predicates *routingPredicates, start, end
 			clause.condition.Expression = metadata.expression
 			clause.condition.Expected = metadata.expression
 		}
+		var result predicateResult
+		if !fieldUnknown {
+			var err error
+			result, err = predicates.match(m, match)
+			if err != nil {
+				return clause, err
+			}
+			if kind == consts.MatchType_HTTPInspect && result == predicateMatch && predicates.input.kernelUDP() {
+				field, fieldUnknown = "quic", true
+			}
+		}
 		if fieldUnknown {
 			clause.unknown = true
 			clause.missing = append(clause.missing, field)
 			actual = append(actual, field+" is unknown")
 			continue
 		}
-		result, err := predicates.match(m, match)
-		if err != nil {
-			return clause, err
-		}
 		clause.value = max(clause.value, result)
-		if consts.MatchType(match.Type) == consts.MatchType_DomainSet && predicates.input.kernel {
+		if kind == consts.MatchType_DomainSet && predicates.input.kernel {
 			mapped := strings.Join(predicates.input.diagnosticDomains, ", ")
 			if predicates.input.domainBitmap == nil {
 				if mapped != "" {
@@ -237,6 +247,8 @@ func (m *RoutingMatcher) explainClause(predicates *routingPredicates, start, end
 		clause.condition.Expression, clause.condition.Expected = "fallback", "always"
 		if m.matches[end].Type == uint8(consts.MatchType_HTTPClient) {
 			clause.condition.Expression, clause.condition.Expected = "mitm.enabled", "allowed"
+		} else if m.matches[end].Type == uint8(consts.MatchType_HTTPInspect) {
+			clause.condition.Expression, clause.condition.Expected = "mitm.inspect", "enabled"
 		}
 	}
 	return clause, nil
@@ -258,8 +270,10 @@ type diagnosticBlock struct {
 // Supplemental results never feed back into the production decision.
 func (m *RoutingMatcher) explainSpans(ctx context.Context, spans []routingSpan, input routingInput, missing map[string]bool, names map[uint8]string, stage string) (routingEvaluation, []api.ExplainStep, []string, string, error) {
 	execution := new(routingExecution)
-	input.trace = execution
-	result, err := m.evaluateSpans(spans, input)
+	evaluationInput := input
+	evaluationInput.trace = execution
+	evaluationInput.skipUDPInspect = input.kernelUDP()
+	result, err := m.evaluateSpans(spans, evaluationInput)
 	if err != nil {
 		return result, nil, nil, "", err
 	}

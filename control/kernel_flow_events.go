@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -600,6 +601,77 @@ func (c *ControlPlane) publishObserveConfigLocked() error {
 		}
 	}
 	return nil
+}
+
+// RuleMetadata resolves a kernel/userspace rule_id back to its compiled rule metadata.
+func (c *ControlPlane) RuleMetadata(ruleID uint16) (expression, owner, section string, sources []api.DiagnosticSource, ok bool) {
+	if c == nil || c.routingMatcher == nil || ruleID == RouteRuleNone {
+		return "", "", "", nil, false
+	}
+	meta, exists := c.routingMatcher.ruleMetadata[uint32(ruleID)]
+	if !exists {
+		return "", "", "", nil, false
+	}
+	return meta.expression, meta.owner, meta.section, slices.Clone(meta.sources), true
+}
+
+// HasInspectCapture reports whether this plane compiled the dynamic capture predicate.
+func (c *ControlPlane) HasInspectCapture() bool {
+	return c != nil && c.routingState != nil && c.routingState.inspectCapture
+}
+
+// InspectCaptureEnabled reports whether the current scope can capture candidates.
+func (c *ControlPlane) InspectCaptureEnabled() bool {
+	if !c.HasInspectCapture() || c.core == nil || c.core.domainRegistry == nil {
+		return false
+	}
+	g := c.core.domainRegistry
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inspect != nil
+}
+
+func (c *ControlPlane) ApplyInspectCapture(cfg InspectCaptureConfig) error {
+	if !c.HasInspectCapture() || c.core == nil || c.core.domainRegistry == nil {
+		if !cfg.Enabled {
+			return nil
+		}
+		return errors.New("inspect capture is unavailable")
+	}
+	p, err := compileInspectProjection(cfg)
+	if err != nil {
+		return err
+	}
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+
+	var outer *ebpf.Map
+	if c.kernelReady && c.core.bpf != nil {
+		outer = c.core.bpf.InspectTargetsMap
+	}
+	g := c.core.domainRegistry
+	if err := g.setInspectProjection(p, outer); err != nil {
+		return fmt.Errorf("publish inspect capture: %w", err)
+	}
+	c.routingState.rulesMu.Lock()
+	c.routingState.inspectRegistry = g
+	c.routingState.rulesMu.Unlock()
+	return nil
+}
+
+// Caller holds core.lifecycleMu.
+func (c *ControlPlane) publishInspectConfigLocked() error {
+	if !c.HasInspectCapture() {
+		return nil
+	}
+	g := c.core.domainRegistry
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inspect == nil {
+		return nil
+	}
+	next := *g.inspect
+	return g.installInspectProjection(&next, c.core.bpf.InspectTargetsMap)
 }
 
 func (c *ControlPlane) startKernelFlowEvents() {

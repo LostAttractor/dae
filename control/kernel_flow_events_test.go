@@ -8,11 +8,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/cilium/ebpf/asm"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/plugin"
 )
 
 func TestKernelFlowEventBinaryParity(t *testing.T) {
@@ -118,6 +121,248 @@ func TestKernelRouteLogThrottle(t *testing.T) {
 	}
 	if !throttle.allow(base.Add(time.Second)) {
 		t.Fatal("next second should reset text log throttle")
+	}
+}
+
+func TestRuleIDUserspaceAndASMParity(t *testing.T) {
+	rulesText := `
+dport(8081) -> direct(mark:11)
+dport(8082) -> proxy(mark:12)
+dport(8083) -> direct(mark:13)
+dport(8084) -> block
+domain(full:alpha.example) -> direct(mark:21)
+domain(full:beta.example) -> proxy(mark:22)
+l4proto(tcp) && dport(9000) -> direct(mark:31)
+`
+	m, _ := routingMatcherForTest(t, prepareFlowRulesForTest(t, "", rulesText))
+	plane := &ControlPlane{routingMatcher: m}
+	src := netip.MustParseAddrPort("192.0.2.1:50000")
+	dstIP := netip.MustParseAddr("198.51.100.1")
+
+	cases := []struct {
+		name     string
+		port     uint16
+		domain   string
+		wantOut  consts.OutboundIndex
+		wantMark uint32
+		wantExpr string
+	}{
+		{"port_run_1", 8081, "", consts.OutboundDirect, 11, "8081"},
+		{"port_run_2", 8082, "", consts.OutboundUserDefinedMin, 12, "8082"},
+		{"port_run_3", 8083, "", consts.OutboundDirect, 13, "8083"},
+		{"port_run_4", 8084, "", consts.OutboundBlock, 0, "8084"},
+		{"domain_1", 443, "alpha.example", consts.OutboundDirect, 21, "alpha.example"},
+		{"domain_2", 443, "beta.example", consts.OutboundUserDefinedMin, 22, "beta.example"},
+		{"multi_clause", 9000, "", consts.OutboundDirect, 31, "9000"},
+		{"fallback", 9999, "", consts.OutboundDirect, 0, "direct"},
+	}
+
+	seenRuleIDs := make(map[uint16]bool)
+	for _, tc := range cases {
+		eval, err := m.matchDetail(routingInput{
+			src: src, dst: netip.AddrPortFrom(dstIP, tc.port),
+			l4proto: consts.L4ProtoType_TCP, domain: tc.domain,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if eval.outbound != tc.wantOut || eval.mark != tc.wantMark {
+			t.Fatalf("%s: got outbound=%v mark=%d, want %v/%d", tc.name, eval.outbound, eval.mark, tc.wantOut, tc.wantMark)
+		}
+		if eval.ruleID == RouteRuleNone {
+			t.Fatalf("%s: missing rule_id", tc.name)
+		}
+		expr, _, _, _, ok := plane.RuleMetadata(eval.ruleID)
+		if !ok {
+			t.Fatalf("%s: RuleMetadata(%d) not found", tc.name, eval.ruleID)
+		}
+		if !bytes.Contains([]byte(expr), []byte(tc.wantExpr)) {
+			t.Fatalf("%s: RuleMetadata(%d) expr=%q, want substring %q", tc.name, eval.ruleID, expr, tc.wantExpr)
+		}
+		seenRuleIDs[eval.ruleID] = true
+	}
+
+	// Verify generated ASM passes every distinct rule_id via R5 to route_apply.
+	insns, err := compileRouteRules(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linkRouteBranches(insns); err != nil {
+		t.Fatal(err)
+	}
+	emittedR5 := make(map[uint16]bool)
+	for i := 1; i < len(insns); i++ {
+		if insns[i].IsFunctionCall() && insns[i].Reference() == "route_apply" {
+			prev := insns[i-1]
+			if prev.Dst != asm.R5 {
+				t.Fatalf("instruction before route_apply does not load R5: %v", prev)
+			}
+			emittedR5[uint16(prev.Constant)] = true
+		}
+	}
+	for id := range seenRuleIDs {
+		if !emittedR5[id] {
+			t.Errorf("ASM route_apply never emitted R5=%d (emitted=%v)", id, emittedR5)
+		}
+	}
+}
+
+func TestDynamicInspectCapturePreservesRouting(t *testing.T) {
+	prepared := prepareFlowRulesForTest(t, "", `
+dport(443) -> direct(mark:41)
+dport(8443) -> proxy(mark:42)
+`)
+	prepared.enableInspectCapture()
+	m, _ := routingMatcherForTest(t, prepared)
+	if !m.inspectCapture {
+		t.Fatal("inspect capture predicate was not compiled")
+	}
+	insns, err := compileRouteRules(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linkRouteBranches(insns); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(insns, func(ins asm.Instruction) bool {
+		return ins.IsFunctionCall() && ins.Reference() == "route_http_inspect_gate"
+	}) {
+		t.Fatal("compiled routing has no inspect gate")
+	}
+	g, routing := newTestRegistry(2, time.Hour)
+	now := time.Now()
+	routeIP := netip.MustParseAddr("192.0.2.1")
+	inspectIP := netip.MustParseAddr("192.0.2.2")
+	literalIP := netip.MustParseAddr("192.0.2.3")
+	g.Upsert("route.example.", routeIP, testBitmap(0), 120, now)
+	otherRouteIP := netip.MustParseAddr("192.0.2.4")
+	g.Upsert("another-route.example.", otherRouteIP, testBitmap(0), 120, now)
+	g.Upsert("inspect.example.", inspectIP, nil, 240, now.Add(time.Second))
+	g.memoryLimit = g.memoryUsed
+	plane := &ControlPlane{
+		core: &controlPlaneCore{domainRegistry: g}, routingState: m.routingState,
+	}
+	eval := func(ip netip.Addr, port uint16, allowed bool) routingEvaluation {
+		t.Helper()
+		m.httpClientAllowed = func(netip.Addr, [6]byte) bool { return allowed }
+		got, err := m.matchDetail(routingInput{
+			src: netip.MustParseAddrPort("192.0.2.10:50000"),
+			dst: netip.AddrPortFrom(ip, port), l4proto: consts.L4ProtoType_TCP, kernel: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := eval(inspectIP, 443, true); got.captureFlags != 0 || got.outbound != consts.OutboundDirect || got.mark != 41 {
+		t.Fatalf("disabled inspect changed routing: %+v", got)
+	}
+	if err := plane.ApplyInspectCapture(InspectCaptureConfig{
+		Enabled: true,
+		Scope: plugin.Scope{
+			{Host: "inspect.example", Ports: []uint16{443}},
+			{Host: literalIP.String(), Ports: []uint16{8443}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !routing.has(routeIP) || !routing.has(otherRouteIP) || routing.has(inspectIP) || g.memoryUsed != g.memoryLimit {
+		t.Fatal("inspect changed main DNS routing projection or its memory budget")
+	}
+	for _, tc := range []struct {
+		name             string
+		ip               netip.Addr
+		port             uint16
+		allowed, capture bool
+	}{
+		{"dns match", inspectIP, 443, true, true},
+		{"literal match", literalIP, 8443, true, true},
+		{"wrong port for dns", inspectIP, 8443, true, false},
+		{"wrong port for literal", literalIP, 443, true, false},
+		{"denied client", inspectIP, 443, false, false},
+		{"unrelated ip", routeIP, 443, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := eval(tc.ip, tc.port, tc.allowed)
+			if (got.captureFlags&captureHTTP != 0) != tc.capture {
+				t.Fatalf("wrong capture result: %+v", got)
+			}
+			if tc.port == 443 && (got.outbound != consts.OutboundDirect || got.mark != 41) ||
+				tc.port == 8443 && (got.outbound != consts.OutboundUserDefinedMin || got.mark != 42) {
+				t.Fatalf("inspect changed routing: %+v", got)
+			}
+		})
+	}
+	g.Sweep(now.Add(2 * time.Hour))
+	if got := eval(inspectIP, 443, true); got.captureFlags != 0 {
+		t.Fatalf("expired DNS evidence still captured: %+v", got)
+	}
+	if err := plane.ApplyInspectCapture(InspectCaptureConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if plane.InspectCaptureEnabled() || eval(literalIP, 8443, true).captureFlags != 0 {
+		t.Fatal("disabled inspect still captures")
+	}
+}
+
+func TestInspectBackfillsTargetAfterExpiry(t *testing.T) {
+	g, _ := newTestRegistry(1, time.Second)
+	now := time.Now()
+	a := netip.MustParseAddr("192.0.2.1")
+	b := netip.MustParseAddr("192.0.2.2")
+	g.Upsert("a.example.", a, nil, 2, now)
+	cfg := InspectCaptureConfig{Enabled: true, Scope: plugin.Scope{{Host: "*.example", Ports: []uint16{443}}}}
+	p, err := compileInspectProjection(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.setInspectProjection(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	g.Upsert("b.example.", b, nil, 30, now.Add(time.Second))
+	if len(p.waiting) != 1 || g.matchesInspect(netip.AddrPortFrom(b, 443), "", true) {
+		t.Fatal("excess candidate did not wait")
+	}
+	same, err := compileInspectProjection(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.setInspectProjection(same, nil); err != nil || g.inspect != p {
+		t.Fatalf("identical request replaced projection: %v", err)
+	}
+	g.Sweep(now.Add(3 * time.Second))
+	if len(p.waiting) != 0 || !g.matchesInspect(netip.AddrPortFrom(b, 443), "", true) {
+		t.Fatal("eligible candidate did not fill the released slot")
+	}
+}
+
+func TestInspectWildcardUsesOrderedKnownHosts(t *testing.T) {
+	g, _ := newTestRegistry(4, time.Hour)
+	now := time.Now()
+	excluded := netip.MustParseAddrPort("192.0.2.1:443")
+	shared := netip.MustParseAddrPort("192.0.2.2:443")
+	unknown := netip.MustParseAddrPort("192.0.2.3:443")
+	g.Upsert("excluded.example.", excluded.Addr(), nil, 60, now)
+	g.Upsert("excluded.example.", shared.Addr(), nil, 60, now)
+	g.Upsert("allowed.example.", shared.Addr(), nil, 60, now)
+	p, err := compileInspectProjection(InspectCaptureConfig{Enabled: true, Scope: plugin.Scope{
+		{Host: "excluded.example", Ports: []uint16{443}, Exclude: true},
+		{Host: "*", Ports: []uint16{443, 8443}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.setInspectProjection(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	if g.matchesInspect(excluded, "", true) || g.matchesInspect(unknown, "", true) {
+		t.Fatal("a domain exemption must not open the wildcard to an excluded or unknown IP")
+	}
+	if !g.matchesInspect(shared, "", true) || g.matchesInspect(shared, "excluded.example", false) {
+		t.Fatal("shared IP must admit a candidate and honor the exact host exemption")
+	}
+	if !g.matchesInspect(netip.AddrPortFrom(unknown.Addr(), 8443), "", true) {
+		t.Fatal("the unqualified 8443 wildcard should admit unknown IPs")
 	}
 }
 

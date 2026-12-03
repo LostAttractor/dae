@@ -30,6 +30,7 @@ type routeAsmEmitter struct {
 	pending []string
 	aliases map[string]string
 
+	hasRuleMetadata bool
 	domainTerminals []routeDomainTerminal
 	terminalLabels  map[routeDomainTerminal]string
 }
@@ -63,7 +64,7 @@ func compileRouteRules(m *RoutingMatcher) (asm.Instructions, error) {
 		return nil, err
 	}
 	const invalid = "route_rules_invalid"
-	e := routeAsmEmitter{aliases: make(map[string]string)}
+	e := routeAsmEmitter{aliases: make(map[string]string), hasRuleMetadata: len(m.ruleMetadata) != 0}
 	e.bind("route_rules")
 	e.emit(
 		asm.JEq.Imm(asm.R1, 0, invalid),
@@ -85,7 +86,7 @@ func compileRouteRules(m *RoutingMatcher) (asm.Instructions, error) {
 	for _, terminal := range e.domainTerminals {
 		e.bind(e.terminalLabels[terminal])
 		e.emit(asm.StoreImm(asm.R7, routeRuleUncertain, terminal.uncertain, asm.Byte))
-		if err := e.action(terminal.match, 0, false, false, false); err != nil {
+		if err := e.action(terminal.match, 0, terminal.ruleID, false, false, false); err != nil {
 			return nil, err
 		}
 	}
@@ -266,7 +267,7 @@ func (e *routeAsmEmitter) profile(matches []bpfMatchSet, body routeProfileBody) 
 				return err
 			}
 		default:
-			if err := e.action(terminal, end, ruleDomain, withinScope, uncertainMayRemain); err != nil {
+			if err := e.action(terminal, end, steps[start], ruleDomain, withinScope, uncertainMayRemain); err != nil {
 				return err
 			}
 		}
@@ -281,18 +282,27 @@ func (e *routeAsmEmitter) profile(matches []bpfMatchSet, body routeProfileBody) 
 }
 
 func (e *routeAsmEmitter) fallback(choices []routeFallbackChoice, pos int, label string, withinScope, resetUncertainty bool) error {
-	var actions []bpfMatchSet
-	indexes := make(map[bpfMatchSet]int)
+	type fallbackKey struct {
+		match  bpfMatchSet
+		ruleID uint32
+	}
+	var actions []fallbackKey
+	indexes := make(map[fallbackKey]int)
 	targets := make([]routeProfileTarget, 0, len(choices))
 	actionLabel := func(i int) string { return label + "_fallback" + strconv.Itoa(i) }
 	for _, choice := range choices {
 		match := choice.match
 		match.Value = [16]byte{}
-		i, found := indexes[match]
+		ruleID := uint32(routingabi.ROUTE_RULE_NONE)
+		if e.hasRuleMetadata {
+			ruleID = choice.ruleID
+		}
+		key := fallbackKey{match: match, ruleID: ruleID}
+		i, found := indexes[key]
 		if !found {
 			i = len(actions)
-			indexes[match] = i
-			actions = append(actions, match)
+			indexes[key] = i
+			actions = append(actions, key)
 		}
 		targets = append(targets, routeProfileTarget{choice.profile, actionLabel(i)})
 	}
@@ -300,16 +310,16 @@ func (e *routeAsmEmitter) fallback(choices []routeFallbackChoice, pos int, label
 		e.emit(asm.LoadMem(asm.R0, asm.R6, routeParamsProfile, asm.Word))
 		e.dispatch(targets)
 	}
-	for i, match := range actions {
+	for i, key := range actions {
 		e.bind(actionLabel(i))
-		if err := e.action(match, pos, false, withinScope, resetUncertainty); err != nil {
+		if err := e.action(key.match, pos, key.ruleID, false, withinScope, resetUncertainty); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *routeAsmEmitter) action(match bpfMatchSet, pos int, ruleDomain, withinScope, resetUncertainty bool) error {
+func (e *routeAsmEmitter) action(match bpfMatchSet, pos int, ruleID uint32, ruleDomain, withinScope, resetUncertainty bool) error {
 	action := consts.MatchAction(match.Action)
 	switch action {
 	case consts.MatchActionRoute, consts.MatchActionMust:
@@ -343,6 +353,7 @@ func (e *routeAsmEmitter) action(match bpfMatchSet, pos int, ruleDomain, withinS
 		asm.Mov.Reg(asm.R2, asm.R6),
 		asm.Mov.Imm32(asm.R3, int32(args)),
 		asm.Mov.Imm32(asm.R4, int32(match.Mark)),
+		asm.Mov.Imm32(asm.R5, int32(ruleID)),
 		asm.Call.Label("route_apply"),
 	)
 	switch {

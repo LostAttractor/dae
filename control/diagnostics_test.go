@@ -704,6 +704,121 @@ func TestDiagnosticsHTTPAdmissionUsesCurrentAndAssumedClientPolicy(t *testing.T)
 	}
 }
 
+func TestDiagnosticsUDPInspectNeedsQUICOnlyForAdmittedCandidates(t *testing.T) {
+	prepared := prepareFlowRulesForTest(t, "", "")
+	prepared.enableInspectCapture()
+	c := diagnosticPreparedPlane(t, prepared)
+	request := diagnosticRequest()
+	if err := setTestMITM(c.settings, [6]byte{2, 0, 0, 0, 0, 16}, new(true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyInspectCapture(InspectCaptureConfig{Enabled: true, Scope: plugin.Scope{
+		{Host: request.Flow.Destination.IP, Ports: []uint16{443}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, proto, verdict string
+		port                 int
+		deny, needsQUIC      bool
+		capture              bool
+	}{
+		{"TCP candidate", "tcp", "userspace", 443, false, false, true},
+		{"UDP candidate", "udp", "unknown", 443, false, true, false},
+		{"UDP outside scope", "udp", "kernel_direct", 8443, false, false, false},
+		{"UDP denied client", "udp", "kernel_direct", 443, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := request
+			request.Flow.Protocol, request.Flow.Destination.Port = tc.proto, tc.port
+			if tc.deny {
+				request.Compare = &api.DiagnosticAssumptions{MITM: new(false)}
+			}
+			response, err := c.Explain(t.Context(), request, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := response.Current
+			if tc.deny {
+				result = *response.Compared
+			}
+			decision := result.Decision
+			if decision.Verdict != tc.verdict || decision.Complete == tc.needsQUIC ||
+				slices.Contains(decision.Missing, "quic") != tc.needsQUIC || slices.Contains(decision.Capture, "http") != tc.capture {
+				t.Fatalf("unexpected inspect decision: %+v", decision)
+			}
+			if tc.needsQUIC && !slices.ContainsFunc(result.Steps, func(step api.ExplainStep) bool {
+				return step.Action == "capture" && step.Status == "conditional" && step.Match == "unknown"
+			}) {
+				t.Fatalf("missing conditional capture: %+v", result.Steps)
+			}
+		})
+	}
+	request.Flow.Protocol = "udp"
+	input, _, _, err := diagnosticInput(request, c.routingMatcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.kernel = false
+	input.domain = request.Flow.Destination.IP
+	if route, err := c.routingMatcher.matchDetail(input); err != nil || route.captureFlags&captureHTTP == 0 {
+		t.Fatalf("live UDP routing changed: %+v, %v", route, err)
+	}
+}
+
+func TestDiagnosticsInspectSnapshotRetainsCandidateAndScope(t *testing.T) {
+	prepared := prepareFlowRulesForTest(t, "", "")
+	prepared.enableInspectCapture()
+	c := diagnosticPreparedPlane(t, prepared)
+	request := diagnosticRequest()
+	if err := setTestMITM(c.settings, [6]byte{2, 0, 0, 0, 0, 16}, new(true)); err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr(request.Flow.Destination.IP)
+	now := time.Now()
+	g := c.core.domainRegistry
+	g.Upsert("edge.example.", ip, nil, 60, now)
+	scope := plugin.Scope{{Host: "*.example", Ports: []uint16{443}}}
+	if err := c.ApplyInspectCapture(InspectCaptureConfig{Enabled: true, Scope: scope}); err != nil {
+		t.Fatal(err)
+	}
+	matcher := c.routingMatcher.diagnosticSnapshot()
+	input, missing, _, err := diagnosticInput(request, matcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := c.diagnosticState(request, input, matcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope[0].Ports[0] = 8443
+	scope[0].Host = "other.test"
+	g.Sweep(now.Add(2 * time.Hour))
+	if g.matchesInspect(input.dst, "", true) || !g.matchesInspect(input.dst, "edge.example", false) {
+		t.Fatal("published scope aliased caller data or DNS expiry did not remove the candidate")
+	}
+	if err := c.ApplyInspectCapture(InspectCaptureConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	compared, err := state.assumed(api.DiagnosticAssumptions{}, input.mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range []*diagnosticState{state, compared} {
+		if !snapshot.inspect.matches(input.dst, "edge.example", false) {
+			t.Fatal("snapshot lost its hostname scope")
+		}
+		result, err := c.explainState(t.Context(), request, snapshot, input, missing)
+		if err != nil || !result.Decision.Complete || !slices.Contains(result.Decision.Capture, "http") {
+			t.Fatalf("snapshot lost its installed IP candidate: %+v, %v", result.Decision, err)
+		}
+	}
+	response, err := c.Explain(t.Context(), request, false)
+	if err != nil || response.Current.Decision.Verdict != "kernel_direct" {
+		t.Fatalf("fresh explain must use disabled inspect: %+v, %v", response, err)
+	}
+}
+
 // A destination rule that captures a flow but does not rewrite it leaves the
 // dial target to the sniffed name, as in live routing.
 func TestDiagnosticsUnmatchedDestinationRuleDialsName(t *testing.T) {

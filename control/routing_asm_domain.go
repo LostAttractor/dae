@@ -7,6 +7,7 @@ import (
 
 	"github.com/cilium/ebpf/asm"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/internal/routingabi"
 )
 
 type routeDomainGroup struct {
@@ -16,12 +17,14 @@ type routeDomainGroup struct {
 }
 
 type routeDomainRule struct {
-	match bpfMatchSet
-	mask  uint32
+	match  bpfMatchSet
+	mask   uint32
+	ruleID uint32
 }
 
 type routeDomainTerminal struct {
 	match     bpfMatchSet
+	ruleID    uint32
 	uncertain int64
 }
 
@@ -44,7 +47,7 @@ func planDomainGroups(matches []bpfMatchSet, steps []uint32, start int, blockEnd
 		group := &groups[len(groups)-1]
 		group.end = end
 		group.mask |= mask
-		group.rules = append(group.rules, routeDomainRule{matches[steps[end-1]], mask})
+		group.rules = append(group.rules, routeDomainRule{matches[steps[end-1]], mask, steps[pc]})
 		rules++
 		pc = end
 	}
@@ -85,9 +88,9 @@ func domainTerminalRule(matches []bpfMatchSet, steps []uint32, start int) (int, 
 	return start, 0, 0
 }
 
-func (e *routeAsmEmitter) domainTerminalLabel(match bpfMatchSet, uncertain int64) string {
+func (e *routeAsmEmitter) domainTerminalLabel(match bpfMatchSet, ruleID uint32, uncertain int64) string {
 	match.Value = [16]byte{}
-	key := routeDomainTerminal{match, uncertain}
+	key := routeDomainTerminal{match: match, ruleID: ruleID, uncertain: uncertain}
 	if e.terminalLabels == nil {
 		e.terminalLabels = make(map[routeDomainTerminal]string)
 	}
@@ -114,14 +117,14 @@ func (e *routeAsmEmitter) domainGroup(group routeDomainGroup, next string, withi
 	e.emit(asm.JEq.Imm32(asm.R3, 0, next))
 	// An uncertain terminal without skip_noalive hands off through route_apply
 	// before consuming its mark, outbound or bypass flag.
-	handoff := e.domainTerminalLabel(bpfMatchSet{Action: uint8(consts.MatchActionRoute)}, 1)
+	handoff := e.domainTerminalLabel(bpfMatchSet{Action: uint8(consts.MatchActionRoute)}, routingabi.ROUTE_RULE_NONE, 1)
 	if withinScope {
 		// Every possible scope end is a group boundary.
 		e.emit(asm.LoadMem(asm.R0, asm.R7, routeUncertainUntil, asm.Word), asm.JGT.Imm32(asm.R0, int32(group.start), handoff))
 	}
 	for _, rule := range group.rules {
 		e.emit(
-			asm.JSet.Imm32(asm.R2, int32(rule.mask), e.domainTerminalLabel(rule.match, 0)),
+			asm.JSet.Imm32(asm.R2, int32(rule.mask), e.domainTerminalLabel(rule.match, rule.ruleID, 0)),
 			asm.JSet.Imm32(asm.R3, int32(rule.mask), handoff),
 		)
 	}

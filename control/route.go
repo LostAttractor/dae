@@ -73,10 +73,11 @@ func (c *ControlPlane) routeDialOption(ctx context.Context, p *RouteParam, useDN
 		if domain == "" {
 			input.domainBumpBitmap, input.domainBitmap = c.kernelDomainEvidence(p.Dest.Addr())
 		}
-		decision.outbound, decision.mark, decision.must, err = c.routingMatcher.match(input)
-		if err != nil {
-			return nil, err
+		eval, matchErr := c.routingMatcher.matchDetail(input)
+		if matchErr != nil {
+			return nil, matchErr
 		}
+		decision.outbound, decision.mark, decision.must, decision.ruleID = eval.outbound, eval.mark, eval.must, eval.ruleID
 		if decision.outbound > consts.OutboundUserDefinedMax {
 			return nil, fmt.Errorf("cannot resolve routing for %s without a trusted hostname", p.Dest.Addr())
 		}
@@ -97,17 +98,18 @@ func (c *ControlPlane) routeDestination(ctx context.Context, p *RouteParam, doma
 		bump, routing = c.kernelDomainEvidence(input.dst.Addr())
 	}
 	input = input.targetInput(domain, p.explicitTarget, bump, routing)
-	outbound, mark, must, err := c.routingMatcher.match(input)
+	eval, err := c.routingMatcher.matchDetail(input)
 	if err != nil {
 		return nil, err
 	}
+	outbound, mark, must, ruleID := eval.outbound, eval.mark, eval.must, eval.ruleID
 	if outbound > consts.OutboundUserDefinedMax {
 		return nil, fmt.Errorf("cannot resolve routing for %s without a trusted hostname", input.dst)
 	}
 	if p.outboundOverride != nil {
 		outbound = *p.outboundOverride
 	}
-	routeDecision{outbound: outbound, mark: mark, must: must}.apply(p.routingResult)
+	routeDecision{outbound: outbound, mark: mark, must: must, ruleID: ruleID}.apply(p.routingResult)
 	return c.selectDialOption(ctx, p, outbound, mark, c.dialTargetOverride && domain != "", useDNSAddress)
 }
 
@@ -126,17 +128,18 @@ type routeDecision struct {
 	outbound consts.OutboundIndex
 	mark     uint32
 	must     bool
+	ruleID   uint16
 }
 
 func (d routeDecision) apply(result *routingResult) {
-	result.Outbound, result.Mark, result.Must = uint8(d.outbound), d.mark, 0
+	result.Outbound, result.Mark, result.Must, result.RuleId = uint8(d.outbound), d.mark, 0, d.ruleID
 	if d.must {
 		result.Must = 1
 	}
 }
 
 func kernelRoute(result *routingResult) (routeDecision, bool) {
-	d := routeDecision{outbound: consts.OutboundIndex(result.Outbound), mark: result.Mark, must: result.Must != 0}
+	d := routeDecision{outbound: consts.OutboundIndex(result.Outbound), mark: result.Mark, must: result.Must != 0, ruleID: result.RuleId}
 	// Reserved outbound IDs are handoff instructions, never a usable decision.
 	return d, d.outbound <= consts.OutboundUserDefinedMax
 }
