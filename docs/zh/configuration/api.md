@@ -5,6 +5,7 @@ dae 提供 HTTP(S) 管理页面和运行时 API，用于切换选择器节点、
 - **独立 CLI、Go SDK 与前端构建**：[API 与独立客户端开发](api-client.md)
 - **机器可读接口定义**：[OpenAPI 文档](../../api/openapi.json)
 - **规则解释与管理员 MAC 管理**：[规则解释与设备管理](explain.md)
+- **实时流、拓扑、L7 检视与 TLS 密钥日志**：[运行时可观测性](observability.md)
 - **信任边界、监听器与会话生命周期**：[访问控制设计](../design/api-access-control.md)
 
 最小示例配置：
@@ -59,7 +60,7 @@ routing {
 | 权限 | 授权方式 | 功能 |
 | --- | --- | --- |
 | 普通用户 | HTTPS `user_key` / `admin_key` 或其会话 Cookie；开启 `allow_lan_anonymous` 后的已验证直连 LAN | 全局 status、metrics、selector 读取、CA 下载与信任验证；已识别设备的自身设置、状态与 MITM 验证 |
-| 管理员 | HTTPS `admin_key` 或其会话 Cookie；受文件权限保护的 Unix socket | 包含全部普通权限，以及节点切换、探测、脚本、重载、资源刷新、跨设备 MAC 管理、规则解释、路由影响预览与 pprof |
+| 管理员 | HTTPS `admin_key` 或其会话 Cookie；受文件权限保护的 Unix socket | 包含全部普通权限，以及节点切换、探测、脚本、重载、资源刷新、跨设备 MAC 管理、规则解释、路由影响预览、运行时可观测性（`/api/moon/*`）与 pprof |
 
 - **密钥与 HTTPS**：`user_key` 与 `admin_key` 必须不同；未配置 `admin_key` 时无法远程管理；`allow_lan_anonymous` 永远只授予普通权限。两类 key 均不证明设备身份：`/api/device*` 接口仍会校验当前 LAN 连接，且设备写操作要求真实以太网 MAC。远程管理员和 Unix 客户端可通过显式 MAC 接口管理其他设备。
 - **TCP 上的 HTTP 与 HTTPS**：所有经 TCP 的管理与监控接口均需 HTTPS（含匿名 LAN）。开启 `allow_lan_anonymous` 后，已验证直连 LAN 客户端仅能通过 HTTP 访问 CA 元数据、证书下载与挑战创建（挑战证明始终要求 HTTPS；HTTP 安装页不发送凭据也不加载管理控件）。未开启时请从 Unix socket 导出 CA 并经可信渠道分发。
@@ -168,6 +169,7 @@ client {
 
 | 方法与路径 | 行为 |
 | --- | --- |
+| `GET /api/session` | 返回调用者的认证方式、管理权限和可用功能。Web 根据 `features.moon` 显示 Observe 页面及 Overview 的观测卡片。 |
 | `PUT /api/session` | HTTPS 原始 Bearer key → `200` `{role, expires_at}` 及 HttpOnly 会话 Cookie；拒绝已有会话、匿名 LAN 与 Unix 隐式权限 |
 | `DELETE /api/session` | 空正文 → `204`，清除浏览器会话 Cookie，不吊销已复制会话 |
 | `GET /api/status` | 普通权限：全局运行状态（schema `19`） |

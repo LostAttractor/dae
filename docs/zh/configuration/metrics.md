@@ -32,7 +32,10 @@ scrape_configs:
 | `dae_group_unavailable_total` | `outbound` | 出站组从可用转为不可用的累计次数（与节点级 `dae_node_unavailable_total` 对称）。 |
 | `dae_node_alive_seconds_total` | `id`, `subtag`, `dialer` | 节点累计存活秒数（`rate(dae_node_alive_seconds_total[24h])` 可在任意窗口计算精确时间加权可用率）。 |
 | `dae_group_timestamp_seconds` | `outbound`, `event` | 出站组可用性与选路切换事件的 Unix 时间戳（`available_since`、`failure_started`、`last_switch`、`last_failover`）。 |
+| `dae_geo_traffic_bytes_total` | `country`, `direction` | 按两位大写 ISO-3166 alpha-2 国家/地区代码统计的累计观测有效载荷字节数（严格有界基数，绝不导出 MAC、IP、域名或 ASN）。 |
+| `dae_inbound_probes_total` | `type` | WAN 入口 NAT 前未匹配本机 socket 的报文数（`tcp_syn_no_local_listener`、`udp_no_local_listener`），以及超出预算而省略的入站流观测事件数（`budget_dropped`）。内核程序重载时归零。 |
 
+- 多时间窗观测统计（`POST /api/moon/stats`，见[运行时观测](observability.md)）直接复用同一 `stats.Store` 流量采样，不重复维护计数器。
 - 回收路径明细或替换节点不会减少进程或出站组总量。
 - 从配置中移除出站组会隐藏其序列；重新加入后从原累计值继续累加（包含移除期间排空的连接）。
 - 路径级的连接、流量、拨号耗时和错误序列只保留当前配置中的节点；移除的路径在连接结束且最近一分钟历史过期后回收，重新出现时明细从零开始（历史趋势请用 `rate` 或 `increase`）。

@@ -5,6 +5,7 @@ dae provides an HTTP(S) management page and runtime API for switching selectors,
 - **Standalone CLI, Go SDK, and Web builds**: [API and independent clients](api-client.md)
 - **Machine-readable contract**: [OpenAPI document](../../api/openapi.json)
 - **Rule explanations and admin MAC management**: [Decision explanations and client management](explain.md)
+- **Live flows, topology, L7 inspection, and TLS keylog**: [Runtime observability](observability.md)
 - **Trust boundaries, listeners, and session lifecycle**: [Access-control design](../design/api-access-control.md)
 
 Minimal example:
@@ -59,7 +60,7 @@ Key listener rules:
 | Role | Authorization | Capabilities |
 | --- | --- | --- |
 | User | HTTPS `user_key` / `admin_key` or its session cookie; verified direct LAN ingress when `allow_lan_anonymous` is enabled | Global status, metrics, selector reads, CA downloads and trust checks; identified device's own settings, status, and MITM checks |
-| Administrator | HTTPS `admin_key` or its session cookie; filesystem-protected Unix socket | All user capabilities, plus selector changes, probes, scripts, reloads, resource refreshes, cross-device MAC management, rule explanations, impact previews, and pprof |
+| Administrator | HTTPS `admin_key` or its session cookie; filesystem-protected Unix socket | All user capabilities, plus selector changes, probes, scripts, reloads, resource refreshes, cross-device MAC management, rule explanations, impact previews, runtime observability (`/api/moon/*`), and pprof |
 
 - **Keys and HTTPS**: `user_key` and `admin_key` must differ. Without `admin_key`, remote administration is disabled. `allow_lan_anonymous` never grants administrator access. Neither key establishes a device identity: `/api/device*` routes still verify LAN ingress (and require an Ethernet MAC for device mutations). Administrators and Unix clients manage other devices via explicit-MAC routes.
 - **HTTP vs HTTPS over TCP**: All management and monitoring over TCP requires HTTPS, even for anonymous LAN. When `allow_lan_anonymous` is enabled, verified direct LAN clients may use HTTP only for CA metadata, downloads, and challenge creation (proofs always require HTTPS; the HTTP setup page sends no credentials and loads no management controls). Otherwise export the CA over Unix and distribute it through a trusted channel.
@@ -168,6 +169,7 @@ General request contract:
 
 | Method and path | Behavior |
 | --- | --- |
+| `GET /api/session` | Returns the caller’s authentication mode, administrative access and available features. `features.moon` enables the Observe page and the observation cards on Overview. |
 | `PUT /api/session` | Raw HTTPS Bearer key → `200` `{role, expires_at}` + HttpOnly session cookie; rejects existing sessions, anonymous LAN, and Unix access |
 | `DELETE /api/session` | Empty body → `204`; clears browser session cookie without revoking copied sessions |
 | `GET /api/status` | User: global runtime status (schema `19`) |

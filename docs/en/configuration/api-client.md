@@ -198,6 +198,19 @@ server {
     location / {
         try_files $uri $uri/ =404;
     }
+    location = /api/moon/stream {
+        proxy_pass https://192.168.1.1:9080;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_ssl_trusted_certificate /etc/nginx/dae-ca.pem;
+        proxy_ssl_verify on;
+        proxy_ssl_name 192.168.1.1;
+        proxy_set_header Host 192.168.1.1:9080;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Dae-Proxy 1;
+    }
     location /api/ {
         proxy_pass https://192.168.1.1:9080;
         proxy_ssl_trusted_certificate /etc/nginx/dae-ca.pem;
@@ -212,7 +225,7 @@ server {
 
 Proxy contract and boundaries:
 
-- **Required headers & TLS**: Preserve API paths, cookie attributes, `Origin`, and Fetch Metadata; unconditionally overwrite `X-Dae-Proxy: 1`. Rewrite upstream `Host` to dae's literal IP:port and list the frontend `Origin` in `web_origins`. Both hops must use TLS with verification enabled—never substitute HTTP/Unix upstreams.
+- **Required headers & TLS**: Preserve API paths, cookie attributes, `Origin`, and Fetch Metadata; unconditionally overwrite `X-Dae-Proxy: 1`. Rewrite upstream `Host` to dae's literal IP:port and list the frontend `Origin` in `web_origins`. Both hops must use TLS with verification enabled—never substitute HTTP/Unix upstreams. Disable proxy buffering (`proxy_buffering off;`) and raise `proxy_read_timeout` on `/api/moon/stream` so Server-Sent Events flush immediately (see [Runtime observability](observability.md#reverse-proxy-configuration-for-sse)).
 - **Reduced capabilities**: Proxied requests use key/cookie privileges only and never inherit the proxy host's LAN/MAC identity. Key/cookie admin, explicit-MAC management, and CA downloads work; anonymous LAN, self-device routes, and browser CA/MITM verification do not (the UI marks verification unavailable). Any presence of `X-Dae-Proxy`, `Forwarded`, `X-Forwarded-*`, or `X-Real-IP` (even empty) only removes capabilities; setting `X-Dae-Proxy: 1` is required because plain TCP cannot reliably detect unmarked proxies.
 - **Cookie scope**: Cookies are not port-isolated; use a dedicated management hostname rather than sharing one with untrusted HTTPS services.
 
@@ -245,12 +258,13 @@ Proxy contract and boundaries:
 
 ## API reference
 
-See [Decision explanations and client management](explain.md) for read-only explanations and admin MAC routes, [API configuration](api.md) for persistence/routing semantics, and [OpenAPI 3.1](../../api/openapi.json) for machine-readable schemas (edit directly; verified by `make client-test`).
+See [Decision explanations and client management](explain.md) for read-only explanations and admin MAC routes, [Runtime observability](observability.md) for admin-only `/api/moon/*` flow/stats/topology/L7/keylog REST and SSE endpoints, [API configuration](api.md) for persistence/routing semantics, and [OpenAPI 3.1](../../api/openapi.json) for machine-readable schemas (edit directly; verified by `make client-test`).
 
 | Operation | Response / requirement |
 | --- | --- |
 | `GET /api/status` | `StatusSnapshot`; user key/session, explicit anonymous LAN, or Unix socket |
 | `GET /api/selectors` | `SelectorsResponse`; user auth; `auth_mode`: `user_key`, `admin_key`, `lan`, `unix` |
+| `GET /api/session` | `SessionContext` with `auth_mode`, `admin_enabled` and the caller’s `features.moon` flag |
 | `PUT` / `DELETE /api/session` | Login (raw HTTPS key): `200` `{role, expires_at}` + `__Host-dae-session` cookie; logout: `204` clears cookie without revoking copies (`X-Dae-API: 1`) |
 | `PUT /api/selectors/{group}` | `SelectorState`; admin, `{"node_id":"..."}` |
 | `DELETE /api/selectors/{group}` | `SelectorState`; admin, empty body, restores `selector(n)` (`409` if no default) |
@@ -351,7 +365,7 @@ func main() {
 
 - Reuse a single `api/client.Client` across requests with cancelable contexts; inspect HTTP errors via `errors.As(err, &apiErr)` (`*client.Error` → `StatusCode`).
 - Available helpers include `Status`, `Selectors`, `SelectNode`, `ResetSelector`, `Probe` (`api.ProbeRequest{Outbound, NodeID}`), `Device`, `DeviceStatus`, `SetMembership`, `SetMITM(ctx, false, fingerprint)` (explicit off), `ResetMITM(ctx, fingerprint)` (restore default), `Certificate`, `StartMITMTest`, `MITMTest`, `VerifyMITM`, `RefreshResources`, `ResourceRefreshStatus`, `SubmitOperation` (`api.OperationRequest{Kind, Abort}`—`Abort` for `reload`/`suspend` only; see [resource refresh](api.md#resource-refresh)), `Operation`, and `InvokePluginAction` (calls `POST /api/plugins/{instance}/actions/{action}`, such as Surge `scripts/run` and `store/migrate`; `store/migrate` uses a `5s` cancellable lock-wait budget and must never auto-retry on `500`/timeout).
-- Poll at a sensible interval (e.g., 2 seconds), keep the last snapshot and back off on `503`. There is no push stream or cross-request transaction, and the SDK never auto-retries writes—re-query state after timeouts.
+- Poll at a sensible interval (e.g., 2 seconds), keep the last snapshot and back off on `503`. For administrator observability, `api/client` also provides `ObserveCapabilities`, `UpdateObserveSettings`, `QueryFlows`, `Flow`, `ExplainFlow`, `ObserveStats`, `ObserveTopology`, `QueryL7`, `L7Exchange`, `L7Body`, `InspectStatus`, `UpdateInspect`, `KeylogStatus`, `UpdateKeylog`, `ClearKeylog`, `ExportKeylog`, and `StreamObserve` / `StreamObserveWithLastID` (reading `POST /api/moon/stream` SSE over HTTPS or Unix without capping stream lifetime by `Client.Timeout`). The SDK never auto-retries writes—re-query state after timeouts.
 
 ## Certificates, remote operations and profiling
 

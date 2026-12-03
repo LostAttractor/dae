@@ -14,7 +14,7 @@ dae splits traffic by domain name, source/destination IP, source/destination por
 
 - **Packet headers (MACv2 frames)**: Source/destination IP, source/destination port, TCP/UDP, IPv4/IPv6, and MAC address are parsed directly from packet headers in eBPF.
 - **Process name**: Collected by hooking local `socket`, `connect`, and `sendmsg` syscalls on cgroup v2 and reading the command line from the task control block—far faster than userspace proxies that scan `procfs` (which can take tens of milliseconds). The process tag lives on the socket and is freed with it; kernel-created MPTCP subflows inherit the parent connection's process. When WAN interception is enabled, the same cgroup v2 attachment identifies dae's own sockets, so it is required and attached before dae opens outbound connections.
-- **Domain name**: Learned by intercepting DNS traffic and mapping queried domains to resolved IPs. This design avoids Fake IP's inability to split by IP and cache pollution, and avoids kernel-side SNI sniffing (which only covers TLS/HTTP and exceeds eBPF complexity/loop constraints). Two tradeoffs remain:
+- **Domain name**: Learned by intercepting DNS traffic and mapping queried domains to resolved IPs. This design avoids Fake IP's inability to split by IP and cache pollution, and supplies names before the first routing decision. For observability, an admitted kernel-direct TCP/443 connection can report the visible TLS server name after routing. DNS-based routing has two limitations.
   1. Shared IPs (e.g., domestic and foreign sites on one IP accessed together) or browser DNS caches can cause misjudgment.
   2. Client DNS traffic must pass through dae (either via dae as gateway or by routing DNS through it); otherwise domain rules will not match.
 

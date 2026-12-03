@@ -1,6 +1,6 @@
 # Decision Explanations and Client Management
 
-`dae explain`, `dae-client explain`, and Web **Explain Decisions** dry-run a hypothetical new connection against the current configuration and runtime state. They do not dial targets, run scripts, refresh routing caches, trigger node probes, or modify settings. A connection check can query DNS for an omitted destination IP. Existing connections and UDP source associations may retain earlier decisions.
+`dae explain`, `dae-client explain`, and Web **Explain Decisions** dry-run a hypothetical new connection against the current configuration and runtime state. They do not dial targets, run scripts, refresh routing caches, trigger node probes, or modify settings. A connection check can query DNS for an omitted destination IP. Existing connections and UDP source associations may retain earlier decisions. To replay an already-captured live flow alongside its original matched rule and config-drift indicator, use `dae observe explain <flow-id>` or `POST /api/moon/flows/{id}/explain` (see [Runtime Observability](observability.md#cli-reference)).
 
 **Authorization**: All explanations and routing impact previews require administrator privileges — including `--self` and `/api/device/...` diagnostic endpoints. TCP uses HTTPS with `api.admin_key`; Unix sockets use filesystem permissions. Anonymous LAN access only grants user privileges (global status/metrics and the identified device's own state, context, and settings).
 

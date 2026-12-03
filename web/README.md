@@ -145,6 +145,9 @@ cannot prove browser trust in dae's CA; the page reports verification unavailabl
 Ordinary TCP cannot reliably identify an unmarked proxy, so the marker is part of
 the supported deployment contract.
 
+Moon is enabled by default for the CLI and the Pancake Observe page. Set `observability.enabled: false` and reload dae to disable it.
+The Web app reads `features.moon` from `GET /api/session` before loading observation views.
+
 `api.web: false` disables daemon static serving; `make WEBUI=n` omits Web from the
 binary and skips frontend dependencies. API, certificate exports and verification,
 metrics and optional pprof remain available. All certificate download paths are
@@ -155,42 +158,39 @@ under `assets/` are cached for one year; HTML and unhashed files are not cached.
 Never change the contents of an existing hashed asset name. Charts load on demand,
 so retain older hashed assets if open pages must continue working across updates.
 
-Network Panel has two primary pages: **Overview** and **Setting**. Navigation
-uses `/#overview`, `/#setting/devices`, `/#setting/selector` and
-`/#setting/explain`. Overview is the default; unknown fragments return to
-Overview. Direct links, refresh and browser Back/Forward work through the root
-document. Setting remembers its selected section during internal navigation.
+Network Panel opens on **Overview**. Administrators can also open **Observe**
+(**Live** at `#observe/topology`, **Traffic & Map** at `#observe/traffic`)
+and **Explain** (`#explain`). A restricted deep link provides a link back to
+Overview. Refresh and browser Back/Forward preserve shareable view parameters.
 
-- **Overview** aggregates **Quick Setting**, **Device Setting** and **Status**.
-  Quick Setting contains a **Selectors** subsection for frequently used outbound node selection. Device Setting
-  groups the visiting device's routing memberships and HTTPS preferences. At
-  viewport widths of 1024px and above, these cards occupy the left column, with
-  the Status card in the right column. Narrower screens place Status below the
-  settings. Status uses **This device** and **All devices** scope tabs at all
-  widths.
-- **Setting** has three sections: **Devices**, **Selector** and **Explain**.
-  From 768px, a sidebar beside the content lists the sections; narrower screens
-  use a tab bar above the content.
-  Devices manages another MAC's memberships and HTTPS preferences; client groups
-  load only while this authorized section is active. Selector provides node
-  selection, connectivity tests and default restoration. Explain checks routing,
-  DNS policy, cached records and HTTP plugins, including rule
-  explanations and membership comparisons (for per-network outbound node scoring,
-  use `dae explain outbound <group> --network <network>`). Analysis sends no target traffic and
-  executes no scripts. Device inputs and explanation results survive navigation.
-
-Quick Setting and Selector share one snapshot and mutation controller. Changing
-a node in either view updates the same saved choice; the active view alone mounts
-selector controls and lazily creates its node list. Navigation does not add API
-reads or polling. Inactive pages and status scopes do not mount charts.
+- **Overview** groups outbound node selection, device settings and traffic status.
+  The device picker defaults to the visiting device when its LAN identity is
+  available. Otherwise an administrator selects a MAC to view or change its
+  settings. The router's CA download and fingerprint apply across devices.
+  **This device** and **All devices** select the traffic scope.
+- **Observe** shows live topology, flow history, traffic maps and L7 exchanges.
+  The `#observe/flows` and `#observe/inspect` links select log presets in Live.
+  On phones, Live opens on the traffic log. Choose **Topology** to follow a
+  connection visually, or open **Tools** to change filters and capture settings.
+  **Load older flows** pages through retained history until the browser has 2,000 flows.
+  At that limit, narrow the filters to see older matching records.
+  While reading history, use **Show … new** in the toolbar to jump to incoming connections.
+  Type in the filter box to narrow the view as you go. **Add** or **Enter**
+  pins the current condition and frees the box for another. Both the draft and
+  pinned filters survive a reload. In a predicate expression, use the arrow
+  keys to select a suggestion and **Tab** to insert it at the cursor.
+  The Live and Map links share the current filters and retain each view’s own
+  time window when opened in another tab.
+- **Explain** checks routing, DNS policy, cached records and HTTP plugins.
+  Membership comparisons and rule explanations use the supplied context.
+  For per-network node scoring, use `dae explain outbound <group> --network <network>`.
 
 The API contract is documented in the dae repository at `docs/api/openapi.json`
 and `docs/en/configuration/api-client.md`. Keep API requests in `src/api.ts` and
 presentation in the frontend; this directory does not import daemon code.
 
 `shell.tsx` mounts the page structure once. `app.ts` coordinates access, device
-actions and refreshes; `navigation.tsx` owns page links, visibility, titles and history;
-`setting.tsx` owns the secondary navigation. React owns each interactive panel:
+actions and refreshes; `navigation.tsx` owns page links, visibility, titles and history. React owns each interactive panel:
 `selectors.tsx`, `diagnostics.tsx`, `trace.tsx`, `clients.tsx`, `mitm.tsx`, and
 `status.tsx`. `traffic.tsx` supplies the Recharts chart, and `certificate-panel.tsx`
 owns the certificate section's responsive disclosure state.
@@ -232,7 +232,7 @@ Component references and examples are at <https://kumo-ui.com>.
 
 `certificate.ts` runs the current browser's CA trust and interception challenges.
 
-**Setting → Explain** checks connection routing, DNS policy, cached domain records
+**Explain** checks connection routing, DNS policy, cached domain records
 and HTTP plugins (per-network outbound node scoring remains available via
 `dae explain outbound <group> --network <network>`). Results start with a plain-language conclusion,
 the outbound and destination, followed by any missing information and actions to
@@ -280,11 +280,10 @@ target IP and optional port. Membership predicates show before/after values.
 Rule expressions use a single-line summary while collapsed and wrap in full
 when expanded. Labels and expressions keep the same first-line alignment in
 both states, with vertical room for complete glyphs. The comparison button
-occupies its own row. **Compare a target** opens Setting → Explain with
+occupies its own row. **Compare a target** opens Explain with
 that proposed change and focuses the target field. Inputs and results are
 preserved when switching pages.
-The **Devices** section looks up another device by MAC, then shows its settings
-with the same controls as Overview: a switch row per routing rule and the
+The Overview device picker looks up another device by MAC and shows its settings: a switch row per routing rule and the
 three-way HTTPS module choice when `mitm_available` is true. A public API certificate
 does not imply that HTTPS modules are enabled. Its router default depends on the
 source IP the device connects from, which the page cannot see, so that choice reads
@@ -292,7 +291,7 @@ source IP the device connects from, which the page cannot see, so that choice re
 choices use the saved device response, while routing changes reload its settings.
 A failed reload distinguishes a completed save from a failed read and clears stale
 controls. **Refresh** also reloads the looked-up device. Changing the MAC address
-clears the previous device's result; without access, the section shows a login prompt. The diagnostics contract lives in
+clears the previous device's result. Only administrators see the picker. The diagnostics contract lives in
 `docs/api/diagnostics.json`; explanations never send target traffic or execute scripts.
 
 `use-request.ts` associates asynchronous results and errors with their initiating
@@ -479,16 +478,15 @@ LAN users can enter an API key on HTTPS. A signed-in user or administrator sees
 a log-out button instead of the login form. On desktop, navigation follows the
 title and access badge; refresh and log out sit together at the right edge.
 The device identity and refresh controls wrap together when space is limited.
-Below 768px, log out aligns to the right of the heading. Navigation and refresh
-share the next row; the device identity and update status follow below.
+Below 768px, log out aligns to the right of the heading. Page links share the
+next row with the Observe view links when present. Refresh sits beside the
+device identity and update time.
 
-Overview / Setting navigation uses ordinary links with Kumo's segmented styling
+Overview, Observe and Explain use ordinary links with Kumo's segmented styling
 and `aria-current="page"`. Direct addresses, Back/Forward, opening a new tab and
-keyboard navigation keep their native link behavior. The header
-bar's bottom border separates it from content. Both pages and all Setting
-sections share a centered workspace up to 1440px; switching pages preserves the
-workspace and navigation width. The header, content and footer align within that
-workspace.
+keyboard navigation keep their native link behavior. The full-width header and
+Observe workspace share a 12px gutter (20px from 768px). Below it, Overview
+uses up to 2200px, Explain uses up to 1384px, and Observe fills the workspace.
 
 From 768px, Setting places a sticky section sidebar beside the content, so the
 section list stays in view beside long results. Its links use the item styles of
@@ -514,7 +512,7 @@ last-test details below the picker.
 From 1024px, the settings and status
 columns share a row, with more width allocated to settings. Status uses
 **This device** and **All devices** scope tabs at every width.
-Smaller screens stack status below settings. Status metrics
+On smaller screens, Status appears before Outbound Nodes and Device Setting. Status metrics
 wrap according to the panel width. Status stays visible on every screen size.
 Content scrolls vertically when the viewport is short. A stable scrollbar gutter
 keeps the content width steady while panels expand and charts resize.

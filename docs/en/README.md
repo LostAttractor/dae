@@ -5,6 +5,7 @@
 This guide covers kernel prerequisites, installation, and a minimal working configuration. For the full set of features, start from [example.dae](../../example.dae) and explore:
 
 - [Management API](configuration/api.md): device sets, manual node selection, and MITM controls.
+- [Runtime observability, L7 inspection, and TLS key logging](configuration/observability.md): live flows, topology, GeoIP stats, selective `mitm.inspect`, and Wireshark keylog export ([architecture design](design/observability.md)).
 - [MITM plugins](configuration/mitm-plugins.md) and [Surge Module](configuration/surge-module.md): named plugin instances and the [compatibility subset (Chinese)](../zh/configuration/surge-module-support.md).
 - [DNS relay and plugins](configuration/dns.md), [destination overrides (Chinese)](../zh/configuration/destination-rules.md), and the [external plugin Go contract](../../component/plugin/README.md).
 
@@ -40,7 +41,7 @@ source=laptop:53000 destination=www.example.org:443 source_ip=10.0.0.10:53000 de
 
 LAN source names are enabled by default. The first log triggers a background reverse lookup through dae's resolver (system hosts and DNS by default, or the server in `global.dns_resolver`). Pending or unsuccessful lookups leave the numeric endpoint visible. Results are cached for one minute. Set `global.log_lan_hostnames: false` and reload to disable lookups. Suffix trimming is optional and applies only to names displayed in route logs. The longest configured suffix matches on whole labels, case-insensitively. A name equal to the suffix stays intact.
 
-Kernel logs use `destination_name_source=dns` when the shared DNS registry has one retained name for the destination IP. Multiple names (including CNAME aliases), incomplete records, or a busy registry leave the IP visible. Userspace logs mark a name taken from the packet with `destination_name_source=sniffed` when it labels the original endpoint. A rewritten dial target keeps its own host and port, with a differing observed host recorded in `sniffed`.
+On kernel-direct TCP/443, `destination_name_source=sni` identifies the server name read from that connection's TLS handshake. Without a handshake name, kernel logs use `destination_name_source=dns` when the DNS registry has one retained name for the destination IP. Ambiguous or unavailable DNS hints leave the IP visible. Userspace logs mark a name taken from the packet with `destination_name_source=sniffed` when it labels the original endpoint. A rewritten dial target keeps its own host and port, with a differing observed host recorded in `sniffed`.
 
 ## Kernel Configurations
 

@@ -39,8 +39,6 @@ new borders, fills or shadows, and do not override Kumo tokens or add colors.
 - Floating layers follow Kumo's menus: control surface, `shadow-lg` and an
   outline. Dark mode barely shows shadows, so its control surface is one step
   lighter than cards.
-- The Setting sidebar sits on the canvas without a frame, so the section card is
-  the only framed surface beside it.
 
 ## Lines
 
@@ -58,7 +56,7 @@ Spacing follows Tailwind's 4px scale.
 | Relation | Space |
 | --- | --- |
 | Card body padding | 16px; 20px from 768px |
-| Between cards, and between the Setting sidebar and content | 16px; 20px from 768px |
+| Between dashboard cards | 12px |
 | Subsections in a card | Hairline with 20px above and below (`mt-5 border-t pt-5`) |
 | Group label to its content | 12px (`mb-3`) |
 | Group label to its inline description | 6px, forming one heading unit |
@@ -73,9 +71,85 @@ Spacing follows Tailwind's 4px scale.
 - Disclosures open flush with their heading; only nested details indent. A
   disclosure that ends its card is marked `last`, so the card's padding alone
   follows its content.
-- The header, page content and footer share one centered workspace (1384px
-  content, 16px gutters; 28px from 768px). The current Setting sidebar item starts
-  at the workspace edge, aligned with the page title.
+- The global header and Live workspace share a 12px page gutter (20px from
+  768px). Page links stay together. Observe adds its two view links beside
+  them. On wide desktops, navigation follows the title and session tools align
+  to the right. On phones the view links read **Live** and **Map**, and Refresh sits
+  beside the device identity and update time.
+- Overview places traffic scope and history above Status and Live Insights.
+  The history window scopes transfer history, map totals and traffic rankings.
+  The live feed follows the selected device scope, and its links carry the history
+  window into Observe.
+
+## Observability workspace (`#observe/*`)
+
+The administrator **Observe** section has two views, **Live** (`#observe/topology`)
+and **Traffic & Map** (`#observe/traffic`). The `#observe/flows` and
+`#observe/inspect` links select log presets in Live. **Explain** has its own page at `#explain`.
+
+- A visible administrator tab subscribes to flow, DNS and L7 metadata in
+  Overview, Live and Traffic & Map. Other pages and hidden tabs release the
+  subscription. Returning starts a new stream. A tab can keep
+  bounded flow, DNS and L7 summaries and aggregate snapshots tied to its
+  authorized session. Switching identity or losing access clears that history.
+  Preserve gaps between connected periods when rendering local observations.
+- Capture controls make the administrator's target scope and recording state
+  visible. Opening Live leaves HTTP interception, body capture and TLS key
+  logging under their explicit controls. The Inspector follows the selected
+  exchange. Its body and header details stay outside the tab history. The TLS
+  panel follows recording status and exposes secret material through explicit export.
+- **Wide workspace**: `#observe-page` uses the full width
+  within the page gutter so split-pane topology + flow tables, world maps, and
+  two-pane L7 inspectors use desktop screen width effectively.
+- On phones, Live opens with the traffic log. The log and topology share one
+  pane, with a switch above it. Secondary controls are grouped under **Tools**.
+  On touch tablets with limited width, search and quick filters share the first
+  row. Device selection, capture and pause stay accessible on the second row.
+  **View** opens the layout and history controls.
+  A narrow log pane uses a mode picker to leave room for sorting and refresh.
+  In split view, each pane has a keyboard-focusable jump to the other.
+  Stacked panes reserve room for the canvas, log controls and table.
+  Long tables and payloads scroll inside their panes.
+- **Data-driven motion only**: Live traffic pulses on topology edges and world-map
+  arcs communicate active throughput and pause automatically when the tab is
+  hidden, when the user clicks **Pause**, or when `prefers-reduced-motion: reduce`
+  is active.
+- Sources and destinations share ten distinct endpoint colors. Tracked endpoints
+  and the destinations sampled on live links have priority. Additional cards
+  use their route styling. Names and icons identify every endpoint at any density.
+  The route remains visible on card borders and connector lines.
+- Stationary arrows mark each active direction along a link. Upload arrows
+  are purple and download arrows are blue. Dots travel along the center of the
+  same link in both directions, with a thin outline and solid endpoint color, falling back to the route
+  color when the endpoint has no assigned color. A shared destination trunk samples
+  up to two destinations per direction by current rate and names them in its tooltip. When a moving marker
+  reaches an identifiable receiver, that card briefly lights up at the incoming
+  edge. Pausing leaves the selected path and its rates visible.
+- Fit uses the occupied bounds of cards, frames and routes and reserves space for
+  the canvas controls. A focused path holds its position during live updates.
+  Re-layout animates the camera and moves cards with a clear path. Cards that
+  exchange slots fade in at their destinations.
+- The globe rotates by default. Hovering a map feature holds the camera until
+  the pointer leaves it. After a mouse drag, the camera holds until the pointer
+  leaves the sphere. Lifting a finger releases the camera on touchscreens.
+  **Space** on the focused globe and the rotation button toggle the tab’s
+  rotation preference. Zooming, resetting or using the arrow keys pauses it.
+- Maps suspend drawing outside the viewport. The focused canvas accepts **+**
+  and **−** to zoom and **R** to reset. Arrow keys rotate the globe or pan a
+  zoomed 2D map.
+- A Traffic Log preview follows the flow under a moving pointer. Stream updates
+  and scrolling under a stationary pointer keep the same topology spotlight.
+  A click pins the preview. Double-click or Enter opens the Inspector. Checkboxes,
+  Ctrl/Cmd-click and Shift-click select flows in bulk. With the Inspector open,
+  clicking another flow updates its detail while preserving checked rows.
+  A row preview shows its own path even while other rows are checked. Changing
+  the checked rows returns the spotlight to the batch. At shared routing hops,
+  retained flows link their specific sources and destinations across branches.
+  The desktop log initially takes 56% of the split. Drag the divider or use its arrow keys to resize the panes. Double-click it to restore the default.
+  On phones, tapping a flow opens its drawer directly.
+- **Strict CSP**: All visualizations render via SVG attributes, Canvas 2D, or
+  pure-React Tailwind spans (`zero` inline `<style>` tags, `zero`
+  `dangerouslySetInnerHTML`, `zero` external CDNs).
 
 ## Typography
 
@@ -90,7 +164,7 @@ Spacing follows Tailwind's 4px scale.
 | Hint | 13px, subtle | Counts, hints and notes, on the base surface only |
 | Code | 12px monospace | Code blocks |
 
-- Section and subsection names use Title Case (Quick Setting, Routing Rules);
+- Section and subsection names use Title Case (Outbound Nodes, Routing Rules);
   prose, field labels and actions use sentence case.
 - A field label never repeats its group label more strongly; when the group label
   names the only control, the control takes an accessible name instead.
@@ -102,13 +176,11 @@ Spacing follows Tailwind's 4px scale.
 
 - Kumo components: `Button` and `LinkButton` for actions, `Input`, `InputArea`
   and `InputGroup` for text, `Select` for choices, `Switch` for memberships, underline
-  `Tabs` for scopes and the narrow Setting navigation, `Popover` for menus, `Badge`
+  `Tabs` for scopes, `Popover` for menus, `Badge`
   for short states, `Banner` for
   unavailable sections and errors, `Empty` for unconfigured sections, `Collapsible`
   for disclosures and `Toast` for action feedback. Primary page links use Kumo's
   segmented styling with native link semantics and `aria-current="page"`.
-  The wide Setting navigation copies the item styles of Kumo's sidebar menu, because the `Sidebar` module
-  costs about 40 KB; weigh a component's bundle size against what the page uses.
 - The node picker is a `Popover` with search, but its trigger matches `Select`:
   control surface and an up-down caret.
 - On/off settings are switch rows: the name on the left, an On/Off label beside
@@ -135,6 +207,9 @@ Spacing follows Tailwind's 4px scale.
   like the icon, and the message keeps clear of it.
 - One primary button per form; other actions are secondary.
 - Targets are at least 36px; membership switches extend to 48 by 44px.
+- In Live, size touch controls for a 44px fingertip target and keep search input
+  text at least 16px. The topology pane's available width determines whether the
+  legend sits beside the view controls or opens from its own button.
 - Every focusable element shows a focus ring. Where Kumo marks focus only with a
   tint, as on sidebar items, add `focus-visible:ring-2 focus-visible:ring-kumo-brand`.
 - Badges: green for available or enabled, blue for running tests, amber for
