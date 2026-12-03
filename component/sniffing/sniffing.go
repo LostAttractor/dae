@@ -9,7 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 var (
@@ -24,13 +28,31 @@ func IsSniffingError(err error) bool {
 }
 
 func NormalizeDomain(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if strings.HasSuffix(host, "]") {
-		// Sniffed domain may be like `[2606:4700:20::681a:d1f]`. We should remove the brackets.
-		return strings.Trim(host, "[]")
+	host = strings.Trim(host, " \t")
+	if !httpguts.ValidHostHeader(host) {
+		return ""
 	}
-	if domain, _, err := net.SplitHostPort(host); err == nil {
-		return domain
+	host = strings.ToLower(host)
+	if strings.ContainsAny(host, "[]:") {
+		domain, port, err := net.SplitHostPort(host)
+		if err == nil {
+			if port != "" {
+				if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+					return ""
+				}
+			}
+			if !strings.HasPrefix(host, "[") {
+				return strings.TrimSuffix(domain, ".")
+			}
+		} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			domain = host[1 : len(host)-1]
+		} else {
+			domain = host
+		}
+		if ip, err := netip.ParseAddr(domain); err == nil && ip.Is6() {
+			return domain
+		}
+		return ""
 	}
 	return strings.TrimSuffix(host, ".")
 }
