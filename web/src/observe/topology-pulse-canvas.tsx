@@ -1,3 +1,4 @@
+import { useCommittedRef, watchTopologyPixelRatio } from "./topology-canvas-state.ts";
 import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { CubicBezierSegment, LayoutEdge, LayoutNode, LayoutTrunk } from "./topology-layout.ts";
 import type { ThemePalette, Transform } from "./topology-palette.ts";
@@ -198,15 +199,10 @@ export function TopologyPulseCanvas({
     if (pulsesRef.current !== prepared) transferPulsePhases(pulsesRef.current.packets, prepared.packets);
     pulsesRef.current = prepared;
   }, [prepared]);
-  const nodeByIdRef = useRef(nodeById);
-  nodeByIdRef.current = nodeById;
-  const paletteRef = useRef(palette);
-  paletteRef.current = palette;
-  const highlightActiveRef = useRef(highlightActive);
-  highlightActiveRef.current = highlightActive;
-  const canvasSizeRef = useRef({ width, height });
-  canvasSizeRef.current.width = width;
-  canvasSizeRef.current.height = height;
+  const nodeByIdRef = useCommittedRef(nodeById);
+  const paletteRef = useCommittedRef(palette);
+  const highlightActiveRef = useCommittedRef(highlightActive);
+  const canvasSizeRef = useCommittedRef({ width, height });
 
   const transitsRef = useRef<Map<string, HubTransitState>>(new Map());
   const arrivalsRef = useRef<Map<string, ArrivalPresence>>(new Map());
@@ -254,7 +250,9 @@ export function TopologyPulseCanvas({
 
   useLayoutEffect(() => {
     if (!renderer || lost) return;
-    renderer.resize(width, height, Math.min(2, window.devicePixelRatio || 1));
+    const resize = () => renderer.resize(width, height, Math.min(2, window.devicePixelRatio || 1));
+    resize();
+    return watchTopologyPixelRatio(window, resize);
   }, [renderer, width, height, lost]);
 
   useLayoutEffect(() => {

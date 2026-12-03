@@ -73,6 +73,10 @@ export interface TopologyLayoutOptions {
 }
 
 export interface TopologyGeometryCache {
+  separated?: {
+    top: number;
+    boxes: { id: string; x: number; y: number; width: number; height: number; placedX: number; placedY: number }[];
+  };
   obstacles?: string;
   paths?: Map<string, { geometry: HubbleEdgeGeometry; slots: number }>;
   arrowsKey?: string;
@@ -402,6 +406,5 @@ export function clampTopologyTransform(
   const y = Math.max(minY, Math.min(maxY, transform.y));
   return { x, y, scale };
 }
-
 
 export type TopologyLayoutInput = Pick<TopologyResponse, "nodes" | "edges" | "contracted_edges" | "interfaces" | "inbound_probes"> | null | undefined;

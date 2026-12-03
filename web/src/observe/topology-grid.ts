@@ -3,7 +3,7 @@ import { stripLocalDnsSuffix } from "./local-suffix.ts";
 import { formatRuleReadable } from "./filter.ts";
 import {
   SHRINK_COOLDOWN_TICKS,
-  allocateStableSlots,
+  packTopologyGridCells,
   latchGridCols,
   rememberKnownLabel,
   type BandHeightRatchet,
@@ -794,47 +794,11 @@ export function planTopologyGrid(response: TopologyLayoutInput, options: Topolog
     if (!nodes.length) return { width: 0, height: 0, bottomY: startY };
     const cols = options.placementCache ? Math.max(1, subCols) : Math.max(1, Math.min(subCols, nodes.length));
 
-    // Deterministic 2D In-Place Slot Table: pins incumbents to exact `(row, col)` cells,
-    // reuses freed cells in-place for newly arriving cards, and guarantees ZERO column-0 pileups.
-    const assignment = allocateStableSlots(
-      tableKey ?? `grid:${nodes[0]!.column}:${cols}`,
-      nodes.map(n => n.id),
-      cols,
-      options.placementCache,
-    );
-    const actualCols = Math.max(1, assignment.usedCols);
-    const totalGridW = actualCols * cardW + (actualCols - 1) * gapX;
-
-    const rows: Array<Array<TopologyNode | undefined>> = Array.from(
-      { length: assignment.rowCount },
-      () => new Array<TopologyNode | undefined>(actualCols),
-    );
-    for (const node of nodes) {
-      const pos = assignment.coords.get(node.id);
-      if (!pos) continue;
-      rows[pos.row]![pos.col] = node;
+    const grid = packTopologyGridCells(tableKey ?? `grid:${nodes[0]!.column}:${cols}`, nodes, cardMeta, cols, cardW, gapX, gapY, options.placementCache);
+    for (const cell of grid.cells) {
+      placedCoords.set(cell.id, { x: startX + cell.x, y: startY + cell.y, gridRow: cell.gridRow, gridCol: cell.gridCol });
     }
-
-    let cy = startY;
-    for (let r = 0; r < rows.length; r++) {
-      const rowSlice = rows[r]!;
-      let maxRowH = 0;
-      for (let c = 0; c < actualCols; c++) {
-        const node = rowSlice[c];
-        if (!node) continue;
-        const h = cardMeta.get(node.id)!.height;
-        if (h > maxRowH) maxRowH = h;
-      }
-      if (maxRowH <= 0) continue;
-      for (let c = 0; c < actualCols; c++) {
-        const node = rowSlice[c];
-        if (!node) continue;
-        const x = startX + c * (cardW + gapX);
-        placedCoords.set(node.id, { x, y: cy, gridRow: r, gridCol: c });
-      }
-      cy += maxRowH + (r < rows.length - 1 ? gapY : 0);
-    }
-    return { width: totalGridW, height: cy - startY, bottomY: cy };
+    return { width: grid.width, height: grid.height, bottomY: startY + grid.height };
   }
 
   // 4a. Source Zone (`LAN` interface-partitioned frames w/ expandable Linux bridge ports, `Local`, and `WAN` inbound frames)
@@ -2210,11 +2174,9 @@ export function planTopologyGrid(response: TopologyLayoutInput, options: Topolog
 
   // 4e. Outbound Hub Cards — align each hub's vertical center DIRECTLY to its own Destination Band!
   if (outboundColIdx !== undefined) {
+    const regularDestinations = new Set(dstRegular.map(n => n.id));
     const regularOutgoingIdealY = (nodeId: string): number | null => {
-      const links = (outgoing.get(nodeId) ?? []).filter(l => {
-        const target = orderByCol[dstColIdx ?? -1]?.find(n => n.id === l.neighbor);
-        return target && target.kind !== "collapsed";
-      });
+      const links = (outgoing.get(nodeId) ?? []).filter(l => regularDestinations.has(l.neighbor));
       if (!links.length) return null;
       let weightedCenterSum = 0;
       let totalWeight = 0;

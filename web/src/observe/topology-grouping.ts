@@ -245,6 +245,7 @@ export function groupTopologyRows(response: TopologyLayoutInput, options: Topolo
       options.placementCache.geoShelfPlans?.clear();
       options.placementCache.bandHeights?.clear();
       options.placementCache.slotTables?.clear();
+      options.placementCache.packedGrids?.clear();
     }
     options.placementCache.expandedSitesKey = expandedKey;
   }

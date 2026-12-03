@@ -41,7 +41,20 @@ export interface GridColLatch {
   shrinkSinceTick?: number;
 }
 
+interface PackedGrid {
+  cols: number;
+  cardWidth: number;
+  gapX: number;
+  gapY: number;
+  width: number;
+  height: number;
+  slots?: Map<string, number>;
+  cells: { id: string; height: number; x: number; y: number; gridRow: number; gridCol: number }[];
+  lastSeenTick: number;
+}
+
 export interface TopologyPlacementCache {
+  packedGrids?: Map<string, PackedGrid>;
   /** Monotonic layout tick counter incremented per computeTopologyLayout call with a cache. */
   tick?: number;
   /** Latched destination grid column budget (prevents 5<->6 col oscillation under live churn). */
@@ -88,6 +101,23 @@ export interface TopologyPlacementCache {
   standaloneGeo?: Map<string, Set<string>>;
   /** Remember resolved non-MAC/non-IP hostnames per source node ID so IPv6/kernel flows never overwrite device titles. */
   knownLabels?: Map<string, string>;
+}
+
+// A speculative React layout owns the tables it edits. Slot maps, card positions
+// and ratchets are replaced wholesale; only shelf plans edit nested entries.
+export function forkTopologyPlacement(cache: TopologyPlacementCache): TopologyPlacementCache {
+  return {
+    ...cache,
+    slotTables: cache.slotTables && new Map(cache.slotTables),
+    packedGrids: cache.packedGrids && new Map(cache.packedGrids),
+    destBandOrder: cache.destBandOrder && new Map(cache.destBandOrder),
+    bandGeoMode: cache.bandGeoMode && new Map(cache.bandGeoMode),
+    geoShelfPlans: cache.geoShelfPlans && structuredClone(cache.geoShelfPlans),
+    bandHeights: cache.bandHeights && new Map(cache.bandHeights),
+    promotedIpBuckets: cache.promotedIpBuckets && new Set(cache.promotedIpBuckets),
+    standaloneGeo: cache.standaloneGeo && new Map(cache.standaloneGeo),
+    knownLabels: cache.knownLabels && new Map(cache.knownLabels),
+  };
 }
 
 /** Calm shrink cooldown (~26.6s at 950ms steady-state SSE coalescing) eliminating <10s back-and-forth oscillation. */
@@ -437,6 +467,43 @@ const MAX_SLOT_TABLES = 128;
 const MAX_BAND_CACHE_ENTRIES = 64;
 const SLOT_TABLE_STALE_TICKS = 36;
 
+// All cell coordinates are relative to the frame. A new sample can update
+// every card's counters and move the frame without repacking its children.
+export function packTopologyGridCells(
+  key: string, nodes: readonly { id: string }[], sizes: ReadonlyMap<string, { height: number }>,
+  cols: number, cardWidth: number, gapX: number, gapY: number, cache?: TopologyPlacementCache,
+) {
+  const tick = cache?.tick ?? 0;
+  const previous = cache?.packedGrids?.get(key);
+  const table = cache?.slotTables?.get(key);
+  if (cache && previous && previous.cols === cols && previous.cardWidth === cardWidth && previous.gapX === gapX &&
+    previous.gapY === gapY && previous.slots === table?.slots && previous.cells.length === nodes.length &&
+    nodes.every((node, i) => node.id === previous.cells[i]!.id && sizes.get(node.id)!.height === previous.cells[i]!.height)) {
+    if (table) cache.slotTables!.set(key, { ...table, lastSeenTick: tick });
+    cache.packedGrids!.set(key, { ...previous, lastSeenTick: tick });
+    return previous;
+  }
+  const slots = allocateStableSlots(key, nodes.map(node => node.id), cols, cache);
+  const rowHeights = new Array<number>(slots.rowCount).fill(0);
+  const cells = nodes.map(({ id }) => {
+    const { row, col } = slots.coords.get(id)!;
+    const height = sizes.get(id)!.height;
+    rowHeights[row] = Math.max(rowHeights[row]!, height);
+    return { id, height, x: col * (cardWidth + gapX), y: 0, gridRow: row, gridCol: col };
+  });
+  let height = 0;
+  const rowTops = rowHeights.map((rowHeight, i) => {
+    const top = height;
+    if (rowHeight > 0) height += rowHeight + (i + 1 < rowHeights.length ? gapY : 0);
+    return top;
+  });
+  for (const cell of cells) cell.y = rowTops[cell.gridRow]!;
+  const width = slots.usedCols * cardWidth + (slots.usedCols - 1) * gapX;
+  const packed: PackedGrid = { cols, cardWidth, gapX, gapY, cells, width, height, slots: cache?.slotTables?.get(key)?.slots, lastSeenTick: tick };
+  if (cache) (cache.packedGrids ??= new Map()).set(key, packed);
+  return packed;
+}
+
 /**
  * Record a resolved non-raw device hostname in `placementCache.knownLabels` with strict LRU eviction
  * so long-running high-churn sessions never leak unbounded source IDs.
@@ -462,19 +529,15 @@ export function prunePlacementCache(
 ): void {
   const tick = cache.tick ?? 0;
 
-  if (cache.slotTables) {
-    for (const [key, state] of cache.slotTables) {
-      const seen = state.lastSeenTick ?? 0;
-      if (tick - seen > SLOT_TABLE_STALE_TICKS) {
-        cache.slotTables.delete(key);
-      }
+  const pruneTables = (tables?: Map<string, { lastSeenTick?: number }>) => {
+    if (!tables) return;
+    for (const [key, state] of tables) {
+      if (tick - (state.lastSeenTick ?? 0) > SLOT_TABLE_STALE_TICKS) tables.delete(key);
     }
-    while (cache.slotTables.size > MAX_SLOT_TABLES) {
-      const oldestKey = cache.slotTables.keys().next().value;
-      if (oldestKey === undefined) break;
-      cache.slotTables.delete(oldestKey);
-    }
-  }
+    while (tables.size > MAX_SLOT_TABLES) tables.delete(tables.keys().next().value!);
+  };
+  pruneTables(cache.slotTables);
+  pruneTables(cache.packedGrids);
 
   const pruneByActiveGroups = <V>(map: Map<string, V> | undefined, maxSize: number) => {
     if (!map) return;

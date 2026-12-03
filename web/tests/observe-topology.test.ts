@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { endpointKey, endpointPalette, selectEndpointColors } from "../src/observe/destination-color.ts";
 import { matchesFlow } from "../src/observe/filter.ts";
+import { watchTopologyPixelRatio } from "../src/observe/topology-canvas-state.ts";
 import { collectCardRoutes } from "../src/observe/topology-card-routes.ts";
 import {
   buildActiveFilamentDescriptors,
@@ -27,6 +28,7 @@ import {
 import {
   SHRINK_COOLDOWN_TICKS,
   allocateStableSlots,
+  forkTopologyPlacement,
   computeGpuGestureTransform,
   evaluateCameraFlight,
   hitTestLayoutNode,
@@ -2210,6 +2212,9 @@ describe("topology path correlation", () => {
     const truncated = deriveTopologyFromFlows([local], "15m");
     const before = projectFlowPaths(truncated, [local, update], "15m", false, cache);
     const next = { ...update, upload_bytes: 1300, download_bytes: 2900, upload_rate_bps: 0, download_rate_bps: 25 };
+    const speculative = { ...cache };
+    projectFlowPaths(truncated, [{ ...next, upload_bytes: 50000 }, local], "15m", false, speculative);
+    assert.equal(cache.current!.rows.get(lan.id)?.flow.upload_bytes, update.upload_bytes);
     const after = projectFlowPaths(truncated, [next, local], "15m", false, cache);
     const dest = (p: typeof after) => p.topology!.nodes.find(n => n.id === dns)!;
     assert.equal(dest(before).download_rate_bps, 900);
@@ -5426,4 +5431,57 @@ describe("Phase D: LAN/WAN interface zoning, expandable Linux bridge ports, inbo
     assert.equal(layout.nodeById.get("collapsed:wan:wan0")?.node.collapsed_count, 35);
     assert.ok(layout.nodeById.has(pin.id));
   });
+});
+
+it("reuses packed cell geometry while new topology rows update the cards, ports and links", () => {
+  const source = makeNode("src:test", "source", "device", "client");
+  const hub = makeNode("out:test", "outbound", "outbound", "proxy");
+  const destinations = Array.from({ length: 14 }, (_, i) => makeNode("dst:" + i, "destination", "domain", "host" + i));
+  const graph = { nodes: [source, hub, ...destinations], edges: [makeEdge(source.id, hub.id), ...destinations.map(n => makeEdge(hub.id, n.id))] };
+  const cache: TopologyPlacementCache = {};
+  const options = { availableWidth: 1500, availableHeight: 840, placementCache: cache, expandedColumns: new Set<TopologyColumn>(["destination"]) };
+  const first = computeTopologyLayout(graph, options);
+  const packed = new Map(cache.packedGrids);
+  assert.ok(packed.size > 0);
+  const before = structuredClone(cache);
+  const changed = { nodes: graph.nodes.map(n => ({ ...n, upload_bytes: n.upload_bytes + 123 })),
+    edges: graph.edges.map(e => ({ ...e, latency_ms: 42, download_rate_bps: 12345 })) };
+  const nextCache = forkTopologyPlacement(cache);
+  const referenceCache = forkTopologyPlacement(cache);
+  referenceCache.packedGrids?.clear();
+  const next = computeTopologyLayout(changed, { ...options, placementCache: nextCache });
+  assert.deepEqual(next, computeTopologyLayout(changed, { ...options, placementCache: referenceCache }));
+  assert.deepEqual(cache, before, "a speculative layout leaves its committed placement intact");
+  assert.ok([...nextCache.packedGrids!].some(([id, grid]) => grid.cells === packed.get(id)?.cells && grid.cells.length > 1));
+  assert.equal(next.nodeById.get(hub.id)!.node.upload_bytes, hub.upload_bytes + 123);
+  assert.equal(next.logicalEdges[0]!.edge.latency_ms, 42);
+  assert.equal(next.logicalEdges[0]!.edge.download_rate_bps, 12345);
+  assert.equal(first.logicalEdges[0]!.edge.latency_ms, undefined);
+  const withPorts = { ...changed, nodes: changed.nodes.map(n => n.column === "destination"
+    ? { ...n, ports: [{ protocol: "tcp" as const, port: 443, flows: 12 }] } : n) };
+  const reference = forkTopologyPlacement(nextCache);
+  reference.packedGrids?.clear();
+  assert.deepEqual(computeTopologyLayout(withPorts, { ...options, placementCache: forkTopologyPlacement(nextCache) }),
+    computeTopologyLayout(withPorts, { ...options, placementCache: reference }));
+});
+
+it("rearms canvas density changes at the new monitor resolution and releases the last listener", () => {
+  const queries: string[] = [];
+  const subscriptions: EventTarget[] = [];
+  const view = { devicePixelRatio: 1, matchMedia(query: string) {
+    queries.push(query);
+    const target = new EventTarget();
+    subscriptions.push(target);
+    return target;
+  } };
+  let redraws = 0;
+  const stop = watchTopologyPixelRatio(view, () => redraws++);
+  view.devicePixelRatio = 2;
+  subscriptions.at(-1)!.dispatchEvent(new Event("change"));
+  view.devicePixelRatio = 1.5;
+  subscriptions.at(-1)!.dispatchEvent(new Event("change"));
+  stop();
+  subscriptions.at(-1)!.dispatchEvent(new Event("change"));
+  assert.deepEqual(queries, ["(resolution: 1dppx)", "(resolution: 2dppx)", "(resolution: 1.5dppx)"]);
+  assert.equal(redraws, 2);
 });

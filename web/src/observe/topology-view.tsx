@@ -30,7 +30,7 @@ import { createDeviceAddressMatcher, deviceIdentityKey, filterKey, mergeFilterPa
 import { FlowsView, type TrafficLogMode, type TrafficLogSelectionScope } from "./flows-view.tsx";
 import { matchesL7Exchange } from "./inspect-helpers.ts";
 import { useObserveSelector } from "./store.ts";
-import type { TopologyPlacementCache } from "./topology-placement.ts";
+import { forkTopologyPlacement, type TopologyPlacementCache } from "./topology-placement.ts";
 import { hasActiveBlockedFlows } from "./topology-pulses.ts";
 import { TopologyCanvas } from "./topology-canvas.tsx";
 import {
@@ -38,7 +38,6 @@ import {
   TOPOLOGY_COLUMNS,
   TOPOLOGY_GRACE_TTL_MS,
   classifyEdgeVisualStyle,
-  clearTopologyGraceCache,
   collectDnatBadgesFromFlows,
   prepareTopologyLayout,
   computeViewportItemBudget,
@@ -685,16 +684,13 @@ export default function TopologyView({
   const graceResetKey = `${currentFilterKey}|${state.liveWindow}`;
   const prevGraceResetKeyRef = useRef(graceResetKey);
   const staleTopologyAtResetRef = useRef<typeof state.topology>(null);
-  if (prevGraceResetKeyRef.current !== graceResetKey) {
+  const graceReset = prevGraceResetKeyRef.current !== graceResetKey;
+  const staleTopology = graceReset ? state.topology : staleTopologyAtResetRef.current;
+  const canUseGraceCache = canvasActive && state.topology !== null && state.topology !== staleTopology;
+  useLayoutEffect(() => {
     prevGraceResetKeyRef.current = graceResetKey;
-    staleTopologyAtResetRef.current = state.topology;
-    clearTopologyGraceCache(graceCacheRef.current);
-  } else if (staleTopologyAtResetRef.current && state.topology !== staleTopologyAtResetRef.current) {
-    staleTopologyAtResetRef.current = null;
-  }
-
-  const canUseGraceCache =
-    canvasActive && state.topology !== null && state.topology !== staleTopologyAtResetRef.current;
+    staleTopologyAtResetRef.current = state.topology === staleTopology ? staleTopology : null;
+  }, [graceResetKey, state.topology, staleTopology]);
 
   const TOPOLOGY_STREAM_COALESCE_MS = (state.topology?.nodes.length ?? 0) > 150 ? 1800 : 950;
   // Coalesce ONLY steady-state server `topology_update` ticks (~1Hz via startTransition) so
@@ -778,13 +774,18 @@ export default function TopologyView({
     isSteadyServerStream, TOPOLOGY_STREAM_COALESCE_MS]);
 
   const graceMerged = useMemo(() => {
+    const previous = graceCacheRef.current;
+    const cache = prevGraceResetKeyRef.current !== graceResetKey || (canvasActive && !committedRawTopology)
+      ? createTopologyGraceCache()
+      : canUseGraceCache ? {
+        nodes: new Map(previous.nodes), edges: new Map(previous.edges), contractedEdges: new Map(previous.contractedEdges),
+      } : previous;
     if (!canUseGraceCache) {
-      if (canvasActive && !committedRawTopology) clearTopologyGraceCache(graceCacheRef.current);
-      return { topology: committedRawTopology, nextExpiryMs: null, coolingNodeIds: new Set<string>() };
+      return { cache, topology: committedRawTopology, nextExpiryMs: null, coolingNodeIds: new Set<string>() };
     }
-    return mergeTopologyWithGraceCache(graceCacheRef.current, committedRawTopology, Date.now(), TOPOLOGY_GRACE_TTL_MS);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return { cache, ...mergeTopologyWithGraceCache(cache, committedRawTopology, Date.now(), TOPOLOGY_GRACE_TTL_MS) };
   }, [canUseGraceCache, committedRawTopology, graceResetKey, graceTick, canvasActive]);
+  useLayoutEffect(() => { graceCacheRef.current = graceMerged.cache; }, [graceMerged]);
   const coolingNodeIds = graceMerged.coolingNodeIds;
   const { topology: effectiveTopology, foldedDevices, hiddenTraffic } = useMemo(() =>
     foldQuietLanSources(graceMerged.topology, canUseGraceCache && showDirectory ? directory.devices : undefined, coolingNodeIds),
@@ -844,11 +845,15 @@ export default function TopologyView({
   }, [hoveredFlowId, state.flows]);
 
   const projectionCache = useRef<FlowProjectionCache>({});
-  const projection = useMemo(() => {
+  const projected = useMemo(() => {
     const canPreviewHover = !selectedNodeIds.size && !selectedEdgeIds.size && !selectedTrunkIds.size;
     const targets = selectedFlows.length ? selectedFlows : canPreviewHover && hoveredFlow ? [hoveredFlow] : NO_SELECTED_FLOWS;
-    return projectFlowPaths(effectiveTopology ?? null, canvasActive ? targets : NO_SELECTED_FLOWS, state.liveWindow, !selectedFlows.length, projectionCache.current);
+    const cache = { ...projectionCache.current };
+    const projection = projectFlowPaths(effectiveTopology ?? null, canvasActive ? targets : NO_SELECTED_FLOWS, state.liveWindow, !selectedFlows.length, cache);
+    return { cache, projection };
   }, [effectiveTopology, canvasActive, selectedFlows, selectedNodeIds, selectedEdgeIds, selectedTrunkIds, hoveredFlow, state.liveWindow]);
+  useLayoutEffect(() => { projectionCache.current = projected.cache; }, [projected]);
+  const { projection } = projected;
   const pinnedNodeIds = useMemo(() =>
     new Set([...projection.pinned, ...selectedNodeIds, ...devicePinnedNodeIds]),
     [devicePinnedNodeIds, selectedNodeIds, projection.pinned],
@@ -891,38 +896,24 @@ export default function TopologyView({
     [showPolicy, destGroupBy, hideInbound, currentFilterKey, state.liveWindow, layoutBaseline, limitsSignature, expandedColumns],
   );
   const prevOrderResetKeyRef = useRef(orderResetKey);
-  if (prevOrderResetKeyRef.current !== orderResetKey) {
-    prevOrderResetKeyRef.current = orderResetKey;
-    stickyColumnOrderRef.current = {};
-    placementCacheRef.current = {};
-    geometryCacheRef.current = {};
-  }
-
-  useEffect(() => {
-    if (!canvasActive) {
-      geometryCacheRef.current = {};
-    }
-  }, [canvasActive]);
-
   const temporaryLayout = useRef<{
     resetKey: string; order: Partial<Record<TopologyColumn, string[]>>; placement: TopologyPlacementCache;
   } | null>(null);
   const lastLayout = useRef<TopologyLayout | null>(null);
-  const { layout, layoutForDrag } = useMemo(() => {
+  const planned = useMemo(() => {
     // The log resolves selected nodes, edges and trunks against the last visible layout.
     if (!canvasActive && lastLayout.current) {
       const layout = lastLayout.current;
-      return { layout, layoutForDrag: () => layout };
+      return { layout, layoutForDrag: () => layout, caches: null };
     }
     // Inspecting retained traffic may introduce an entire missing branch.
     // Its temporary positions and ordering belong to this preview alone.
-    if (!projection.pinned.size) temporaryLayout.current = null;
-    else if (temporaryLayout.current?.resetKey !== orderResetKey) {
-      temporaryLayout.current = { resetKey: orderResetKey,
-        order: stickyColumnOrderRef.current, placement: { ...placementCacheRef.current } };
-    }
-    const temporary = temporaryLayout.current;
-    const order = temporary?.order ?? stickyColumnOrderRef.current;
+    const reset = prevOrderResetKeyRef.current !== orderResetKey;
+    const preview = projection.pinned.size > 0;
+    const previousPreview = preview && temporaryLayout.current?.resetKey === orderResetKey ? temporaryLayout.current : null;
+    const order = previousPreview?.order ?? (reset ? {} : stickyColumnOrderRef.current);
+    const placement = forkTopologyPlacement(previousPreview?.placement ?? (reset ? {} : placementCacheRef.current));
+    const geometry = reset ? {} : { ...geometryCacheRef.current };
     const place = prepareTopologyLayout(projection.topology, {
       showPolicy,
       destGroupBy,
@@ -939,13 +930,13 @@ export default function TopologyView({
       pinnedNodeIds,
       coolingNodeIds,
       frozenColumnOrder: order,
-      placementCache: temporary?.placement ?? placementCacheRef.current,
+      placementCache: placement,
       anchorNodeIds: layoutAnchorsRef.current,
-      geometryCache: geometryCacheRef.current,
+      geometryCache: geometry,
     });
     const computed = place(manualPositions);
+    const nextOrder: Partial<Record<TopologyColumn, string[]>> = {};
     if (computed.nodes.length > 0) {
-      const nextOrder: Partial<Record<TopologyColumn, string[]>> = {};
       for (const col of computed.activeColumns) {
         const visibleIds = computed.nodes
           .filter(item => item.node.column === col && item.node.kind !== "collapsed")
@@ -958,13 +949,9 @@ export default function TopologyView({
         const merged = [...prevIds, ...appended];
         if (merged.length > 0) nextOrder[col] = merged;
       }
-      if (temporary) temporary.order = nextOrder;
-      else stickyColumnOrderRef.current = nextOrder;
-    } else if (!temporary) {
-      stickyColumnOrderRef.current = {};
     }
-    lastLayout.current = computed;
     return {
+      caches: { reset, preview, order: nextOrder, placement, geometry },
       layout: computed,
       layoutForDrag: (positions: ReadonlyMap<string, Point2D>) =>
         place(manualPositions.size ? new Map([...manualPositions, ...positions]) : positions, layoutAnchorsRef.current),
@@ -988,6 +975,29 @@ export default function TopologyView({
     coolingNodeIds,
     manualPositions,
   ]);
+
+  const { layout, layoutForDrag } = planned;
+  useLayoutEffect(() => {
+    const caches = planned.caches;
+    if (!caches) {
+      geometryCacheRef.current = {};
+      return;
+    }
+    prevOrderResetKeyRef.current = orderResetKey;
+    lastLayout.current = planned.layout;
+    geometryCacheRef.current = caches.geometry;
+    if (caches.preview) {
+      temporaryLayout.current = { resetKey: orderResetKey, order: caches.order, placement: caches.placement };
+      if (caches.reset) {
+        stickyColumnOrderRef.current = {};
+        placementCacheRef.current = {};
+      }
+    } else {
+      temporaryLayout.current = null;
+      stickyColumnOrderRef.current = caches.order;
+      placementCacheRef.current = caches.placement;
+    }
+  }, [planned, orderResetKey]);
 
   // Wait for a panel transition, window resize or wheel gesture to settle.
   // Repack on zoom-out only if the graph has a hidden tail and would occupy
@@ -1033,19 +1043,16 @@ export default function TopologyView({
     hoveredFlowId !== null ||
     hoveredNode !== null;
   const needsPaths = canvasActive || (active && hasActiveCorrelation);
-  const pathRecordsRef = useRef(filteredFlows);
-  pathRecordsRef.current = filteredFlows;
   const lastPathIndex = useRef<ReturnType<typeof indexVisibleFlowPaths> | undefined>(undefined);
   // While idle (no active selection/hover), only refresh pathIndex when `layout` updates (1Hz coalesced)
   // instead of scanning 2,000 flows on every 250ms flow_batch tick; recompute immediately on interaction.
   const pathFlowDep = hasActiveCorrelation ? filteredFlows : committedRawTopology;
   const pathIndex = useMemo(() => {
-    const records = needsPaths ? pathRecordsRef.current : NO_SELECTED_FLOWS;
-    const next = indexVisibleFlowPaths(layout, records, lastPathIndex.current);
-    lastPathIndex.current = next;
-    return next;
+    return indexVisibleFlowPaths(layout, needsPaths ? filteredFlows : NO_SELECTED_FLOWS, lastPathIndex.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout, needsPaths, pathFlowDep]);
+
+  useLayoutEffect(() => { lastPathIndex.current = pathIndex; }, [pathIndex]);
 
   // The log and Inspector use the actual route of each record. A field filter
   // such as dest_ip could also match flows represented by distinct domain cards.

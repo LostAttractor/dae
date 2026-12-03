@@ -110,10 +110,26 @@ export function positionTopologyGrid(
 
   // Mathematical Zero-Overlap Guarantee: >= 14px vertical/horizontal clearance between ANY two non-dragged cards!
   // Anchor preserved existing nodes so newly arriving SSE nodes slot cleanly around them without shifting existing cards.
-  const preservedIdSet = options.preservePositions?.size
-    ? new Set<string>(options.preservePositions.keys())
-    : undefined;
-  enforceZeroCardOverlap(layoutNodes, cardsTopY, MIN_CARD_CLEARANCE, preservedIdSet);
+  const geometry = !manualPositions?.size && !options.preservePositions?.size && !dragAnchors ? options.geometryCache : undefined;
+  const separated = geometry?.separated;
+  if (separated?.top === cardsTopY && separated.boxes.length === layoutNodes.length && gridCards.every((card, i) => {
+    const box = separated.boxes[i]!;
+    return box.id === card.node.id && box.x === card.x && box.y === card.y && box.width === card.width && box.height === card.height;
+  })) {
+    // Collision resolution depends only on the ordered automatic card bounds.
+    // Keep fresh nodes and ports in the result as live counters change.
+    for (const [i, card] of layoutNodes.entries()) {
+      card.x = separated.boxes[i]!.placedX;
+      card.y = separated.boxes[i]!.placedY;
+    }
+  } else {
+    const preserved = options.preservePositions?.size ? new Set(options.preservePositions.keys()) : undefined;
+    enforceZeroCardOverlap(layoutNodes, cardsTopY, MIN_CARD_CLEARANCE, preserved);
+    if (geometry) geometry.separated = { top: cardsTopY, boxes: gridCards.map((card, i) => ({
+      id: card.node.id, x: card.x, y: card.y, width: card.width, height: card.height,
+      placedX: layoutNodes[i]!.x, placedY: layoutNodes[i]!.y,
+    })) };
+  }
 
   let { groups, groupById } = measureGroupFrames(framePlans, nodeById);
   const placement = options.placementCache;
@@ -606,7 +622,7 @@ export function positionTopologyGrid(
   };
   const hashMixNum = (h: number, n: number): number => Math.imul(h ^ (n | 0), 16777619);
 
-  const cache = options.geometryCache;
+  const cache = dragAnchors && options.geometryCache ? { ...options.geometryCache } : options.geometryCache;
   let obstacles: string | undefined;
   if (cache) {
     let h1 = 2166136261;

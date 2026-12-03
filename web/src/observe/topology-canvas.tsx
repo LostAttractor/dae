@@ -1,3 +1,4 @@
+import { useCommittedRef } from "./topology-canvas-state.ts";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import {
@@ -381,11 +382,10 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     }
     cardTransformRef.current = cullCards ? cardTransform : null;
   }, [cardTransform, cullCards]);
-  const committedTransformRef = useRef<Transform>(transform);
-  committedTransformRef.current = transform;
-  if (!gestureActiveRef.current) {
-    transformRef.current = transform;
-  }
+  const committedTransformRef = useCommittedRef(transform);
+  useLayoutEffect(() => {
+    if (!gestureActiveRef.current) transformRef.current = transform;
+  }, [transform]);
 
   const applyGpuGestureTransform = useCallback((next: Transform) => {
     transformRef.current = next;
@@ -437,15 +437,11 @@ export const TopologyCanvas = memo(function TopologyCanvas({
   const lastDestGroupByRef = useRef(layout.destGroupBy);
   const lastFitViewportRef = useRef(size);
 
-  const activeRef = useRef(active);
-  activeRef.current = active;
-  const sizeRef = useRef(size);
-  sizeRef.current = size;
-  const layoutBoundsRef = useRef(layout.bounds);
-  layoutBoundsRef.current = layout.bounds;
+  const activeRef = useCommittedRef(active);
+  const sizeRef = useCommittedRef(size);
+  const layoutBoundsRef = useCommittedRef(layout.bounds);
   const pointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const hoverTargetRef = useRef<HoverTarget | null>(null);
-  hoverTargetRef.current = hoverTarget;
+  const hoverTargetRef = useCommittedRef(hoverTarget);
   const hoverClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelHoverClear = useCallback(() => {
@@ -482,14 +478,10 @@ export const TopologyCanvas = memo(function TopologyCanvas({
   );
 
   const lastReportedHoverNodeIdRef = useRef<string | null>(null);
-  const onViewportResizeRef = useRef(onViewportResize);
-  onViewportResizeRef.current = onViewportResize;
-  const onZoomScaleChangeRef = useRef(onZoomScaleChange);
-  onZoomScaleChangeRef.current = onZoomScaleChange;
-  const onHoverNodeChangeRef = useRef(onHoverNodeChange);
-  onHoverNodeChangeRef.current = onHoverNodeChange;
-  const onPointerActiveChangeRef = useRef(onPointerActiveChange);
-  onPointerActiveChangeRef.current = onPointerActiveChange;
+  const onViewportResizeRef = useCommittedRef(onViewportResize);
+  const onZoomScaleChangeRef = useCommittedRef(onZoomScaleChange);
+  const onHoverNodeChangeRef = useCommittedRef(onHoverNodeChange);
+  const onPointerActiveChangeRef = useCommittedRef(onPointerActiveChange);
 
   const touches = useRef(new Map<number, Point2D>());
   const panDragRef = useRef<{
@@ -626,7 +618,9 @@ export const TopologyCanvas = memo(function TopologyCanvas({
   );
 
   const minZoomRef = useRef(MIN_SCALE);
-  minZoomRef.current = Math.min(MIN_SCALE, defaultFitTransform.scale);
+  useLayoutEffect(() => {
+    minZoomRef.current = Math.min(MIN_SCALE, defaultFitTransform.scale);
+  }, [defaultFitTransform.scale]);
 
   const stopCamera = useCallback(() => {
     commitGpuGestureTransform();
@@ -1700,7 +1694,7 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     );
   }, [active, cancelItemDrag, positionContextMenu]);
 
-  const itemKeyHandlersRef = useRef({
+  const itemKeyHandlersRef = useCommittedRef({
     onToggleExpandColumn,
     positionContextMenu,
     onDoubleClickNode,
@@ -1710,16 +1704,6 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     onDoubleClickTrunk,
     onSelectTrunk,
   });
-  itemKeyHandlersRef.current = {
-    onToggleExpandColumn,
-    positionContextMenu,
-    onDoubleClickNode,
-    onSelectNode,
-    onDoubleClickEdge,
-    onSelectEdge,
-    onDoubleClickTrunk,
-    onSelectTrunk,
-  };
 
   const handleItemKey = useCallback((event: ReactKeyboardEvent, target: ContextMenuState["target"]) => {
     const context = event.key === "ContextMenu" || (event.shiftKey && event.key === "F10");
@@ -2222,8 +2206,10 @@ export const TopologyCanvas = memo(function TopologyCanvas({
     isDark,
     palette,
   ]);
-  hitTestNodesRef.current = hitTestNodes;
-  hasProxyCardsRef.current = sceneVisible && cardProxies.length > 0;
+  useLayoutEffect(() => {
+    hitTestNodesRef.current = hitTestNodes;
+    hasProxyCardsRef.current = sceneVisible && cardProxies.length > 0;
+  }, [hitTestNodes, sceneVisible, cardProxies.length]);
 
   // Paint the dense overview at its displayed size. Rich cards retain their full-size layout when fitted.
   const shrinkCards = transform.scale < 1 && !isCanvasOverview;

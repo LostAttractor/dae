@@ -550,10 +550,9 @@ export function projectFlowPaths(
     const sameSnapshot = previous.snapshot === snapshot && previous.passiveHover === passiveHover;
     if (sameSnapshot && previous.result.topology === snapshot) return previous.result;
 
-    // These aggregates are private to the cache. Published synthetic hops are
-    // copied below so a subsequent sample cannot mutate a rendered snapshot.
-    paths = previous.paths;
-    let changed = false;
+    // A render may be abandoned after this call. Copy only changed aggregates
+    // and reconnect all rows that share them before publishing the next cache.
+    const updated = new Map<TopologyNode | TopologyEdge, TopologyNode | TopologyEdge>();
     for (const flow of flows) {
       const row = previous.rows.get(flow.id)!;
       const old = row.flow;
@@ -561,17 +560,24 @@ export function projectFlowPaths(
       const up = flow.upload_bytes - old.upload_bytes, down = flow.download_bytes - old.download_bytes;
       const upRate = (flow.upload_rate_bps ?? 0) - (old.upload_rate_bps ?? 0);
       const downRate = (flow.download_rate_bps ?? 0) - (old.download_rate_bps ?? 0);
-      row.flow = flow;
       if (!up && !down && !upRate && !downRate) continue;
-      changed = true;
       for (const target of row.targets) {
-        target.upload_bytes += up;
-        target.download_bytes += down;
-        target.upload_rate_bps += upRate;
-        target.download_rate_bps += downRate;
+        let copy = updated.get(target);
+        if (!copy) { copy = { ...target }; updated.set(target, copy); }
+        copy.upload_bytes += up;
+        copy.download_bytes += down;
+        copy.upload_rate_bps += upRate;
+        copy.download_rate_bps += downRate;
       }
     }
-    if (sameSnapshot && !changed) return previous.result;
+    if (sameSnapshot && !updated.size) return previous.result;
+    paths = previous.paths;
+    if (updated.size) {
+      const latest = <T extends TopologyNode | TopologyEdge>(item: T): T => (updated.get(item) as T | undefined) ?? item;
+      paths = { ...paths, nodes: paths.nodes.map(latest), edges: paths.edges.map(latest),
+        contracted_edges: paths.contracted_edges?.map(latest) };
+      rows = new Map(flows.map(flow => [flow.id, { flow, targets: previous.rows.get(flow.id)!.targets.map(latest) }]));
+    }
   } else {
     rows = cache ? new Map() : undefined;
     paths = deriveTopologyFromFlows(flows, window, snapshot?.generation, rows);

@@ -1,3 +1,4 @@
+import { watchTopologyPixelRatio } from "./topology-canvas-state.ts";
 import { memo, useCallback, useLayoutEffect, useRef, type MutableRefObject, type RefObject } from "react";
 import {
   classifyEdgeVisualStyle,
@@ -487,7 +488,9 @@ export const TopologyEdgeCanvas = memo(function TopologyEdgeCanvas({
     canvas.addEventListener("contextrestored", restored);
     if (redrawRef) redrawRef.current = draw;
     draw(true);
+    const stopWatchingDensity = watchTopologyPixelRatio(window, () => draw(true));
     return () => {
+      stopWatchingDensity();
       if (redrawRef) redrawRef.current = null;
       canvas.removeEventListener("contextlost", lost);
       canvas.removeEventListener("contextrestored", restored);
