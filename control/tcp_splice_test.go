@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -178,7 +179,7 @@ func TestNativeTCPAbortAndResetWithBacklog(t *testing.T) {
 				route.Abort(cause)
 			}
 			err := waitTCPRelayTest(t, done)
-			if action == "reset" && (!errors.Is(err, syscall.ECONNRESET) || !strings.Contains(err.Error(), "TCP ")) {
+			if action == "reset" && !slices.ContainsFunc(netproxy.Failures(err), nativePeerReset) {
 				t.Fatalf("lost direction/errno: %v", err)
 			}
 			if action == "owner_close" || action == "policy" || action == "route" {
@@ -188,6 +189,21 @@ func TestNativeTCPAbortAndResetWithBacklog(t *testing.T) {
 			}
 		})
 	}
+}
+
+func nativePeerReset(f netproxy.Failure) bool {
+	if f.Layer != netproxy.LayerTCP || f.Scope != netproxy.ScopeOperation || f.Reason != netproxy.ReasonReset {
+		return false
+	}
+	direction, _, _ := strings.Cut(f.Cause.Error(), ":")
+	switch direction {
+	case "TCP upload":
+		// A write racing the peer reset can see EPIPE after the socket error is consumed.
+		return errors.Is(f.Cause, syscall.EPIPE) || errors.Is(f.Cause, syscall.ECONNRESET)
+	case "TCP download":
+		return errors.Is(f.Cause, syscall.ECONNRESET)
+	}
+	return false
 }
 
 func waitNativeCondition(t *testing.T, ready func() bool) {
