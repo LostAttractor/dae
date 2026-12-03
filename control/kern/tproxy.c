@@ -177,7 +177,7 @@ struct tuples {
 struct udp_routing_cache_key {
 	union ip6 sip;
 	__u16 sport;
-	__u16 padding;
+	__u16 padding[3];
 };
 
 enum source_origin {
