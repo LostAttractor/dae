@@ -140,7 +140,11 @@ func NewDialerSet(nodes []NodeDescriptor) (*DialerSet, error) {
 			if err != nil {
 				return nil, fmt.Errorf("apply options to node %q: %w", property.Name, err)
 			}
-			if filterHit(nodeInfo, filters) {
+			hit, err := filterHit(nodeInfo, filters)
+			if err != nil {
+				return nil, fmt.Errorf("apply options to node %d: %w", index+1, err)
+			}
+			if hit {
 				effectiveOptions.Overlay(rule.Options)
 			}
 		}

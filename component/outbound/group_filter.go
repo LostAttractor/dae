@@ -55,7 +55,7 @@ func (c *GroupCompiler) compileFilterStage(owner *groupDefinition, functions []*
 	return stage, nil
 }
 
-func pathFilterHit(path *PathSpec, filters []*compiledFilter) bool {
+func pathFilterHit(path *PathSpec, filters []*compiledFilter) (bool, error) {
 	for _, filter := range filters {
 		var value string
 		if filter.name == FilterInput_SubscriptionTag {
@@ -72,9 +72,9 @@ func pathFilterHit(path *PathSpec, filters []*compiledFilter) bool {
 			}
 			value = builder.String()
 		}
-		if !filter.matches(value) {
-			return false
+		if hit, err := filter.matches(value); err != nil || !hit {
+			return false, err
 		}
 	}
-	return true
+	return true, nil
 }
