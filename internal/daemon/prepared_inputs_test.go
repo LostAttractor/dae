@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/config"
@@ -23,6 +24,24 @@ import (
 	"github.com/daeuniverse/dae/internal/handoff"
 	log "github.com/sirupsen/logrus"
 )
+
+func TestReplacementPreparationRejectsInvalidKeylogFile(t *testing.T) {
+	level := log.GetLevel()
+	t.Cleanup(func() { log.SetLevel(level) })
+	dir := t.TempDir()
+	sink := filepath.Join(dir, "sslkeylog")
+	if err := os.Symlink(filepath.Join(dir, "elsewhere"), sink); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.dae")
+	input := fmt.Sprintf("global { log_level: info }\n observability { keylog { enabled: true\n file: '%s' } }\n routing { fallback: direct }", sink)
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareReplacementInputs(t.Context(), path, preflightRequest{}, nil); !errors.Is(err, keylog.ErrSymlinkPath) {
+		t.Fatalf("replacement preflight returned %v, want keylog symlink error", err)
+	}
+}
 
 func TestReplacementPreparationAppliesLogLevel(t *testing.T) {
 	standard := log.StandardLogger()

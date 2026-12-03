@@ -25,6 +25,9 @@ type preparedPlane struct {
 }
 
 func (a *application) refreshAPIRouting(ctx context.Context) error {
+	if a.managementAPI == nil {
+		return ctx.Err()
+	}
 	if err := a.plane.SetAPIInterfaces(a.managementAPI.InterfaceIndices(nil)); err != nil {
 		return err
 	}

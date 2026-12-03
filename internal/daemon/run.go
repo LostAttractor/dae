@@ -17,6 +17,7 @@ import (
 
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/filewatch"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/common/resource"
@@ -161,6 +162,11 @@ func Run(conf *config.Config, geoDirs []string, definitions map[string]plugin.De
 		geoDirs: geoDirs, geoIP: geoIP, operations: newOperations(), managementAPI: inheritedAPI,
 	}
 	app.metrics = newRuntimeMetricsHandler(datapath.DomainRegistryUsage, &app.pluginMetrics)
+	moon, err := datapath.PrepareMoon(config.Observability{}, conf.Observability, assets.NewLocationFinder(geoDirs))
+	if err != nil {
+		return err
+	}
+	moon.Commit()
 	if incoming != nil {
 		op := incoming.manifest.Operation
 		app.operations.records[op.ID] = &operationRecord{status: op, request: api.OperationRequest{Kind: "reload"}}

@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/daeuniverse/dae/common/fileio"
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/config"
@@ -49,6 +50,11 @@ func prepareReplacementInputs(ctx context.Context, path string, request prefligh
 	logger.SetLevel(conf.Global.LogLevel)
 	if !slices.Equal(conf.Global.LanInterface, request.LAN) || !slices.Equal(conf.Global.WanInterface, request.WAN) {
 		return nil, errors.New("interception interfaces changed; reload configuration before replacing the executable")
+	}
+	if conf.Observability.Enabled && conf.Observability.Keylog.File != "" {
+		if err := keylog.ValidateFilePath(conf.Observability.Keylog.File, conf.Observability.Keylog.Enabled); err != nil {
+			return nil, err
+		}
 	}
 	plugins, err := configurePlugins(conf, definitions)
 	if err != nil {

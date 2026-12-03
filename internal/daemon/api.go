@@ -56,12 +56,20 @@ func daemonAPIHandler(api *apiserver.Handler, enabled bool, testTargets ...netip
 func (a *application) apiHandler() *apiserver.Handler {
 	c, policy := a.plane, a.conf.API
 	options := apiserver.Options{
-		Status:    func() *api.StatusSnapshot { return c.StatusSnapshot(a.options.Version) },
-		Selectors: c, Probes: c, Devices: c, DeviceStatus: c.DeviceStatus,
-		ResolveClient: c.ResolveAPIClient, Diagnostics: c, Operations: a.operations,
+		Status:        func() *api.StatusSnapshot { return c.StatusSnapshot(a.options.Version) },
+		TrafficSeries: c.TrafficSeries,
+		Selectors:     c, Probes: c, Devices: c, DeviceStatus: c.DeviceStatus,
+		DeviceTrafficSeries: c.DeviceTrafficSeries,
+		ResolveClient:       c.ResolveAPIClient, Diagnostics: c, Operations: a.operations,
 		UserKey: policy.UserKey, AdminKey: policy.AdminKey,
 		AllowLANAnonymous: policy.AllowLANAnonymous, WebOrigins: policy.WebOrigins,
 		Certificates: a.certificates.Public(), Metrics: a.metrics, Pprof: policy.Pprof,
+		MoonEnabled: a.conf.Observability.Enabled,
+	}
+	if a.datapath != nil {
+		if hub := a.datapath.ObserveHub(); hub != nil {
+			options.Observe = hub
+		}
 	}
 	if host := c.MITMHost(); host != nil {
 		options.PluginActions = host
