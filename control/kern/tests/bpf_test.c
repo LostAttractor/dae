@@ -3965,23 +3965,23 @@ int testpktgen_inbound_syn_no_listener_probe(struct __sk_buff *skb)
 SEC("tc/setup/inbound_syn_no_listener_probe")
 int testsetup_inbound_syn_no_listener_probe(struct __sk_buff *skb)
 {
-	__u32 prev_flags = observe_flags;
 	__u8 online = DAEMON_ONLINE;
-	int ret = TCX_DROP;
 
 	observe_flags = OBSERVE_FLOW_EVENTS;
-	bpf_map_update_elem(&exited_map, &zero_key, &online, BPF_ANY);
+	if (bpf_map_update_elem(&exited_map, &zero_key, &online, BPF_ANY))
+		return TCX_DROP;
+	bpf_tail_call(skb, &entry_call_map, 2);
+	return TCX_DROP;
+}
 
+SEC("tc/check/inbound_syn_no_listener_probe")
+int testcheck_inbound_syn_no_listener_probe(struct __sk_buff *skb)
+{
 	struct inbound_probe_key pkey = {
 		.ifindex = skb->ifindex,
 		.l4proto = IPPROTO_TCP,
 		.reason = INBOUND_PROBE_NO_LOCAL_LISTENER,
 	};
-	bpf_map_delete_elem(&inbound_probe_stats, &pkey);
-
-	if (tproxy_wan_ingress_l2(skb) != TCX_NEXT)
-		goto out;
-
 	struct tuples_key rev = {
 		.l4proto = IPPROTO_TCP,
 		.sport = bpf_htons(2222),
@@ -3994,22 +3994,12 @@ int testsetup_inbound_syn_no_listener_probe(struct __sk_buff *skb)
 
 	if (bpf_map_lookup_elem(&inbound_tcp_pending_map, &rev) ||
 	    bpf_map_lookup_elem(&inbound_tcp_flow_map, &rev))
-		goto out;
+		return TCX_DROP;
 
 	struct inbound_probe_value *pval = bpf_map_lookup_elem(&inbound_probe_stats, &pkey);
 
 	if (!pval || pval->packets != 1 || !pval->bytes)
-		goto out;
-	ret = TCX_NEXT;
-out:
-	bpf_map_delete_elem(&inbound_probe_stats, &pkey);
-	observe_flags = prev_flags;
-	return ret;
-}
-
-SEC("tc/check/inbound_syn_no_listener_probe")
-int testcheck_inbound_syn_no_listener_probe(struct __sk_buff *skb)
-{
+		return TCX_DROP;
 	return check_status_code(skb, TCX_NEXT);
 }
 
