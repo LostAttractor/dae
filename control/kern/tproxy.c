@@ -1018,10 +1018,18 @@ parse_transport(const struct __sk_buff *skb, __u32 link_h_len,
 #include "kernel_events.h"
 #include "route_debug.h"
 
+struct ingress_headers {
+	struct ethhdr ethh;
+	struct l3_hdr l3h;
+	struct l4_hdr l4h;
+};
+
 /* Reuse per-CPU ingress storage for pointer-free routing input and state,
  * leaving stack space for predicate lookups and independently verified actions.
  */
 struct ingress_scratch {
+	/* bpf2go cannot expose the unions in the kernel header types. */
+	__u64 pkt_buf[(sizeof(struct ingress_headers) + 7) / 8];
 	struct tuples tuples;
 	struct udp_routing_scratch route;
 	struct dns_handoff dns;
@@ -1748,9 +1756,9 @@ tcp_packet_action(struct __sk_buff *skb, struct tuples_key *key,
 	return stopping() ? -1 : TCP_PACKET_NATIVE;
 }
 
-static __always_inline int publish_handoff(struct tuples_key *key,
-					   const struct routing_result *result,
-					   const struct pid_pname *pid_pname, __be32 syn_seq)
+/* Keep the 64-byte handoff value off the classifier stack. */
+static __noinline int publish_handoff(struct tuples_key *key, const struct routing_result *result,
+				      const struct pid_pname *pid_pname, __be32 syn_seq)
 {
 	struct routing_handoff handoff = {
 		.result = *result,
@@ -1821,8 +1829,8 @@ static __always_inline void fill_route_metadata(struct routing_result *result,
 }
 
 static __always_inline int do_tproxy_first_fragment(
-	struct __sk_buff *skb, bool is_wan, struct ethhdr *ethh,
-	struct l3_hdr *l3h, struct l4_hdr *l4h, __u8 l4proto,
+	struct __sk_buff *skb, struct ingress_scratch *scratch, bool is_wan,
+	struct ethhdr *ethh, struct l4_hdr *l4h, __u8 l4proto,
 	__u32 payload_offset, __u32 packet_end, int parse_ret)
 {
 	__u32 generation = routing_generation;
@@ -1834,10 +1842,6 @@ static __always_inline int do_tproxy_first_fragment(
 		return l4proto && !is_extension_header(l4proto) ? TCX_NEXT : TCX_DROP;
 	}
 	if (parse_ret)
-		return TCX_DROP;
-	struct ingress_scratch *scratch = bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
-
-	if (!scratch)
 		return TCX_DROP;
 	struct tuples *tuples = &scratch->tuples;
 	__u8 original_outbound = OUTBOUND_DIRECT;
@@ -2033,8 +2037,8 @@ static __noinline void observe_direct_domain(const void *ip)
 
 // Routing and redirect the packet back.
 static __always_inline int do_tproxy_unfragmented(
-	struct __sk_buff *skb, bool is_wan, u32 link_h_len, bool mac_in_headroom,
-	struct ethhdr *ethh, struct l3_hdr *l3h, struct l4_hdr *l4h,
+	struct __sk_buff *skb, struct ingress_scratch *scratch, bool is_wan,
+	u32 link_h_len, bool mac_in_headroom, struct ethhdr *ethh, struct l4_hdr *l4h,
 	__u8 l4proto, __u32 offset, __u32 packet_end, int parse_ret)
 {
 	__u32 generation = routing_generation;
@@ -2044,10 +2048,6 @@ static __always_inline int do_tproxy_unfragmented(
 	if (l4proto == IPPROTO_ICMPV6)
 		return TCX_NEXT;
 
-	struct ingress_scratch *scratch = bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
-
-	if (!scratch)
-		return TCX_DROP;
 	struct tuples *tuples = &scratch->tuples;
 
 	// Preserve these scalars before helpers can invalidate the verifier's skb knowledge.
@@ -2317,25 +2317,27 @@ static __always_inline bool ingress_mac_in_headroom(struct __sk_buff *ctx)
 static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan,
 				     u32 link_h_len)
 {
-	struct ethhdr ethh;
-	struct l3_hdr l3h;
-	struct l4_hdr l4h;
+	struct ingress_scratch *scratch = bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
+
+	if (!scratch)
+		return TCX_DROP;
+	struct ingress_headers *pkt = (void *)scratch->pkt_buf;
 	__u8 l4proto;
 	__u32 offset = 0;
 	__u32 packet_end;
 	enum fragment_state fragment_state;
 	bool mac_in_headroom = !is_wan && link_h_len && ingress_mac_in_headroom(skb);
-	int ret = parse_transport(skb, mac_in_headroom ? 0 : link_h_len, &ethh, &l3h, &l4h,
-				  &l4proto, &offset, &packet_end,
-				  &fragment_state);
+	int ret = parse_transport(skb, mac_in_headroom ? 0 : link_h_len,
+				  &pkt->ethh, &pkt->l3h, &pkt->l4h, &l4proto,
+				  &offset, &packet_end, &fragment_state);
 
 	if (ret < 0)
 		return TCX_DROP;
 	if (mac_in_headroom &&
-	    bpf_skb_load_bytes_relative(skb, 0, &ethh, sizeof(ethh), BPF_HDR_START_MAC))
+	    bpf_skb_load_bytes_relative(skb, 0, &pkt->ethh, sizeof(pkt->ethh), BPF_HDR_START_MAC))
 		return TCX_DROP;
 	if (fragment_state != FRAGMENT_NONE) {
-		struct device_route_state *device = device_route(ethh.h_source);
+		struct device_route_state *device = device_route(pkt->ethh.h_source);
 
 		if (device && device->updating)
 			return TCX_DROP;
@@ -2345,28 +2347,24 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan,
 	__u64 *gate = NULL;
 	bool tcp = !ret && l4proto == IPPROTO_TCP;
 
-	if (tcp && l4h.tcph.syn &&
-	    (l4h.tcph.rst || l4h.tcph.fin))
+	if (tcp && pkt->l4h.tcph.syn &&
+	    (pkt->l4h.tcph.rst || pkt->l4h.tcph.fin))
 		return TCX_DROP;
 	if (tcp || (!ret && l4proto == IPPROTO_UDP)) {
-		struct ingress_scratch *scratch =
-			bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
-
-		if (!scratch)
-			return TCX_DROP;
-		get_tuples(skb, &scratch->tuples, &l3h, &l4h, l4proto);
-		if (tcp && (l4h.tcph.syn || l4h.tcph.rst)) {
+		get_tuples(skb, &scratch->tuples, &pkt->l3h, &pkt->l4h, l4proto);
+		if (tcp && (pkt->l4h.tcph.syn || pkt->l4h.tcph.rst)) {
 			gate = tcp_handshake_gate(&scratch->tuples.five);
 			if (!gate)
 				return TCX_DROP;
 		}
 	}
 	if (fragment_state == FRAGMENT_FIRST)
-		ret = do_tproxy_first_fragment(skb, is_wan, &ethh, &l3h,
-					       &l4h, l4proto, offset, packet_end, ret);
+		ret = do_tproxy_first_fragment(skb, scratch, is_wan, &pkt->ethh,
+					       &pkt->l4h, l4proto, offset, packet_end, ret);
 	else
-		ret = do_tproxy_unfragmented(skb, is_wan, link_h_len, mac_in_headroom,
-					     &ethh, &l3h, &l4h, l4proto, offset, packet_end, ret);
+		ret = do_tproxy_unfragmented(skb, scratch, is_wan, link_h_len, mac_in_headroom,
+					     &pkt->ethh, &pkt->l4h, l4proto,
+					     offset, packet_end, ret);
 	if (gate)
 		tcp_handshake_release(gate);
 	return ret;
