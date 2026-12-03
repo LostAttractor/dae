@@ -1,17 +1,20 @@
 package juicity
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
 	"github.com/daeuniverse/dae/pkg/outbound/ciphers"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
+	"github.com/daeuniverse/dae/pkg/outbound/protocol/infra/socks"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/tuic"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/tuic/common"
 	"github.com/daeuniverse/quic-go"
@@ -36,6 +39,20 @@ type UnderlayAuth struct {
 	Psk      []byte
 	Metadata *Metadata
 	lease    *netproxy.Lease
+}
+
+func (a *UnderlayAuth) writeFrame(buf *bytes.Buffer, w io.Writer) error {
+	// Reserve the largest encoded address before copying secrets so growth cannot leave another copy.
+	buf.Grow(len(a.IV) + len(a.Psk) + socks.MaxAddrLen)
+	buf.Write(a.IV)
+	buf.Write(a.Psk)
+	err := a.Metadata.appendTo(buf)
+	defer clear(buf.Bytes()) // WriteTo consumes the slice, including on a partial write.
+	if err != nil {
+		return err
+	}
+	_, err = buf.WriteTo(w)
+	return err
 }
 
 type ClientOption struct {
@@ -138,12 +155,7 @@ func (t *clientImpl) sendAuthentication(uniStream *quic.SendStream) error {
 		case auth = <-t.UnderlayAuth:
 		}
 		buf := pool.GetBytesBuffer()
-		buf.Write(auth.IV)
-		buf.Write(auth.Psk)
-		err := auth.Metadata.appendTo(buf)
-		if err == nil {
-			_, err = buf.WriteTo(uniStream)
-		}
+		err := auth.writeFrame(buf, uniStream)
 		pool.PutBytesBuffer(buf)
 		if err != nil {
 			return err

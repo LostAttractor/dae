@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -14,6 +15,31 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/tuic/common"
 	"github.com/daeuniverse/quic-go"
 )
+
+type interruptedAuthWriter struct{}
+
+func (interruptedAuthWriter) Write(p []byte) (int, error) { return len(p) / 2, io.ErrClosedPipe }
+
+func TestUnderlayAuthClearsScratch(t *testing.T) {
+	auth := &UnderlayAuth{
+		IV: bytes.Repeat([]byte{1}, 32), Psk: bytes.Repeat([]byte{2}, 32),
+		Metadata: &Metadata{Metadata: protocol.Metadata{Type: protocol.MetadataTypeDomain, Hostname: "example.test", Port: 53}},
+	}
+	for _, wantErr := range []error{nil, io.ErrClosedPipe} {
+		var buf bytes.Buffer
+		w := io.Discard
+		if wantErr != nil {
+			w = interruptedAuthWriter{}
+		}
+		if err := auth.writeFrame(&buf, w); !errors.Is(err, wantErr) {
+			t.Fatalf("write error %v, want %v", err, wantErr)
+		}
+		buf.Reset()
+		if !bytes.Equal(buf.AvailableBuffer()[:buf.Cap()], make([]byte, buf.Cap())) {
+			t.Fatal("authentication scratch contains data after write")
+		}
+	}
+}
 
 func TestAuthenticationContinuesAfterConnectWithoutStreamCapacity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
