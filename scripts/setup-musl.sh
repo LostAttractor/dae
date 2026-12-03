@@ -92,6 +92,8 @@ else
         [[ $arch != mipsle ]] || flags+=(-latomic)
     fi
 fi
+# cgo hashes unstripped objects, including header paths in their DWARF.
+flags+=("-ffile-prefix-map=$install=/usr/src/dae-musl")
 {
     printf '#!/usr/bin/env bash\nexec'
     printf ' %q' "${cc[@]}" "${flags[@]}"
