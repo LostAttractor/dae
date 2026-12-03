@@ -16,6 +16,8 @@ import (
 )
 
 type Body struct {
+	mutationSeq     uint64
+	mutation        string
 	reader          io.ReadCloser
 	budget          *membuffer.Budget
 	request         *Request
@@ -25,6 +27,13 @@ type Body struct {
 	closed          bool
 	setReadDeadline func(time.Time) error
 	observeSnapshot func(time.Duration)
+}
+
+// Mutation returns the revision and kind of the last successful body edit.
+func (b *Body) Mutation() (uint64, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.mutationSeq, b.mutation
 }
 
 func (b *Body) editable() error {
@@ -146,6 +155,8 @@ func (b *Body) Replace(view *membuffer.View) error {
 	}
 	b.reader = ownBody(next)
 	b.replaceMetadata(int64(len(view.Bytes())))
+	b.mutationSeq++
+	b.mutation = "replaced"
 	return nil
 }
 
@@ -176,6 +187,8 @@ func (b *Body) Transform(install func(io.ReadCloser) (io.ReadCloser, error)) err
 	input.active = true
 	b.reader = ownBody(&transformedBody{ReadCloser: output, body: b})
 	b.replaceMetadata(-1)
+	b.mutationSeq++
+	b.mutation = "transformed"
 	return nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/component/plugin"
 )
 
@@ -27,9 +28,17 @@ func bindUpstreamRequest(r *http.Request, scheme string, incoming plugin.Flow, o
 // retried. Successful plans stay fixed, but plannedTransport checks their
 // lifetime before every pool lookup, including after an unsuccessful dial.
 func (h *Host) connectionTransport(scheme string, flow plugin.Flow, planner UpstreamPlanner, packet bool) *plannedTransport {
+	return h.connectionTransportWithKeyLog(scheme, flow, planner, packet, keylog.ConnMeta{
+		Host: flow.Host,
+		Peer: flow.Destination.String(),
+	})
+}
+
+func (h *Host) connectionTransportWithKeyLog(scheme string, flow plugin.Flow, planner UpstreamPlanner, packet bool, meta keylog.ConnMeta) *plannedTransport {
 	var mu sync.Mutex
 	var original UpstreamPlan
-	transport := h.plannedTransport(planner, packet)
+	transport := h.plannedTransportWithKeyLog(planner, packet, meta)
+	transport.keylogFlowPort = flow.Port
 	// Cache only validated selections. Pool lookup checks their lifetime on
 	// every use, but need not revalidate an immutable plan's structure.
 	selectPlan := transport.plan

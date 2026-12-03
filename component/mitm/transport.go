@@ -5,6 +5,7 @@ package mitm
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -14,21 +15,28 @@ import (
 	"github.com/daeuniverse/quic-go/http3"
 )
 
-func (h *Host) upstreamTLSConfig(insecure bool) *tls.Config {
-	if h.options.UpstreamTLSConfig == nil {
-		if !insecure {
+func (h *Host) upstreamTLSConfig(insecure bool, keyWriter io.Writer) *tls.Config {
+	cfg := h.options.UpstreamTLSConfig.Clone()
+	if cfg == nil {
+		if !insecure && keyWriter == nil {
 			return nil
 		}
-		return &tls.Config{InsecureSkipVerify: true}
+		cfg = &tls.Config{}
 	}
-	cfg := h.options.UpstreamTLSConfig.Clone()
 	if insecure {
 		cfg.InsecureSkipVerify = true
+	}
+	if keyWriter != nil {
+		cfg.KeyLogWriter = keyWriter
 	}
 	return cfg
 }
 
 func (h *Host) httpTransport(dial DialContext, insecure bool) *http.Transport {
+	return h.httpTransportWithKeyLog(dial, insecure, nil)
+}
+
+func (h *Host) httpTransportWithKeyLog(dial DialContext, insecure bool, keyWriter io.Writer) *http.Transport {
 	if dial != nil {
 		connect := dial
 		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -48,17 +56,21 @@ func (h *Host) httpTransport(dial DialContext, insecure bool) *http.Transport {
 		IdleConnTimeout:        90 * time.Second,
 		MaxIdleConnsPerHost:    8,
 		MaxResponseHeaderBytes: 1 << 20,
-		TLSClientConfig:        h.upstreamTLSConfig(insecure),
+		TLSClientConfig:        h.upstreamTLSConfig(insecure, keyWriter),
 	}
 	return transport
 }
 
 func (h *Host) http3Transport(dial DialPacketContext, insecure bool) *http3Upstream {
+	return h.http3TransportWithKeyLog(dial, insecure, nil)
+}
+
+func (h *Host) http3TransportWithKeyLog(dial DialPacketContext, insecure bool, keyWriter io.Writer) *http3Upstream {
 	transport := &http3.Transport{
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 1 << 20,
 		IdleConnTimeout:        90 * time.Second,
-		TLSClientConfig:        h.upstreamTLSConfig(insecure),
+		TLSClientConfig:        h.upstreamTLSConfig(insecure, keyWriter),
 		QUICConfig: &quic.Config{
 			HandshakeIdleTimeout: 10 * time.Second,
 			MaxIdleTimeout:       90 * time.Second,

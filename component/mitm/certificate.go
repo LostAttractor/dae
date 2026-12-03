@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"fmt"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/component/plugin"
 	log "github.com/sirupsen/logrus"
 )
@@ -15,8 +16,50 @@ import (
 // independently authenticates that ingress (or an explicitly rewritten target)
 // when forwarding; selecting a local certificate has no network side effects.
 func (h *Host) interceptionTLSConfig(flow plugin.Flow) *tls.Config {
+	return h.interceptionTLSConfigForMeta(flow, keylog.ConnMeta{
+		Host: flow.Host,
+		Peer: flow.Source.String(),
+	})
+}
+
+func (h *Host) interceptionTLSConfigForMeta(flow plugin.Flow, meta keylog.ConnMeta) *tls.Config {
 	cfg := h.options.Authority.TLSConfig(flow.Host)
 	cfg.SessionTicketsDisabled = true
+	if h.options.KeyLog != nil {
+		if h.options.KeyLog.LegEnabled(keylog.LegMITMDownstream) {
+			cfg.KeyLogWriter = h.options.KeyLog.ConnWriter(keylog.LegMITMDownstream, meta)
+		}
+		// Listeners shared across multiple connections (e.g. HTTP/3) do not know
+		// ConnID until ConnContext runs. Use GetConfigForClient to bind each
+		// handshake's exact ConnID and observe runtime keylog toggles.
+		if meta.ConnID == "" {
+			base := cfg
+			cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				if !h.options.KeyLog.LegEnabled(keylog.LegMITMDownstream) {
+					if base.KeyLogWriter == nil {
+						return nil, nil
+					}
+					clone := base.Clone()
+					clone.GetConfigForClient = nil
+					clone.KeyLogWriter = nil
+					return clone, nil
+				}
+				connMeta := meta
+				if hello != nil {
+					if connID, _ := plugin.IDs(hello.Context()); connID != "" {
+						connMeta.ConnID = connID
+					}
+					if ingress, ok := IngressMetaFromContext(hello.Context()); ok && connMeta.FlowID == 0 {
+						connMeta.FlowID = ingress.FlowID
+					}
+				}
+				clone := base.Clone()
+				clone.GetConfigForClient = nil
+				clone.KeyLogWriter = h.options.KeyLog.ConnWriter(keylog.LegMITMDownstream, connMeta)
+				return clone, nil
+			}
+		}
+	}
 	selectCertificate := cfg.GetCertificate
 	cfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		cert, err := selectCertificate(hello)

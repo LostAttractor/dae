@@ -15,8 +15,10 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	localca "github.com/daeuniverse/dae/component/ca"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/pluginhost"
@@ -68,7 +70,7 @@ func Build(ctx context.Context, prepared *pluginhost.PreparedResources, options 
 	if err != nil {
 		return nil, err
 	}
-	if len(instances) == 0 && options.Diagnostic == nil {
+	if len(instances) == 0 && options.Diagnostic == nil && options.Inspect == nil && (options.DisableHTTP || options.Authority == nil) {
 		return nil, nil
 	}
 	local := make([]Instance, 0, len(instances))
@@ -148,6 +150,12 @@ func (h *Host) PrepareSuccessor() (*Host, error) {
 		}
 	} else {
 		next.dnsChain = h.dnsChain
+		if ins := h.inspect.Load(); ins != nil {
+			next.SetInspect(*ins)
+		}
+		if obs := h.Observer(); obs != nil {
+			next.SetObserver(obs)
+		}
 	}
 	return next, err
 }
@@ -164,6 +172,12 @@ type Options struct {
 	DrainTimeout      time.Duration
 	// Metrics is the process-level gatherer receiving this host on Start.
 	Metrics *Metrics
+	// KeyLog optionally captures NSS TLS secrets for MITM downstream and upstream handshakes.
+	KeyLog *keylog.Manager
+	// Observer optionally receives structured L7 HTTP/WebSocket/gRPC exchange events.
+	Observer FlowObserver
+	// Inspect optionally initializes selective L7 inspection independent of plugins.
+	Inspect *InspectConfig
 }
 
 type Host struct {
@@ -173,6 +187,9 @@ type Host struct {
 	dnsChain         uint64
 	dnsCaches        []*Instance
 	diagnosticScopes []plugin.HTTPScope
+	inspect          atomic.Pointer[InspectConfig]
+	observer         atomic.Pointer[observerHolder]
+	inspectBudget    *membuffer.Budget
 	mu               sync.Mutex
 	started          bool
 	closed           bool
@@ -233,6 +250,12 @@ func (h *Host) SameRuntime(other *Host) bool {
 	if h.options.DisableHTTP != other.options.DisableHTTP || h.options.BufferMemoryLimit != other.options.BufferMemoryLimit {
 		return false
 	}
+	if h.options.KeyLog != other.options.KeyLog || h.Observer() != other.Observer() {
+		return false
+	}
+	if !inspectConfigEqual(h.inspect.Load(), other.inspect.Load()) {
+		return false
+	}
 	first, second := h.Authority(), other.Authority()
 	if first == nil || second == nil {
 		return first == second
@@ -275,7 +298,22 @@ func New(options Options, instances ...Instance) (*Host, error) {
 	if options.DrainTimeout <= 0 {
 		options.DrainTimeout = 5 * time.Second
 	}
-	h := &Host{options: options, instances: instances, connections: make(map[io.Closer]func(context.Context) error), closeDone: make(chan struct{}), dnsChain: dnsSerial.Add(1)}
+	h := &Host{
+		options:       options,
+		instances:     instances,
+		inspectBudget: newInspectorBudget(options.BufferMemoryLimit),
+		connections:   make(map[io.Closer]func(context.Context) error),
+		closeDone:     make(chan struct{}),
+		dnsChain:      dnsSerial.Add(1),
+	}
+	if options.Inspect != nil {
+		h.SetInspect(*options.Inspect)
+	} else {
+		h.SetInspect(DefaultInspectConfig())
+	}
+	if options.Observer != nil {
+		h.SetObserver(options.Observer)
+	}
 	if options.Diagnostic != nil {
 		h.diagnosticScopes = options.Diagnostic.Plan.HTTP
 	}
@@ -351,6 +389,19 @@ const (
 // Match classifies a host/port. A request-transforming scope takes precedence
 // when several plugins match; exclusions remain scope-local.
 func (h *Host) Match(host string, port uint16) HTTPMode {
+	if h == nil {
+		return HTTPBypass
+	}
+	mode := h.matchHTTPPlugins(host, port)
+	if mode == HTTPBypass && !h.options.DisableHTTP {
+		if ins := h.inspect.Load(); ins != nil && ins.Enabled && ins.Scope.Match(host, port) {
+			return HTTPInspect
+		}
+	}
+	return mode
+}
+
+func (h *Host) matchHTTPPlugins(host string, port uint16) HTTPMode {
 	mode := HTTPBypass
 	for _, scope := range h.plan.HTTP {
 		if !scope.Match(host, port) {
@@ -435,9 +486,11 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) httpChain {
 	for i := len(instances) - 1; i >= 0; i-- {
 		instance := instances[i]
 		matches := false
+		matchedScope := ""
 		for _, scope := range instance.plan.HTTP {
-			if scope.Match(flow.Host, flow.Port) {
+			if rule, allowed := scope.Scope.Decide(flow.Host, flow.Port); allowed {
 				matches = true
+				matchedScope = scope.Scope[rule].Host
 				break
 			}
 		}
@@ -450,7 +503,8 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) httpChain {
 		if !ok {
 			continue
 		}
-		terminal = httpPlugin.Wrap(flow, func(e *plugin.Exchange) (*plugin.Response, error) {
+		instID, instType, scopeLabel := instance.ID, instance.Type, matchedScope
+		wrapped := httpPlugin.Wrap(flow, func(e *plugin.Exchange) (*plugin.Response, error) {
 			if e == nil || e.Request == nil || e.Request.Head == nil {
 				return nil, errors.New("mitm: plugin supplied no request")
 			}
@@ -458,9 +512,44 @@ func (h *Host) chain(flow plugin.Flow, terminal plugin.Handler) httpChain {
 			// A plugin's read budget ends when it hands the request downstream,
 			// before another plugin buffers it or the transport streams it.
 			_ = e.Request.SetReadDeadline(time.Time{})
+			var (
+				collector *pluginTraceCollector
+				step      *activePluginStep
+			)
+			if h.observer.Load() != nil {
+				if collector = pluginTraceFromContext(request.Context()); collector != nil {
+					step = collector.currentStep(instID)
+					collector.markBeforeNext(step, e.Request)
+				}
+			}
 			response, err := next(e)
-			return bindPluginResponse(response, request, err)
+			response, err = bindPluginResponse(response, request, err)
+			if collector != nil {
+				collector.markAfterNext(step, response)
+			}
+			return response, err
 		})
+		terminal = func(e *plugin.Exchange) (response *plugin.Response, err error) {
+			if h.observer.Load() == nil {
+				return wrapped(e)
+			}
+			var collector *pluginTraceCollector
+			if e.Request != nil && e.Request.Head != nil {
+				collector = pluginTraceFromContext(e.Request.Head.Context())
+			}
+			if collector == nil {
+				return wrapped(e)
+			}
+			step := collector.beginStep(instID, instType, scopeLabel, snapshotRequest(e.Request))
+			defer func() {
+				if r := recover(); r != nil {
+					collector.endStep(step, e.Request, response, pluginPanicError(r))
+					panic(r)
+				}
+				collector.endStep(step, e.Request, response, err)
+			}()
+			return wrapped(e)
+		}
 	}
 	return httpChain{handle: terminal, scoped: scoped}
 }

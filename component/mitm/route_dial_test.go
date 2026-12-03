@@ -143,7 +143,7 @@ func TestHTTP3PreparedConnectionSurvivesPoolEviction(t *testing.T) {
 	host := testHost(t, Options{UpstreamTLSConfig: &tls.Config{RootCAs: roots}})
 	transport := host.plannedTransport(func(*http.Request) (UpstreamPlan, error) { return first, nil }, true)
 	defer transport.close()
-	firstPool, err := transport.acquire(first, false)
+	firstPool, err := transport.acquire(first, false, httpAuthority{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,13 +161,13 @@ func TestHTTP3PreparedConnectionSurvivesPoolEviction(t *testing.T) {
 		for i := range 33 {
 			churn := fallback
 			churn.Key = fmt.Sprintf("other-%d", i)
-			pool, err := transport.acquire(churn, false)
+			pool, err := transport.acquire(churn, false, httpAuthority{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			transport.release(pool)
 		}
-		replacement, acquireErr := transport.acquire(fallback, false)
+		replacement, acquireErr := transport.acquire(fallback, false, httpAuthority{})
 		if acquireErr != nil {
 			t.Fatal(acquireErr)
 		}
@@ -215,7 +215,7 @@ func TestRouteEmptyFallbackPoolRediscoversBeforeSending(t *testing.T) {
 		return UpstreamPlan{Key: "IPv6", Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unreachable") }, Next: func(context.Context) (UpstreamPlan, error) { return fallback, nil }}, nil
 	}, false)
 	defer transport.close()
-	empty, err := transport.acquire(fallback, false)
+	empty, err := transport.acquire(fallback, false, httpAuthority{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestPreparedRouteCleanup(t *testing.T) {
 			first := UpstreamPlan{Key: "IPv6", Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unreachable") }, Next: func(context.Context) (UpstreamPlan, error) { return fallback, nil }}
 			transport := new(Host).plannedTransport(nil, false)
 			defer transport.close()
-			initial, err := transport.acquire(first, false)
+			initial, err := transport.acquire(first, false, httpAuthority{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -373,7 +373,7 @@ func TestHTTP3EvictedDialCancellation(t *testing.T) {
 		return UpstreamPlan{}, io.EOF
 	}}
 	transport := new(Host).plannedTransport(func(*http.Request) (UpstreamPlan, error) { return first, nil }, true)
-	pool, err := transport.acquire(first, false)
+	pool, err := transport.acquire(first, false, httpAuthority{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestHTTP3EvictedDialCancellation(t *testing.T) {
 	for i := range 33 {
 		plan := first
 		plan.Key = fmt.Sprintf("other-%d", i)
-		other, err := transport.acquire(plan, false)
+		other, err := transport.acquire(plan, false, httpAuthority{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -454,7 +454,7 @@ func TestRouteCacheMissExcludesReplacedPool(t *testing.T) {
 		if closeOld != nil {
 			closeOld()
 		}
-		pool, err := transport.acquire(UpstreamPlan{Key: "IPv4", Dial: dial}, false)
+		pool, err := transport.acquire(UpstreamPlan{Key: "IPv4", Dial: dial}, false, httpAuthority{})
 		if err == nil {
 			transport.release(pool)
 		}

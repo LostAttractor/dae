@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
@@ -40,7 +41,14 @@ func (h *Host) Handler(scheme, host string, port uint16, plan UpstreamPlanner) (
 }
 
 func (h *Host) HandlerForFlow(scheme string, flow plugin.Flow, plan UpstreamPlanner) (http.Handler, func()) {
-	transport := h.connectionTransport(scheme, flow, plan, false)
+	return h.handlerForFlowWithMeta(scheme, flow, plan, keylog.ConnMeta{
+		Host: flow.Host,
+		Peer: flow.Destination.String(),
+	})
+}
+
+func (h *Host) handlerForFlowWithMeta(scheme string, flow plugin.Flow, plan UpstreamPlanner, meta keylog.ConnMeta) (http.Handler, func()) {
+	transport := h.connectionTransportWithKeyLog(scheme, flow, plan, false, meta)
 	client, closeClient := h.RoutedHTTPClient(plan)
 	return h.handlerForFlow(scheme, flow, transport, client), func() {
 		transport.close()
@@ -91,8 +99,10 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		defer func() { stop(); cancel() }()
 		connection, _ := plugin.IDs(ctx)
 		r = r.WithContext(plugin.WithIDs(ctx, connection, strconv.FormatUint(serial.Add(1), 10)))
-		observation := h.observeRequest(w, r, scheme, flow)
+		requestFlow, reason := admitRequestAuthority(r, scheme, flow)
+		observation := h.observeRequest(w, r, scheme, flow, requestFlow, reason == "" && r.Method != http.MethodConnect)
 		if observation != nil {
+			r = observation.attachContext(r)
 			w = observation.writer
 			defer func() {
 				failure := recover()
@@ -141,7 +151,6 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			http.Error(w, "CONNECT is not supported on the transparent listener", 405)
 			return
 		}
-		requestFlow, reason := admitRequestAuthority(r, scheme, flow)
 		if reason != "" {
 			if observation != nil {
 				observation.authorityRejected(reason)
@@ -151,7 +160,10 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 		}
 		chain := chainFor(requestFlow)
 		if observation != nil && requestFlow.Host != flow.Host {
-			observation.logger.WithFields(logrus.Fields{"event": "mitm_authority_coalesced", "plugin_scope": chain.scoped}).Trace("MITM accepted alternate request authority")
+			observation.markCoalesced(requestFlow.Host)
+			if observation.logEnabled {
+				observation.logger.WithFields(logrus.Fields{"event": "mitm_authority_coalesced", "plugin_scope": chain.scoped}).Trace("MITM accepted alternate request authority")
+			}
 		}
 		var managedReq *plugin.Request
 		defer func() {
@@ -166,6 +178,9 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			BufferPool: responseBufferPool{},
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				forwardRequestTrailers(req, source)
+				if observation != nil {
+					observation.observeRequestBody(req)
+				}
 				request, forward := plugin.NewHostRequest(req, plugin.RequestOptions{
 					Budget:          h.options.bodyMemory(),
 					SetReadDeadline: setReadDeadline,
@@ -203,6 +218,9 @@ func (h *Host) handlerForFlow(scheme string, flow plugin.Flow, transport http.Ro
 			ModifyResponse: func(response *http.Response) error {
 				if response.StatusCode == http.StatusSwitchingProtocols {
 					if tunnel, ok := response.Body.(io.ReadWriteCloser); ok {
+						if observation != nil && observation.observer != nil && strings.EqualFold(response.Header.Get("Upgrade"), "websocket") {
+							tunnel = observation.attachWSTap(tunnel)
+						}
 						response.Body = &upgradeTunnel{tunnel, ctx, make(chan struct{})}
 					}
 				}
