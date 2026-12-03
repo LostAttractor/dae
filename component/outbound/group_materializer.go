@@ -32,7 +32,11 @@ type GroupMaterializer struct {
 
 func NewGroupMaterializer(compiler *GroupCompiler, resources *Resources, global *config.Global) *GroupMaterializer {
 	compiler.set.UsePaths(&resources.Paths)
-	return &GroupMaterializer{compiler: compiler, resources: resources, global: global, option: dialer.NewGlobalOption(global)}
+	opt := dialer.NewGlobalOption(global)
+	if resources != nil {
+		opt.KeyLog = resources.KeyLog
+	}
+	return &GroupMaterializer{compiler: compiler, resources: resources, global: global, option: opt}
 }
 
 // MaterializedGroup carries the caller's owned reference. Release must be
@@ -58,6 +62,7 @@ func (m *GroupMaterializer) MaterializeGroup(ctx context.Context, target *Resolv
 			return nil, fmt.Errorf("failed to expand group %v: %w", name, err)
 		}
 		if groupOption := parseGroupOverrideOption(*group, *m.global); groupOption != nil {
+			groupOption.KeyLog = m.option.KeyLog
 			finalOption = groupOption
 			log.WithField("group", name).Debug("Using group connectivity check settings")
 		}

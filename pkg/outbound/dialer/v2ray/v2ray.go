@@ -172,6 +172,7 @@ func (s *V2Ray) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (lay
 				var reality *tls.Reality
 				reality, err = tls.NewReality(u.String(), layer.Data)
 				if err == nil {
+					reality.SetKeyLogWriter(option.KeyLogWriter)
 					layer.Data = reality
 					layer.Resources = append(layer.Resources, reality)
 				}
@@ -195,7 +196,11 @@ func (s *V2Ray) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (lay
 			Address:      proxyAddress,
 		}
 		if s.TLS == "tls" {
-			transport.TLSConfig = &cryptotls.Config{ServerName: sni, InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure}
+			transport.TLSConfig = &cryptotls.Config{
+				ServerName:         sni,
+				InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+				KeyLogWriter:       option.KeyLogWriter,
+			}
 		}
 		layer.Data = transport
 		layer.Sessions = append(layer.Sessions, transport)
@@ -230,7 +235,11 @@ func (s *V2Ray) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (lay
 			return
 		}
 
-		tlsConfig := &cryptotls.Config{ServerName: s.SNI, InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure}
+		tlsConfig := &cryptotls.Config{
+			ServerName:         s.SNI,
+			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+			KeyLogWriter:       option.KeyLogWriter,
+		}
 		if s.Alpn != "" {
 			tlsConfig.NextProtos = strings.Split(s.Alpn, ",")
 		}
@@ -244,7 +253,11 @@ func (s *V2Ray) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (lay
 	case "httpupgrade":
 		config := httpupgrade.Config{Address: proxyAddress, Host: s.Host, Path: s.Path}
 		if s.TLS == "tls" {
-			config.TLSConfig = &cryptotls.Config{ServerName: s.SNI, InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure}
+			config.TLSConfig = &cryptotls.Config{
+				ServerName:         s.SNI,
+				InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+				KeyLogWriter:       option.KeyLogWriter,
+			}
 		}
 		layer.Data, err = httpupgrade.NewDialer(layer.Data, config)
 		if err != nil {

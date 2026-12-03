@@ -47,6 +47,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (*Dialer, err
 			InsecureSkipVerify:    header.TlsConfig.InsecureSkipVerify,
 			VerifyPeerCertificate: header.TlsConfig.VerifyPeerCertificate,
 			RootCAs:               header.TlsConfig.RootCAs,
+			KeyLogWriter:          header.TlsConfig.KeyLogWriter,
 		},
 		Auth:       header.User,
 		FastOpen:   true,

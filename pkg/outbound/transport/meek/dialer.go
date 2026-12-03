@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sync"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 )
 
@@ -50,12 +51,24 @@ func NewDialer(parent netproxy.Dialer, config Config) (*Dialer, error) {
 	if len(tlsConfig.NextProtos) == 0 {
 		tlsConfig.NextProtos = []string{"h2", "http/1.1"}
 	}
+	tlsConfig.KeyLogWriter = outboundcommon.KeyLogWriterForHost(tlsConfig.KeyLogWriter, tlsConfig.ServerName)
 	m := &Dialer{url: config.URL}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.transport = &http.Transport{
 		ForceAttemptHTTP2: true,
 		DialContext:       parent.DialContext,
 		TLSClientConfig:   tlsConfig,
+	}
+
+	if _, dynamic := tlsConfig.KeyLogWriter.(outboundcommon.KeyLogGate); dynamic {
+		selectConfig := outboundcommon.HandshakeTLSConfig(tlsConfig)
+		m.transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := parent.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return tls.Client(conn, selectConfig()), nil
+		}
 	}
 
 	return m, nil

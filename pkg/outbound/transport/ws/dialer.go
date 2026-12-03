@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
@@ -97,6 +98,7 @@ func (s *WsConfig) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (
 		tlsClientConfig: &tls.Config{
 			ServerName:         s.Sni,
 			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+			KeyLogWriter:       outboundcommon.KeyLogWriterForHost(option.KeyLogWriter, cmp.Or(s.Sni, wsUrl.Hostname())),
 		},
 	}
 	if len(s.Alpn) > 0 {
@@ -138,6 +140,7 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 				raw = s.fragment.Wrap(raw)
 			}
 			config := s.tlsClientConfig.Clone()
+			config.KeyLogWriter = outboundcommon.HandshakeKeyLogWriter(config.KeyLogWriter)
 			if config.ServerName == "" {
 				config.ServerName = endpoint.Hostname()
 			}

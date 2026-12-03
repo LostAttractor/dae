@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/hkdf"
@@ -87,6 +88,7 @@ type Reality struct {
 	infoWriter io.Writer
 
 	nextDialer    netproxy.Dialer
+	proxyHost     string
 	serverName    string
 	fingerprint   *utls.ClientHelloID
 	shortId       [8]byte
@@ -107,6 +109,7 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 
 	x := &Reality{
 		nextDialer: d,
+		proxyHost:  u.Hostname(),
 	}
 
 	query := u.Query()
@@ -157,6 +160,16 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	return x, nil
 }
 
+// SetKeyLogWriter sets the optional NSS TLS keylog writer used by subsequent
+// REALITY uTLS handshakes.
+func (x *Reality) SetKeyLogWriter(w io.Writer) {
+	host := x.serverName
+	if host == "" {
+		host = x.proxyHost
+	}
+	x.infoWriter = outboundcommon.KeyLogWriterForHost(w, host)
+}
+
 func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	x.spiderMu.Lock()
 	closed := x.spiderClosed
@@ -182,7 +195,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			ServerName:             x.serverName,
 			InsecureSkipVerify:     true,
 			SessionTicketsDisabled: true,
-			KeyLogWriter:           x.infoWriter,
+			KeyLogWriter:           outboundcommon.HandshakeKeyLogWriter(x.infoWriter),
 		}
 		uConn.ServerName = utlsConfig.ServerName
 		uConn.UConn = utls.UClient(c, utlsConfig, *x.fingerprint)

@@ -111,7 +111,11 @@ func (s *Trojan) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (la
 			ParentDialer: layer.Data,
 			ServiceName:  s.ServiceName,
 			Address:      proxyAddress,
-			TLSConfig:    &cryptotls.Config{ServerName: s.Sni, InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure},
+			TLSConfig: &cryptotls.Config{
+				ServerName:         s.Sni,
+				InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+				KeyLogWriter:       option.KeyLogWriter,
+			},
 		}
 		layer.Data = transport
 		layer.Sessions = append(layer.Sessions, transport)

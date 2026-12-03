@@ -2,12 +2,17 @@
 
 package outbound
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/daeuniverse/dae/common/keylog"
+)
 
 // Resources owns group references held by active and prepared control planes.
 // Resource keys describe effective construction inputs, never routing IDs.
 type Resources struct {
 	Paths  PathPool
+	KeyLog *keylog.Manager
 	mu     sync.Mutex
 	groups map[string]*groupResource
 }

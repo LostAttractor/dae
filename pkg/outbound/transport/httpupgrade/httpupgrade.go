@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
 )
@@ -22,7 +23,7 @@ type Dialer struct {
 	address      string
 	host         string
 	path         *url.URL
-	tlsConfig    *tls.Config
+	tlsConfig    func() *tls.Config
 }
 
 type Config struct {
@@ -50,14 +51,16 @@ func NewDialer(parent netproxy.Dialer, config Config) (*Dialer, error) {
 		d.host = config.Address
 	}
 	if config.TLSConfig != nil {
-		d.tlsConfig = config.TLSConfig.Clone()
-		if d.tlsConfig.ServerName == "" {
-			d.tlsConfig.ServerName, _, err = net.SplitHostPort(config.Address)
+		tlsConfig := config.TLSConfig.Clone()
+		if tlsConfig.ServerName == "" {
+			tlsConfig.ServerName, _, err = net.SplitHostPort(config.Address)
 			if err != nil {
 				return nil, fmt.Errorf("httpupgrade proxy address: %w", err)
 			}
 		}
-		d.tlsConfig.NextProtos = []string{"http/1.1"}
+		tlsConfig.NextProtos = []string{"http/1.1"}
+		tlsConfig.KeyLogWriter = outboundcommon.KeyLogWriterForHost(tlsConfig.KeyLogWriter, tlsConfig.ServerName)
+		d.tlsConfig = outboundcommon.HandshakeTLSConfig(tlsConfig)
 	}
 	return d, nil
 }
@@ -72,7 +75,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, _ string) (net.Conn, 
 	}
 	lease := netproxy.DependencyOf(conn)
 	if d.tlsConfig != nil {
-		conn = tls.Client(conn, d.tlsConfig)
+		conn = tls.Client(conn, d.tlsConfig())
 	}
 	c := &clientConn{Conn: conn, lease: lease}
 	err = protocol.Handshake(ctx, c, func() error {

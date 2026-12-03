@@ -8,6 +8,7 @@ package dialer
 import (
 	"time"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/config"
 	D "github.com/daeuniverse/dae/pkg/outbound/dialer"
 )
@@ -24,6 +25,7 @@ type GlobalOption struct {
 	CheckInterval     time.Duration
 	CheckIntervalMax  time.Duration
 	CheckTolerance    time.Duration
+	KeyLog            *keylog.Manager
 }
 
 func NewGlobalOption(global *config.Global) *GlobalOption {

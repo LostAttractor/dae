@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
@@ -63,6 +64,7 @@ func (s *Anytls) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (ne
 	tlsConfig := &tls.Config{
 		ServerName:         s.Sni,
 		InsecureSkipVerify: s.Insecure || option.AllowInsecure,
+		KeyLogWriter:       common.KeyLogWriterForHost(option.KeyLogWriter, s.Sni),
 	}
 	return protocol.Build("anytls", upstream, protocol.Header{
 		ProxyAddress: s.Host,

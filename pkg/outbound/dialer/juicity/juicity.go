@@ -58,6 +58,7 @@ func (s *Juicity) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (n
 		// Reconnects resume without the certificate chain. Juicity dials
 		// without 0-RTT, so nothing is sent before the handshake completes.
 		ClientSessionCache: tls.NewLRUClientSessionCache(8),
+		KeyLogWriter:       common.KeyLogWriterForHost(option.KeyLogWriter, s.Sni),
 	}
 	if s.PinnedCertchainSha256 != "" {
 		pinnedHash, err := base64.URLEncoding.DecodeString(s.PinnedCertchainSha256)
