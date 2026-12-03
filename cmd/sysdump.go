@@ -60,7 +60,7 @@ func dumpNetworkInfoTo(out io.Writer, tarFile string, beforePrint func()) error 
 
 	// Preserve the available diagnostics even when one collector fails.
 	collectErr := errors.Join(dumpRouting(tempDir), dumpNetInterfaces(tempDir),
-		dumpSysctl(tempDir), dumpNetfilter(tempDir), dumpIPTables(tempDir))
+		dumpSysctl("/proc/sys/net", tempDir), dumpNetfilter(tempDir), dumpIPTables(tempDir))
 
 	if tarFile == "" {
 		tarFile = fmt.Sprintf("dae-sysdump.%d.tar.gz", time.Now().Unix())
@@ -96,7 +96,7 @@ func formatByteSize(n int64) string {
 }
 
 func archiveDirectory(source, destination string) error {
-	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -234,8 +234,7 @@ func dumpNetInterfaces(outputDir string) error {
 	return os.WriteFile(filepath.Join(outputDir, "interfaces.txt"), buffer.Bytes(), 0644)
 }
 
-func dumpSysctl(outputDir string) error {
-	sysctlPath := "/proc/sys/net"
+func dumpSysctl(sysctlPath, outputDir string) error {
 	var buffer bytes.Buffer
 	var readErrors []error
 
@@ -246,6 +245,10 @@ func dumpSysctl(outputDir string) error {
 		}
 
 		if !info.IsDir() {
+			switch info.Name() {
+			case "tcp_fastopen_key", "stable_secret", "netdev_rss_key":
+				return nil
+			}
 			value, err := os.ReadFile(path)
 			if err != nil {
 				readErrors = append(readErrors, err)
