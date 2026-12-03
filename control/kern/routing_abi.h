@@ -15,6 +15,47 @@ enum routing_limits {
 	MAX_HTTP_CLIENT_ENTRIES = 8192,
 };
 
+enum route_rule_constants {
+	ROUTE_RULE_NONE = 0xFFFF,
+};
+
+enum observe_flag_bits {
+	OBSERVE_ROUTE_LOG = 1U << 0,
+	OBSERVE_FLOW_EVENTS = 1U << 1,
+	OBSERVE_DRAIN_FLOWS = 1U << 2,
+};
+
+enum flow_event_type {
+	FLOW_EVENT_OPEN = 0,
+	FLOW_EVENT_CLOSE = 1,
+	FLOW_EVENT_BLOCK = 2,
+	FLOW_EVENT_SNI = 3,
+};
+
+enum flow_close_reason {
+	FLOW_CLOSE_NONE = 0,
+	FLOW_CLOSE_FIN = 1,
+	FLOW_CLOSE_RST = 2,
+	FLOW_CLOSE_UDP_TIMEOUT = 3,
+};
+
+enum flow_event_flags {
+	FLOW_EVENT_FLAG_WAN = 1U << 0,
+	FLOW_EVENT_FLAG_IPV6 = 1U << 1,
+	FLOW_EVENT_FLAG_FALLBACK = 1U << 2,
+	FLOW_EVENT_FLAG_INBOUND = 1U << 4,
+	FLOW_EVENT_FLAG_DNAT = 1U << 5,
+};
+
+enum inbound_probe_reason {
+	INBOUND_PROBE_NO_LOCAL_LISTENER = 0,
+	INBOUND_PROBE_RATE_LIMITED = 1,
+};
+
+enum inspect_limits {
+	INSPECT_MAX_PORTS = 16,
+};
+
 enum http_client_kind {
 	HTTP_CLIENT_ALL = 0,
 	HTTP_CLIENT_MAC_OVERRIDE = 1,
@@ -129,6 +170,7 @@ enum __attribute__((packed)) MatchType {
 	MatchType_Fallback,
 	MatchType_HTTPClient,
 	MatchType_APIIngress,
+	MatchType_HTTPInspect,
 };
 
 enum L4ProtoType {

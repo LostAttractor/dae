@@ -37,8 +37,9 @@ const (
 	MatchType_Fallback    MatchType = routingabi.MatchTypeFallback
 	MatchType_HTTPClient  MatchType = routingabi.MatchTypeHTTPClient
 	MatchType_APIIngress  MatchType = routingabi.MatchTypeAPIIngress
-	MatchType_Upstream    MatchType = routingabi.MatchTypeHTTPClient + 2
-	MatchType_QType       MatchType = routingabi.MatchTypeHTTPClient + 3
+	MatchType_HTTPInspect MatchType = routingabi.MatchTypeHTTPInspect
+	MatchType_Upstream    MatchType = routingabi.MatchTypeHTTPInspect + 1
+	MatchType_QType       MatchType = routingabi.MatchTypeHTTPInspect + 2
 )
 
 type OutboundIndex uint8
