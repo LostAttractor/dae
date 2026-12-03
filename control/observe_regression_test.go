@@ -159,6 +159,70 @@ func TestObserveTopologyStreamExpiresHistoryAndRefreshesInterfaces(t *testing.T)
 	})
 }
 
+func TestObserveTopologyStreamReranksClosedFlows(t *testing.T) {
+	for _, window := range []string{"all", "fixed"} {
+		t.Run(window, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := NewObserveHub(ObserveHubOptions{FlowHistorySize: 8})
+				defer h.Close()
+				now := time.Now()
+				var closed []*api.FlowRecord
+				for i, item := range []struct {
+					domain string
+					size   uint64
+					age    time.Duration
+				}{
+					{"large-a", 1 << 25, 0},
+					{"large-b", 1 << 25, 0},
+					{"recent", 1 << 10, 0},
+					{"old", 1 << 20, 250 * time.Second},
+					{"tiny", 1, 400 * time.Second},
+				} {
+					ts := now.Add(-item.age)
+					closed = append(closed, &api.FlowRecord{
+						FlowID: uint64(i + 1), State: "closed", Verdict: "direct", Protocol: "tcp",
+						SourceIP: "192.0.2.1", DestIP: "198.51.100.1", Domain: item.domain + ".example",
+						StartedAt: ts, ClosedAt: ts, DownloadBytes: item.size,
+					})
+				}
+				request := api.TopologyRequest{MaxNodes: 16}
+				if window == "fixed" {
+					request.Filter = api.FlowFilter{Since: now.Add(-time.Hour), Until: now}
+				} else {
+					request.Window = window
+				}
+				filter, err := CompileFlowFilter(request.Filter)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream := &observeTopologyStream{request: request, filter: filter, key: request.Window + "/ranking"}
+				snapshot := func() ([]*api.FlowRecord, []*api.FlowRecord) { return nil, closed }
+				check := func(topology *api.TopologyResponse, domain string) {
+					t.Helper()
+					if !slices.ContainsFunc(topology.Nodes, func(n api.TopologyNode) bool { return n.ID == "dst:domain:"+domain+".example" }) {
+						t.Fatalf("window %q missing visible %s: %+v", request.Window, domain, topology.Nodes)
+					}
+				}
+				check(h.topologyForStream(stream, snapshot), "recent")
+				request.MaxNodes = 96
+				full := &observeTopologyStream{request: request, filter: filter, key: window + "/full"}
+				uncollapsed := h.topologyForStream(full, snapshot)
+				time.Sleep(2 * time.Minute)
+				if h.topologyForStream(full, snapshot) != uncollapsed {
+					t.Fatal("uncollapsed idle history was rebuilt")
+				}
+				check(h.topologyForStream(stream, snapshot), "old")
+				time.Sleep(24 * time.Hour)
+				stable := h.topologyForStream(stream, snapshot)
+				time.Sleep(api.TrafficHistoryInterval)
+				if next := h.topologyForStream(stream, snapshot); next != stable {
+					t.Fatal("stable closed history was rebuilt")
+				}
+			})
+		})
+	}
+}
+
 func TestObserveFlowStreamTimeMakesIdleConnectionMatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := NewObserveHub(ObserveHubOptions{})

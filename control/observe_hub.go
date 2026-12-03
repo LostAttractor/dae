@@ -212,6 +212,7 @@ type ObserveHub struct {
 	subs            map[uint64]*observeSubscriber
 	subsSnapshot    atomic.Pointer[[]*observeSubscriber]
 	topologyStreams map[string]*observeTopologyStream
+	topologySticky  *topologyStickyStore
 	pollerStop      chan struct{}
 	bgWG            sync.WaitGroup
 	closed          bool
@@ -261,6 +262,7 @@ func NewObserveHub(opts ObserveHubOptions) *ObserveHub {
 		ipToMACPending:  make(map[string]*ipMACLookup, observeIPToMACQueueSize),
 		subs:            make(map[uint64]*observeSubscriber),
 		topologyStreams: make(map[string]*observeTopologyStream),
+		topologySticky:  newTopologyStickyStore(),
 		closeCh:         make(chan struct{}),
 		nextFlowID:      new(atomic.Uint64),
 	}
@@ -712,6 +714,7 @@ func (h *ObserveHub) Close() error {
 	h.flowsMu.Unlock()
 	h.L7Store.Clear()
 	h.DNSStore.Clear()
+	h.topologySticky.Clear()
 	if h.Aggregator != nil {
 		h.Aggregator.Close()
 	}

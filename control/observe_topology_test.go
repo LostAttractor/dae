@@ -1214,8 +1214,213 @@ func TestObserveFlowFilterExcludesOnlyMatchingPath(t *testing.T) {
 	}
 }
 
+func TestObserveTopologyStickyIncumbentResistsBriefBurstAndPromotesSustained(t *testing.T) {
+	base := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)
+	req := api.TopologyRequest{
+		Window:       "15m",
+		ColumnLimits: map[string]int{"destination": minTopologyColumnNodes}, // 4 slots -> 3 kept + 1 collapsed
+	}
+	sticky := newTopologyStickiness(base)
+
+	buildAt := func(now time.Time, active []*api.FlowRecord, recent []*api.FlowRecord) []string {
+		t.Helper()
+		topo, _, err := buildObserveTopologyWithFilter(req, nil, nil, nil, sticky, nil, nil, nil, active, recent, 1, now)
+		if err != nil {
+			t.Fatalf("buildObserveTopologyWithFilter failed: %v", err)
+		}
+		var kept []string
+		for _, n := range topo.Nodes {
+			if n.Column == "destination" && n.Kind != "collapsed" {
+				kept = append(kept, n.ID)
+			}
+		}
+		return kept
+	}
+
+	makeFlow := func(id uint64, domain, state string, ts time.Time, bytes, rate uint64) *api.FlowRecord {
+		f := &api.FlowRecord{
+			FlowID: id, State: state, Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+			StartedAt: ts.Add(-5 * time.Second), UpdatedAt: ts,
+			SourceIP: "192.168.1.10", DestIP: fmt.Sprintf("198.51.100.%d", id), DestPort: 443,
+			Domain: domain, Outbound: "direct", DownloadBytes: bytes, DownloadRateBPS: rate,
+		}
+		if state == "closed" {
+			f.ClosedAt = ts
+		}
+		return f
+	}
+
+	// Step 1 (t=0): Establish 3 active incumbents + 2 lower-traffic destinations (5 > colLimit=4 -> 3 kept + collapsed).
+	inc1 := makeFlow(1, "alpha.example", "active", base, 2<<20, 50_000)
+	inc2 := makeFlow(2, "beta.example", "active", base, 1<<20, 40_000)
+	inc3 := makeFlow(3, "gamma.example", "active", base, 256<<10, 10_000)
+	ch0 := makeFlow(4, "burst.example", "active", base, 8<<10, 1_000)
+	tail := makeFlow(5, "tail.example", "active", base, 128, 0)
+	kept0 := buildAt(base, []*api.FlowRecord{inc1, inc2, inc3, ch0, tail}, nil)
+	if !slices.Contains(kept0, "dst:domain:gamma.example") || slices.Contains(kept0, "dst:domain:burst.example") {
+		t.Fatalf("t=0 expected gamma kept and burst collapsed, got %v", kept0)
+	}
+
+	// Step 2 (t+2s): burst.example gets a brief rate spike (~1.15x raw score of gamma, under 1.40x hysteresis).
+	// Incumbent gamma.example must NOT bounce into collapsed:destination.
+	t2 := base.Add(2 * time.Second)
+	inc1.UpdatedAt, inc2.UpdatedAt, inc3.UpdatedAt, tail.UpdatedAt = t2, t2, t2, t2
+	burstSpike := makeFlow(4, "burst.example", "active", t2, 512<<10, 400_000)
+	// Confirm raw score of burstSpike actually exceeds gamma without stickiness.
+	stateless, err := BuildObserveTopology(req, []*api.FlowRecord{inc1, inc2, inc3, burstSpike, tail}, nil, 1, t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statelessHasBurst bool
+	for _, n := range stateless.Nodes {
+		if n.ID == "dst:domain:burst.example" {
+			statelessHasBurst = true
+		}
+	}
+	if !statelessHasBurst {
+		t.Fatalf("test setup: expected burst.example to outscore gamma without stickiness")
+	}
+	kept2 := buildAt(t2, []*api.FlowRecord{inc1, inc2, inc3, burstSpike, tail}, nil)
+	if !slices.Contains(kept2, "dst:domain:gamma.example") || slices.Contains(kept2, "dst:domain:burst.example") {
+		t.Fatalf("t+2s brief burst bounced incumbent gamma into collapsed: kept=%v", kept2)
+	}
+
+	// Step 3 (t+4s): A genuinely sustained massive challenger (multiple flows + huge volume, >1.40x score)
+	// cleanly promotes past the smallest incumbent.
+	t4 := base.Add(4 * time.Second)
+	inc1.UpdatedAt, inc2.UpdatedAt, inc3.UpdatedAt, tail.UpdatedAt = t4, t4, t4, t4
+	inc3Small := makeFlow(3, "gamma.example", "active", t4, 1<<10, 0)
+	var sustained []*api.FlowRecord
+	for i := range 20 {
+		sustained = append(sustained, makeFlow(uint64(100+i), "heavy.example", "active", t4, 50<<20, 5_000_000))
+	}
+	kept4 := buildAt(t4, append([]*api.FlowRecord{inc1, inc2, inc3Small, tail}, sustained...), nil)
+	if !slices.Contains(kept4, "dst:domain:heavy.example") {
+		t.Fatalf("t+4s sustained massive challenger did not promote: kept=%v", kept4)
+	}
+}
+
+func TestObserveTopologyIdleIncumbentAgesOutAfterDwell(t *testing.T) {
+	base := time.Date(2026, 12, 1, 5, 10, 0, 0, time.UTC)
+	req := api.TopologyRequest{
+		Window:       "15m",
+		ColumnLimits: map[string]int{"destination": minTopologyColumnNodes}, // 3 kept + collapsed when >=5 exist
+	}
+	sticky := newTopologyStickiness(base)
+	buildAt := func(now time.Time, active []*api.FlowRecord, recent []*api.FlowRecord) []string {
+		t.Helper()
+		topo, _, err := buildObserveTopologyWithFilter(req, nil, nil, nil, sticky, nil, nil, nil, active, recent, 1, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var kept []string
+		for _, n := range topo.Nodes {
+			if n.Column == "destination" && n.Kind != "collapsed" {
+				kept = append(kept, n.ID)
+			}
+		}
+		return kept
+	}
+	flow := func(id uint64, dom, state string, ts time.Time, bytes uint64) *api.FlowRecord {
+		f := &api.FlowRecord{
+			FlowID: id, State: state, Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+			StartedAt: ts.Add(-2 * time.Second), UpdatedAt: ts,
+			SourceIP: "192.168.1.10", DestIP: fmt.Sprintf("198.51.100.%d", id), DestPort: 443,
+			Domain: dom, Outbound: "direct", DownloadBytes: bytes,
+		}
+		if state == "closed" {
+			f.ClosedAt = ts
+		}
+		return f
+	}
+
+	// Establish 3 incumbents at t=0 (5 total destinations -> 3 kept + collapsed).
+	a := flow(1, "a.example", "active", base, 2<<20)
+	b := flow(2, "b.example", "active", base, 2<<20)
+	c := flow(3, "idle-incumbent.example", "active", base, 64<<10)
+	tail := flow(5, "tail.example", "active", base, 64)
+	_ = buildAt(base, []*api.FlowRecord{a, b, c, tail}, nil)
+
+	// Incumbent c closes at t+1s; challenger d becomes active with modest higher bytes.
+	cClosed := flow(3, "idle-incumbent.example", "closed", base.Add(time.Second), 64<<10)
+	t15 := base.Add(15 * time.Second)
+	a.UpdatedAt, b.UpdatedAt, tail.UpdatedAt = t15, t15, t15
+	d15 := flow(4, "steady-challenger.example", "active", t15, 256<<10)
+	kept15 := buildAt(t15, []*api.FlowRecord{a, b, d15, tail}, []*api.FlowRecord{cClosed})
+	if !slices.Contains(kept15, "dst:domain:idle-incumbent.example") {
+		t.Fatalf("t+15s (within 30s dwell) idle incumbent should remain protected: kept=%v", kept15)
+	}
+
+	// At t+65s (well past 30s dwell and decayed by exp(-64/45)), idle incumbent gracefully ages out.
+	t65 := base.Add(65 * time.Second)
+	a.UpdatedAt, b.UpdatedAt, tail.UpdatedAt = t65, t65, t65
+	d65 := flow(4, "steady-challenger.example", "active", t65, 256<<10)
+	kept65 := buildAt(t65, []*api.FlowRecord{a, b, d65, tail}, []*api.FlowRecord{cClosed})
+	if !slices.Contains(kept65, "dst:domain:steady-challenger.example") || slices.Contains(kept65, "dst:domain:idle-incumbent.example") {
+		t.Fatalf("t+65s (post-dwell) expected idle incumbent to age out in favor of steady challenger: kept=%v", kept65)
+	}
+}
+
+func TestObserveTopologyStickyStoreIsolatesViewsAndClears(t *testing.T) {
+	now := time.Date(2026, 12, 1, 5, 20, 0, 0, time.UTC)
+	store := newTopologyStickyStore()
+
+	k1m, err := topologyRequestKey(api.TopologyRequest{Window: "1m"}, "1m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k15m, err := topologyRequestKey(api.TopologyRequest{Window: "15m"}, "15m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kTCP, err := topologyRequestKey(api.TopologyRequest{Window: "15m", Filter: api.FlowFilter{Protocols: []string{"tcp"}}}, "15m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k1m == k15m || k15m == kTCP {
+		t.Fatalf("expected distinct view keys, got 1m=%q 15m=%q tcp=%q", k1m, k15m, kTCP)
+	}
+	s1 := store.Get(k1m, now)
+	s2 := store.Get(k15m, now)
+	s3 := store.Get(kTCP, now)
+	if s1 == s2 || s2 == s3 {
+		t.Fatal("different windows/filters must not share stickiness state")
+	}
+	if store.Get(k15m, now.Add(time.Second)) != s2 {
+		t.Fatal("identical view key must reuse its stickiness state")
+	}
+	if store.Get(k1m, now.Add(topologyStickyStoreTTL)) == s1 {
+		t.Fatal("reopening an expired view must discard its old rankings")
+	}
+	store.Clear()
+	if store.Get(k15m, now.Add(2*time.Second)) == s2 {
+		t.Fatal("Clear() must discard prior stickiness state")
+	}
+}
+
+func TestObserveTopologyReappearingIncumbent(t *testing.T) {
+	now := time.Now()
+	sticky := newTopologyStickiness(now)
+	old := &topologyNodeAcc{node: api.TopologyNode{ID: "old", ActiveFlows: 1}}
+	sticky.recordKept("inbound", []*topologyNodeAcc{old}, now)
+	peer := &topologyNodeAcc{node: api.TopologyNode{ID: "peer", ActiveFlows: 2}}
+	nodes := []*topologyNodeAcc{old, peer}
+	rankTopologyBucket(nodes, "inbound", sticky, now.Add(topologyIncumbentDwell))
+	if nodes[0] != peer {
+		t.Fatal("a peer absent for the dwell period retained its old ranking bonus")
+	}
+}
+
 func TestObserveTopologyBoundsRequestBudgets(t *testing.T) {
 	req := api.TopologyRequest{Window: "all", MaxNodes: 10000, ColumnLimits: map[string]int{" Source ": 201, "source": 12}}
+	key, err := topologyRequestKey(req, req.Window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKey, err := topologyRequestKey(api.TopologyRequest{MaxNodes: 500, ColumnLimits: map[string]int{"source": 12}}, req.Window)
+	if err != nil || key != wantKey {
+		t.Fatalf("normalized key %q, want %q (err=%v)", key, wantKey, err)
+	}
 	h := NewObserveHub(ObserveHubOptions{FlowHistorySize: 256})
 	defer h.Close()
 	const perColumn = 500 / topologyPrimaryColumns
@@ -1251,5 +1456,203 @@ func TestObserveTopologyBoundsRequestBudgets(t *testing.T) {
 		check(event.Topology)
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing initial topology event")
+	}
+}
+
+func TestObserveTopologyInboundLiveDisplacesIdleStickyIncumbents(t *testing.T) {
+	base := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	req := api.TopologyRequest{
+		Window:       "15m",
+		ColumnLimits: map[string]int{"inbound": minTopologyColumnNodes}, // 4 slots -> 3 kept + collapsed:inbound
+	}
+	sticky := newTopologyStickiness(base)
+
+	makeInbound := func(id uint64, peerIP, state string, ts time.Time, bytes, rate uint64) *api.FlowRecord {
+		f := &api.FlowRecord{
+			FlowID: id, State: state, Direction: "inbound", Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+			StartedAt: ts.Add(-5 * time.Second), UpdatedAt: ts,
+			IngressInterface: "pppoe-wan", SourceIP: peerIP, DestIP: "192.168.1.50", DestPort: 443,
+			DownloadBytes: bytes, DownloadRateBPS: rate,
+		}
+		if state == "closed" {
+			f.ClosedAt = ts
+		}
+		return f
+	}
+
+	// Step 1 (t=0): Establish 3 heavy inbound WAN incumbents (plus 2 smaller peers so Top-K collapsing runs).
+	inc1 := makeInbound(1, "198.51.100.1", "active", base, 50<<20, 500_000)
+	inc2 := makeInbound(2, "198.51.100.2", "active", base, 40<<20, 400_000)
+	inc3 := makeInbound(3, "198.51.100.3", "active", base, 30<<20, 300_000)
+	tail1 := makeInbound(4, "198.51.100.4", "active", base, 1<<10, 0)
+	tail2 := makeInbound(5, "198.51.100.5", "active", base, 512, 0)
+	if _, _, err := buildObserveTopologyWithFilter(req, nil, nil, nil, sticky, nil, nil, nil, []*api.FlowRecord{inc1, inc2, inc3, tail1, tail2}, nil, 1, base); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2 (t+5s, well inside 30s sticky dwell): All 3 heavy incumbents go idle (closed),
+	// while 3 brand-new lightweight live inbound peers appear.
+	// Live inbound peers MUST immediately displace idle sticky incumbents and NOT get trapped in collapsed:inbound.
+	t5 := base.Add(5 * time.Second)
+	closed1 := makeInbound(1, "198.51.100.1", "closed", t5.Add(-time.Second), 50<<20, 0)
+	closed2 := makeInbound(2, "198.51.100.2", "closed", t5.Add(-time.Second), 40<<20, 0)
+	closed3 := makeInbound(3, "198.51.100.3", "closed", t5.Add(-time.Second), 30<<20, 0)
+	live1 := makeInbound(11, "203.0.113.11", "active", t5, 512, 128)
+	live2 := makeInbound(12, "203.0.113.12", "active", t5, 512, 128)
+	live3 := makeInbound(13, "203.0.113.13", "active", t5, 512, 128)
+
+	topo, _, err := buildObserveTopologyWithFilter(req, nil, nil, nil, sticky, nil, nil, nil, []*api.FlowRecord{live1, live2, live3}, []*api.FlowRecord{closed1, closed2, closed3}, 1, t5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var keptInbound []string
+	var collapsedInbound *api.TopologyNode
+	for i := range topo.Nodes {
+		n := &topo.Nodes[i]
+		switch {
+		case n.Kind == "inbound":
+			keptInbound = append(keptInbound, n.ID)
+		case n.ID == "collapsed:inbound":
+			collapsedInbound = n
+		}
+	}
+	wantLive := []string{
+		"in:wan:pppoe-wan/203.0.113.11",
+		"in:wan:pppoe-wan/203.0.113.12",
+		"in:wan:pppoe-wan/203.0.113.13",
+	}
+	for _, id := range wantLive {
+		if !slices.Contains(keptInbound, id) {
+			t.Fatalf("live inbound peer %s trapped behind idle sticky incumbents; kept=%v collapsed=%+v", id, keptInbound, collapsedInbound)
+		}
+	}
+	if collapsedInbound == nil || collapsedInbound.CollapsedCount != 3 || collapsedInbound.ActiveFlows != 0 {
+		t.Fatalf("expected 3 idle incumbents collapsed with ActiveFlows=0, got %+v", collapsedInbound)
+	}
+}
+
+func TestObserveTopologyInboundCandidateFloorAndExplicitOverride(t *testing.T) {
+	now := time.Date(2026, 12, 1, 8, 10, 0, 0, time.UTC)
+	flows := make([]*api.FlowRecord, 0, 20)
+	for i := range 20 {
+		flows = append(flows, &api.FlowRecord{
+			FlowID: uint64(i + 1), State: "active", Direction: "inbound", Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+			StartedAt: now.Add(-5 * time.Second), UpdatedAt: now,
+			IngressInterface: "pppoe-wan", SourceIP: fmt.Sprintf("198.51.100.%d", i+1), DestIP: "192.168.1.50", DestPort: 443,
+			DownloadBytes: uint64((20 - i) * 1024),
+		})
+	}
+
+	// Omitting "inbound" while setting a small "source" limit must still yield at least defaultMinInboundTopologyNodes (24) candidates.
+	topoDefault, err := BuildObserveTopology(api.TopologyRequest{
+		Window:       "1m",
+		ColumnLimits: map[string]int{"source": 8, "destination": 24},
+	}, flows, nil, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wanCount int
+	for _, n := range topoDefault.Nodes {
+		if n.Kind == "inbound" {
+			wanCount++
+		}
+		if n.ID == "collapsed:inbound" {
+			t.Fatalf("unexpected collapsed:inbound for 20 peers when inbound limit omitted (source=8): %+v", n)
+		}
+	}
+	if wanCount != 20 {
+		t.Fatalf("expected all 20 inbound WAN candidates kept under >=24 floor, got %d", wanCount)
+	}
+
+	// Explicit "inbound" limit is strictly respected even when smaller than 24.
+	topoCapped, err := BuildObserveTopology(api.TopologyRequest{
+		Window:       "1m",
+		ColumnLimits: map[string]int{"inbound": 6, "source": 12},
+	}, flows, nil, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cappedKept, cappedCollapsed int
+	for _, n := range topoCapped.Nodes {
+		if n.Kind == "inbound" {
+			cappedKept++
+		}
+		if n.ID == "collapsed:inbound" {
+			cappedCollapsed = n.CollapsedCount
+		}
+	}
+	if cappedKept != 5 || cappedCollapsed != 15 {
+		t.Fatalf("explicit inbound=6 cap mismatch: kept=%d collapsed=%d, want 5 and 15", cappedKept, cappedCollapsed)
+	}
+}
+
+func TestObserveTopologySemanticNodesNeverEvictedByStickyIncumbents(t *testing.T) {
+	base := time.Date(2026, 12, 1, 8, 20, 0, 0, time.UTC)
+	req := api.TopologyRequest{
+		Window:       "15m",
+		ColumnLimits: map[string]int{"destination": minTopologyColumnNodes}, // 4 slots -> 3 kept + collapsed
+	}
+	sticky := newTopologyStickiness(base)
+
+	heavyFlow := func(id uint64, domain string, ts time.Time) []*api.FlowRecord {
+		out := make([]*api.FlowRecord, 0, 20)
+		for i := range 20 {
+			out = append(out, &api.FlowRecord{
+				FlowID: id*100 + uint64(i), State: "active", Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+				StartedAt: ts.Add(-10 * time.Second), UpdatedAt: ts,
+				SourceIP: "192.168.1.10", DestIP: fmt.Sprintf("198.51.100.%d", id), DestPort: 443,
+				Domain: domain, Outbound: "direct",
+				UploadBytes: 500 << 20, DownloadBytes: 500 << 20, DownloadRateBPS: 100 << 20,
+			})
+		}
+		return out
+	}
+
+	// Step 1: Establish 3 massive multi-GiB sticky incumbents (+ tail so collapsing triggers).
+	var step1 []*api.FlowRecord
+	step1 = append(step1, heavyFlow(1, "huge-a.example", base)...)
+	step1 = append(step1, heavyFlow(2, "huge-b.example", base)...)
+	step1 = append(step1, heavyFlow(3, "huge-c.example", base)...)
+	step1 = append(step1, &api.FlowRecord{
+		FlowID: 999, State: "active", Verdict: "direct", Datapath: "kernel", Protocol: "tcp",
+		StartedAt: base.Add(-2 * time.Second), UpdatedAt: base,
+		SourceIP: "192.168.1.10", DestIP: "198.51.100.99", DestPort: 443, Domain: "tail.example", Outbound: "direct", DownloadBytes: 64,
+	})
+	if _, _, err := buildObserveTopologyWithFilter(req, nil, nil, nil, sticky, nil, nil, nil, step1, nil, 1, base); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2 (t+2s, inside 30s dwell where incumbents get 1.40x sticky bonus):
+	// Introduce a tiny Blocked node and a tiny MITM bare-IP node; neither may be evicted into collapsed:destination.
+	t2 := base.Add(2 * time.Second)
+	var step2 []*api.FlowRecord
+	step2 = append(step2, heavyFlow(1, "huge-a.example", t2)...)
+	step2 = append(step2, heavyFlow(2, "huge-b.example", t2)...)
+	step2 = append(step2, heavyFlow(3, "huge-c.example", t2)...)
+	step2 = append(step2,
+		&api.FlowRecord{
+			FlowID: 5001, State: "blocked", Verdict: "block", Datapath: "kernel", Protocol: "tcp",
+			StartedAt: t2, UpdatedAt: t2,
+			SourceIP: "192.168.1.10", DestIP: "203.0.113.200", DestPort: 443, Outbound: "block",
+		},
+		&api.FlowRecord{
+			FlowID: 5002, State: "active", Verdict: "mitm", Datapath: "mitm", Protocol: "tcp",
+			StartedAt: t2, UpdatedAt: t2,
+			SourceIP: "192.168.1.10", DestIP: "203.0.113.201", DestPort: 443, MITM: true, Outbound: "direct", DownloadBytes: 64,
+		},
+	)
+	topo, _, err := buildObserveTopologyWithFilter(req, nil, nil, nil, sticky, nil, nil, nil, step2, nil, 1, t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keptDst []string
+	for _, n := range topo.Nodes {
+		if n.Column == "destination" && n.Kind != "collapsed" {
+			keptDst = append(keptDst, n.ID)
+		}
+	}
+	if !slices.Contains(keptDst, "dst:ip:203.0.113.200") || !slices.Contains(keptDst, "dst:ip:203.0.113.201") {
+		t.Fatalf("semantic Blocked/MITM nodes evicted by sticky incumbents: kept=%v", keptDst)
 	}
 }

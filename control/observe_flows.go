@@ -825,6 +825,7 @@ func (h *ObserveHub) ClearFlows(ctx context.Context) (api.FlowClearResponse, err
 	}
 	h.discardedHistory = discardedFlowHistory{}
 	h.flowsMu.Unlock()
+	h.topologySticky.Clear()
 
 	var clearedDNS int
 	if h.DNSStore != nil {

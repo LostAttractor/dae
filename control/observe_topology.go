@@ -4,11 +4,13 @@ package control
 
 import (
 	"cmp"
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/dae/api"
@@ -16,15 +18,21 @@ import (
 )
 
 const (
-	defaultTopologyMaxNodes = 96
-	maxTopologyNodes        = 500
-	topologyPrimaryColumns  = 4
-	minTopologyColumnNodes  = 4
-	maxTopologyColumnNodes  = 200
-	maxTopologyNodePorts    = 4
-	maxTopologyEdgePorts    = 4
-	maxTopologyNodeTags     = 4
-	maxTopologyEdgeRules    = 3
+	defaultTopologyMaxNodes        = 96
+	maxTopologyNodes               = 500
+	topologyPrimaryColumns         = 4
+	minTopologyColumnNodes         = 4
+	defaultMinInboundTopologyNodes = 24
+	maxTopologyColumnNodes         = 200
+	maxTopologyNodePorts           = 4
+	maxTopologyEdgePorts           = 4
+	maxTopologyNodeTags            = 4
+	maxTopologyEdgeRules           = 3
+	topologyScoreDecayTauSec       = 45.0
+	topologyIncumbentDwell         = 30 * time.Second
+	topologyIncumbentBonusFactor   = 1.40
+	topologyStickyStoreMaxEntries  = 64
+	topologyStickyStoreTTL         = 2 * time.Minute
 )
 
 const (
@@ -48,8 +56,13 @@ type topologyPortAcc struct {
 }
 
 type topologyNodeAcc struct {
-	node    api.TopologyNode
-	l7Flows uint64
+	node         api.TopologyNode
+	l7Flows      uint64
+	lastSeen     time.Time
+	decayedFlows float64
+	decayedBytes float64
+	rankTier     uint8
+	rankScore    float64
 
 	// Source / directional interface metadata
 	clientSets   map[string]struct{}
@@ -92,6 +105,162 @@ type topologyEdgeAcc struct {
 
 var topologyColumns = [...]string{"source", "policy", "mitm", "outbound", "destination"}
 
+type topologyBucketIncumbents struct {
+	updated time.Time
+	entries map[string]topologyIncumbentEntry
+}
+
+type topologyIncumbentEntry struct {
+	promotedAt time.Time
+	lastSeenAt time.Time
+}
+
+// topologyStickiness retains recently uncollapsed Top-N incumbents per bucket
+// ("inbound" or column) for a single (window, filter, limits) topology view so
+// fleeting 1-2s bursts do not bounce established cards into collapsed:*.
+type topologyStickiness struct {
+	mu         sync.Mutex
+	lastUsed   time.Time // protected by topologyStickyStore.mu
+	incumbents map[string]topologyBucketIncumbents
+}
+
+func newTopologyStickiness(now time.Time) *topologyStickiness {
+	return &topologyStickiness{
+		lastUsed:   now,
+		incumbents: make(map[string]topologyBucketIncumbents, len(topologyColumns)+1),
+	}
+}
+
+func (s *topologyStickiness) bucketSnapshot(bucket string) map[string]topologyIncumbentEntry {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// recordKept replaces the map, so readers can keep this snapshot.
+	return s.incumbents[bucket].entries
+}
+
+func (s *topologyStickiness) recordKept(bucket string, kept []*topologyNodeAcc, now time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := s.incumbents[bucket]
+	if now.Before(last.updated) {
+		return
+	}
+	prev := last.entries
+	next := make(map[string]topologyIncumbentEntry, len(kept))
+	for _, acc := range kept {
+		id := acc.node.ID
+		if prevEntry, ok := prev[id]; ok && now.Sub(prevEntry.lastSeenAt) < topologyIncumbentDwell {
+			next[id] = topologyIncumbentEntry{
+				promotedAt: prevEntry.promotedAt,
+				lastSeenAt: now,
+			}
+		} else {
+			next[id] = topologyIncumbentEntry{
+				promotedAt: now,
+				lastSeenAt: now,
+			}
+		}
+	}
+	// Briefly retain incumbents that temporarily disappeared for less than dwell
+	// (capped tightly to keep memory bounded).
+	const maxRetainedPerBucket = maxTopologyColumnNodes * 2
+	var absent []string
+	for id, entry := range prev {
+		if _, present := next[id]; !present && now.Sub(entry.lastSeenAt) < topologyIncumbentDwell {
+			absent = append(absent, id)
+		}
+	}
+	if len(next)+len(absent) > maxRetainedPerBucket {
+		slices.SortFunc(absent, func(a, b string) int {
+			return cmp.Or(prev[b].lastSeenAt.Compare(prev[a].lastSeenAt), strings.Compare(a, b))
+		})
+		absent = absent[:maxRetainedPerBucket-len(next)]
+	}
+	for _, id := range absent {
+		next[id] = prev[id]
+	}
+	s.incumbents[bucket] = topologyBucketIncumbents{now, next}
+}
+
+// topologyStickyStore manages bounded per-view topologyStickiness entries keyed
+// by canonical (window, filter, maxNodes, columnLimits) request signatures.
+type topologyStickyStore struct {
+	mu      sync.Mutex
+	entries map[string]*topologyStickiness
+}
+
+func newTopologyStickyStore() *topologyStickyStore {
+	return &topologyStickyStore{
+		entries: make(map[string]*topologyStickiness),
+	}
+}
+
+func (st *topologyStickyStore) Get(key string, now time.Time) *topologyStickiness {
+	if st == nil || key == "" {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if s := st.entries[key]; s != nil && now.Sub(s.lastUsed) < topologyStickyStoreTTL {
+		if now.After(s.lastUsed) {
+			s.lastUsed = now
+		}
+		return s
+	}
+	// Evict expired or oldest entries before inserting so store stays bounded.
+	for k, s := range st.entries {
+		if now.Sub(s.lastUsed) >= topologyStickyStoreTTL {
+			delete(st.entries, k)
+		}
+	}
+	for len(st.entries) >= topologyStickyStoreMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, s := range st.entries {
+			lu := s.lastUsed
+			if oldestKey == "" || lu.Before(oldestAt) {
+				oldestKey, oldestAt = k, lu
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(st.entries, oldestKey)
+	}
+	s := newTopologyStickiness(now)
+	st.entries[key] = s
+	return s
+}
+
+func (st *topologyStickyStore) Clear() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	clear(st.entries)
+	st.mu.Unlock()
+}
+
+func topologyRequestKey(req api.TopologyRequest, normalizedWindow string) (string, error) {
+	canonical := api.TopologyRequest{
+		Window:       normalizedWindow,
+		Filter:       req.Filter,
+		MaxNodes:     normalizeTopologyMaxNodes(req.MaxNodes),
+		ColumnLimits: normalizeTopologyColumnLimits(req.ColumnLimits),
+	}
+	raw, err := json.Marshal(canonical, json.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 // BuildObserveTopology constructs the topology DAG (source -> policy ->
 // [mitm] -> [outbound] -> destination) from active and recent flows, applying
 // req.Filter, window cutoff, and per-column tail collapsing (+N more).
@@ -106,7 +275,8 @@ func BuildObserveTopology(
 	if err != nil {
 		return api.TopologyResponse{}, err
 	}
-	return buildObserveTopologyWithFilter(req, filter, nil, nil, nil, nil, nil, activeFlows, recentFlows, generation, now)
+	topology, _, err := buildObserveTopologyWithFilter(req, filter, nil, nil, nil, nil, nil, nil, activeFlows, recentFlows, generation, now)
+	return topology, err
 }
 
 func normalizeTopologyMaxNodes(n int) int {
@@ -138,11 +308,13 @@ func normalizeTopologyColumnLimits(raw map[string]int) map[string]int {
 	return out
 }
 
+// The second result reports whether a collapsed column still has time-dependent ranks.
 func buildObserveTopologyWithFilter(
 	req api.TopologyRequest,
 	filter *CompiledFlowFilter,
 	l7Store *ObserveL7Store,
 	keylogMgr *keylog.Manager,
+	sticky *topologyStickiness,
 	nodeHealth map[string]ObserveNodeHealth,
 	baseInterfaces []api.TopologyInterface,
 	inboundProbes *api.InboundProbeSummary,
@@ -150,7 +322,7 @@ func buildObserveTopologyWithFilter(
 	recentFlows []*api.FlowRecord,
 	generation uint32,
 	now time.Time,
-) (api.TopologyResponse, error) {
+) (api.TopologyResponse, bool, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -160,7 +332,7 @@ func buildObserveTopologyWithFilter(
 	}
 	window, winDur, _, isAll, err := api.NormalizeObserveWindow(rawWin)
 	if err != nil {
-		return api.TopologyResponse{}, err
+		return api.TopologyResponse{}, false, err
 	}
 	maxNodes := normalizeTopologyMaxNodes(req.MaxNodes)
 	perColumnLimit := max(minTopologyColumnNodes, maxNodes/topologyPrimaryColumns)
@@ -183,8 +355,8 @@ func buildObserveTopologyWithFilter(
 			wanNode := ensureTopologyNode(nodesByID, topologyInboundSourceNode(f))
 			targetNode := ensureTopologyNode(nodesByID, topologyInboundTargetNode(f))
 
-			accumulateNodeMetrics(wanNode, f, active)
-			accumulateNodeMetrics(targetNode, f, active)
+			accumulateNodeMetrics(wanNode, f, active, now)
+			accumulateNodeMetrics(targetNode, f, active, now)
 
 			accumulateInboundSourceMeta(wanNode, f, active)
 			accumulateInboundTargetMeta(targetNode, f)
@@ -198,9 +370,9 @@ func buildObserveTopologyWithFilter(
 		polNode := ensureTopologyNode(nodesByID, topologyPolicyNode(f))
 		dstNode := ensureTopologyNode(nodesByID, topologyDestNode(f))
 
-		accumulateNodeMetrics(srcNode, f, active)
-		accumulateNodeMetrics(polNode, f, active)
-		accumulateNodeMetrics(dstNode, f, active)
+		accumulateNodeMetrics(srcNode, f, active, now)
+		accumulateNodeMetrics(polNode, f, active, now)
+		accumulateNodeMetrics(dstNode, f, active, now)
 
 		accumulateSourceMeta(srcNode, f)
 		accumulateNodeInterfaces(srcNode, f, false)
@@ -209,13 +381,13 @@ func buildObserveTopologyWithFilter(
 		addTopologyEdge(edges, srcNode.node.ID, polNode.node.ID, f, active)
 		if isObservedMITMFlow(f) {
 			mitmNode := ensureTopologyNode(nodesByID, topologyMITMGatewayNode())
-			accumulateNodeMetrics(mitmNode, f, active)
+			accumulateNodeMetrics(mitmNode, f, active, now)
 			accumulateMITMMeta(mitmNode, f, active)
 			addTopologyEdge(edges, polNode.node.ID, mitmNode.node.ID, f, active)
 			addTopologyEdge(contractedEdges, srcNode.node.ID, mitmNode.node.ID, f, active)
 			if hasTopologyMITMUpstreamOutbound(f) {
 				outNode := ensureTopologyNode(nodesByID, topologyOutboundNode(f))
-				accumulateNodeMetrics(outNode, f, active)
+				accumulateNodeMetrics(outNode, f, active, now)
 				accumulateOutboundMeta(outNode, f)
 				accumulateNodeInterfaces(outNode, f, false)
 				addTopologyEdge(edges, mitmNode.node.ID, outNode.node.ID, f, active)
@@ -225,7 +397,7 @@ func buildObserveTopologyWithFilter(
 			}
 		} else {
 			outNode := ensureTopologyNode(nodesByID, topologyOutboundNode(f))
-			accumulateNodeMetrics(outNode, f, active)
+			accumulateNodeMetrics(outNode, f, active, now)
 			accumulateOutboundMeta(outNode, f)
 			accumulateNodeInterfaces(outNode, f, false)
 			addTopologyEdge(edges, polNode.node.ID, outNode.node.ID, f, active)
@@ -256,26 +428,32 @@ func buildObserveTopologyWithFilter(
 		colNodes[n.node.Column] = append(colNodes[n.node.Column], n)
 	}
 
+	var ranksCanChange bool
 	remap := make(map[string]string)
 	finalNodes := make([]api.TopologyNode, 0, len(nodesByID))
 
 	// Collapse inbound WAN peers independently from canonical LAN/Local source
 	// nodes so WAN peers never crowd out internal devices or merge into self-loops.
 	if len(inboundNodes) > 0 {
-		slices.SortFunc(inboundNodes, compareTopologyNodes)
+		fading := rankTopologyBucket(inboundNodes, "inbound", sticky, now)
 		inboundLimit := perColumnLimit
 		if override, ok := colLimits["inbound"]; ok {
 			inboundLimit = override
 		} else if override, ok := colLimits["source"]; ok {
-			inboundLimit = override
+			inboundLimit = max(defaultMinInboundTopologyNodes, override)
+		} else if len(colLimits) > 0 {
+			inboundLimit = max(defaultMinInboundTopologyNodes, perColumnLimit)
 		}
 		if len(inboundNodes) <= inboundLimit {
+			sticky.recordKept("inbound", inboundNodes, now)
 			for _, n := range inboundNodes {
 				n.finalizeMetadata()
 				finalNodes = append(finalNodes, n.node)
 			}
 		} else {
+			ranksCanChange = fading
 			keep := inboundLimit - 1
+			sticky.recordKept("inbound", inboundNodes[:keep], now)
 			for _, n := range inboundNodes[:keep] {
 				n.finalizeMetadata()
 				finalNodes = append(finalNodes, n.node)
@@ -309,18 +487,20 @@ func buildObserveTopologyWithFilter(
 
 	for _, col := range topologyColumns {
 		list := colNodes[col]
-		slices.SortFunc(list, compareTopologyNodes)
+		fading := rankTopologyBucket(list, col, sticky, now)
 		colLimit := perColumnLimit
 		if override, ok := colLimits[col]; ok {
 			colLimit = override
 		}
 		if len(list) <= colLimit {
+			sticky.recordKept(col, list, now)
 			for _, n := range list {
 				n.finalizeMetadata()
 				finalNodes = append(finalNodes, n.node)
 			}
 			continue
 		}
+		ranksCanChange = ranksCanChange || fading
 		keep := colLimit - 1
 		var inbound, outbound bool
 		for _, acc := range list[keep:] {
@@ -334,6 +514,7 @@ func buildObserveTopologyWithFilter(
 				break
 			}
 		}
+		sticky.recordKept(col, list[:keep], now)
 		for _, n := range list[:keep] {
 			n.finalizeMetadata()
 			finalNodes = append(finalNodes, n.node)
@@ -378,7 +559,7 @@ func buildObserveTopologyWithFilter(
 		ContractedEdges: finalizeTopologyEdges(contractedEdges, remap, nodeHealth),
 		Interfaces:      ifaceAcc.finalize(),
 		InboundProbes:   cloneInboundProbeSummary(inboundProbes),
-	}, nil
+	}, ranksCanChange, nil
 }
 
 func finalizeTopologyEdges(edges map[topologyEdgeKey]*topologyEdgeAcc, remap map[string]string, nodeHealth map[string]ObserveNodeHealth) []api.TopologyEdge {
@@ -461,7 +642,19 @@ func mergeCollapsedTopologyEdges(edges map[topologyEdgeKey]*topologyEdgeAcc, rem
 	return mergedEdges
 }
 
-func topologyNodePriorityScore(acc *topologyNodeAcc) float64 {
+func topologyFlowRecencyDecay(f *api.FlowRecord, active bool, now time.Time) (time.Time, float64) {
+	if active {
+		return now, 1.0
+	}
+	ts := cmp.Or(f.ClosedAt, f.UpdatedAt, f.StartedAt)
+	if ts.IsZero() {
+		return time.Time{}, 1.0
+	}
+	ageSec := max(0.0, now.Sub(ts).Seconds())
+	return ts, math.Exp(-ageSec / topologyScoreDecayTauSec)
+}
+
+func topologyNodePriorityScore(acc *topologyNodeAcc, now time.Time) (float64, bool) {
 	n := &acc.node
 	var score float64
 	if n.MITMFlows > 0 || acc.l7Flows > 0 {
@@ -474,17 +667,65 @@ func topologyNodePriorityScore(acc *topologyNodeAcc) float64 {
 		score += 110
 	}
 	if n.ActiveFlows > 0 {
-		score += 60 + math.Log2(1+float64(n.ActiveFlows))*18
+		score += math.Log2(1+float64(n.ActiveFlows)) * 10
 	}
-	score += math.Log2(1+float64(n.UploadRateBPS)+float64(n.DownloadRateBPS)) * 12
-	score += math.Log2(1+float64(n.UploadBytes)+float64(n.DownloadBytes)) * 5
+	score += math.Log2(1+float64(n.UploadBytes)+float64(n.DownloadBytes)) * 4
 	score += math.Log2(1+float64(n.TotalFlows)) * 4
-	return score
+	score += math.Log2(1+float64(n.UploadRateBPS)+float64(n.DownloadRateBPS)) * 4
+	settled := score
+	// Smooth exponential recency decay instead of a binary ActiveFlows cliff so
+	// recently active nodes cool down gracefully after their last flow closes.
+	recency := 1.0
+	if n.ActiveFlows == 0 && !acc.lastSeen.IsZero() {
+		ageSec := max(0.0, now.Sub(acc.lastSeen).Seconds())
+		recency = math.Exp(-ageSec / topologyScoreDecayTauSec)
+	}
+	score += 50 * recency
+	score += math.Log2(1+acc.decayedBytes) * 6
+	score += math.Log2(1+acc.decayedFlows) * 10
+	// Once the fading terms round away they cannot change an idle ranking again.
+	return score, !acc.lastSeen.IsZero() && score != settled
+}
+
+func topologyNodePriorityTier(acc *topologyNodeAcc, bucket string) uint8 {
+	n := &acc.node
+	if n.MITMFlows > 0 || acc.l7Flows > 0 || n.BlockedFlows > 0 || n.Kind == "mitm" || n.Kind == "block" {
+		return 2
+	}
+	if bucket == "inbound" && (n.ActiveFlows > 0 || n.UploadRateBPS > 0 || n.DownloadRateBPS > 0) {
+		return 1
+	}
+	return 0
+}
+
+func rankTopologyBucket(list []*topologyNodeAcc, bucket string, sticky *topologyStickiness, now time.Time) bool {
+	if len(list) == 0 {
+		return false
+	}
+	var ranksCanChange bool
+	incumbents := sticky.bucketSnapshot(bucket)
+	for _, acc := range list {
+		acc.rankTier = topologyNodePriorityTier(acc, bucket)
+		score, fading := topologyNodePriorityScore(acc, now)
+		ranksCanChange = ranksCanChange || fading
+		if entry, ok := incumbents[acc.node.ID]; ok && now.Sub(entry.lastSeenAt) < topologyIncumbentDwell {
+			withinDwell := now.Sub(entry.promotedAt) < topologyIncumbentDwell
+			recentlyActive := acc.node.ActiveFlows > 0 || (!acc.lastSeen.IsZero() && now.Sub(acc.lastSeen) < topologyIncumbentDwell)
+			if withinDwell || recentlyActive {
+				score *= topologyIncumbentBonusFactor
+				ranksCanChange = true
+			}
+		}
+		acc.rankScore = score
+	}
+	slices.SortFunc(list, compareTopologyNodes)
+	return ranksCanChange
 }
 
 func compareTopologyNodes(a, b *topologyNodeAcc) int {
 	return cmp.Or(
-		cmp.Compare(topologyNodePriorityScore(b), topologyNodePriorityScore(a)),
+		cmp.Compare(b.rankTier, a.rankTier),
+		cmp.Compare(b.rankScore, a.rankScore),
 		cmp.Compare(b.node.UploadBytes+b.node.DownloadBytes, a.node.UploadBytes+a.node.DownloadBytes),
 		cmp.Compare(b.node.TotalFlows, a.node.TotalFlows),
 		cmp.Compare(a.node.ID, b.node.ID),
@@ -530,7 +771,7 @@ func ensureTopologyNode(nodes map[string]*topologyNodeAcc, seed api.TopologyNode
 	return acc
 }
 
-func accumulateNodeMetrics(acc *topologyNodeAcc, f *api.FlowRecord, active bool) {
+func accumulateNodeMetrics(acc *topologyNodeAcc, f *api.FlowRecord, active bool, now time.Time) {
 	n := &acc.node
 	n.TotalFlows++
 	if active {
@@ -550,6 +791,12 @@ func accumulateNodeMetrics(acc *topologyNodeAcc, f *api.FlowRecord, active bool)
 	n.DownloadBytes += f.DownloadBytes
 	n.UploadRateBPS += f.UploadRateBPS
 	n.DownloadRateBPS += f.DownloadRateBPS
+	ts, decay := topologyFlowRecencyDecay(f, active, now)
+	if !ts.IsZero() && ts.After(acc.lastSeen) {
+		acc.lastSeen = ts
+	}
+	acc.decayedFlows += decay
+	acc.decayedBytes += float64(f.UploadBytes+f.DownloadBytes) * decay
 }
 
 func accumulateNodeInterfaces(acc *topologyNodeAcc, f *api.FlowRecord, inbound bool) {

@@ -685,12 +685,25 @@ func (h *ObserveHub) Topology(ctx context.Context, req api.TopologyRequest) (api
 	if err != nil {
 		return api.TopologyResponse{}, fmt.Errorf("%w: %v", ErrObserveInvalid, err)
 	}
+	rawWin := strings.TrimSpace(req.Window)
+	if rawWin == "" && filter != nil && filter.window != "" {
+		rawWin = filter.window
+	}
+	normWin, _, _, _, err := api.NormalizeObserveWindow(rawWin)
+	if err != nil {
+		return api.TopologyResponse{}, fmt.Errorf("%w: %v", ErrObserveInvalid, err)
+	}
+	now := time.Now()
+	var sticky *topologyStickiness
+	if key, keyErr := topologyRequestKey(req, normWin); keyErr == nil {
+		sticky = h.topologySticky.Get(key, now)
+	}
 	active, recent := h.snapshotFlows()
 	var nodeHealth map[string]ObserveNodeHealth
 	if hooks := h.hooks.Load(); hooks != nil && hooks.NodeHealth != nil {
 		nodeHealth = hooks.NodeHealth()
 	}
-	resp, err := buildObserveTopologyWithFilter(req, filter, h.L7Store, h.Keylog, nodeHealth, h.readInterfaceSnapshot(), h.readInboundProbes(), active, recent, h.generation.Load(), time.Now())
+	resp, _, err := buildObserveTopologyWithFilter(req, filter, h.L7Store, h.Keylog, sticky, nodeHealth, h.readInterfaceSnapshot(), h.readInboundProbes(), active, recent, h.generation.Load(), now)
 	if err != nil {
 		return api.TopologyResponse{}, fmt.Errorf("%w: %v", ErrObserveInvalid, err)
 	}

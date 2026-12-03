@@ -5,7 +5,6 @@ package control
 import (
 	"cmp"
 	"context"
-	"encoding/json/v2"
 	"fmt"
 	"reflect"
 	"slices"
@@ -50,16 +49,16 @@ type observeSubscriber struct {
 }
 
 type observeTopologyStream struct {
-	key         string
-	request     api.TopologyRequest
-	filter      *CompiledFlowFilter
-	subscribers int // guarded by ObserveHub.subsMu
-	mu          sync.Mutex
-	revision    uint64
-	hasActive   bool
-	nodeHealth  map[string]ObserveNodeHealth
-	interfaces  []api.TopologyInterface
-	snapshot    *api.TopologyResponse
+	key           string
+	request       api.TopologyRequest
+	filter        *CompiledFlowFilter
+	subscribers   int // guarded by ObserveHub.subsMu
+	mu            sync.Mutex
+	revision      uint64
+	timeSensitive bool
+	nodeHealth    map[string]ObserveNodeHealth
+	interfaces    []api.TopologyInterface
+	snapshot      *api.TopologyResponse
 }
 
 func isTerminalFlowState(state string) bool {
@@ -571,14 +570,14 @@ func (h *ObserveHub) Subscribe(ctx context.Context, req api.ObserveStreamRequest
 		topologyRequest = api.TopologyRequest{
 			Window:       win,
 			Filter:       req.Filter,
-			MaxNodes:     normalizeTopologyMaxNodes(req.TopologyMaxNodes),
+			MaxNodes:     req.TopologyMaxNodes,
 			ColumnLimits: normalizeTopologyColumnLimits(req.TopologyColumnLimits),
 		}
-		key, err := json.Marshal(topologyRequest, json.Deterministic(true))
+		key, err := topologyRequestKey(topologyRequest, win)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrObserveInvalid, err)
 		}
-		topologyKey = string(key)
+		topologyKey = key
 	}
 
 	throttleMS := req.ThrottleMS
@@ -950,7 +949,7 @@ func (h *ObserveHub) topologyForStream(stream *observeTopologyStream, snapFn fun
 		inboundProbesEqual(previous.InboundProbes, inboundProbes) &&
 		reflect.DeepEqual(stream.interfaces, baseInterfaces) {
 		historyCanExpire := len(previous.Nodes) > 0 && previous.Window != api.ObserveWindowAll && !stream.filter.HasExplicitTimeRange()
-		if (!stream.hasActive && !historyCanExpire) || now.Sub(previous.ObservedAt) < api.TrafficHistoryInterval {
+		if (!stream.timeSensitive && !historyCanExpire) || now.Sub(previous.ObservedAt) < api.TrafficHistoryInterval {
 			return previous
 		}
 	}
@@ -960,11 +959,12 @@ func (h *ObserveHub) topologyForStream(stream *observeTopologyStream, snapFn fun
 	} else {
 		active, recent = h.snapshotFlows()
 	}
-	topology, err := buildObserveTopologyWithFilter(stream.request, stream.filter, h.L7Store, h.Keylog, nodeHealth, baseInterfaces, inboundProbes, active, recent, generation, now)
+	sticky := h.topologySticky.Get(stream.key, now)
+	topology, ranksCanChange, err := buildObserveTopologyWithFilter(stream.request, stream.filter, h.L7Store, h.Keylog, sticky, nodeHealth, baseInterfaces, inboundProbes, active, recent, generation, now)
 	if err == nil {
 		stream.snapshot = &topology
 		stream.revision = revision
-		stream.hasActive = len(active) > 0
+		stream.timeSensitive = len(active) > 0 || ranksCanChange
 		stream.nodeHealth = nodeHealth
 		stream.interfaces = baseInterfaces
 	}
