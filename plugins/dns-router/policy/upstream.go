@@ -203,11 +203,21 @@ func (u *Upstream) Target(ip netip.Addr, protocol consts.L4ProtoStr) plugin.DNSU
 	default:
 		endpoint = (&url.URL{Scheme: string(u.Scheme), Host: host, Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery}).String()
 	}
-	return plugin.DNSUpstream{Network: string(protocol), Address: netip.AddrPortFrom(ip, u.Port), Hostname: u.Hostname, Endpoint: endpoint}
+	name := string(protocol)
+	switch u.Scheme {
+	case UpstreamScheme_HTTPS, UpstreamScheme_H3:
+		name = "doh"
+	case UpstreamScheme_TLS:
+		name = "dot"
+	case UpstreamScheme_QUIC:
+		name = "doq"
+	}
+	return plugin.DNSUpstream{Network: string(protocol), Address: netip.AddrPortFrom(ip, u.Port), Hostname: u.Hostname, Endpoint: endpoint, Protocol: name}
 }
 
+// String identifies the resolver in diagnostics without exposing HTTP endpoint credentials.
 func (u *Upstream) String() string {
-	return string(u.Scheme) + "://" + net.JoinHostPort(u.Hostname, strconv.Itoa(int(u.Port))) + u.Path
+	return string(u.Scheme) + "://" + net.JoinHostPort(u.Hostname, strconv.Itoa(int(u.Port)))
 }
 
 type UpstreamResolver struct {

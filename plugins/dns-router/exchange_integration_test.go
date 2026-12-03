@@ -419,5 +419,5 @@ type exchangeBlockingPacketClose struct {
 func (c *exchangeBlockingPacketClose) Close() error { <-c.release; return c.PacketConn.Close() }
 
 func exchangeForTest(ctx context.Context, request *plugin.DNSExchange, upstream *policy.Upstream) (*plugin.DNSResponse, error) {
-	return exchange(ctx, request, upstream, nil, "", "")
+	return new(Router).exchange(ctx, request, upstream, "", "")
 }

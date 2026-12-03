@@ -3,6 +3,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -39,6 +40,10 @@ type DNSRequest struct {
 	// Upstream identifies the resolver that answers; see DNSUpstream.Endpoint.
 	// It is set only at the upstream exchange boundary.
 	Upstream string
+	// Outbound is the selected route used to reach Upstream.
+	Outbound string
+	// UpstreamProtocol describes the prepared attempt's application protocol.
+	UpstreamProtocol string
 }
 
 // DNSUpstreamKey identifies a raw upstream answer by the resolver that answered
@@ -57,6 +62,7 @@ func (r DNSRequest) UpstreamKey() DNSUpstreamKey {
 // diagnostics share it so that both derive the same upstream identity.
 func (r DNSRequest) WithUpstream(upstream DNSUpstream) DNSRequest {
 	r.Network, r.Destination, r.Upstream = upstream.Network, upstream.Address, upstream.Endpoint
+	r.UpstreamProtocol = cmp.Or(upstream.Protocol, upstream.Network)
 	if r.Upstream == "" {
 		r.Upstream = PlainDNSEndpoint(upstream.Address.String())
 	}
@@ -152,6 +158,10 @@ type DNSResponse struct {
 	// time; registering the answer before delivery refreshes registry retention.
 	Cached bool
 	Origin string
+	// Protocol and Outbound describe the attempt that supplied this response.
+	// For cached responses they describe the original network exchange.
+	Protocol string
+	Outbound string
 }
 
 type DNSHandler func(context.Context, *DNSExchange) (*DNSResponse, error)
@@ -165,6 +175,7 @@ type DNSUpstream struct {
 	Address  netip.AddrPort
 	Hostname string
 	Endpoint string
+	Protocol string // Application protocol, or Network for plain DNS.
 }
 
 // DNSUpstreamQuery is one query's upstream cache decision across every
