@@ -60,8 +60,8 @@ static __always_inline enum route_debug_reason route_debug_policy_reason(__s64 e
 }
 
 static __noinline void record_route_debug(const struct route_params *params,
-					 __u8 outbound, __u8 original, __u32 mark,
-					 enum route_debug_reason reason)
+					  __u8 outbound, __u8 original, __u32 mark,
+					  enum route_debug_reason reason)
 {
 	if (daemon_offline())
 		return;
