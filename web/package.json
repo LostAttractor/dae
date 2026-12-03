@@ -9,7 +9,7 @@
     "dev": "vite",
     "dev:router": "vite --mode router",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.build.json && node --import tsx build.ts",
-    "test:dev": "node --import tsx --test tests/api.ts tests/cdp.test.ts tests/dev-server.ts tests/url-state.test.ts tests/observe.test.ts tests/observe-topology.test.ts tests/observe-inspect.test.ts tests/overview-insights.test.ts tests/known-devices.test.ts",
+    "test:dev": "node --import tsx --test tests/api.ts tests/cdp.test.ts tests/dev-server.ts tests/url-state.test.ts tests/observe.test.ts tests/observe-topology.test.ts tests/observe-map.test.ts tests/observe-inspect.test.ts tests/overview-insights.test.ts tests/known-devices.test.ts",
     "test": "node --import tsx tests/browser.ts",
     "test:certificate": "node --import tsx tests/certificate.ts",
     "test:session": "node --import tsx tests/session.ts",
@@ -20,16 +20,23 @@
   "dependencies": {
     "@cloudflare/kumo": "2.19.0",
     "@phosphor-icons/react": "2.1.10",
+    "d3-geo": "3.1.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-is": "19.3.1",
-    "recharts": "3.10.1"
+    "recharts": "3.10.1",
+    "three": "0.187.0",
+    "topojson-client": "3.1.0",
+    "world-atlas": "2.0.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
+    "@types/d3-geo": "3.1.1",
     "@types/node": "26.6.6",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "@types/three": "0.187.0",
+    "@types/topojson-client": "3.1.5",
     "@vitejs/plugin-react": "6.3.0",
     "devtools-protocol": "0.0.1744848",
     "esbuild": "0.28.2",

@@ -76,8 +76,14 @@ export default defineConfig(({ command, mode, isPreview }): UserConfig => {
       license: { fileName: "licenses.txt" },
       rolldownOptions: { output: {
         postBanner: "/* Bundled dependency licenses: /licenses.txt */",
-        // Keep the shared runtime cached across application and chart updates.
-        codeSplitting: { groups: [{ name: "react", test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ }] },
+        // Keep shared runtimes cached across application, chart, and WebGL2 updates.
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ },
+            { name: "three-core", test: /node_modules[\\/]three[\\/]build[\\/]three\.core\.js/ },
+            { name: "three", test: /node_modules[\\/]three[\\/]/ },
+          ],
+        },
       } },
     },
   };
