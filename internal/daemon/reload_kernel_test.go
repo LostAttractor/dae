@@ -161,6 +161,8 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	datapath := control.NewRuntime()
 	client, closeClient := datapath.NewWorkerClient()
 	app := &application{options: Options{ConfigFile: path}, conf: conf, datapath: datapath, resolver: resolver, settings: store, definitions: definitions, workerClient: client, operations: newOperations()}
+	app.geoIP = newPluginGeoIPService(app.geoDirs)
+	t.Cleanup(func() { _ = app.geoIP.Close() })
 	initializeKernelTestCertificates(t, app)
 	t.Cleanup(func() { resolver.SetRoute(nil); _ = datapath.Close(); closeClient(); _ = cleanupKernelResources() })
 	plugins, err := configurePlugins(conf, definitions)
@@ -172,7 +174,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate, err := app.preparePlane(t.Context(), conf, app.inputs, func(download *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(t.Context(), conf, app.certificates.Authority(), download, client, plugins, nil, nil, datapath, nil, nil)
+		return loadMITM(t.Context(), conf, app.certificates.Authority(), download, client, plugins, nil, app.geoDirs, datapath, &app.pluginMetrics, app.geoIP)
 	})
 	if err != nil {
 		t.Fatal(err)
