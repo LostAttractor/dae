@@ -484,6 +484,13 @@ struct {
 
 #include "routing_maps.h"
 
+/* LLVM 15 emits only forward declarations for these inner-map key/value pointers. */
+struct {
+	struct device_route_state device_value;
+	struct http_client_key client_key;
+	struct http_client_decision client_value;
+} inner_map_layouts SEC(".discard");
+
 /* One immutable address set feeds API observation and routing. */
 static __always_inline bool is_api_destination(const struct tuples_key *five)
 {
