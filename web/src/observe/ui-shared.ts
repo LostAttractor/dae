@@ -34,6 +34,15 @@ export const VERDICT_BADGE_META: Record<
   mitm: { variant: "warning", warningText: true },
 };
 
+export function dnsRcodeBadgeMeta(rcode: string): { variant: BadgeVariant; warningText: boolean } {
+  const upper = rcode.trim().toUpperCase();
+  if (upper === "NOERROR" || upper === "OK") return { variant: "success", warningText: false };
+  if (upper === "NXDOMAIN" || upper === "SERVFAIL" || upper === "REFUSED" || upper === "FORMERR") {
+    return { variant: "error", warningText: false };
+  }
+  return { variant: "warning", warningText: true };
+}
+
 const CLOCK_CACHE_MAX = 512;
 const clockCache = new Map<string, string>();
 

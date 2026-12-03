@@ -1,4 +1,4 @@
-import { Badge, type BadgeVariant } from "@cloudflare/kumo/components/badge";
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { InlineCopyText } from "@cloudflare/kumo/components/inline-copy-text";
@@ -25,16 +25,7 @@ import type {
   FlowFilter,
   FlowRecord,
 } from "./types.ts";
-import { formatClock, VERDICT_BADGE_META } from "./ui-shared.ts";
-
-export function dnsRcodeBadgeMeta(rcode: string): { variant: BadgeVariant; warningText: boolean } {
-  const upper = rcode.trim().toUpperCase();
-  if (upper === "NOERROR" || upper === "OK") return { variant: "success", warningText: false };
-  if (upper === "NXDOMAIN" || upper === "SERVFAIL" || upper === "REFUSED" || upper === "FORMERR") {
-    return { variant: "error", warningText: false };
-  }
-  return { variant: "warning", warningText: true };
-}
+import { dnsRcodeBadgeMeta, formatClock, VERDICT_BADGE_META } from "./ui-shared.ts";
 
 export interface FlowCorrelationPanelProps {
   flow: FlowRecord | null;
