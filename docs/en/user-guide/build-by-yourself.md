@@ -59,7 +59,7 @@ CI's `setup-llvm` installs Clang 23 by default and exports matching `CLANG`, `ST
 | Workflow | Scope |
 | --- | --- |
 | Go Test | Native Linux x86_64: `make test` (`go test ./...`) for QuickJS and Node (default and all plugins), package boundaries, standalone API clients, cgo-free API server, backend isolation, pinned QuickJS/QUIC contracts, parser consistency, and Web tests. |
-| BPF Test | Clang 15–23 test binaries built on Ubuntu 24.04 and executed sequentially on Ubuntu 26.04 x86_64 (including BIG TCP and live bridge metadata). Tests a compiler matrix, not a target-CPU/kernel matrix. |
+| BPF Test | Each Clang version from 15 through 23 builds its test binary on Ubuntu 24.04. Each binary runs the full suite on its own Ubuntu 26.04 x86_64 runner, including BIG TCP and live bridge metadata tests. |
 | eBPF Audit | The generic reference matcher is loaded in a Linux 6.18 VM; verifier logs and dumps describe the reference, not a generated policy. |
 | Kernel Test | Privileged control and daemon tests, including verification of generated production policies, on Linux 6.18 LTS and the latest kernel in `flake.lock`. Also runs a NixOS LAN/WAN proxy network test against an official sing-box release. |
 | Musl Static Test | Native x86_64: QuickJS AddressSanitizer tests; musl-linked daemon and full Surge/QuickJS tests run inside Alpine without host shared libraries. |
