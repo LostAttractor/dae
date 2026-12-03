@@ -1,7 +1,7 @@
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import type { Protocol } from "devtools-protocol";
-import type { ObserveStatsResponse, TopologyResponse } from "../src/observe/types.ts";
+import type { ObserveStatsResponse, ObserveStreamRequest, TopologyResponse } from "../src/observe/types.ts";
 import { deriveTopologyFromFlows } from "../src/observe/topology-layout.ts";
 import { computeMap2DCenterLon, decodeWorldCountries, projectWorldPoint } from "../src/observe/world-map-data.ts";
 import { cdp } from "./cdp.ts";
@@ -287,7 +287,7 @@ let observeMock: ObserveMockState = createObserveMockState();
 const chartRequests: string[] = [];
 const seriesRequests: Array<{ path: string; window: string }> = [];
 let unavailableTrafficWindow: string | null = null;
-let chartResponse: { release: ReturnType<typeof deferred>; fail?: boolean } | null = null;
+let chunkResponse: { name: string; release: ReturnType<typeof deferred>; fail?: boolean } | null = null;
 const tlsServers: Partial<Record<"trust" | "mitm" | "untrusted", ReturnType<typeof createTLSServer>>> = {};
 const mitmOrigins = ["https://203.0.113.254", "https://[2001:db8:ffff::254]"];
 let proxy: ReturnType<typeof createServer> | undefined;
@@ -425,11 +425,11 @@ const httpServer = createServer(async (req, res) => {
     if (!url.startsWith("/api/")) {
       const path = url === "/" ? "index.html" : url.slice(1);
       if (path !== "dae-web.json" && (!/^(?:assets\/)?[\w.-]+\.(html|js|css)$/.test(path) || path.includes(".."))) { res.writeHead(404).end(); return; }
-      if (path.startsWith("assets/traffic-chart-")) {
-        chartRequests.push(path);
-        const response = chartResponse;
-        if (response) await response.release.promise;
-        if (response?.fail) { res.writeHead(503, { "Cache-Control": "no-store" }).end(); return; }
+      if (path.startsWith("assets/traffic-chart-")) chartRequests.push(path);
+      const response = chunkResponse;
+      if (response && path.startsWith(`assets/${response.name}-`)) {
+        await response.release.promise;
+        if (response.fail) { res.writeHead(503, { "Cache-Control": "no-store" }).end(); return; }
       }
       const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", json: "application/json" };
       res.writeHead(200, {
@@ -787,6 +787,18 @@ try {
     await call("Page.navigate", { url: origin + hash });
     await ready(timeoutMs);
   };
+  const layoutSettled = (selector: string) =>
+    `!document.querySelector(${JSON.stringify(selector)}).getAnimations({subtree: true})
+      .some(a => a.playState === "running" && a.effect?.getTiming().iterations !== Infinity)`;
+  const currentTopology = () => {
+    const req = observeMock.requests.findLast(r => r.path === "/api/moon/stream" &&
+      (r.body as ObserveStreamRequest).channels?.includes("topology"))?.body as ObserveStreamRequest | undefined;
+    assert.ok(req?.topology_column_limits);
+    const body = { window: req.window, filter: req.filter, column_limits: req.topology_column_limits, max_nodes: req.topology_max_nodes };
+    return js<TopologyResponse>(`fetch("/api/moon/topology", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dae-API": "1" }, body: JSON.stringify(${JSON.stringify(body)})
+    }).then(response => response.json())`);
+  };
   const overviewMapStage = 'document.querySelector(".overview-mini-globe-stage")';
   const scrollToOverviewMap = async () => {
     await until(`Boolean(${overviewMapStage})`);
@@ -903,6 +915,10 @@ try {
     await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   };
   const key = (name: string, code: number) => call("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code });
+  const activateButton = async () => {
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  };
   const registeredTests: Array<{
     name: string;
     run: () => Promise<{ ok: boolean; durationMs: number; errorOutput?: string }>;
@@ -1051,7 +1067,7 @@ try {
       await tap("#observe-filter-input");
       assert.ok(await js('document.activeElement.id === "observe-filter-input" && visualViewport.scale === 1'));
       await tap("#topology-log-toggle");
-      await until('!document.querySelector(".topology-legend-toggle").checkVisibility() && !document.querySelector(".topology-split").getAnimations({ subtree: true }).some(a => a.playState === "running")');
+      await until(`!document.querySelector(".topology-legend-toggle").checkVisibility() && ${layoutSettled(".topology-split")}`);
       await tap('.topology-view-controls [aria-label="Zoom in"]');
       await until('!!document.querySelector("#topology-reset-view")');
       assert.ok(await js(`(() => {
@@ -1104,8 +1120,12 @@ try {
   });
 
   await test("Retry clears the topology error and keeps the requested column limits", async () => {
+    observeCacheEpoch++;
     fixture.topologyUnavailable = true;
+    observeMock.flows = [];
     await page("#observe/topology");
+    await until('[...document.querySelectorAll(".topology-canvas-wrap *")].some(el => el.textContent === "Loading live topology…" && el.checkVisibility())');
+    await js("window.releaseTopologyRead()");
     const retry = '[...document.querySelectorAll("#observe-live-workspace button")].find(b => b.textContent.trim() === "Retry")';
     await until(`Boolean(${retry})`);
     fixture.topologyUnavailable = false;
@@ -1113,6 +1133,158 @@ try {
     await until(`!(${retry}) && Boolean(document.querySelector(".topology-canvas-wrap [data-node-id]"))`);
     const latest = observeMock.requests.filter(r => r.path === "/api/moon/topology").at(-1);
     assert.ok((latest?.body as { column_limits?: Record<string, number> })?.column_limits?.destination);
+  }, { init: `(() => {
+    const fetch = window.fetch;
+    const gate = new Promise(resolve => { window.releaseTopologyRead = resolve; });
+    window.fetch = function(url, options) {
+      if (String(url).endsWith("/api/moon/topology")) return gate.then(() => fetch.call(this, url, options));
+      if (String(url).endsWith("/api/moon/stream") && JSON.parse(options.body).channels.includes("topology")) {
+        return Promise.resolve(new Response(new ReadableStream(), { headers: { "Content-Type": "text/event-stream" } }));
+      }
+      return fetch.call(this, url, options);
+    };
+  })()` });
+
+  await test("Live topology waits for fresh rates after a disconnect and recovers from a failed fallback", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const animates = `${canvas}?.querySelector('[data-pulse-layer="base"]')?.dataset.pulseAnimating === "true"`;
+    const status = `${canvas}.querySelector('[role=status]').textContent`;
+    const failed = 'document.querySelector("#observe-live-workspace").textContent.includes("Topology snapshot refresh failed")';
+    await until(`${canvas}?.textContent.includes("Loading live topology…") && !!document.querySelector("tr[data-flow-id]")`);
+    assert.equal(await js(`${canvas}.querySelectorAll('[data-node-id]').length`), 0);
+    await until(`typeof window.releaseFirstRead === "function" && ${canvas}.querySelector('[data-node-id]') && ${status} === "Loading live traffic…"`);
+    assert.equal(await js(animates), false, "cards derived from flow history cannot replay their cached rates");
+    await js("window.releaseFirstRead(); window.openTopology()");
+    await until(animates);
+    const topology = await currentTopology();
+    await js(`${canvas}.querySelector('[aria-label="Zoom in"]').click()`);
+    const zoom = await js<string>(`${canvas}.dataset.scale`);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 866, deviceScaleFactor: 1, mobile: false });
+    fixture.topologyUnavailable = true;
+    await js("window.disconnectTopology()");
+    await until(`${status} === "Live traffic disconnected" && !(${animates})`);
+    await until("typeof window.sendTopologyFrame === 'function'");
+    await js(`window.sendTopologyFrame({type: "heartbeat", seq: 9000, timestamp: new Date().toISOString()})`);
+    await until(failed);
+    assert.equal(await js(status), "Live traffic disconnected");
+    assert.equal(await js(animates), false);
+    assert.ok(await js(`Boolean(${canvas}.querySelector('[data-node-id]'))`), "the previous graph stays visible");
+    assert.equal(await js(`${canvas}.dataset.scale`), zoom, "resizing and reconnection preserve manual zoom");
+    const timestamp = new Date().toISOString();
+    const recovered = { type: "topology", seq: 9001, timestamp, topology: { ...topology, observed_at: timestamp } };
+    await js(`window.sendTopologyFrame(${JSON.stringify(recovered)})`);
+    await until(`!${failed} && (${animates}) && ${status} === ""`);
+
+    await js('Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new Event("visibilitychange"))');
+    await until(`!(${animates})`);
+    await js('delete window.sendTopologyFrame; delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+    await until("typeof window.sendTopologyFrame === 'function'");
+    await js('window.sendTopologyFrame({type: "heartbeat", seq: 9002, timestamp: new Date().toISOString()})');
+    await until(failed);
+    assert.equal(await js(animates), false, "returning to the tab waits for a new sample even after a heartbeat");
+    const next = new Date().toISOString();
+    await js(`window.sendTopologyFrame(${JSON.stringify({ ...recovered, seq: 9003, timestamp: next, topology: { ...topology, observed_at: next } })})`);
+    await until(`!${failed} && (${animates})`);
+    const empty = { ...topology, observed_at: new Date(Date.now() + 1).toISOString(), nodes: [], edges: [], contracted_edges: [] };
+    await js(`window.sendTopologyFrame(${JSON.stringify({ ...recovered, seq: 9004, timestamp: empty.observed_at, topology: empty })})`);
+    await until(`${canvas}.textContent.includes("No topology traffic yet") && !(${animates})`);
+    assert.ok(await js('document.querySelector("tr[data-flow-id]") !== null'), "the traffic log keeps its own history");
+    await js('document.querySelector("#observe-clear-flows").click()');
+    await until('!document.querySelector("tr[data-flow-id]")');
+    assert.ok(await js(`${canvas}.textContent.includes("No topology traffic yet")`), "clearing an idle graph needs no new sample");
+  }, { init: `(() => {
+    const fetch = window.fetch;
+    window.fetch = function(url, options) {
+      if (String(url).endsWith("/api/moon/topology") && !window.releaseFirstRead) {
+        return new Promise(resolve => { window.releaseFirstRead = () => resolve(fetch.call(this, url, options)); });
+      }
+      if (!String(url).endsWith("/api/moon/stream") || !JSON.parse(options.body).channels.includes("topology")) {
+        return fetch.call(this, url, options);
+      }
+      if (!window.disconnectTopology) {
+        const connection = new AbortController();
+        options.signal.addEventListener("abort", () => connection.abort(), { once: true });
+        window.disconnectTopology = () => connection.abort();
+        return new Promise(resolve => { window.openTopology = resolve; })
+          .then(() => fetch.call(this, url, { ...options, signal: connection.signal }));
+      }
+      return Promise.resolve(new Response(new ReadableStream({ start(controller) {
+        options.signal.addEventListener("abort", () => controller.close(), { once: true });
+        window.sendTopologyFrame = event => controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(event) + "\\n\\n"));
+      } }), { headers: { "Content-Type": "text/event-stream" } }));
+    };
+  })()` });
+
+  await test("Live contains trackpad scrolling and pinch zoom within the graph", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const graph = 'document.querySelector(".topology-canvas-wrap")';
+    const scale = `Number(${graph}.dataset.scale)`;
+    await until(`${graph}?.querySelector("[data-node-id]") && ${scale} < 1`);
+    await js('document.body.style.minHeight = "240vh"; window.scrollTo(0, 60)');
+    const point = await js<{ x: number; y: number }>(`(() => {
+      const box = ${graph}.getBoundingClientRect();
+      return { x: Math.round(box.left + box.width * 0.55), y: Math.round(box.top + box.height * 0.55) };
+    })()`);
+    const initial = await js<number>(scale);
+    await call("Input.synthesizeScrollGesture", { ...point, yDistance: 150, speed: 160, gestureSourceType: "mouse", preventFling: true });
+    await until(`${scale} > ${initial + 0.02}`);
+    assert.equal(await js("scrollY"), 60);
+    const zoomed = await js<number>(scale);
+    await call("Input.synthesizePinchGesture", { ...point, scaleFactor: 1.25, relativeSpeed: 300, gestureSourceType: "mouse" });
+    await until(`${scale} > ${zoomed + 0.01}`);
+    assert.equal(await js("visualViewport.scale"), 1);
+  });
+
+  await test("Live pans cached edges with their hit targets on a high-DPI display", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 5, mobile: false });
+    await page("#observe/topology");
+    const graph = 'document.querySelector(".topology-canvas-wrap")';
+    const world = `${graph}.querySelector(".hubble-world")`;
+    const cardLeft = `${world}.querySelector("[data-node-id]").getBoundingClientRect().left`;
+    await until(`${graph}?.querySelector("[data-edge-hit]") && !${world}.getAnimations().some(a => a.id === "topology-camera")`);
+    const start = await js<{ x: number; y: number }>(`(() => {
+      const ctx = ${graph}.querySelector("[data-edge-canvas]").getContext("2d");
+      const clear = ctx.clearRect.bind(ctx);
+      window.edgeRedraws = 0;
+      ctx.clearRect = (...args) => { window.edgeRedraws++; clear(...args); };
+      const view = ${graph}.getBoundingClientRect();
+      return { x: view.left + view.width / 4, y: view.bottom - 52 };
+    })()`);
+    const checkPixels = async () => {
+      const samples = await js<boolean[]>(`(() => {
+        const view = ${graph}.getBoundingClientRect(), canvas = ${graph}.querySelector("[data-edge-canvas]");
+        const bounds = canvas.getBoundingClientRect(), ctx = canvas.getContext("2d"), samples = [];
+        for (const path of ${graph}.querySelectorAll("[data-edge-hit], [data-trunk-hit]")) {
+          const point = path.getPointAtLength(path.getTotalLength() * 0.46).matrixTransform(path.getScreenCTM());
+          if (point.x < view.left + 4 || point.x > view.right - 4 || point.y < view.top + 4 || point.y > view.bottom - 4) continue;
+          const x = Math.round((point.x - bounds.left) * canvas.width / bounds.width);
+          const y = Math.round((point.y - bounds.top) * canvas.height / bounds.height);
+          const pixels = ctx.getImageData(x - 4, y - 4, 9, 9).data;
+          samples.push(pixels.some((value, i) => i % 4 === 3 && value > 14));
+        }
+        return samples;
+      })()`);
+      assert.ok(samples.length > 0 && samples.every(Boolean), "visible hit paths align with painted edge pixels");
+    };
+    const move = (dx: number, dy = 0) => call("Input.dispatchMouseEvent", {
+      type: "mouseMoved", button: "middle", buttons: 4, x: start.x + dx, y: start.y + dy,
+    });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "middle", buttons: 4, clickCount: 1, ...start });
+    await move(8);
+    await until(`Boolean(${world}.style.transform)`);
+    const left = await js<number>(cardLeft);
+    const redraws = await js<number>("window.edgeRedraws");
+    await move(50);
+    await until(`${cardLeft} > ${left + 30}`);
+    assert.equal(await js("window.edgeRedraws"), redraws, "a short pan reuses the bitmap");
+    await checkPixels();
+    await move(410, -130);
+    await until(`${cardLeft} > ${left + 350} && window.edgeRedraws > ${redraws}`);
+    await checkPixels();
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "middle", clickCount: 1, x: start.x + 410, y: start.y - 130 });
   });
 
   await test("Dense topology mounts newly visible cards while dragging and zooming", async () => {
@@ -1125,8 +1297,10 @@ try {
     await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1200, deviceScaleFactor: 1, mobile: false });
     await page("#observe/topology", () => { observeMock.topology = deriveTopologyFromFlows(flows, "15m", 1); });
     const canvas = 'document.querySelector(".topology-canvas-wrap")';
-    const world = `${canvas}.querySelector(".hubble-world")`;
     const expand = `${canvas}?.querySelector('[aria-label="Expand all hidden nodes"]')`;
+    await until(`Boolean(${expand})`);
+    await js(`${expand}.click()`);
+    const world = `${canvas}.querySelector(".hubble-world")`;
     const zoom = `${canvas}.querySelector('[aria-label="Zoom in"]')`;
     const settled = `!${world}.style.transform && !${world}.getAnimations().some(a => a.id === "topology-camera")`;
     const visible = `(() => {
@@ -1136,18 +1310,22 @@ try {
         return box.left < view.right && box.right > view.left && box.top < view.bottom && box.bottom > view.top;
       }).map(el => el.dataset.nodeId).sort();
     })()`;
-    await until(`Boolean(${expand})`);
-    await js(`${expand}.click()`);
-    // Expanded 221-node overview enters WebGL2 instanced card proxy LOD (>100 visible cards) with lean DOM.
-    await until(`${canvas}.dataset.cardLod === "webgl" && ${settled}`);
-    assert.ok(await js<number>(`${canvas}.querySelectorAll('[data-node-id]').length`) <= 20, "WebGL2 LOD keeps dense overview DOM lean");
+    // Expanded 221-node overview enters Canvas card proxy LOD (>100 visible cards) with lean DOM.
+    await until(`${canvas}.dataset.cardLod === "canvas" && ${settled}`);
+    assert.ok(await js<number>(`${canvas}.querySelectorAll('[data-node-id]').length`) <= 20, "Canvas LOD keeps dense overview DOM lean");
+    assert.ok(await js(`(() => {
+      const w = ${world}, scale = Number(${canvas}.dataset.scale);
+      const edge = w.querySelector("[data-edge-canvas]");
+      return Math.abs(Number(getComputedStyle(w).zoom) - scale) < 0.001 &&
+        Math.abs(edge.getBoundingClientRect().width / parseFloat(edge.style.width) - scale) < 0.001;
+    })()`), "the fitted overview paints at the same scale as its visible connectors");
 
-    // Hovering & clicking a WebGL2 LOD proxy card inside the LAN frame mounts its interactive HTML card via AABB hit-testing.
+    // Hovering & clicking a Canvas LOD proxy card inside the LAN frame mounts its interactive HTML card via AABB hit-testing.
     const lanHit = await js<{ x: number; y: number } | null>(`(() => {
       const r = document.querySelector('[data-zone-frame-id="zone:lan"] > rect')?.getBoundingClientRect();
       return r ? { x: r.left + r.width * 0.25, y: r.top + Math.min(r.height * 0.25, 42) } : null;
     })()`);
-    assert.ok(lanHit, "LAN zone frame is visible in fitted WebGL2 LOD overview");
+    assert.ok(lanHit, "LAN zone frame is visible in fitted Canvas LOD overview");
     await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: lanHit.x, y: lanHit.y });
     await until(`${canvas}.querySelectorAll('[data-node-id]').length >= 1`);
     await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: lanHit.x, y: lanHit.y });
@@ -1189,38 +1367,50 @@ try {
     assert.ok(wheel.some(id => !held.includes(id)), "zooming out brings new cards into view");
     assert.deepEqual(wheel, await js<string[]>(visible), "wheel zoom-out reveals cards before the gesture settles");
 
-    // Fitting the full 221-node graph back into view re-engages WebGL2 card LOD cleanly.
-    await js(`${canvas}.querySelector('[aria-label="Fit graph to view"]').click()`);
-    await until(`${canvas}.dataset.cardLod === "webgl" && ${settled}`);
-  });
-
-  await test("Paused topology repaints its WebGL edges when context returns", async () => {
-    await page("#observe/topology");
-    const canvas = 'document.querySelector("[data-edge-canvas=retained]")';
-    await until(`Boolean(${canvas}?.dataset.renderer)`);
-    if (await js(`${canvas}.dataset.renderer`) !== "webgl2") return;
-    await js('document.querySelector("#observe-pause-toggle").click()');
-    await until('document.querySelector("#observe-pause-toggle")?.textContent.includes("Resume")');
+    const scaleBefore = await js<number>(`Number(${canvas}.dataset.scale)`);
     await js(`(() => {
-      const canvas = ${canvas};
-      const gl = canvas.getContext("webgl2");
-      const extension = gl.getExtension("WEBGL_lose_context");
-      if (!extension) throw new Error("Missing WEBGL_lose_context");
-      window.edgeRecovery = { lost: false, restored: false, repainted: false, extension };
-      for (const name of ["drawElements", "drawElementsInstanced", "drawArrays", "drawArraysInstanced"]) {
-        const draw = gl[name].bind(gl);
-        gl[name] = (...args) => {
-          if (edgeRecovery.lost && !gl.isContextLost()) edgeRecovery.repainted = true;
-          return draw(...args);
-        };
-      }
-      canvas.addEventListener("webglcontextlost", () => { edgeRecovery.lost = true; }, { once: true });
-      canvas.addEventListener("webglcontextrestored", () => { edgeRecovery.restored = true; }, { once: true });
-      extension.loseContext();
+      const wheel = deltaY => ${canvas}.dispatchEvent(new WheelEvent("wheel", {
+        deltaY, clientX: ${start.x}, clientY: ${start.y}, bubbles: true, cancelable: true,
+      }));
+      for (let i = 0; i < 20; i++) wheel(-2.5);
+      wheel(50);
+      return new Promise(requestAnimationFrame);
     })()`);
-    await until("edgeRecovery.lost");
-    await js("edgeRecovery.extension.restoreContext()");
-    await until("edgeRecovery.restored && edgeRecovery.repainted");
+    await until(settled);
+    assert.equal(await js(`Number(${canvas}.dataset.scale)`), scaleBefore,
+      "small trackpad deltas and one equal reverse wheel distance cancel out");
+
+    // Fitting the full graph again switches distant cards back to canvas.
+    await js(`${canvas}.querySelector('[aria-label="Fit graph to view"]').click()`);
+    await until(`${canvas}.dataset.cardLod === "canvas" && ${settled}`);
+
+    await js(`${canvas}.focus({ preventScroll: true })`);
+    const focusedId = 'document.activeElement.closest("[data-node-id]")?.dataset.nodeId';
+    const scroll = await js("window.scrollY");
+    await key("ArrowDown", 40);
+    const first = await js<string>(focusedId);
+    assert.ok(first, "a canvas card gains native keyboard focus");
+    await key("ArrowDown", 40);
+    const second = await js<string>(focusedId);
+    assert.ok(second && second !== first, "the next canvas card gains native keyboard focus");
+    await key("ArrowUp", 38);
+    assert.equal(await js(focusedId), first);
+    assert.equal(await js("window.scrollY"), scroll);
+    assert.ok(await js<number>(`${canvas}.querySelectorAll('[data-node-id]').length`) < 40);
+    await key("ContextMenu", 93);
+    await until('document.activeElement.matches("[data-context-action=inspect]")');
+    await key("Escape", 27);
+    await until(`${focusedId} === ${JSON.stringify(first)}`);
+    await key("ContextMenu", 93);
+    await until('document.activeElement.matches("[data-context-action=inspect]")');
+    for (let i = 0; i < 4 && !await js('document.activeElement.matches("[data-context-action=copy]")'); i++) await key("Tab", 9);
+    assert.ok(await js('document.activeElement.matches("[data-context-action=copy]")'));
+    await activateButton();
+    await until(`${focusedId} === ${JSON.stringify(first)}`);
+    await key("Enter", 13);
+    await until('document.activeElement.id === "observe-inspector-pane"');
+    await key("Escape", 27);
+    await until(`${focusedId} === ${JSON.stringify(first)}`);
   });
 
   await test("Fitting a dense topology animates into its viewport and zoom paints at native resolution", async () => {
@@ -1241,8 +1431,7 @@ try {
       });
     })()`;
     await fit();
-    await until(settled);
-    assert.ok(await js(contained), "every frame, node and collapsed bucket is inside the canvas");
+    await until(`${settled} && ${contained}`);
     const scale = await js<number>(`Number(${canvas}.dataset.scale)`);
     assert.ok(scale > 0 && scale < 0.45, `full extent must fit even below 45%, got ${scale}`);
     for (let i = 0; i < 20; i++) await zoomIn();
@@ -1294,11 +1483,7 @@ try {
     await page("#observe/topology");
     const target = "dst:dom:api.github.com";
     await until(`document.querySelector('[data-node-id="${target}"]') !== null`);
-    const query = observeMock.requests.findLast(r => r.path === "/api/moon/topology")?.body;
-    assert.ok(query);
-    const snapshot = await js<TopologyResponse>(`fetch("/api/moon/topology", {method: "POST",
-      headers: {"Content-Type":"application/json","X-Dae-API":"1"}, body: JSON.stringify(${JSON.stringify(query)})
-    }).then(response => response.json())`);
+    const snapshot = await currentTopology();
     const node = snapshot.nodes.find(n => n.id === target);
     assert.ok(node?.geo);
     assert.equal(node.geo.country_code, "US");
@@ -1326,6 +1511,42 @@ try {
     assert.deepEqual(await js("window.repackFrames"), { moved: true, overlapping: false, settledOverlap: false });
   });
 
+  await test("Live paints traffic alongside its cards before the first intersection notification", async () => {
+    observeCacheEpoch++;
+    await page("#observe/topology");
+    await until("window.firstLiveFrame !== undefined");
+    assert.ok(await js("window.firstLiveFrame"), "a moving traffic marker is visible on the first card frame");
+    assert.equal(await js('performance.getEntriesByType("resource").some(e => /\\/(topology-webgl|three(?:-core)?)-/.test(e.name))'),
+      false, "an ordinary Live graph needs no WebGL download");
+    assert.equal(await js('document.querySelector("#status-view").childElementCount'), 0, "a direct Live visit defers the Overview panel");
+    assert.equal(await js('document.querySelector("#diagnostic-view").childElementCount'), 0, "a direct Live visit defers the Explain form");
+    await js(`document.querySelector('#page-navigation a[href="#overview"]').click()`);
+    await until('document.getElementById("device-tab")?.checkVisibility()');
+  }, { init: `(() => {
+    function sample() {
+      const card = document.querySelector(".topology-canvas-wrap [data-node-id]");
+      if (!card?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+        requestAnimationFrame(sample);
+        return;
+      }
+      const viewport = card.closest(".topology-canvas-wrap").getBoundingClientRect();
+      const packets = document.querySelectorAll('[data-pulse-layer="base"] .topology-packet');
+      window.firstLiveFrame = [...packets].some(packet => {
+        const box = packet.getBoundingClientRect();
+        return box.right > viewport.left && box.left < viewport.right && box.bottom > viewport.top && box.top < viewport.bottom &&
+          packet.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+          packet.getAnimations().some(animation => animation.playState === "running") &&
+          getComputedStyle(packet).transform !== "none" && getComputedStyle(packet).backgroundImage.includes("radial-gradient");
+      });
+    }
+    requestAnimationFrame(sample);
+    window.IntersectionObserver = class extends IntersectionObserver {
+      observe(target) {
+        if (!target.matches(".topology-canvas-wrap")) super.observe(target);
+      }
+    };
+  })()` });
+
   await test("Live topology shows the first active pulse before the coalescing timer", async () => {
     const now = Date.now();
     const source = "src:ip:192.0.2.1";
@@ -1344,10 +1565,12 @@ try {
     observeMock.topology = idle;
     observeMock.flows = [];
     await page("#observe/topology");
-    const pulse = `document.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`;
+    const pulse = `document.querySelector('[data-pulse-layer="base"]')?.dataset.pulseAnimating === "true"`;
     const refresh = `document.querySelector('[aria-label="Refresh topology"]')`;
     const label = (text: string) => `document.querySelector('[data-node-id="${source}"]')?.textContent.includes("${text}")`;
     await until(`${label("Idle fixture")} && ${refresh} && !${refresh}.disabled && !(${pulse})`);
+    const status = 'document.querySelector(".topology-canvas-wrap [role=status]")';
+    assert.equal(await js(`${status}.textContent`), "No measured traffic on visible routes");
     await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
 
     const send = (seq: number, text: string, edge: Partial<TopologyResponse["edges"][number]>) => {
@@ -1380,10 +1603,38 @@ try {
     };
 
     await expectImmediatePulse(9000, "Active fixture", { upload_rate_bps: 1234 });
+    assert.equal(await js(`${status}.textContent`), "");
+    const edgeLayer = `document.querySelector('[data-edge-canvas="retained"]')`;
+    await js(`${edgeLayer}.dispatchEvent(new Event("contextlost"))`);
+    await until(`${status}.textContent === "Traffic drawing unavailable" && ${status}.checkVisibility()`);
+    await js(`${edgeLayer}.dispatchEvent(new Event("contextrestored"))`);
+    await until(`${status}.textContent === "" && (${pulse})`);
     await expectBuffered(9001, "Still active", { upload_rate_bps: 2345 }, true);
     await expectBuffered(9002, "Idle again", {}, false);
-    await expectImmediatePulse(9003, "Blocked fixture", { verdict: "block", blocked_flows: 1 });
+    assert.equal(await js(`${status}.textContent`), "No measured traffic on visible routes");
+    await expectBuffered(9003, "Past block", { verdict: "block", blocked_flows: 1, active_flows: 0 }, false);
+    assert.equal(await js(`${status}.textContent`), "No measured traffic on visible routes");
+    await expectImmediatePulse(9004, "Blocked fixture", { verdict: "block", blocked_flows: 1 });
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    try {
+      await until(`${status}.textContent.includes("Reduced motion") && ${status}.checkVisibility() && !(${pulse})`);
+      await js("window.rejectPacketAnimations = true");
+    } finally { await call("Emulation.setEmulatedMedia", { features: [] }); }
+    await until(`${status}.textContent === "Traffic drawing unavailable" && ${status}.checkVisibility() && !(${pulse})`);
+    assert.equal(await js('document.querySelectorAll(".topology-packet").length'), 0);
+    await js("window.rejectPacketAnimations = false");
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    try { await until(`${status}.textContent.includes("Reduced motion")`); }
+    finally { await call("Emulation.setEmulatedMedia", { features: [] }); }
+    await until(`${status}.textContent === "" && (${pulse})`);
+    for (const stream of observeMock.activeStreams) stream.end();
+    await until(`${status}.textContent.includes("disconnected") && ${status}.checkVisibility() && !(${pulse})`);
   }, { init: `(() => {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      if (window.rejectPacketAnimations && this.classList.contains("topology-packet")) throw new Error("animation unavailable");
+      return animate.apply(this, args);
+    };
     Object.defineProperty(performance, "now", { value: () => 1000 });
     const timers = window.topologyCoalesceTimers = new Map();
     const setTimer = window.setTimeout.bind(window), clearTimer = window.clearTimeout.bind(window);
@@ -1403,10 +1654,7 @@ try {
     const card = `[data-node-id="${id}"]`;
     const frame = '[data-zone-frame-id="zone:lan"] > rect';
     await until(`Boolean(document.querySelector('${card}') && document.querySelector('${frame}'))`);
-    const query = observeMock.requests.findLast(r => r.path === "/api/moon/topology")?.body;
-    const snapshot = await js<TopologyResponse>(`fetch("/api/moon/topology", {method: "POST",
-      headers: {"Content-Type":"application/json","X-Dae-API":"1"}, body: JSON.stringify(${JSON.stringify(query)})
-    }).then(r => r.json())`);
+    const snapshot = await currentTopology();
     const read = () => js<{ card: number[]; frame: number[]; camera: string }>(`(() => {
       const rect = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
       return { card: rect('${card}'), frame: rect('${frame}'), camera: ["left", "top", "zoom"].map(k => document.querySelector(".hubble-world").style[k]).join(" ") };
@@ -1740,7 +1988,7 @@ try {
     await page("#explain");
     assert.deepEqual(chartRequests, [], "Explain does not request chart code");
     const response = { release: deferred() };
-    chartResponse = response;
+    chunkResponse = { name: "traffic-chart", ...response };
     try {
       await visit("overview");
       await until('document.querySelector(".traffic-empty")?.textContent === "Loading traffic chart…"');
@@ -1756,7 +2004,7 @@ try {
       await visit("overview");
       await until('document.querySelector("#device-traffic .recharts-surface") !== null');
       assert.equal(chartRequests.length, 1, "both scopes and repeat navigation share the chart module");
-    } finally { response.release.resolve(); chartResponse = null; }
+    } finally { response.release.resolve(); chunkResponse = null; }
   });
 
   await test("traffic chart waits for samples before downloading", async () => {
@@ -1775,7 +2023,7 @@ try {
   await test("traffic chart download failure preserves statistics and navigation", async () => {
     await page("#explain");
     const response = { release: deferred(), fail: true };
-    chartResponse = response;
+    chunkResponse = { name: "traffic-chart", ...response };
     try {
       await visit("overview");
       response.release.resolve();
@@ -1784,11 +2032,11 @@ try {
       await visit("explain");
       assert.equal(await js('document.querySelector("#diagnostic-form").checkVisibility()'), true);
       await visit("overview");
-      chartResponse = null;
+      chunkResponse = null;
       await js('document.querySelector(".traffic-empty a").click()');
       await ready();
       await until('document.querySelector("#device-traffic .recharts-surface") !== null');
-    } finally { response.release.resolve(); chartResponse = null; }
+    } finally { response.release.resolve(); chunkResponse = null; }
   });
 
   await pollTest("L3 administrator retains management and diagnostics without device controls", async poll => {
@@ -2130,10 +2378,10 @@ try {
     await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1100, deviceScaleFactor: 1, mobile: false });
     await page("#observe/topology");
     const canvas = 'document.querySelector(".topology-canvas-wrap")';
-    const basePulseCanvas = `${canvas}.querySelector('[data-pulse-canvas="base"]')`;
-    const spotlightPulseCanvas = `${canvas}.querySelector('[data-pulse-canvas="spotlight"]')`;
-    const activePulseTotal = `(Number(${basePulseCanvas}?.dataset.pulseCount || 0) + Number(${spotlightPulseCanvas}?.dataset.pulseCount || 0))`;
-    await until(`Boolean(${canvas}) && Boolean(${basePulseCanvas}) && ${activePulseTotal} > 0 && Boolean(${canvas}.querySelector('[data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]'))`);
+    const basePulseLayer = `${canvas}.querySelector('[data-pulse-layer="base"]')`;
+    const spotlightPulseLayer = `${canvas}.querySelector('[data-pulse-layer="spotlight"]')`;
+    const activePulseTotal = `(Number(${basePulseLayer}?.dataset.pulseCount || 0) + Number(${spotlightPulseLayer}?.dataset.pulseCount || 0))`;
+    await until(`Boolean(${canvas}) && Boolean(${basePulseLayer}) && ${activePulseTotal} > 0 && Boolean(${canvas}.querySelector('[data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]'))`);
     const marks = await js(`(async () => {
       await new Promise(requestAnimationFrame);
       const trunk = "trunk:out:proxy_jp->cluster:out:proxy_jp";
@@ -2149,7 +2397,7 @@ try {
       const arrow = direction => hit.parentElement.querySelector('[data-edge-arrow="' + direction + '"] path')?.getAttribute("fill");
       return {
         arrowsCentered,
-        baseAnimating: ${basePulseCanvas}?.dataset.pulseAnimating === "true",
+        baseAnimating: ${basePulseLayer}?.dataset.pulseAnimating === "true",
         up: arrow("forward") === styles.getPropertyValue("--chart-upload").trim(),
         down: arrow("backward") === styles.getPropertyValue("--chart-download").trim(),
       };
@@ -2165,7 +2413,8 @@ try {
     await key("Tab", 9);
     await js(`${button}.focus()`);
     await until(`${trace}?.getAttribute("stroke") === ${card}.dataset.destinationColor && ${described}?.getAttribute("role") === "tooltip"`);
-    await until(`Number(${spotlightPulseCanvas}?.dataset.pulseCount || 0) >= 2`);
+    await until(`Number(${spotlightPulseLayer}?.dataset.pulseCount || 0) >= 2`);
+    assert.equal(await js(`${basePulseLayer}.dataset.pulseAnimating`), "false", "an empty base layer stops drawing during a spotlight trace");
     assert.ok(await js(`(() => {
       const line = ${trace}, scale = line.getScreenCTM().a;
       return Number(line.getAttribute("stroke-width")) * scale >= 1.74 &&
@@ -2173,9 +2422,10 @@ try {
     })()`), "the fitted canvas keeps both destination and route strokes legible in screen pixels");
 
     await js('document.querySelector("#observe-pause-toggle").click()');
-    await until(`${activePulseTotal} === 0 && ${basePulseCanvas}?.dataset.pulseAnimating === "false" && Boolean(${trace})`);
+    await until(`${activePulseTotal} === 0 && ${basePulseLayer}?.dataset.pulseAnimating === "false" && Boolean(${trace})`);
+    assert.equal(await js(`${canvas}.querySelectorAll(".topology-packet").length`), 0, "pausing removes every moving marker");
     await js('document.querySelector("#observe-pause-toggle").click()');
-    await until(`${activePulseTotal} > 0 && ${basePulseCanvas}?.dataset.pulseAnimating === "true"`);
+    await until(`${spotlightPulseLayer}?.dataset.pulseAnimating === "true"`);
 
     await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     try {
@@ -2197,7 +2447,7 @@ try {
       scrollRoom.style.height = "200vh"; window.scrollTo(0, document.body.scrollHeight)`);
     await until(`${canvas}.getBoundingClientRect().bottom <= 0 && ${activePulseTotal} === 0`);
     await js("scrollRoom.remove(); window.scrollTo(0, 0)");
-    await until(`${activePulseTotal} > 0 && ${basePulseCanvas}?.dataset.pulseAnimating === "true"`);
+    await until(`${activePulseTotal} > 0 && ${basePulseLayer}?.dataset.pulseAnimating === "true"`);
 
     await js(`${canvas}.focus()`);
     const trunkId = "trunk:out:proxy_jp->cluster:out:proxy_jp";
@@ -2215,7 +2465,7 @@ try {
       return Math.max(r.width, r.height);
     }))`);
     assert.ok(largestArrow > 4 && largestArrow < 36, "direction arrows remain legible and bounded at maximum zoom");
-    assert.equal(await js(`${basePulseCanvas}?.dataset.pulseAnimating`), "true", "pulse canvas keeps animating at maximum zoom");
+    assert.equal(await js(`${basePulseLayer}?.dataset.pulseAnimating`), "true", "traffic keeps animating at maximum zoom");
     if (process.env.PANCAKE_SCREENSHOT_DIR) {
       const clip = await js<{x: number; y: number; width: number; height: number}>(`(() => {
         const root = ${canvas}.getBoundingClientRect(), path = ${trunk};
@@ -2322,15 +2572,63 @@ try {
     await until('Boolean(document.querySelector("#observe-flow-drawer"))');
   });
 
+  await test("Tab reveals offscreen graph controls without scrolling the viewport", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const graph = 'document.querySelector(".topology-canvas-wrap")';
+    await until(`!!${graph}?.querySelector("[data-edge-hit]")`);
+    for (let i = 0; i < 6; i++) await js(`${graph}.querySelector('[aria-label="Zoom in"]').click()`);
+    await until(`Number(${graph}.dataset.scale) > 1.4`);
+    for (const selector of ["[data-edge-hit],[data-trunk-hit]", "[data-node-id] button"]) {
+      const ready = await js(`(() => {
+        const graph = ${graph}, view = graph.getBoundingClientRect();
+        const tabs = [...graph.querySelectorAll("button, [tabindex]")].filter(e => e.tabIndex >= 0 && !e.disabled && e.checkVisibility());
+        function midpoint(el) {
+          if (el instanceof SVGGeometryElement) return el.getPointAtLength(el.getTotalLength() / 2).matrixTransform(el.getScreenCTM());
+          const { left, top, width, height } = el.getBoundingClientRect();
+          return { x: left + width / 2, y: top + height / 2 };
+        }
+        const visible = el => { const p = midpoint(el); return p.x > view.left && p.x < view.right && p.y > view.top && p.y < view.bottom; };
+        const i = tabs.findIndex((el, i) => i > 0 && el.matches(${JSON.stringify(selector)}) && !visible(el) && visible(tabs[i - 1]));
+        if (i < 0) return false;
+        tabs[i - 1].focus({ preventScroll: true });
+        window.graphFocusVisible = () => document.activeElement === tabs[i] && visible(tabs[i]) && !graph.scrollTop && !graph.scrollLeft;
+        return true;
+      })()`);
+      assert.ok(ready, "fixture contains a visible control followed by an offscreen " + selector);
+      await key("Tab", 9);
+      await until("window.graphFocusVisible()");
+    }
+  });
+
+  await test("Keyboard focus keeps actions mounted on a compact graph card", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const graph = 'document.querySelector(".topology-canvas-wrap")';
+    const button = `${graph}.querySelector('[data-node-id] button[aria-pressed]')`;
+    await until(`!!${graph}?.querySelector('[data-node-id] button[aria-pressed]')`);
+    for (let i = 0; i < 12 && await js(`Number(${graph}.dataset.scale) >= 0.52`); i++)
+      await js(`${graph}.querySelector('[aria-label="Zoom out"]').click()`);
+    await until(`Number(${graph}.dataset.scale) < 0.52`);
+    await key("Tab", 9);
+    await js(`${button}.focus({ preventScroll: true })`);
+    await until('!!document.activeElement.closest("[data-node-id]")?.querySelector("[data-card-action=exclude]")');
+    await key("Tab", 9);
+    await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.ok(await js('document.activeElement.matches("[data-card-action=exclude]:focus-visible")'));
+    const point = await js<{ x: number; y: number }>(`(() => {
+      const rect = ${graph}.getBoundingClientRect(); return { x: rect.left + 8, y: rect.top + rect.height / 2 };
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await until(`!${graph}.dataset.hoverNode`);
+    assert.ok(await js('document.activeElement.matches("[data-card-action=exclude]:focus-visible")'));
+  });
+
   await test("keyboard inspection restores the topology node", async () => {
     await page("#observe/topology");
     const node = '.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"] > button[aria-pressed]';
     await until(`Boolean(document.querySelector(${JSON.stringify(node)}))`);
     await js('document.querySelector(".topology-canvas-wrap").focus()');
-    const activateButton = async () => {
-      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
-      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-    };
     await key("Tab", 9);
     assert.equal(await js('document.activeElement.textContent'), "Jump to traffic log");
     await activateButton();
@@ -2361,7 +2659,7 @@ try {
     for (let i = 0; i < 100 && observeMock.activeStreams.size === 0; i++) await delay(20);
     assert.ok(observeMock.activeStreams.size > 0);
     await js("document.fonts.ready.then(() => true)");
-    await until('!document.querySelector(".hubble-world").getAnimations({subtree:true}).length');
+    await until(layoutSettled(".hubble-world"));
     await js(`window.newTopologyPaths = 0;
       window.Path2D = new Proxy(window.Path2D, {
         construct(target, args) {
@@ -5227,6 +5525,7 @@ try {
   await test("Cookie login, expired session and delayed reads after logout", async () => {
     fixture.mode = "admin_key";
     await page();
+    const localBefore = await js('Object.entries(localStorage).sort()');
     assert.equal(await js('document.querySelector("#login-form").hidden'), false);
     await js('document.querySelector("#api-key").value = "wrong"; document.querySelector("#login-form").requestSubmit()');
     await ready();
@@ -5240,7 +5539,7 @@ try {
     assert.equal(await js('document.querySelector("#logout").checkVisibility()'), true);
     assert.equal(await js('document.activeElement.id'), "refresh");
     assert.equal(await js('document.cookie'), "", "HttpOnly session is not script-readable");
-    assert.equal(await js('localStorage.length'), 0);
+    assert.deepEqual(await js('Object.entries(localStorage).sort()'), localBefore, "login leaves persistent preferences untouched");
     assert.equal(await js('Object.entries(sessionStorage).some(([key, value]) => !key.startsWith("dae.observe.v1/") || value.includes("session-valid") || value.includes("test-key"))'), false, "only scoped observation metadata enters the tab store");
     const cookies = await call("Network.getCookies", { urls: [origin] });
     const session = cookies.cookies.find(cookie => cookie.name === "__Host-dae-session");
@@ -5281,6 +5580,9 @@ try {
     fixture.mode = "admin_key";
     await page();
     assert.equal(await js('document.querySelector("#access-title").textContent'), "Guest");
+    assert.deepEqual(await js(`performance.getEntriesByType("resource").filter(entry =>
+      /\\/(?:filter|stream|session-history|panel-metadata)-[^/]+\\.js$/.test(new URL(entry.name).pathname)).map(entry => entry.name)`), [],
+      "guest startup leaves Observe filters, stream and history unloaded");
     await withTab(async other => {
       await call("Page.bringToFront");
       for (const method of ["PUT", "DELETE", "PUT"]) {
@@ -5776,6 +6078,3520 @@ try {
     assert.equal(await js('!document.querySelector("#diagnostic-sni").checkVisibility() && !document.querySelector("#diagnostic-qtype").checkVisibility()'), true);
     await setDisclosure(".diagnostic-advanced", true);
     assert.equal(await js('document.querySelector("#diagnostic-sni").checkVisibility()'), true);
+  });
+
+  await test("tab history keeps authoritative Overview counts after unrelated device events", async () => {
+    await page("#overview", () => {
+      observeCacheEpoch++;
+      observeMock.deviceFlowCounts = { mac: fixture.device.mac, active: 2100, total: 2300 };
+    });
+    await js('document.querySelector("#device-tab").click()');
+    const card = 'document.querySelector(".overview-mini-flows-card")';
+    await until(`${card}?.textContent.includes("2,100 active")`);
+    const other = { ...observeMock.flows[0]!, id: "other-device-event", mac: "02:00:00:00:ff:01" };
+    const frame = JSON.stringify({ seq: 800, timestamp: new Date().toISOString(), type: "flow_open", flow: other });
+    for (const stream of observeMock.activeStreams) stream.write("data: " + frame + "\n\n");
+    await until('Object.keys(sessionStorage).some(key => key.endsWith("/other-device-event"))');
+    assert.match(await js<string>(`${card}.textContent`), /2,100 active · 2,300 recent/);
+  });
+
+  await pollTest("tab history survives empty router queries, filters and refresh, and clears on loss of access", async poll => {
+    const flow = { ...observeMock.flows[0]!, id: "only-in-this-tab", flow_id: "447", completion_seq: 1, domain: "tab-only.example", state: "closed" as const,
+      dest_geo: { country_code: "FI", country_name: "Finland", latitude: 60.2, longitude: 24.9 },
+      started_at: new Date(Date.now() - 1000).toISOString(), updated_at: new Date().toISOString(), download_bytes: 10_000_000_000 };
+    const dns = { ...observeMock.dnsQueries[0]!, id: "only-in-dns", qname: "tab-only.example", timestamp: flow.updated_at };
+    const exchange = { ...observeMock.l7Exchanges[0]!, id: "only-in-l7", flow_id: flow.flow_id, started_at: flow.updated_at };
+    const longExchange = { ...exchange, id: "long-lived-l7", duration_ms: 20 * 60_000,
+      started_at: new Date(Date.parse(flow.updated_at) - 20 * 60_000).toISOString() };
+    await page("#overview?scope=global", () => {
+      observeCacheEpoch++;
+      observeMock.flows = [];
+      observeMock.capabilities.flow_history_size = 0;
+      observeMock.statsObservedAt = flow.updated_at;
+      observeMock.statsCompletedThrough = flow.completion_seq;
+      observeMock.dnsQueries = [];
+      observeMock.l7Exchanges = [];
+    });
+    const row = `Boolean(document.querySelector('[data-flow-id="only-in-this-tab"]'))`;
+    await until('document.querySelector(".overview-mini-flows-card")?.textContent.includes("Live Traffic")');
+    const metadataRequests = () => observeMock.requests.filter(req => req.path === "/api/moon/stream" && (req.body as { channels: string[] }).channels.includes("dns"));
+    const beforeFilter = metadataRequests().length;
+    const metadata = metadataRequests().at(-1)?.body as { channels: string[]; window: string; snapshot: boolean };
+    assert.deepEqual(new Set(metadata.channels), new Set(["flows", "l7", "dns"]));
+    assert.equal(metadata.window, "all");
+    assert.equal(metadata.snapshot, true);
+    let seq = 800;
+    const send = (event: object) => {
+      const message = JSON.stringify({ seq: seq++, timestamp: flow.updated_at, ...event });
+      for (const stream of observeMock.activeStreams) stream.write("data: " + message + "\n\n");
+    };
+    await scrollToOverviewMap();
+    await until('Boolean(document.querySelector(".overview-top-card [role=tab]") && document.querySelector(".overview-mini-globe-card [data-arcs-total]"))');
+    const arcsBefore = await js<number>('Number(document.querySelector(".overview-mini-globe-card [data-arcs-total]").dataset.arcsTotal)');
+    send({ type: "flow_close", flow });
+    await until(`Boolean(document.querySelector('[data-overview-flow-id="only-in-this-tab"]'))`);
+    await js('[...document.querySelectorAll(".overview-top-card [role=tab]")].find(b => b.textContent.includes("Domains")).click()');
+    await until(`document.querySelector('.overview-top-card [data-breakdown-key="tab-only.example"]') !== null`);
+    await until(`Number(document.querySelector(".overview-mini-globe-card [data-arcs-total]")?.dataset.arcsTotal) === ${arcsBefore + 1}`);
+    await js('location.hash = "#observe/traffic"');
+    await until('Boolean(document.querySelector("#traffic-map-title"))');
+    await until(`document.querySelector('.traffic-map-view [data-breakdown-key="FI"]') !== null`);
+    await until(`Number(document.querySelector(".traffic-map-view [data-arcs-total]")?.dataset.arcsTotal) === ${arcsBefore + 1}`);
+    send({ type: "dns", dns });
+    send({ type: "l7", l7: exchange });
+    send({ type: "l7", l7: longExchange });
+    await js('location.hash = "#observe/topology"');
+    await until(row);
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    const caughtUp = `Boolean(document.querySelector('[data-flow-id="received-while-frozen"]'))`;
+    send({ type: "flow_close", flow: { ...flow, id: "received-while-frozen", flow_id: "448", completion_seq: 2 } });
+    await until('Object.keys(sessionStorage).some(key => key.endsWith("/received-while-frozen"))');
+    assert.equal(await js(caughtUp), false, "Pause freezes the rendered list");
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    await until(caughtUp);
+    await js('location.hash = "#observe/topology?q=unrelated.example"');
+    await until('!'+row);
+    await js('location.hash = "#observe/topology?q=tab-only.example"');
+    await until(row);
+    assert.equal(metadataRequests().length, beforeFilter, "filter changes leave raw collection running");
+    await js('Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new Event("visibilitychange"))');
+    for (let i = 0; i < 100 && observeMock.activeStreams.size; i++) await delay(20);
+    assert.equal(observeMock.activeStreams.size, 0, "hidden tabs release raw and aggregate subscriptions");
+    await js('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+    await until('document.querySelector(".observe-filter-bar")?.textContent.includes("Live")');
+    await visit("explain");
+    await until('!document.querySelector("#observe-view").checkVisibility()');
+    for (let i = 0; i < 100 && observeMock.activeStreams.size; i++) await delay(20);
+    assert.equal(observeMock.activeStreams.size, 0, "leaving the observation page releases its subscriptions");
+    await js('location.hash = "#observe/topology"');
+    await until(row);
+    await call("Page.reload");
+    await ready();
+    await until(row);
+    await choose("#flows-mode-picker", "DNS", { ignoreCount: true });
+    await until(`Boolean(document.querySelector('[data-dns-id="only-in-dns"]'))`);
+    await choose("#flows-mode-picker", "L7", { ignoreCount: true });
+    await until(`Boolean(document.querySelector('[data-l7-id="only-in-l7"]'))`);
+    const longL7Row = `Boolean(document.querySelector('[data-l7-id="long-lived-l7"]'))`;
+    assert.equal(await js(longL7Row), false, "Live applies its own 15-minute range to shared exchanges");
+    await js(`(() => {
+      const hash = new URL(location.hash.slice(1), location.origin);
+      hash.searchParams.set("w", "1h");
+      location.hash = hash.pathname.slice(1) + hash.search;
+    })()`);
+    await until(longL7Row);
+
+    const liveHash = await js<string>("location.hash");
+    for (const read of [poll, () => call("Page.reload")]) {
+      const denial = { status: 401, started: deferred(), release: deferred() };
+      const confirmation = { status: 200, started: deferred(), release: deferred() };
+      fixture.nextSessionRead = denial;
+      const pendingRead = read();
+      await denial.started.promise;
+      fixture.nextSessionRead = confirmation;
+      denial.release.resolve();
+      try {
+        await confirmation.started.promise;
+        assert.equal(await js('document.querySelector("#access-title").textContent'), "Guest");
+        assert.equal(await js<string>("location.hash"), liveHash, "the requested route stays pending until access is known");
+        assert.equal(await js('Object.keys(sessionStorage).some(key => key.startsWith("dae.observe.v1/"))'), false);
+      } finally {
+        confirmation.release.resolve();
+        await pendingRead;
+      }
+      await until(`location.hash === ${JSON.stringify(liveHash)} && ${longL7Row}`);
+    }
+
+    await withTab(async tab => {
+      await tab.js('location.hash = "#observe/topology"');
+      await until('document.querySelector(".observe-filter-bar")?.textContent.includes("Live")', tab.js);
+      assert.equal(await tab.js(row), false, "a fresh tab starts with no received records");
+    });
+    await call("Page.bringToFront");
+    observeCacheEpoch++;
+    await poll();
+    await until('!Object.keys(sessionStorage).some(k => k.endsWith("only-in-this-tab"))');
+    await until(`!document.querySelector('[data-l7-id="only-in-l7"]')`);
+    send({ type: "flow_close", flow });
+    await until('Object.keys(sessionStorage).some(key => key.endsWith("/only-in-this-tab"))');
+    fixture.mode = "denied";
+    await poll();
+    await until('location.hash.startsWith("#overview") && !Object.keys(sessionStorage).some(key => key.startsWith("dae.observe.v1/"))');
+    fixture.mode = "admin";
+    await poll();
+    assert.equal(await js('Object.keys(sessionStorage).some(key => key.endsWith("/only-in-this-tab"))'), false,
+      "confirmed access loss discards quarantined records even if the same identity later returns");
+    fixture.mode = "lan";
+    await poll();
+    await until('!document.querySelector("#observe-view")?.childElementCount && !Object.keys(sessionStorage).some(k => k.startsWith("dae.observe."))');
+  });
+
+  await test("Overview Live Traffic uses its available height for records and fits a short snapshot", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 2285, height: 1398, deviceScaleFactor: 1, mobile: false });
+    const flow = observeMock.flows[0]!;
+    for (const count of [10, 1]) {
+      observeCacheEpoch++; // Each geometry scenario starts with its own administrator session.
+      observeMock.flows = Array.from({ length: count }, (_, i) => ({ ...flow, id: `recent-${i}` }));
+      await page("#overview?scope=global");
+      const card = 'document.querySelector(".overview-mini-flows-card")';
+      await until(`${card}?.querySelectorAll("[data-overview-flow-id]").length === ${count}`);
+      await scrollToOverviewMap();
+      await until('document.querySelector(".overview-mini-globe-card canvas")?.clientHeight > 0');
+      await js(`${card}.scrollIntoView({block: "center"})`);
+      const geometry = await js<{ above: number; below: number; content: number; rows: number; footerSpace: number }>(`(() => {
+        const card = document.querySelector(".overview-mini-flows-card");
+        const list = card.querySelector("ul").closest(".overflow-y-auto").getBoundingClientRect();
+        const status = card.querySelector("[role=status]").getBoundingClientRect();
+        const footer = card.querySelector("ul").closest(".overflow-y-auto").nextElementSibling.getBoundingClientRect();
+        const rows = [...card.querySelectorAll("li")].map(row => row.getBoundingClientRect());
+        return { above: list.top - status.bottom, below: footer.top - Math.min(list.bottom, rows.at(-1).bottom),
+          content: list.height, rows: rows.filter(row => row.top >= list.top && row.bottom <= list.bottom + 1).length,
+          footerSpace: card.getBoundingClientRect().bottom - footer.bottom };
+      })()`);
+      assert.ok(geometry.above <= 16 && geometry.below <= 16 && geometry.footerSpace <= 24, `unexpected gaps for ${count} flows: ${JSON.stringify(geometry)}`);
+      if (count === 10) assert.ok(geometry.content > 340 && geometry.rows >= 6, `tall card uses its height for records: ${JSON.stringify(geometry)}`);
+    }
+  });
+
+  await test("Overview insights preserve snapshots, keyboard categories and scoped drilldown links", async () => {
+    await page("#overview?scope=global&w=1h");
+    const card = 'document.querySelector(".overview-mini-flows-card")';
+    const status = `${card}?.querySelector("[role=status]")?.textContent`;
+    const time = `${card}.querySelector("time").dateTime`;
+    const ids = `[...${card}.querySelectorAll("[data-overview-flow-id]")].map(el => el.dataset.overviewFlowId)`;
+    const toggle = (label: string) => js(`[...${card}.querySelectorAll("button")].find(b => b.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    await until(`${status} === "Live" && ${ids}.length > 0`);
+    await toggle("Pause");
+    const lastSuccess = await js(time);
+    const retained = await js(ids);
+    await js(`window.originalFlowsFetch = window.fetch; window.fetch = (url, options) =>
+      (new URL(url, location.href).pathname === "/api/moon/flows/query" ||
+       (new URL(url, location.href).pathname === "/api/moon/stream" && JSON.parse(options.body).channels.includes("flows")))
+        ? Promise.resolve(new Response("temporarily unavailable", {status: 503}))
+        : window.originalFlowsFetch(url, options)`);
+    await toggle("Resume");
+    await until(`${status} === "Snapshot is stale · Retrying…"`);
+    assert.equal(await js(time), lastSuccess);
+    assert.deepEqual(await js(ids), retained);
+    await toggle("Pause");
+    await until(`${status} === "Updates paused"`);
+    await js("window.fetch = window.originalFlowsFetch");
+    await toggle("Resume");
+    await until(`${status} === "Live" && ${time} !== ${JSON.stringify(lastSuccess)}`);
+
+    const tabs = 'document.querySelector(".overview-top-card [role=tablist]")';
+    await until(`Boolean(${tabs}?.querySelector("[aria-selected=true]"))`);
+    await js(`${tabs}.querySelector("[aria-selected=true]").focus()`);
+    for (const [name, code, label] of [["ArrowRight", 39, "Domains"], ["End", 35, "Nodes"], ["Home", 36, "Devices"]] as const) {
+      await key(name, code);
+      await until(`document.activeElement === ${tabs}.querySelector("[aria-selected=true]") && document.activeElement.textContent.startsWith("${label}")`);
+    }
+    assert.equal(await js(`${tabs}.querySelectorAll('[tabindex="0"]').length`), 1);
+
+    await js('document.querySelector("#device-tab").click()');
+    await until('document.querySelector(".overview-mini-globe-card a")?.hash.includes("device=")');
+    const headers = 'document.querySelectorAll("#overview-insights a")';
+    const links = await js<string[]>(`[...${headers}].filter(link => link.textContent.startsWith("Open ")).map(link => link.hash)`);
+    assert.equal(links.length, 3);
+    for (const hash of links) {
+      const params = new URLSearchParams(hash.split("?")[1]);
+      assert.equal(params.get("w"), "1h");
+      assert.equal(params.get("device"), fixture.device.mac);
+    }
+    const map = links.find(hash => hash.startsWith("#observe/traffic"))!;
+    await withTab(async other => {
+      await other.call("Page.navigate", { url: origin + map });
+      await until('document.querySelector("#traffic-window-1h")?.getAttribute("aria-pressed") === "true"', other.js);
+      assert.equal(await other.js("location.hash"), map);
+    });
+    await js('document.querySelector(".overview-mini-globe-card a").click()');
+    await until('document.querySelector("#traffic-window-1h")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#traffic-window-24h").click()');
+    await js("history.back()");
+    await until('document.querySelector("#overview-page").checkVisibility()');
+    await js('document.querySelector(".overview-top-card a").click()');
+    await until('document.querySelector("#traffic-window-1h")?.getAttribute("aria-pressed") === "true"');
+    assert.equal(await js("location.hash"), map);
+
+    // A fresh tab keeps Chromium's history limit from evicting the draft during this Back test.
+    const draftEntry = "#observe/topology?q=earlier&draft=domain%28";
+    const editor = 'document.querySelector("#observe-filter-input")';
+    await withTab(async tab => {
+      const liveLink = 'document.querySelector(".overview-mini-flows-card a")';
+      await tab.call("Page.navigate", { url: origin + draftEntry });
+      await until(`${editor}?.value === "domain("`, tab.js);
+      await tab.js(`document.querySelector('.page-nav a[href="#overview"]').click()`);
+      await until(`!!${liveLink}?.checkVisibility()`, tab.js);
+      const freshLink = await tab.js<string>(`${liveLink}.hash`);
+      await tab.js(`${liveLink}.click()`);
+      await until(`location.hash === ${JSON.stringify(freshLink)} && ${editor}?.value === ""`, tab.js);
+      await tab.js("history.back()");
+      await until('document.querySelector("#overview-page").checkVisibility()', tab.js);
+      await tab.js("history.back()");
+      await until(`location.hash === ${JSON.stringify(draftEntry)} && ${editor}?.value === "domain("`, tab.js);
+      assert.match(await tab.js('document.querySelector(".observe-filter-chips")?.textContent'), /earlier/);
+    });
+  });
+
+  await test("Observe filters stay isolated from Overview global map and round-trip cleanly into FilterBar UI", async () => {
+    await page("#overview?scope=global");
+    await scrollToOverviewMap();
+    await until('document.querySelector("#overview-insights .overview-mini-globe-card [data-arcs-total]") !== null');
+    // Navigate to Observe -> Live and apply both a domain filter and the Errors quick toggle.
+    await js('document.querySelector(".page-nav a[href^=\'#observe/\']").click()');
+    await until('document.querySelector("#observe-filter-input")?.checkVisibility()');
+    await js(`(() => {
+      const input = document.querySelector("#observe-filter-input");
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "domain:api.github.com");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.closest("form").requestSubmit();
+    })()`);
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("domain:api.github.com")');
+    await js('document.querySelector("#observe-filter-errors")?.click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("error:only") && location.hash.includes("dom=api.github.com") && location.hash.includes("err=1")');
+
+    // Switch back to Overview via top nav: URL must keep scope=global with ZERO Observe filter params,
+    // and Overview stats/stream requests must NOT include Observe's domain/error filters.
+    const reqStart = observeMock.requests.length;
+    await js('document.querySelector(".page-nav a[href=\'#overview\']").click()');
+    await until('document.querySelector("#overview-page").checkVisibility()');
+    await scrollToOverviewMap();
+    await until('document.querySelector("#overview-insights .overview-mini-globe-card canvas") !== null');
+    const overviewHash = await js<string>("location.hash");
+    assert.equal(overviewHash.includes("dom="), false, `Overview hash must not leak Observe domain filter: ${overviewHash}`);
+    assert.equal(overviewHash.includes("err="), false, `Overview hash must not leak Observe error filter: ${overviewHash}`);
+    assert.equal(overviewHash.includes("scope=global"), true, `Overview hash must preserve scope=global across nav round-trip: ${overviewHash}`);
+    for (let i = 0; i < 40 && !observeMock.requests.slice(reqStart).some(r => r.path === "/api/moon/stats"); i++) {
+      await delay(50);
+    }
+    const overviewStatsReqs = observeMock.requests.slice(reqStart).filter(r => r.path === "/api/moon/stats");
+    assert.ok(overviewStatsReqs.length > 0, "Overview requested global stats");
+    for (const req of overviewStatsReqs) {
+      const body = req.body as { filter?: unknown } | undefined;
+      assert.equal(body?.filter, undefined, `Overview global stats request must be completely unfiltered: ${JSON.stringify(req.body)}`);
+    }
+
+    // Switch back to Observe via top nav: URL, applied filter, AND FilterBar UI chips must all be restored identically!
+    await js('document.querySelector(".page-nav a[href^=\'#observe/\']").click()');
+    await until('document.querySelector("#observe-page").checkVisibility() && document.querySelector(".observe-filter-chips") !== null');
+    const restoredHash = await js<string>("location.hash");
+    assert.match(restoredHash, /dom=api\.github\.com/, `Observe URL preserved domain filter: ${restoredHash}`);
+    assert.match(restoredHash, /err=1/, `Observe URL preserved error filter: ${restoredHash}`);
+    const restoredChips = await js<string>('document.querySelector(".observe-filter-chips")?.textContent ?? ""');
+    assert.match(restoredChips, /domain:api\.github\.com/, `FilterBar UI visibly restored domain chip: ${restoredChips}`);
+    assert.match(restoredChips, /error:only/, `FilterBar UI visibly restored error chip: ${restoredChips}`);
+    assert.equal(await js('document.querySelector("#observe-filter-errors")?.getAttribute("aria-pressed")'), "true");
+
+    // Traffic & Map includes the routing breakdowns.
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until('document.querySelector(".traffic-map-view")?.textContent.includes("Route Mix")');
+    assert.match(await js<string>('document.querySelector(".traffic-map-view").textContent'), /Top Proxy Nodes.*Top Outbounds.*Route Mix/s);
+  });
+
+  await pollTest("Observe loads the current tab while an earlier download is stalled or failed", async () => {
+    const held = { name: "topology-view", release: deferred(), fail: true };
+    chunkResponse = held;
+    const loading = 'document.querySelector("#observe-loading")';
+    try {
+      await page("#observe/topology");
+      await until(`${loading}.checkVisibility() && ${loading}.innerText.includes("Loading view")`);
+      await until('document.querySelector("#observe-traffic-tab")?.checkVisibility()');
+      await js('document.querySelector("#observe-traffic-tab").click()');
+      await until('document.querySelector("#traffic-map-title")?.checkVisibility()');
+      held.release.resolve();
+      await js('document.querySelector("#observe-live-tab").click()');
+      await until(`${loading}.checkVisibility() && ${loading}.querySelector("button").checkVisibility()`);
+      await js('document.querySelector("#observe-traffic-tab").click()');
+      await until('document.querySelector("#traffic-map-title")?.checkVisibility()');
+      assert.equal(await js(`${loading}.checkVisibility()`), false);
+      await js('document.querySelector("#observe-live-tab").click()');
+      await until(`${loading}.querySelector("button").checkVisibility()`);
+      chunkResponse = null;
+      await js(`${loading}.querySelector("button").click()`);
+      await until('document.querySelector("#observe-live-workspace")?.checkVisibility()');
+      assert.equal(await js('location.hash'), "#observe/topology");
+      assert.equal(await js('performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === "/api/devices")'), false);
+      await visit("overview");
+      await until('document.querySelector("#overview-device-picker-trigger")?.checkVisibility()');
+      await until('performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === "/api/devices")');
+    } finally {
+      held.release.resolve();
+      chunkResponse = null;
+    }
+  });
+
+  await pollTest("Moon availability gates Pancake, Overview insights, and the live stream", async poll => {
+    fixture.knownDevices = [{ mac: "02:00:00:00:00:cc", active: false, active_flows: 0, ips: [], client_sets: [],
+      mitm_override: null, upload_rate_bps: 0, download_rate_bps: 0 }];
+    await page("#observe/topology");
+    await until('location.hash === "#overview" && document.querySelector("#overview-page").checkVisibility()');
+    assert.deepEqual(await js('[...document.querySelectorAll(".page-nav a")].map(a => a.textContent)'), ["Overview", "Explain"]);
+    assert.equal(await js('document.querySelector("#overview-insights").childElementCount'), 0);
+    assert.equal(await js('document.querySelector("#observe-view").childElementCount'), 0);
+    assert.equal(observeMock.requests.length, 0);
+    await js('document.querySelector("#overview-device-picker-trigger").click()');
+    const knownDevice = 'document.querySelector(\'[data-device-option="02:00:00:00:00:cc"]\')';
+    await until(`${knownDevice}?.checkVisibility()`);
+    assert.equal(await js(`${knownDevice}.querySelector('[title="Offline"]')`), null);
+    await key("Escape", 27);
+    await visit("explain");
+    await visit("overview");
+
+    fixture.observabilityEnabled = true;
+    await poll();
+    await until('!!document.querySelector("#overview-mini-flows-title") && !!document.querySelector(".page-nav a[href^=\'#observe/\']")');
+    await js('document.querySelector(".page-nav a[href^=\'#observe/\']").click()');
+    await until('!!document.querySelector("#capture-settings-trigger")');
+    await until('document.querySelector(".observe-filter-bar")?.textContent.includes("Live")');
+    assert.ok(observeMock.requests.some(request => request.path === "/api/moon/stream"));
+    fixture.observabilityEnabled = false;
+    for (const active of observeMock.activeStreams) active.end();
+    await until('document.querySelector(".observe-filter-bar")?.textContent.includes("Not found")');
+    fixture.observabilityEnabled = true;
+    await until('document.querySelector(".observe-filter-bar")?.textContent.includes("Live")');
+    const stream = observeMock.activeStreams.values().next().value;
+    assert.ok(stream, "opening Observe starts a Moon subscription");
+    const closed = once(stream, "close");
+
+    fixture.observabilityEnabled = false;
+    await poll();
+    await until('location.hash === "#overview" && document.querySelector("#observe-view").childElementCount === 0');
+    await Promise.race([closed, delay(3000).then(() => { throw new Error("Moon subscription remained open"); })]);
+    assert.equal(await js('document.querySelector("#overview-insights").childElementCount'), 0);
+    assert.equal(observeMock.activeStreams.size, 0);
+    const requestCount = observeMock.requests.length;
+    await js('window.dispatchEvent(new FocusEvent("focus")); location.hash = "#observe/traffic"');
+    await until('location.hash === "#overview"');
+    await poll();
+    assert.equal(observeMock.requests.length, requestCount);
+
+    fixture.observabilityEnabled = true;
+    await poll();
+    await js('document.querySelector(".page-nav a[href^=\'#observe/\']").click()');
+    await until('!!document.querySelector("#capture-settings-trigger")');
+  }, { observabilityEnabled: false });
+
+  await test("Pancake Observe workspace enforces Admin-only access and renders unified Live + Traffic & Map views cleanly", async () => {
+    // Non-admin (LAN and unauthenticated admin_key) hides Observe nav and gates #observe/* routes,
+    // while LAN still gets multi-window traffic charts via /api/device/traffic/series & /api/traffic/series with ZERO /api/moon/* calls!
+    for (const mode of ["lan", "admin_key"] as const) {
+      await page("#observe/topology", () => {
+        fixture.mode = mode;
+        observeMock = createObserveMockState();
+        seriesRequests.length = 0;
+      });
+      await until('location.hash === "#overview" && document.querySelector("#overview-page").checkVisibility()');
+      assert.equal(await js('document.querySelector("#observe-view").childElementCount'), 0);
+      assert.equal(await js('document.querySelector("#page-navigation").hidden'), true);
+      assert.equal(observeMock.requests.length, 0, `non-admin (${mode}) sends zero /api/moon/* requests`);
+      if (mode === "lan") {
+        await visit("overview");
+        assert.deepEqual(
+          await js('[...document.querySelectorAll(".page-nav a")].filter(a => a.checkVisibility()).map(a => a.textContent)'),
+          [],
+          "non-admin (lan) hides single-item nav bar on Overview",
+        );
+        await until('document.querySelector("#status-window-15m") !== null && document.querySelector("#device-traffic .recharts-surface") !== null');
+        assert.equal(await js('document.querySelector("#overview-insights")?.children.length ?? 0'), 0, "LAN role renders NO Overview Live Insights cards");
+        assert.equal(await js('document.querySelector(".overview-insights-deck")'), null, "LAN role mounts no OverviewInsights deck");
+        await js('document.querySelector("#status-window-15m").click()');
+        await until('document.querySelector("#status-window-15m")?.getAttribute("aria-pressed") === "true" && document.querySelector("#device-traffic .chart-caption")?.textContent.includes("15m")');
+        assert.ok(
+          seriesRequests.some(r => r.path === "/api/device/traffic/series" && r.window === "15m"),
+          "LAN role fetches multi-window /api/device/traffic/series",
+        );
+        await js('document.querySelector("#global-tab").click()');
+        await until('document.querySelector("#global-traffic .recharts-surface") !== null');
+        assert.ok(
+          seriesRequests.some(r => r.path === "/api/traffic/series" && r.window === "15m"),
+          "LAN role fetches multi-window /api/traffic/series for All devices",
+        );
+        assert.equal(observeMock.requests.length, 0, "LAN role makes ZERO /api/moon/* requests while using multi-window charts");
+      } else {
+        await visit("overview");
+        await delay(150);
+        assert.equal(await js('document.querySelector("#overview-insights")?.children.length ?? 0'), 0, "Guest (unauthenticated admin_key) renders NO Overview Live Insights cards");
+        assert.equal(observeMock.requests.length, 0, "Guest (unauthenticated admin_key) makes ZERO /api/moon/* requests on Overview");
+      }
+    }
+
+    // Dynamic Overview Bento Dashboard + Overview -> Observe cross-page drill-down (Admin):
+    // Admin renders #overview-insights with Mini Globe (Traffic Map), Mini Live Traffic Log (Live Traffic), Top Traffic, and Customize controls!
+    fixture.mode = "admin";
+    fixture.groups = statusGroups(fixture.stats);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    await page("#overview");
+    await until('document.querySelector("#status-window-1h") !== null && document.querySelector("#overview-insights .overview-insights-deck") !== null');
+    await until('document.querySelector("#overview-insights [data-insight-card=globe] .overview-mini-globe-card") !== null && document.querySelector("#overview-insights [data-insight-card=flows] .overview-mini-flows-card") !== null && document.querySelector("#overview-insights [data-insight-card=top] .overview-top-card [data-breakdown-key]") !== null');
+    assert.match(await js('document.querySelector("#overview-insights .overview-mini-globe-card").textContent'), /Traffic Map/);
+    assert.match(await js('document.querySelector("#overview-insights .overview-mini-flows-card").textContent'), /Live Traffic/);
+    assert.match(await js('document.querySelector("#overview-insights .overview-top-card").textContent'), /Top Traffic/);
+    // Bug C checks: Overview Mini Globe hides bottom-left Live Outbound Paths overlay, and OverviewTop category tabs never truncate!
+    assert.equal(
+      await js('document.querySelector("#overview-insights .overview-mini-globe-card .world-map-route-ticker")'),
+      null,
+      "Overview Mini Globe hides Live Outbound Paths overlay so sphere stays 100% unobstructed",
+    );
+    assert.equal(
+      await js(`(() => {
+        const tabs = [...document.querySelectorAll('#overview-insights .overview-top-card [role="tab"]')];
+        return tabs.length >= 3 && tabs.every(t => t.scrollWidth <= t.clientWidth + 1);
+      })()`),
+      true,
+      "Overview Top Traffic category tabs fit cleanly without truncating Countries",
+    );
+    // Customize popover: reorder, resize, hide/restore, and Reset layout cleanly!
+    await js('document.querySelector("#overview-insights-customize").click()');
+    await until('document.querySelector("#overview-insights-customize-panel") !== null');
+    await js('document.querySelector(\'[data-customize-card="globe"] [aria-label="Move Global Traffic Map right"]\').click()');
+    await until('[...document.querySelectorAll("#overview-insights [data-insight-card]")].map(el => el.dataset.insightCard).join(",") === "flows,globe,top"');
+    await js('[...document.querySelectorAll(\'[data-customize-card="flows"] [role="group"] button\')].find(b => b.textContent.trim() === "wide").click()');
+    await until('document.querySelector(\'#overview-insights [data-insight-card="flows"]\')?.dataset.insightSize === "wide"');
+    await js('document.querySelector(\'[data-customize-card="top"] button[aria-pressed]\').click()');
+    await until('document.querySelector(\'#overview-insights [data-insight-card="top"]\') === null');
+    await js('[...document.querySelectorAll("#overview-insights-customize-panel button")].find(b => b.textContent.includes("Reset layout")).click()');
+    await until('[...document.querySelectorAll("#overview-insights [data-insight-card]")].map(el => el.dataset.insightCard).join(",") === "globe,flows,top"');
+    await key("Escape", 27);
+    await until('document.querySelector("#overview-insights-customize-panel") === null');
+    assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, "Admin Overview Bento Dashboard has zero horizontal overflow at 1440x900");
+    assert.equal(await js('document.querySelector(".overview-top-card [aria-label=\'Top traffic window\']")'), null, "duplicate OverviewTop window switcher removed");
+    await js('document.querySelector("#status-window-1h").click()');
+    await until('document.querySelector("#status-window-1h")?.getAttribute("aria-pressed") === "true"');
+    await until('document.querySelector(".overview-top-card a")?.hash.includes("w=1h")');
+    await until('document.querySelector(".overview-top-card [data-breakdown-key]") !== null');
+    await js('document.querySelector(".overview-top-card [data-breakdown-key]").click()');
+    await until('location.hash.startsWith("#observe/topology?") && location.hash.includes("w=1h") && document.querySelector(".observe-filter-chips") !== null');
+    assert.equal(await js('document.querySelector("#observe-window-1h")?.getAttribute("aria-pressed")'), "true", "Overview drill-down carries selected 1h window into Observe");
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all").click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+    await js('document.querySelector("#observe-window-15m").click()');
+    await until('document.querySelector("#observe-window-15m")?.getAttribute("aria-pressed") === "true" && location.hash === "#observe/topology"');
+
+    // Also verify Overview Admin All-devices Mini Live Traffic Log rows + Group/Node drill-down jump cleanly into Observe!
+    await visit("overview");
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#overview-insights .overview-mini-flows-card [data-overview-flow-id]") !== null');
+    await until('document.querySelector("#global-groups .status-entry[data-name=\'proxy_jp\']") !== null');
+    await setDisclosure('#global-groups .status-entry[data-name="proxy_jp"]');
+    await until('document.querySelector(\'[data-observe-group="proxy_jp"]\') !== null');
+    await js('document.querySelector(\'[data-observe-group="proxy_jp"]\').click()');
+    await until('location.hash.startsWith("#observe/topology?") && location.hash.includes("out=proxy_jp") && document.querySelector(".observe-filter-chips")?.textContent.includes("outbound:proxy_jp")');
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all")?.click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // Admin mode exposes unified 2-tab Observe workspace (Live + Traffic & Map) with hash aliases.
+    await page("#observe/topology");
+    assert.deepEqual(
+      await js('[...document.querySelectorAll(".page-nav a")].map(a => a.textContent)'),
+      ["Overview", "Observe", "Explain"],
+    );
+    assert.equal(await js('document.querySelector(".page-nav [aria-current=page]").textContent'), "Observe");
+    assert.deepEqual(
+      await js('[...document.querySelectorAll(".observe-subnav a")].map(a => a.textContent.trim())'),
+      ["Live", "Traffic & Map"],
+      "Observe uses streamlined 2-tab navigation (Live + Traffic & Map)",
+    );
+
+    // 1. Live view: 2D Hub-Clustered Free-Canvas (Single bold-arrow connectors, dashed zone frames, 68/32 desktop split, slim chrome).
+    await until('document.querySelector(".topology-canvas-wrap svg") !== null && document.querySelector(".topology-canvas-wrap [data-node-id]") !== null && document.querySelector("#observe-page table tbody tr") !== null');
+    await delay(350);
+    assert.equal(await js('document.querySelector("#topology-device-select")'), null, "legacy clunky <select> removed");
+    assert.equal(await js('document.querySelector("#topology-edge-mode-dual")'), null, "Dual edge mode toggle removed completely");
+    assert.equal(await js('document.querySelector("#topology-edge-mode-single")'), null, "Single edge mode toggle removed completely");
+    assert.equal(await js('document.querySelector("#topology-orient-horizontal")'), null, "Horizontal/Vertical orientation toggle removed completely");
+    assert.equal(await js('document.querySelector("#topology-orient-vertical")'), null, "Horizontal/Vertical orientation toggle removed completely");
+    assert.equal(await js('document.querySelector(".hubble-tier-headers")'), null, "column title strip removed in favor of dashed zone frames");
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap")?.dataset.columns'), "3", "Default 3-tier Hubble view shows rules on edges & cards");
+    assert.equal(await js('document.querySelector(".topology-split")?.dataset.splitMode'), "side", "Left/Right split is the default desktop layout");
+    assert.ok(
+      await js('(() => { const s = Number(document.querySelector(".topology-canvas-wrap")?.dataset.scale); return s >= 0.45 && s <= 1.15; })()'),
+      "initial auto-fit frames the 2D hub-clustered graph crisply inside the viewport",
+    );
+    assert.ok(
+      await js('document.querySelector(".topology-canvas-wrap [data-zone-frame=lan]") !== null && document.querySelector(".topology-canvas-wrap [data-zone-frame=local]") !== null && document.querySelector(".topology-canvas-wrap [data-zone-frame=dest_cluster]") !== null && document.querySelector(".topology-canvas-wrap [data-zone-frame=outbound]") === null'),
+      "Dashed LAN, Local, and Destination Cluster frames render cleanly with NO giant Outbounds box",
+    );
+    assert.ok(
+      await js('document.querySelectorAll(".topology-canvas-wrap [data-hub-card=true]").length >= 3'),
+      "Self-contained Outbound Hub cards render with semantic accent bar",
+    );
+    assert.ok(
+      await js('document.querySelectorAll(".topology-canvas-wrap [data-trunk-hit]").length >= 1'),
+      "High fan-out outbound connects to its Destination Cluster Frame via ONE bold Hubble Trunk Connector",
+    );
+    assert.ok(
+      await js('document.querySelectorAll(".topology-canvas-wrap [data-edge-arrow]").length >= 6'),
+      "Connectors and trunks render bold directional SVG arrowheads",
+    );
+    assert.equal(
+      await js('document.querySelectorAll(".topology-canvas-wrap [data-trunk-pill], .topology-canvas-wrap [data-edge-pill]").length'),
+      0,
+      "Paradigm A resting canvas keeps zero floating trunk/edge pill clutter until spotlighted",
+    );
+    assert.ok(
+      await js('document.querySelectorAll(".topology-canvas-wrap [data-port-row]").length >= 3'),
+      "Destination service cards render compact inline port pills",
+    );
+    assert.ok(
+      await js('document.querySelector(".observe-flows-panel .flow-rule-chip") !== null'),
+      "Traffic Log renders matched rule attribution directly inside Route column",
+    );
+    assert.match(
+      await js('document.querySelector(".topology-legend")?.textContent || ""'),
+      /Proxy.*Kernel Direct.*Userspace Direct.*MITM.*Blocked.*Upload.*Download/,
+      "Topology legend differentiates Proxy, Kernel Direct, Userspace Direct, MITM, Blocked, Upload, and Download",
+    );
+    assert.equal(
+      await js('(() => { const c = document.querySelector(".topology-canvas-wrap").getBoundingClientRect(); const t = document.querySelector(".observe-flows-panel").getBoundingClientRect(); return c.right < t.left && Math.abs(c.top - t.top) < 4 && t.width >= 475 && t.width <= 605; })()'),
+      true,
+      "Topology canvas sits left of pixel-clamped Traffic Log on desktop (wide enough for full IPv6)",
+    );
+    assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, "Live view has no horizontal overflow at 1440x900");
+
+    // Hover a Hubble Trunk Connector carrying a long dip(...) rule + multiple ports and verify ZERO tooltip overflow!
+    const trunkMidPt = await js<{ x: number; y: number } | null>(`(() => {
+      const path = document.querySelector('.topology-canvas-wrap [data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]');
+      if (!path) return null;
+      const mx = Number(path.getAttribute("data-trunk-mid-x"));
+      const my = Number(path.getAttribute("data-trunk-mid-y"));
+      const svg = path.ownerSVGElement;
+      const ctm = svg.getScreenCTM();
+      if (!ctm || !Number.isFinite(mx) || !Number.isFinite(my)) return null;
+      const sx = mx * ctm.a + my * ctm.c + ctm.e;
+      const sy = mx * ctm.b + my * ctm.d + ctm.f;
+      return { x: Math.round(sx), y: Math.round(sy) };
+    })()`);
+    assert.ok(trunkMidPt, "Hubble trunk connector midpoint available for zero-overflow hover check");
+
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      await js("window.scrollTo(0, 0)");
+      const shotDark = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "pancake-live-topology.png"), Buffer.from(shotDark.data, "base64"));
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "hubble-v2-dark.png"), Buffer.from(shotDark.data, "base64"));
+
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+      await delay(200);
+      const shotLight = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "hubble-v2-light.png"), Buffer.from(shotLight.data, "base64"));
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+      await delay(120);
+    }
+
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: trunkMidPt.x, y: trunkMidPt.y });
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.hoverTrunk === "trunk:out:proxy_jp->cluster:out:proxy_jp" && document.querySelector(".topology-canvas-wrap [role=tooltip]") !== null');
+    const trunkTooltipCheck = await js<{ hasPorts: boolean; hasRules: boolean; samplesMatch: boolean; overflow: boolean; maxChildRightDiff: number }>(`(() => {
+      const tip = document.querySelector(".topology-canvas-wrap [role=tooltip]");
+      const canvas = tip.closest(".topology-canvas-wrap");
+      const viewport = canvas.getBoundingClientRect();
+      const rows = [...tip.querySelectorAll("[data-sample-destination]")];
+      const baseLayer = canvas.querySelector('[data-pulse-layer="base"]');
+      const samplesMatch = rows.length > 0 && Number(baseLayer?.dataset.pulseCount || 0) >= rows.length && rows.every(row => {
+        const id = row.dataset.sampleDestination;
+        const card = canvas.querySelector('[data-node-id="' + CSS.escape(id) + '"]');
+        const color = card?.dataset.destinationColor ?? card?.style.getPropertyValue("--node-route");
+        return Boolean(color && row.querySelector("svg circle")?.getAttribute("fill") === color && (row.dataset.direction === "upload" || row.dataset.direction === "download"));
+      });
+      const tr = tip.getBoundingClientRect();
+      let maxDiff = 0;
+      for (const el of tip.querySelectorAll("*")) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0) continue;
+        const diff = r.right - tr.right;
+        if (diff > maxDiff) maxDiff = diff;
+      }
+      return {
+        hasPorts: tip.textContent.includes("443 TCP") && tip.textContent.includes("22 TCP"),
+        hasRules: tip.textContent.includes("111.170.163.248"),
+        samplesMatch,
+        overflow: tip.scrollWidth > tip.clientWidth + 1 || maxDiff > 1 || tr.top < viewport.top || tr.bottom > viewport.bottom + 1,
+        maxChildRightDiff: Number(maxDiff.toFixed(2)),
+      };
+    })()`);
+    assert.equal(trunkTooltipCheck.hasPorts, true, "trunk tooltip lists top ports across trunk");
+    assert.equal(trunkTooltipCheck.hasRules, true, "trunk tooltip lists matched routing rules");
+    assert.equal(trunkTooltipCheck.samplesMatch, true, "each named sample has the destination color and direction shown by its moving dot");
+    assert.equal(trunkTooltipCheck.overflow, false, `trunk tooltip must have ZERO overflow (maxChildRightDiff=${trunkTooltipCheck.maxChildRightDiff})`);
+
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      await delay(80);
+      const shotTooltip = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "hubble-v2-edge-tooltip.png"), Buffer.from(shotTooltip.data, "base64"));
+    }
+
+    // Hovering a destination card shows floating tooltip WITHOUT hijacking/dimming Spotlight;
+    // Left-clicking selects & spotlights the path, Ctrl+Click multi-selects, and empty-canvas click clears all!
+    const clusteredDstPt = await js<{ x: number; y: number } | null>(`(() => {
+      const card = document.querySelector('.topology-canvas-wrap [data-node-id="dst:dom:api.github.com"]');
+      if (!card) return null;
+      const r = card.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    assert.ok(clusteredDstPt, "clustered destination card rect available for hover & selection spotlight test");
+    // 1. When nothing is selected, hovering a Topology card activates live Spotlight preview + tooltip!
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: clusteredDstPt.x, y: clusteredDstPt.y });
+    await until('document.querySelector(".topology-canvas-wrap [role=tooltip]") !== null');
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.spotlightActive === "true" && document.querySelector(\'.topology-canvas-wrap [data-spotlight-arc="out:proxy_jp->dst:dom:api.github.com"]\') !== null');
+    assert.ok(await js(`(() => {
+      const card = document.querySelector('[data-node-id="dst:dom:api.github.com"]');
+      const mark = document.querySelector('[role=tooltip] [data-tooltip-destination-mark]');
+      const trace = document.querySelector('path[data-spotlight-edge][data-destination-id="dst:dom:api.github.com"]');
+      return !!mark && getComputedStyle(mark).backgroundColor === getComputedStyle(card.querySelector("[data-destination-mark]")).backgroundColor
+        && trace?.getAttribute("stroke") === card.dataset.destinationColor;
+    })()`), "hovering links the destination card, tooltip and static trace by color");
+    assert.equal(
+      await js('document.querySelector(".topology-canvas-wrap")?.dataset.selectedNodesCount'),
+      "0",
+      "hover spotlight preview does not mutate explicit selection count",
+    );
+    // Moving off to empty space clears hover Spotlight preview cleanly.
+    const emptyCanvasPt = await js<{ x: number; y: number }>(`(() => {
+      const r = document.querySelector(".topology-canvas-wrap").getBoundingClientRect();
+      return { x: Math.round(r.left + 8), y: Math.round(r.top + 8) };
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: emptyCanvasPt.x, y: emptyCanvasPt.y });
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.spotlightActive === "false"');
+
+    // 2. When nothing is selected, hovering a Traffic Log row ALSO activates live Spotlight preview on Topology!
+    const hoverFlowRowPt = await js<{ x: number; y: number } | null>(`(() => {
+      const row = document.querySelector('.observe-flows-panel [data-flow-id="flow-101"]');
+      if (!row) return null;
+      const r = row.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    assert.ok(hoverFlowRowPt, "Traffic Log row flow-101 available for hover spotlight test");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverFlowRowPt.x, y: hoverFlowRowPt.y });
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.spotlightActive === "true" && document.querySelector(\'.topology-canvas-wrap [data-spotlight-arc="out:proxy_jp->dst:dom:api.github.com"]\') !== null');
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: emptyCanvasPt.x, y: emptyCanvasPt.y });
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.spotlightActive === "false"');
+
+    // 3. Left-clicking locks selection Spotlight (hovering another card does NOT hijack locked selection!).
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: clusteredDstPt.x, y: clusteredDstPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: clusteredDstPt.x, y: clusteredDstPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: clusteredDstPt.x, y: clusteredDstPt.y });
+    await until('document.querySelector(\'.topology-canvas-wrap [data-spotlight-arc="out:proxy_jp->dst:dom:api.github.com"]\') !== null');
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap")?.dataset.selectedNodesCount'), "1");
+    // Hovering a different card keeps locked selection Spotlight intact; Ctrl+Click multi-selects BOTH cards!
+    const secondCardPt = await js<{ x: number; y: number } | null>(`(() => {
+      const card = document.querySelector('.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]');
+      if (!card) return null;
+      const r = card.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    if (secondCardPt) {
+      await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: secondCardPt.x, y: secondCardPt.y });
+      await delay(80);
+      assert.ok(
+        await js('document.querySelector(\'.topology-canvas-wrap [data-spotlight-arc="out:proxy_jp->dst:dom:api.github.com"]\') !== null'),
+        "hovering another card while locked must not hijack the selected Spotlight",
+      );
+      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", modifiers: 2, clickCount: 1, x: secondCardPt.x, y: secondCardPt.y });
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", modifiers: 2, clickCount: 1, x: secondCardPt.x, y: secondCardPt.y });
+      await until('document.querySelector(".topology-canvas-wrap")?.dataset.selectedNodesCount === "2"');
+    }
+    // 4. Clicking empty canvas space clears all selection & exits Spotlight!
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: emptyCanvasPt.x, y: emptyCanvasPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: emptyCanvasPt.x, y: emptyCanvasPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: emptyCanvasPt.x, y: emptyCanvasPt.y });
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.spotlightActive === "false" && document.querySelector(".topology-canvas-wrap")?.dataset.selectedNodesCount === "0"');
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
+    await delay(120);
+
+    // The held card moves before the manual position is committed.
+    const dragSrcRect = await js<{ x: number; y: number } | null>(`(() => {
+      const card = document.querySelector('.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]');
+      if (!card) return null;
+      const r = card.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    assert.ok(dragSrcRect, "source service card rect available for free-drag test");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: dragSrcRect.x, y: dragSrcRect.y });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: dragSrcRect.x, y: dragSrcRect.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: dragSrcRect.x + 60, y: dragSrcRect.y + 30 });
+    await until(`Math.abs(document.querySelector('[data-node-id="src:dev:02:00:00:00:00:10"]').getBoundingClientRect().x +
+      document.querySelector('[data-node-id="src:dev:02:00:00:00:00:10"]').getBoundingClientRect().width / 2 - ${dragSrcRect.x + 60}) <= 1`);
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap").dataset.manualPositions'), "false");
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: dragSrcRect.x + 60, y: dragSrcRect.y + 30 });
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.manualPositions === "true" && document.querySelector("#topology-auto-layout") !== null');
+    await js('document.querySelector("#topology-auto-layout").click()');
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.manualPositions === "false" && document.querySelector("#topology-auto-layout") === null');
+
+    // Wheel zoom (plain mouse wheel + Ctrl/trackpad pinch) zooms topology canvas without leaking to page scroll.
+    try {
+      await js('document.querySelector(\'[aria-label="Reset zoom to 100%"]\').click()');
+      await until('document.querySelector(".topology-canvas-wrap").dataset.scale === "1.000"');
+      const wheelBefore = await js<{ x: number; y: number; scale: number; scrollY: number; scrollable: boolean }>(`(() => {
+        const spacer = document.createElement("div");
+        spacer.id = "__wheel-scroll-spacer";
+        spacer.style.height = "1600px";
+        document.body.appendChild(spacer);
+        window.scrollTo(0, 0);
+        const wrap = document.querySelector(".topology-canvas-wrap");
+        const rect = wrap.getBoundingClientRect();
+        return {
+          x: Math.round(rect.left + rect.width / 2),
+          y: Math.round(rect.top + rect.height / 2),
+          scale: Number(wrap.dataset.scale),
+          scrollY: window.scrollY,
+          scrollable: document.documentElement.scrollHeight > window.innerHeight + 400,
+        };
+      })()`);
+      assert.equal(wheelBefore.scrollable, true, "page must be vertically scrollable to prove wheel zoom does not leak");
+      assert.equal(wheelBefore.scrollY, 0);
+      assert.ok(Number.isFinite(wheelBefore.scale) && wheelBefore.scale > 0);
+      // Wheel zoom transforms cleanly WITHOUT automatic re-layout or backend /api/moon/topology re-fetch,
+      // and reveals contextual Re-layout / Reset view controls!
+      const wheelTopoReqsBefore = observeMock.requests.filter(r => r.path === "/api/moon/topology").length;
+      for (let i = 0; i < 3; i++) {
+        await call("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: wheelBefore.x,
+          y: wheelBefore.y,
+          deltaX: 0,
+          deltaY: 120,
+        });
+      }
+      await until(`Number(document.querySelector(".topology-canvas-wrap")?.dataset.scale) < ${wheelBefore.scale}`);
+      await delay(120);
+      const wheelAfterOut = await js<{ scale: number; scrollY: number }>(`({
+        scale: Number(document.querySelector(".topology-canvas-wrap").dataset.scale),
+        scrollY: window.scrollY,
+      })`);
+      assert.equal(wheelAfterOut.scrollY, 0, "mouse wheel zoom-out on topology canvas must not scroll the page");
+      assert.ok(wheelAfterOut.scale < wheelBefore.scale, `mouse wheel should zoom out (${wheelBefore.scale} -> ${wheelAfterOut.scale})`);
+      assert.equal(Math.round(wheelAfterOut.scale * 100), 71);
+      const githubCard = `document.querySelector('[data-node-id="dst:dom:api.github.com"]')`;
+      const firstPort = `${githubCard}.querySelector("[data-port-row]")`;
+      assert.equal(await js(`${firstPort}.checkVisibility()`), true);
+      assert.match(await js<string>(`${githubCard}.innerText`), /1\s+live[\s\S]*443\/TCP[\s\S]*↓239\.3 KiB\/s/);
+      const uploadShare = await js<number>(`(() => {
+        const bar = ${githubCard}.querySelector("[data-traffic-basis=rate]");
+        return bar.firstElementChild.getBoundingClientRect().width / bar.getBoundingClientRect().width;
+      })()`);
+      assert.ok(Math.abs(uploadShare - 18_400 / (18_400 + 245_000)) < 0.001);
+      await call("Input.dispatchMouseEvent", { type: "mouseWheel", x: wheelBefore.x, y: wheelBefore.y, deltaX: 0, deltaY: 80, modifiers: 2 });
+      await until('Number(document.querySelector(".topology-canvas-wrap").dataset.scale) < 0.6');
+      assert.ok(await js(`(() => {
+        const graph = document.querySelector(".topology-canvas-wrap"), scale = Number(graph.dataset.scale);
+        const headings = [...graph.querySelectorAll("[data-zone-frame] foreignObject")];
+        return headings.length > 0 && headings.every(heading => {
+          const label = heading.querySelector("span.truncate"), rect = label.getBoundingClientRect();
+          const box = heading.getBoundingClientRect();
+          return parseFloat(getComputedStyle(label).fontSize) * scale >= 7 &&
+            rect.left >= box.left - 1 && rect.right <= box.right + 1 && rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
+        });
+      })()`), "group labels remain readable and fit their frames when zoomed out");
+      assert.equal(await js(`${firstPort}.checkVisibility()`), true);
+      assert.match(await js<string>(`${githubCard}.innerText`), /↓239\.3 KiB\/s/);
+      assert.equal(
+        observeMock.requests.filter(r => r.path === "/api/moon/topology").length,
+        wheelTopoReqsBefore,
+        "wheel zoom must transform canvas without auto-relayout or backend /api/moon/topology re-fetch",
+      );
+      await until('document.querySelector("#topology-reset-view") !== null');
+      // Contextual Reset view restores centered fit-to-viewport cleanly.
+      await js('document.querySelector("#topology-reset-view").click()');
+      await until('document.querySelector("#topology-reset-view") === null');
+
+      // Trackpad pinch (ctrlKey + wheel) zooms in cleanly without scrolling the page, and contextual Re-layout works!
+      const pinchBaseScale = await js<number>('Number(document.querySelector(".topology-canvas-wrap").dataset.scale)');
+      for (let i = 0; i < 4; i++) {
+        await call("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: wheelBefore.x,
+          y: wheelBefore.y,
+          deltaX: 0,
+          deltaY: -80,
+          modifiers: 2, // Ctrl
+        });
+      }
+      await until(`Number(document.querySelector(".topology-canvas-wrap")?.dataset.scale) > ${pinchBaseScale} + 0.2`);
+      await delay(80);
+      const wheelAfterPinch = await js<{ scale: number; scrollY: number }>(`({
+        scale: Number(document.querySelector(".topology-canvas-wrap").dataset.scale),
+        scrollY: window.scrollY,
+      })`);
+      assert.equal(wheelAfterPinch.scrollY, 0, "Ctrl+wheel / trackpad pinch on topology canvas must not scroll the page");
+      assert.ok(wheelAfterPinch.scale > pinchBaseScale, `Ctrl+wheel pinch should zoom in (${pinchBaseScale} -> ${wheelAfterPinch.scale})`);
+      await until('document.querySelector("#topology-auto-layout") !== null');
+      await js('document.querySelector("#topology-auto-layout").click()');
+      await until('document.querySelector("#topology-auto-layout") === null');
+    } finally {
+      await js('document.querySelector("#__wheel-scroll-spacer")?.remove(); window.scrollTo(0, 0); document.querySelector(\'[aria-label="Fit graph to view"]\')?.click()');
+      await until('!document.querySelector(".hubble-world").getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")');
+    }
+
+    // Hover stability across live topology snapshot refreshes + clicked node filter parity with N live!
+    const hoverTargetPt = await js<{ x: number; y: number } | null>(`(() => {
+      const card = document.querySelector('.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]');
+      if (!card) return null;
+      const rect = card.getBoundingClientRect();
+      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+    })()`);
+    assert.ok(hoverTargetPt, "topology source card rect available");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverTargetPt.x, y: hoverTargetPt.y });
+    await until('Boolean(document.querySelector(".topology-canvas-wrap")?.dataset.hoverNode) && document.querySelector(".topology-canvas-wrap [role=tooltip]") !== null');
+    const hoveredNodeId = await js<string>('document.querySelector(".topology-canvas-wrap").dataset.hoverNode');
+    assert.ok(hoveredNodeId.startsWith("src:"), `expected hovered source node, got ${hoveredNodeId}`);
+    // Trigger a live topology snapshot refresh while pointer remains stationary over the hovered card: hover must NOT flicker/reset!
+    await js('document.querySelector(\'[aria-label="Refresh topology"]\')?.click()');
+    await delay(220);
+    assert.equal(
+      await js<string | undefined>('document.querySelector(".topology-canvas-wrap")?.dataset.hoverNode'),
+      hoveredNodeId,
+      "hover state remains rock-steady across live topology refreshes",
+    );
+    assert.ok(
+      await js('document.querySelector(".topology-canvas-wrap [role=tooltip]") !== null'),
+      "floating hover tooltip remains visible without strobe flicker",
+    );
+
+    // Single click on topology card = Non-Destructive Selection & Cross-Highlight (NEVER hides other rows or mutates global filter!).
+    const totalShownBeforeSelect = await js<number>('Number(document.querySelector(".observe-flows-counts")?.dataset.flowShown ?? 0)');
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: hoverTargetPt.x, y: hoverTargetPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: hoverTargetPt.x, y: hoverTargetPt.y });
+    await until('document.querySelector(".observe-flows-panel [data-selection-scope-chip]") !== null');
+    assert.equal(await js('document.querySelector(".observe-filter-chips")'), null, "single-clicking a card must NOT mutate global FlowFilter");
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap")?.dataset.selectedNode'), hoveredNodeId);
+    assert.equal(
+      await js<number>('Number(document.querySelector(".observe-flows-counts")?.dataset.flowShown ?? 0)'),
+      totalShownBeforeSelect,
+      "single-clicking a topology card highlights matching flows WITHOUT hiding other Traffic Log rows",
+    );
+    assert.ok(
+      await js<number>('document.querySelectorAll(\'[aria-label="Live flows table"] tbody tr[data-flow-highlighted="true"]\').length') >= 1,
+      "matching Traffic Log rows are highlighted when a Topology card is selected",
+    );
+    // Selecting a topology card auto-hoists highlighted flows to the top of Traffic Log while keeping all rows accessible;
+    // clicking `Selected ↑` (#flows-pin-selected) toggles between hoisted and raw timeline order.
+    await until('document.querySelector("#flows-pin-selected")?.getAttribute("aria-pressed") === "true"');
+    assert.equal(
+      await js('document.querySelector(\'[aria-label="Live flows table"] tbody tr[data-flow-id]\')?.dataset.flowHighlighted'),
+      "true",
+      "selecting a topology card auto-hoists highlighted flows to the top of Traffic Log",
+    );
+    await js('document.querySelector("#flows-pin-selected").click()');
+    await until('document.querySelector("#flows-pin-selected")?.getAttribute("aria-pressed") === "false"');
+    await js('document.querySelector("#flows-pin-selected").click()');
+    await until('document.querySelector("#flows-pin-selected")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#flows-pin-selected").click()');
+    await until('document.querySelector("#flows-pin-selected")?.getAttribute("aria-pressed") === "false"');
+
+    // Right-click context menu on a card offers Inspect, Focus, Filter (Include), Exclude (NOT), Copy!
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", clickCount: 1, x: hoverTargetPt.x, y: hoverTargetPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", clickCount: 1, x: hoverTargetPt.x, y: hoverTargetPt.y });
+    await until('document.querySelector("[data-topology-context-menu]") !== null');
+    await js('document.querySelector(\'[data-topology-context-menu] [data-context-action="include"]\').click()');
+    await until('document.querySelector(".observe-filter-chips") !== null && document.querySelector("[data-topology-context-menu]") === null');
+    await js(`document.querySelector('.observe-filter-chips [aria-label^="Remove filter"]').click()`);
+    await until('document.querySelector(".observe-filter-chips") === null');
+    await js('document.querySelector("[data-clear-selection-scope]")?.click()');
+    await until('document.querySelector("[data-selection-scope-chip]") === null');
+
+    // Right-click context menu on a Traffic Log row offers Inspect, Filter/Exclude by source/dest/outbound/rule, Copy!
+    const flowRowPt = await js<{ x: number; y: number } | null>(`(() => {
+      const row = document.querySelector('[aria-label="Live flows table"] tbody tr[data-flow-id="flow-101"]');
+      if (!row) return null;
+      const r = row.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    assert.ok(flowRowPt, "flow-101 row visible for context menu test");
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", clickCount: 1, x: flowRowPt.x, y: flowRowPt.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", clickCount: 1, x: flowRowPt.x, y: flowRowPt.y });
+    await until('document.querySelector("[data-flows-context-menu]") !== null');
+    await js('document.querySelector(\'[data-flows-context-menu] [data-flow-context-action="include-dest"]\').click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("api.github.com") && document.querySelector("[data-flows-context-menu]") === null');
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all")?.click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // Double-click on a card glides straight into the Unified Inspector, and ← Topology returns with zero stuck hover!
+    await js('document.querySelector(\'.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]\').dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "inspector" && document.querySelector("#observe-inspector-pane") !== null');
+    await js('document.querySelector("#inspector-back-topology")?.click()');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap")?.dataset.hoverNode'), undefined, "returning from Inspector leaves zero stuck hover");
+    await js('document.querySelector("[data-clear-selection-scope]")?.click()');
+    await until('document.querySelector("[data-selection-scope-chip]") === null');
+    await js('document.querySelector("#flows-clear-selected")?.click()');
+    await until('document.querySelector("[data-flow-selection-bar]") === null');
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
+
+    // Single-click previews the path without entering bulk selection.
+    assert.equal(await js('document.querySelector(".topology-split")?.dataset.workspaceStage'), "topology");
+    await js('document.querySelector(\'[aria-label="Live flows table"] tbody tr[data-flow-id="flow-101"]\').click()');
+    await until('document.querySelector(\'tr[data-flow-id="flow-101"]\')?.ariaCurrent === "true" && document.querySelector("[data-flow-selection-bar]") === null');
+    assert.equal(await js('document.querySelector(".topology-split")?.dataset.workspaceStage'), "topology", "preview keeps Topology visible");
+    await until('!!document.querySelector(\'.topology-canvas-wrap [data-spotlight-edge="out:proxy_jp->dst:dom:api.github.com"]\')');
+    assert.ok(
+      await js('document.querySelector(".topology-canvas-wrap [data-spotlight-pill]")?.textContent?.includes("domain(") || document.querySelector(".topology-canvas-wrap [data-spotlight-pill]")?.textContent?.length > 0'),
+      "selecting a Traffic Log row spotlights the exact path and readable matched rule pill on Topology",
+    );
+    await js('document.querySelector(\'tr[data-flow-id="flow-101"] input[type=checkbox]\').click()');
+    // Clicking explicit Inspect button (#flows-inspect-selected) glides into Unified Inspector, and Esc returns cleanly.
+    await js('document.querySelector("#flows-inspect-selected").click()');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "inspector" && document.querySelector("#observe-inspector-pane .trace-result") !== null');
+    await key("Escape", 27);
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+    // Double-clicking a flow row also glides smoothly into Unified Inspector directly (no modal drawer!).
+    await js('document.querySelector(\'[aria-label="Live flows table"] tbody tr[data-flow-id="flow-101"]\').dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "inspector" && document.querySelector("#observe-inspector-pane .trace-result") !== null');
+    assert.equal(await js('document.querySelector("#observe-flow-drawer")'), null, "desktop uses seamless sliding Inspector pane, not a modal drawer");
+    // Single prominent ← Topology return button (zero duplicate #topology-collapse-toggle or #inspector-toggle-split!).
+    assert.ok(await js('document.querySelector("#inspector-back-topology")?.checkVisibility() === true'), "single prominent ← Topology button visible");
+    assert.equal(await js('document.querySelector("#topology-collapse-toggle")'), null, "no duplicate Topology button in Row 2 while Inspector is open");
+    assert.equal(await js('document.querySelector("#inspector-toggle-split")'), null, "no redundant Split/Topology button in Inspector header");
+    await delay(260);
+    assert.equal(
+      await js('(() => { const log = document.querySelector(".observe-flows-panel").getBoundingClientRect(); const ins = document.querySelector("#observe-inspector-pane").getBoundingClientRect(); return log.width > 300 && ins.width > 400 && log.right <= ins.left + 2; })()'),
+      true,
+      "Traffic Log glides seamlessly to left pane beside right Inspector pane",
+    );
+    assert.match(await js('document.querySelector("#observe-inspector-pane").textContent'), /api\.github\.com|routing\//);
+    assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, "sliding inspector stage has no horizontal overflow at 1440x900");
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      await js("window.scrollTo(0, 0)");
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "pancake-live-sliding-inspector.png"), Buffer.from(shot.data, "base64"));
+    }
+
+    // Switch to DNS & Context tab inside sliding Inspector pane + verify correlated DNS & Related Flow jump!
+    await js('[...document.querySelectorAll("#observe-inspector-pane [role=tab], #observe-inspector-pane button")].find(el => el.textContent.includes("DNS & Context"))?.click()');
+    await until('document.querySelector("#inspector-dns-context-panel") !== null && document.querySelector(\'#inspector-dns-context-panel [data-matched-dest="true"]\') !== null');
+    const contextText = await js<string>('document.querySelector("#inspector-dns-context-panel").textContent');
+    assert.match(contextText, /github-api\.edge\.net/, "DNS CNAME chain rendered");
+    assert.match(contextText, /140\.82\.121\.6/, "correlated answer IP rendered");
+    assert.match(contextText, /uploads\.github\.com/, "shared-IP DomainRegistry evidence rendered");
+    assert.match(contextText, /br-lan/, "resolved ingress interface rendered");
+    assert.match(contextText, /eth1/, "resolved bridge port rendered");
+    assert.match(contextText, /Failover/, "failover badge rendered");
+    assert.match(contextText, /4f91c2a0/, "keylog ClientRandom metadata rendered");
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      await delay(200);
+      await js("window.scrollTo(0, 0)");
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "pancake-flow-dns-context.png"), Buffer.from(shot.data, "base64"));
+    }
+
+    // 1-click jump to a Related Flow inside DNS & Context panel updates Inspector instantaneously.
+    await js('document.querySelector(\'#inspector-dns-context-panel [data-related-flow-id="flow-102"]\')?.click()');
+    await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("dash.cloudflare.com")');
+
+    // 1-click "← Topology" slides smoothly back to [Topology (Left) | Traffic Log (Right)].
+    await js('document.querySelector("#inspector-back-topology")?.click()');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+    await delay(260);
+    assert.equal(
+      await js('(() => { const c = document.querySelector(".topology-canvas-wrap").getBoundingClientRect(); const t = document.querySelector(".observe-flows-panel").getBoundingClientRect(); return c.width > 400 && c.right < t.left; })()'),
+      true,
+      "clicking ← Topology glides smoothly back to [Topology | Traffic Log]",
+    );
+
+    // Showing policies adds exactly one tier; an inspected MITM route can have its own gateway tier.
+    const columns = 'Number(document.querySelector(".topology-canvas-wrap")?.dataset.columns)';
+    const withoutPolicies = await js<number>(columns);
+    await js('document.querySelector("#topology-policy-toggle").click()');
+    await until(`${columns} === ${withoutPolicies + 1}`);
+    await js('document.querySelector("#topology-policy-toggle").click()');
+    await until(`${columns} === ${withoutPolicies}`);
+
+    // Destination Geo grouping toggle (`By Outbound | By Geo`) renders Geo zone frames, persists in URL hash, and restores cleanly.
+    assert.equal(await js('document.querySelector("#topology-group-outbound")?.getAttribute("aria-pressed")'), "true");
+    await js('document.querySelector("#topology-group-geo").click()');
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.destGroupBy === "geo" && document.querySelectorAll(".topology-canvas-wrap [data-zone-frame=dest_geo]").length >= 2');
+    assert.ok(await js('location.hash.includes("group=geo")'), "By Geo persists group=geo in URL hash");
+    await js('document.querySelector("#topology-group-outbound").click()');
+    await until('document.querySelector(".topology-canvas-wrap")?.dataset.destGroupBy === "outbound" && document.querySelectorAll(".topology-canvas-wrap [data-zone-frame=dest_cluster]").length >= 1');
+
+    // New arrivals stay accessible above the table while a row is selected.
+    await js('if (!document.querySelector("[data-flow-selection-bar]")) document.querySelector(\'tr[data-flow-id="flow-101"] input[type=checkbox]\').click()');
+    await until('document.querySelector("[data-flow-selection-bar]") !== null');
+    const newBannerFlow = {
+      ...observeMock.flows[0]!,
+      id: "flow-banner-999",
+      flow_id: "999",
+      domain: "banner-check.example.com",
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const bannerPayload = `id: 999\ndata: ${JSON.stringify({ seq: 999, timestamp: new Date().toISOString(), type: "flow_open", flow: newBannerFlow })}\n\n`;
+    for (const s of observeMock.activeStreams) s.write(bannerPayload);
+    await until('document.querySelector("#flows-jump-latest") !== null');
+    const bannerClear = await js<boolean>(`(() => {
+      const bar = document.querySelector("#flows-jump-latest");
+      const row1 = document.querySelector('[aria-label="Live flows table"] tbody tr[data-flow-id]');
+      if (!bar || !row1) return false;
+      return bar.getBoundingClientRect().bottom <= row1.getBoundingClientRect().top + 1;
+    })()`);
+    assert.equal(bannerClear, true, "the new flows action sits above the first row");
+    await js('document.querySelector("#flows-jump-latest").click()');
+    await until('document.querySelector("#flows-jump-latest") === null');
+    await js('document.querySelector("#flows-clear-selected")?.click()');
+    await until('document.querySelector("[data-flow-selection-bar]") === null');
+
+    // The control can keep focus while the expanded snapshot arrives.
+    await js('document.querySelector(\'[aria-label="Fit graph to view"]\')?.click()');
+    const world = 'document.querySelector(".topology-canvas-wrap .hubble-world")';
+    const settled = `!${world}.getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")`;
+    await until(settled);
+    const destinations = `${world}.querySelectorAll('[data-node-column="destination"]:not([data-node-kind="collapsed"])').length`;
+    const beforeExpand = await js<number>(destinations);
+    await js(`${world}.querySelector('[data-node-column="source"] button').focus({preventScroll:true})`);
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    await until(`${world}.closest('.topology-canvas-wrap').dataset.selectedNodesCount === '1'`);
+    const moreCardRect = await js<{ x: number; y: number } | null>(`(() => {
+      const card = document.querySelector('.topology-canvas-wrap [data-node-kind="collapsed"]');
+      if (!card) return null;
+      card.focus({preventScroll:true});
+      const r = card.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    assert.ok(moreCardRect, "+N more collapsed card should be visible after Fit");
+    const moreReqStart = observeMock.requests.length;
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: moreCardRect.x, y: moreCardRect.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: moreCardRect.x, y: moreCardRect.y });
+    await until(`${destinations} > ${beforeExpand} && ${settled} && (() => {
+      const bounds = ${world}.closest('.topology-canvas-wrap').getBoundingClientRect();
+      return [...${world}.querySelectorAll('[data-node-id], [data-zone-frame] > rect:first-child')].every(el => {
+        const r = el.getBoundingClientRect();
+        return r.left >= bounds.left - 1 && r.top >= bounds.top - 1 &&
+          r.right <= bounds.right + 1 && r.bottom <= bounds.bottom - 38;
+      });
+    })()`);
+    assert.equal(await js(`${world}.closest('.topology-canvas-wrap').dataset.selectedNodesCount`), "1");
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    const moreStream = observeMock.requests.slice(moreReqStart).find(r => r.path === "/api/moon/stream");
+    assert.ok(((moreStream?.body as ObserveStreamRequest)?.topology_column_limits?.destination ?? 0) >= 18,
+      "clicking +N more raises the destination subscription limit");
+
+    await js('[...document.querySelectorAll(".topology-canvas-wrap button")].find(b => b.textContent.includes("Collapse"))?.click()');
+    await delay(150);
+    const expandReqStart = observeMock.requests.length;
+    await js('[...document.querySelectorAll(".topology-canvas-wrap button")].find(b => b.textContent.includes("Expand"))?.click()');
+    await delay(200);
+    const expandedStreamReq = observeMock.requests.slice(expandReqStart).find(r => r.path === "/api/moon/stream");
+    assert.ok(
+      ((expandedStreamReq?.body as { topology_column_limits?: Record<string, number> })?.topology_column_limits?.destination ?? 0) > 16,
+      "clicking Expand syncs topology_column_limits into SSE /api/moon/stream",
+    );
+    await js('[...document.querySelectorAll(".topology-canvas-wrap button")].find(b => b.textContent.includes("Collapse"))?.click()');
+    await delay(150);
+
+    // Userspace is available both as a flow filter and as a Traffic Log mode.
+    await js('document.querySelector("#observe-filter-userspace").click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("datapath:userspace")');
+    await js('document.querySelector("#observe-filter-userspace").click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+    await choose("#flows-mode-picker", "Userspace");
+    await choose("#flows-mode-picker", "All flows");
+
+    // Dynamic Auto-Expansion: collapsing Traffic Log expands Topology canvas to ~100% width.
+    const beforeCollapse = await js<{ width: number }>(
+      '(() => { const el = document.querySelector(".topology-canvas-wrap"); return { width: el.getBoundingClientRect().width }; })()',
+    );
+    await js('document.querySelector("#topology-log-toggle").click()');
+    await until('document.querySelector(".observe-flows-panel") === null');
+    await delay(200);
+    const afterCollapse = await js<{ width: number }>(
+      '(() => { const el = document.querySelector(".topology-canvas-wrap"); return { width: el.getBoundingClientRect().width }; })()',
+    );
+    assert.ok(afterCollapse.width > beforeCollapse.width * 1.4, `collapsing log should expand canvas (${beforeCollapse.width} -> ${afterCollapse.width})`);
+    // Re-expand Traffic Log.
+    await js('document.querySelector("#topology-log-toggle").click()');
+    await until('document.querySelector(".observe-flows-panel") !== null');
+    // ResizeObserver repacks the graph after the pane reappears. Aim at its painted position.
+    await until(`(async () => {
+      const card = document.querySelector(".topology-canvas-wrap [data-node-id]");
+      if (!card) return false;
+      const before = card.getBoundingClientRect();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const after = card.getBoundingClientRect();
+      return before.x === after.x && before.y === after.y && before.width === after.width
+        && document.elementFromPoint(after.left + after.width / 2, after.top + after.height / 2)?.closest("[data-node-id]") === card;
+    })()`);
+
+    // Regression: moving pointer from a hovered Topology card onto empty canvas background immediately exits hover spotlight!
+    const hoverPoints = await js<{ cardX: number; cardY: number; blankX: number; blankY: number } | null>(`(() => {
+      const wrap = document.querySelector(".topology-canvas-wrap");
+      const card = wrap?.querySelector("[data-node-id]");
+      if (!wrap || !card) return null;
+      const wr = wrap.getBoundingClientRect();
+      const cr = card.getBoundingClientRect();
+      return {
+        cardX: Math.round(cr.left + cr.width / 2),
+        cardY: Math.round(cr.top + cr.height / 2),
+        blankX: Math.round(wr.left + 8),
+        blankY: Math.round(wr.top + 8),
+      };
+    })()`);
+    assert.ok(hoverPoints, "topology canvas renders interactive node card for hover spotlight check");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverPoints.blankX, y: hoverPoints.blankY });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverPoints.cardX, y: hoverPoints.cardY });
+    await until('Boolean(document.querySelector(".topology-canvas-wrap")?.getAttribute("data-hover-node"))');
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverPoints.blankX, y: hoverPoints.blankY });
+    await until('!document.querySelector(".topology-canvas-wrap")?.getAttribute("data-hover-node")');
+
+    // Regression: Traffic Log draggable column resizer adjusts Route width smoothly & double-click resets without overflow!
+    const routeColResize = await js<{ handleX: number; handleY: number; beforeW: number; hit: string } | null>(`(() => {
+      const handle = document.querySelector('.observe-flows-panel [data-col-resize="compact-src-dst"]');
+      const routeTh = [...document.querySelectorAll(".observe-flows-panel thead th")].find(th => th.textContent?.includes("Route"));
+      if (!handle || !routeTh) return null;
+      handle.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const hr = handle.getBoundingClientRect();
+      const hx = Math.round(hr.left + hr.width / 2);
+      const hy = Math.round(hr.top + hr.height / 2);
+      const hitEl = document.elementFromPoint(hx, hy);
+      return {
+        handleX: hx,
+        handleY: hy,
+        beforeW: Math.round(routeTh.getBoundingClientRect().width),
+        hit: hitEl ? hitEl.tagName + ":" + (hitEl.getAttribute("data-col-resize") || hitEl.parentElement?.getAttribute("data-col-resize") || hitEl.className) : "null",
+      };
+    })()`);
+    if (routeColResize) {
+      assert.ok(routeColResize.beforeW >= 140, `Route column has generous default width >= 140px, got ${routeColResize.beforeW}px`);
+      await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: routeColResize.handleX, y: routeColResize.handleY });
+      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: routeColResize.handleX, y: routeColResize.handleY });
+      await call("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: routeColResize.handleX - 40, y: routeColResize.handleY });
+      await delay(60);
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: routeColResize.handleX - 40, y: routeColResize.handleY });
+      await delay(80);
+      const widenedW = await js<number>('Math.round(([...document.querySelectorAll(".observe-flows-panel thead th")].find(th => th.textContent?.includes("Route"))?.getBoundingClientRect().width) ?? 0)');
+      assert.ok(widenedW > routeColResize.beforeW + 15, `dragging divider left widens Route column (${routeColResize.beforeW} -> ${widenedW}, hit=${routeColResize.hit})`);
+      assert.equal(await js("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), true, "resizing flow column causes zero horizontal overflow");
+      // Double-click resets back to default width.
+      await js('document.querySelector(\'.observe-flows-panel [data-col-resize="compact-src-dst"]\')?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))');
+      await delay(80);
+      const resetW = await js<number>('Math.round(([...document.querySelectorAll(".observe-flows-panel thead th")].find(th => th.textContent?.includes("Route"))?.getBoundingClientRect().width) ?? 0)');
+      assert.ok(Math.abs(resetW - routeColResize.beforeW) <= 4, `double-click resets Route column width (${widenedW} -> ${resetW}, expected ~${routeColResize.beforeW})`);
+    }
+
+    // Traffic Log sort switch: Timeline | Top Rate | Top Bytes.
+    assert.equal(await js('document.querySelector("#flows-sort-timeline")?.getAttribute("aria-pressed")'), "true");
+    await js('document.querySelector("#flows-sort-rate").click()');
+    await until('document.querySelector("#flows-sort-rate")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#flows-sort-bytes").click()');
+    await until('document.querySelector("#flows-sort-bytes")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#flows-sort-timeline").click()');
+    await until('document.querySelector("#flows-sort-timeline")?.getAttribute("aria-pressed") === "true"');
+
+    // Redesigned Device Selector + FilterBar chip sync + reset (Focus button removed in favor of unified Selection/Spotlight!).
+    assert.equal(await js('document.querySelector("#topology-focus-toggle")'), null, "redundant Focus button removed from Observe toolbar");
+    await js('document.querySelector("#observe-device-picker-trigger").click()');
+    await until('document.querySelector(".observe-device-popover") !== null && document.querySelector("#observe-device-search") !== null');
+    await js('[...document.querySelectorAll(".observe-device-popover button")].find(b => b.textContent.includes("macbook-pro")).click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("mac:02:00:00:00:00:10")');
+    await js(`document.querySelector('.observe-device-selector [aria-label^="Remove filter"]').click()`);
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // Unified Filter+DSL Input: single #observe-filter-input (NO separate DSL toggle button!) handles BOTH
+    // structured tokens (`outbound:proxy_jp`, `-outbound:direct`) AND dae predicate expressions (`domain(suffix:example.com) && !country(CN)`).
+    assert.equal(
+      await js('[...document.querySelectorAll(".observe-filter-bar button")].some(b => /\\bDSL\\b/i.test(b.textContent || ""))'),
+      false,
+      "Unified FilterBar has NO separate DSL toggle button",
+    );
+    await js('document.querySelector("#observe-filter-input").focus()');
+    await call("Input.insertText", { text: "outbound:proxy_jp" });
+    await js('document.querySelector("#observe-filter-input").closest("form").requestSubmit()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("outbound:proxy_jp")');
+    await js('document.querySelector("#observe-filter-input").focus()');
+    await call("Input.insertText", { text: "domain(suffix:example.com) && !country(CN)" });
+    await js('document.querySelector("#observe-filter-input").closest("form").requestSubmit()');
+    await until('document.querySelector(\'.observe-filter-chips [data-chip-field="expr"]\')?.textContent.includes("domain(suffix:example.com) && !country(CN)")');
+    assert.ok(
+      observeMock.requests.some(
+        r =>
+          (r.path === "/api/moon/flows/query" || r.path === "/api/moon/topology") &&
+          (r.body as { filter?: { expr?: string } })?.filter?.expr === "domain(suffix:example.com) && !country(CN)",
+      ),
+      "Unified Filter+DSL input submits raw predicate expression as filter.expr to backend",
+    );
+    // Clicking the expr chip populates #observe-filter-input for inline editing.
+    await js('document.querySelector(\'.observe-filter-chips [data-chip-edit-expr="true"]\').click()');
+    assert.equal(
+      await js('document.querySelector("#observe-filter-input").value'),
+      "domain(suffix:example.com) && !country(CN)",
+      "clicking expr chip loads predicate back into #observe-filter-input",
+    );
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all")?.click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // First-class Filter Exclusion (反选): -outbound:direct token, 1-click chip Include <-> Exclude flip, and Device Picker 1-click exclude!
+    await js('document.querySelector("#observe-filter-input").focus()');
+    await call("Input.insertText", { text: "-outbound:direct" });
+    await js('document.querySelector("#observe-filter-input").closest("form").requestSubmit()');
+    await until('document.querySelector(\'.observe-filter-chips [data-negated="true"]\')?.textContent.includes("≠ outbound:direct")');
+    // Flip exclude chip -> include chip in 1 click!
+    await js('document.querySelector(\'.observe-filter-chips [data-chip-invert]\').click()');
+    await until('document.querySelector(\'.observe-filter-chips [data-negated="true"]\') === null && document.querySelector(".observe-filter-chips")?.textContent.includes("outbound:direct")');
+    // Flip back to exclude, then reset.
+    await js('document.querySelector(\'.observe-filter-chips [data-chip-invert]\').click()');
+    await until('document.querySelector(\'.observe-filter-chips [data-negated="true"]\')?.textContent.includes("≠ outbound:direct")');
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all")?.click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // Device Picker MAC+IP sub-menu: expand macbook-pro (2 IPs: IPv4 + IPv6) and filter by individual IPv6!
+    await js('document.querySelector("#observe-device-picker-trigger").click()');
+    await until('document.querySelector(\'.observe-device-popover [data-device-expand="mac:02:00:00:00:00:10"]\') !== null');
+    await js('document.querySelector(\'.observe-device-popover [data-device-expand="mac:02:00:00:00:00:10"]\').click()');
+    await until('document.querySelector(\'.observe-device-popover [data-device-ip-select="fd00::10"]\') !== null');
+    await js('document.querySelector(\'.observe-device-popover [data-device-ip-select="fd00::10"]\').click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("src:fd00::10")');
+    await js(`document.querySelector('.observe-device-selector [aria-label="Remove filter src:fd00::10"]').click()`);
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // Device Picker 1-click Exclude button hides noisy device across Topology & Traffic Log.
+    await js('document.querySelector("#observe-device-picker-trigger").click()');
+    await until('document.querySelector(\'.observe-device-popover [data-device-exclude="mac:02:00:00:00:00:10"]\') !== null');
+    await js('document.querySelector(\'.observe-device-popover [data-device-exclude="mac:02:00:00:00:00:10"]\').click()');
+    await until('document.querySelector(\'.observe-filter-chips [data-negated="true"]\')?.textContent.includes("≠ mac:02:00:00:00:00:10")');
+    await key("Escape", 27);
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all")?.click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // Unified Time Window (1m | 15m | 1h | 24h | All) sends rolling server-side window to both Topology and Flows queries!
+    const winReqStart = observeMock.requests.length;
+    await js('document.querySelector("#observe-window-all").click()');
+    await until('document.querySelector("#observe-window-all")?.getAttribute("aria-pressed") === "true"');
+    await delay(150);
+    const allFlowQuery = observeMock.requests.slice(winReqStart).find(r => r.path === "/api/moon/flows/query");
+    assert.ok(allFlowQuery, "switching liveWindow to All triggers /api/moon/flows/query");
+    assert.equal((allFlowQuery.body as { filter?: { window?: string; since?: string } })?.filter?.window, "all", "All window sends rolling window=all");
+    assert.equal((allFlowQuery.body as { filter?: { window?: string; since?: string } })?.filter?.since, undefined, "All window omits static since cutoff");
+    const win1mStart = observeMock.requests.length;
+    await js('document.querySelector("#observe-window-1m").click()');
+    await until('document.querySelector("#observe-window-1m")?.getAttribute("aria-pressed") === "true"');
+    await delay(150);
+    const oneMinFlowQuery = observeMock.requests.slice(win1mStart).find(r => r.path === "/api/moon/flows/query");
+    assert.equal((oneMinFlowQuery?.body as { filter?: { window?: string; since?: string } })?.filter?.window, "1m", "1m window sends rolling filter.window=1m to /api/moon/flows/query");
+    assert.equal((oneMinFlowQuery?.body as { filter?: { window?: string; since?: string } })?.filter?.since, undefined, "1m window does not inject static since ISO");
+    await js('document.querySelector("#observe-window-15m").click()');
+    await until('document.querySelector("#observe-window-15m")?.getAttribute("aria-pressed") === "true"');
+
+    // Capture Detailed Settings Popover opens cleanly with L7 Inspect & TLS Keylog controls.
+    await js('document.querySelector("#capture-settings-trigger").click()');
+    await until('document.querySelector(".observe-capture-popover") !== null && document.querySelector("#inspect-hosts-input") !== null && document.querySelector("#keylog-download-session-button") !== null');
+    await key("Escape", 27);
+    await until('document.querySelector(".observe-capture-popover") === null');
+
+    // Traffic Log DNS mode: switches to live DNS queries, searches, expands inline detail, and 1-click filters flows by domain.
+    await choose("#flows-mode-picker", "DNS", { ignoreCount: true });
+    await until('document.querySelector(\'[aria-label="Live DNS queries table"] tbody tr[data-dns-id]\') !== null');
+    await js('document.querySelector(\'[aria-label="Live DNS queries table"] tbody tr[data-dns-id="dns-901"]\').click()');
+    await until('document.querySelector("#observe-dns-detail-strip") !== null && document.querySelector("#observe-dns-detail-strip").textContent.includes("github-api.edge.net")');
+    await js('document.querySelector("#dns-filter-flows-domain").click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("domain:full:api.github.com") && document.querySelector("#flows-mode-picker")?.textContent.trim() === "All flows"');
+    await js('[...document.querySelectorAll(".observe-filter-chips button")].find(b => b.textContent.trim() === "Reset all")?.click()');
+    await until('document.querySelector(".observe-filter-chips") === null');
+
+    // 2. Hash alias #observe/flows opens Live with Topology collapsed (Log expanded to 100%) + seamless right Inspector on double-click.
+    await js('location.hash = "#observe/flows"');
+    await until('location.hash === "#observe/flows" && document.querySelector(".topology-canvas-wrap") === null && document.querySelector(\'[aria-label="Live flows table"] tbody tr[data-flow-id="flow-101"]\') !== null');
+    await js('document.querySelector(\'[aria-label="Live flows table"] tbody tr[data-flow-id="flow-101"]\').dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))');
+    await until('document.querySelector("#observe-inspector-pane .trace-result") !== null');
+    assert.match(await js('document.querySelector("#observe-inspector-pane").textContent'), /api\.github\.com|routing\//);
+    await js('document.querySelector(\'[aria-label="Close inspector"]\')?.click()');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+
+    // 3. Hash alias #observe/inspect opens L7 mode directly in the sliding Inspector stage (mitmproxy mode).
+    await js('location.hash = "#observe/inspect"');
+    await until('location.hash === "#observe/inspect" && document.querySelector("#observe-inspect-view") !== null && document.querySelector(\'[aria-label="L7 exchanges list"] tbody tr\') !== null');
+    await js('[...document.querySelectorAll(\'[aria-label="L7 exchanges list"] tbody tr\')].find(r => r.textContent.includes("api.github.com")).click()');
+    await until('document.querySelector(\'[aria-label="L7 exchange inspector"]\')?.textContent.includes("api.github.com")');
+    await until('document.querySelector(\'[aria-label="L7 exchange inspector"]\')?.textContent.includes("Redacted") || document.querySelector(\'[aria-label="L7 exchange inspector"]\')?.textContent.includes("redacted")');
+    await delay(300);
+    assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, "Split L7 inspector has no horizontal overflow at 1440x900");
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      await js("window.scrollTo(0, 0)");
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "pancake-live-split-inspector.png"), Buffer.from(shot.data, "base64"));
+    }
+
+    // Rapid switch from an exchange with an in-flight body (l7-502) to a WebSocket exchange without a body (l7-503):
+    // stale l7-502 body must never bleed into l7-503 even when released late.
+    const bodyHeld = { started: deferred(), release: deferred() };
+    observeMock.holdL7Body = {
+      id: "l7-502",
+      started: () => bodyHeld.started.resolve(),
+      release: bodyHeld.release.promise,
+    };
+    await js('[...document.querySelectorAll(\'[aria-label="L7 exchanges list"] tbody tr\')].find(r => r.textContent.includes("/rate_limit")).click()');
+    await bodyHeld.started.promise;
+    await js('[...document.querySelectorAll(\'[aria-label="L7 exchanges list"] tbody tr\')].find(r => r.textContent.includes("dash.cloudflare.com")).click()');
+    await until('document.querySelector(\'[aria-label="L7 exchange inspector"]\')?.textContent.includes("dash.cloudflare.com")');
+    bodyHeld.release.resolve();
+    observeMock.holdL7Body = null;
+    await delay(150);
+    assert.equal(
+      await js('document.querySelector(\'[aria-label="L7 exchange inspector"]\')?.textContent.includes("4982")'),
+      false,
+      "stale exchange A body must never bleed into exchange B after rapid switching",
+    );
+
+    // Switch back to api.github.com to exercise Response, Mutations, and TLS tabs.
+    await js('[...document.querySelectorAll(\'[aria-label="L7 exchanges list"] tbody tr\')].find(r => r.textContent.includes("api.github.com")).click()');
+    await until('document.querySelector(\'[aria-label="L7 exchange inspector"]\')?.textContent.includes("api.github.com")');
+    for (const label of ["Response", "Mutations", "TLS"]) {
+      await js(`[...document.querySelectorAll('[aria-label="L7 exchange inspector"] [role="tab"], [aria-label="L7 exchange inspector"] button')].find(el => el.textContent.trim().startsWith(${JSON.stringify(label)}))?.click()`);
+      await delay(120);
+    }
+    await until('document.querySelector("#inspect-download-flow-keylog") !== null');
+    assert.match(await js('document.querySelector(\'[aria-label="TLS and connection identity"]\').textContent'), /4f91c2a0/);
+
+    // Escape glides Inspector smoothly back to Topology + Log.
+    await key("Escape", 27);
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology" && document.querySelector(".topology-canvas-wrap") !== null');
+
+    // 4. Traffic & Map view: KPI strip + Interactive 3D Globe default + Live Route Ticker + 2D Map toggle.
+    const trafficReqStart = observeMock.requests.length;
+    await js('document.querySelector(\'.observe-subnav a[href="#observe/traffic"]\')?.click() || (location.hash = "#observe/traffic")');
+    await until('location.hash === "#observe/traffic" && document.querySelector("#traffic-map-title") !== null && document.querySelector("#observe-page .recharts-surface") !== null');
+    await until('document.querySelector(".world-map-globe canvas, .world-map-globe svg") !== null || document.querySelectorAll(\'[aria-label*="Interactive world traffic map"] path\').length > 20');
+    await until('document.querySelector(".world-map-route-ticker") !== null');
+    await delay(400);
+    const trafficStreamReqs = observeMock.requests
+      .slice(trafficReqStart)
+      .filter(r => r.path === "/api/moon/stream");
+    assert.equal(trafficStreamReqs.length, 1, "Traffic & Map opens a single SSE stream");
+    assert.deepEqual((trafficStreamReqs[0]?.body as { channels?: string[] })?.channels, ["stats"], "Traffic & Map streams only stats channel");
+    const globalBytesCard = await js<string>(`[...document.querySelectorAll(".traffic-map-view dt")]
+      .find(dt => dt.textContent.trim() === "Sampled Global Bytes")?.parentElement.textContent ?? ""`);
+    assert.match(globalBytesCard, /22\.4 GiB/, "global byte card uses Store bytes independently of retained flow totals");
+    assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, "traffic map has no horizontal overflow at 1440x900");
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      await js("window.scrollTo(0, 0)");
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, "pancake-traffic-map.png"), Buffer.from(shot.data, "base64"));
+    }
+
+    // Toggle 2D Map and back to 3D Globe, plus fullscreen map toggle (with Escape exit).
+    await js('[...document.querySelectorAll(\'[aria-label="Map projection mode"] button\')].find(b => b.textContent.includes("2D")).click()');
+    await until('document.querySelector(\'.world-map-2d canvas[aria-label="Interactive world traffic map"]\') !== null');
+    await js('[...document.querySelectorAll(\'[aria-label="Map projection mode"] button\')].find(b => b.textContent.includes("Globe")).click()');
+    await until('document.querySelector(".world-map-globe canvas, .world-map-globe svg") !== null');
+    const fsBtn = await js<boolean>('document.querySelector(\'[aria-label="Toggle fullscreen map"]\') !== null');
+    assert.equal(fsBtn, true, "map camera toolbar renders fullscreen toggle button");
+    await js('document.querySelector(\'[aria-label="Toggle fullscreen map"]\').click()');
+    await until('document.querySelector(\'.world-map-globe[data-map-fullscreen="true"]\') !== null');
+    await js('document.querySelector(\'[aria-label="Toggle fullscreen map"]\').click()');
+    await until('document.querySelector(\'.world-map-globe[data-map-fullscreen="false"]\') !== null');
+
+    // Switching away from #observe/traffic to #setting must suspend all canvas/globe rAF loops.
+    await js(`(() => {
+      if (!window.__origRAF) {
+        window.__origRAF = window.requestAnimationFrame.bind(window);
+        window.__rafCount = 0;
+        window.requestAnimationFrame = cb => { window.__rafCount++; return window.__origRAF(cb); };
+      }
+      window.__rafCount = 0;
+    })()`);
+    await delay(120);
+    assert.equal(await js("window.__rafCount >= 2"), true, "active 2D map runs rAF pulse loop while visible");
+    await js('document.querySelector(\'.page-nav a[href="#explain"]\').click()');
+    await until('document.querySelector("#explain-page").checkVisibility()');
+    await delay(120);
+    await js("window.__rafCount = 0");
+    await delay(180);
+    assert.equal(await js("window.__rafCount"), 0, "hidden #observe page must not keep rAF loops spinning");
+    await js('document.querySelector(\'.page-nav a[href^="#observe/"]\').click()');
+    await until('document.querySelector("#observe-page").checkVisibility()');
+
+    // Empty-to-populated FlowsView virtualizer attaches ResizeObserver cleanly on tall viewports.
+    const savedFlows = observeMock.flows;
+    try {
+      observeCacheEpoch++; // Start the empty-to-populated fixture with a fresh tab history.
+      observeMock.flows = [];
+      await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1200, deviceScaleFactor: 1, mobile: false });
+      await page("#observe/flows");
+      await until('document.querySelector("#observe-page")?.textContent.includes("No matching flows")');
+      observeMock.flows = Array.from({ length: 45 }, (_, idx) => ({
+        ...savedFlows[0]!,
+        id: `flow-virt-${idx + 1}`,
+        flow_id: String(2000 + idx),
+        domain: `service-${idx + 1}.example.com`,
+      }));
+      await js('[...document.querySelectorAll("#observe-page button")].find(b => b.textContent.trim() === "Snapshot")?.click()');
+      await until('document.querySelectorAll(\'[aria-label="Live flows table"] tbody tr[data-flow-id]\').length > 20');
+    } finally {
+      observeMock.flows = savedFlows;
+    }
+
+    // Responsive & light/dark overflow sweep across 320px..2560px.
+    const matrix: readonly [number, number, "light" | "dark", string][] = [
+      [320, 740, "light", "#observe/flows"],
+      [390, 844, "dark", "#observe/topology"],
+      [768, 900, "light", "#observe/traffic"],
+      [1280, 900, "light", "#observe/inspect"],
+      [2560, 1440, "dark", "#observe/topology"],
+    ];
+    for (const [width, height, theme, hash] of matrix) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 500 });
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+      await page(hash);
+      await delay(250);
+      assert.equal(
+        await js("document.documentElement.scrollWidth <= document.documentElement.clientWidth"),
+        true,
+        `${hash} fits without horizontal overflow at ${width}x${height} (${theme})`,
+      );
+    }
+  });
+
+  await test("Live keyboard shortcuts pause and focus search without intercepting editing or other views", async () => {
+    const pause = 'document.querySelector("#observe-pause-toggle")';
+    const input = 'document.querySelector("#observe-filter-input")';
+    await page("#observe/topology");
+    await until(`${pause}?.textContent === "Pause"`);
+    await js("document.activeElement.blur()");
+    await key(" ", 32);
+    await until(`${pause}.textContent === "Resume"`);
+    await until('document.querySelector(".topology-canvas-wrap [role=status]")?.textContent === "Live traffic paused"');
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", autoRepeat: true });
+    assert.equal(await js(`${pause}.textContent`), "Resume");
+    await key(" ", 32);
+    await until(`${pause}.textContent === "Pause"`);
+
+    await key("/", 191);
+    await until(`document.activeElement === ${input}`);
+    await call("Input.insertText", { text: "example" });
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", text: " " });
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "/", code: "Slash", text: "/" });
+    await until(`${input}.value === "example /" && ${pause}.textContent === "Pause"`);
+    await js(`${pause}.focus()`);
+    await key(" ", 32);
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    await until(`${pause}.textContent === "Resume"`);
+    await key("/", 191);
+    await until(`document.activeElement === ${input} && ${input}.value === "example /"`);
+
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until('document.querySelector(".traffic-map-view")?.checkVisibility()');
+    await js("document.activeElement.blur()");
+    await key("/", 191);
+    await key(" ", 32);
+    assert.equal(await js(`document.activeElement === ${input}`), false);
+    await js('document.querySelector("#observe-live-tab").click()');
+    await until(`${pause}.checkVisibility() && ${pause}.textContent === "Resume"`);
+  });
+
+  await test("Retina tablet traffic log fits and opens flow details with a single tap", async () => {
+    const row = 'tr[data-flow-id="flow-101"]';
+    const endpoint = row + ' [data-copy-field="destination endpoint"]';
+    const base = observeMock.flows[0]!;
+    observeMock.flows.push(...Array.from({ length: 40 }, (_, index) => ({
+      ...base, id: `tablet-${index}`, flow_id: String(1000 + index),
+      started_at: new Date(Date.parse(base.started_at) - (index + 1) * 1000).toISOString(),
+    })));
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    try {
+      for (const [width, height, dpr] of [[1044, 610, 2], [1024, 768, 3], [834, 1194, 2], [1194, 834, 2], [1366, 1024, 2]] as const) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: true });
+        await page("#observe/topology");
+        await until(`document.querySelector('${row} [data-copy-field="L7 status"]')?.checkVisibility()`);
+        const dimensions = await js<{ table: number; page: number; graph: number; log: number; toolbar: number; endpoint: number; endpointText: number; row: number; logBottom: number }>(`(() => {
+          const label = document.querySelector('${endpoint}');
+          const log = document.querySelector(".observe-flows-scroll");
+          return { table: log.scrollWidth - log.clientWidth, page: document.documentElement.scrollWidth,
+            graph: document.querySelector(".topology-canvas-wrap").clientWidth, log: log.clientWidth,
+            toolbar: document.querySelector(".flow-list-toolbar").offsetHeight,
+            endpoint: label.clientWidth, endpointText: label.scrollWidth, row: label.closest("tr").clientHeight, logBottom: log.getBoundingClientRect().bottom };
+        })()`);
+        console.log(`Tablet traffic log at ${width}×${height} DPR ${dpr}: ${JSON.stringify(dimensions)}`);
+        assert.ok(await js('[...document.querySelectorAll(".observe-flows-scroll tr[data-flow-id]")].every(row => Math.abs(row.offsetHeight - parseFloat(row.style.height)) <= 1)'),
+          "rows containing DNS and L7 badges fit the virtual scroll geometry");
+        assert.equal(dimensions.page, width);
+        assert.ok(dimensions.table <= 1 && dimensions.logBottom <= height + 1);
+        if (width === 1044) {
+          const fit = await js<{ pageHeight: number; canvasBottom: number; canvasHeight: number }>(`(() => {
+            const r = document.querySelector(".topology-canvas-wrap").getBoundingClientRect();
+            return { pageHeight: document.documentElement.scrollHeight, canvasBottom: r.bottom, canvasHeight: r.height };
+          })()`);
+          console.log("Short tablet viewport", fit);
+          assert.ok(fit.pageHeight <= height + 1 && fit.canvasBottom <= height + 1, "the topology footer and log share the visible viewport");
+          const fitControl = `[...document.querySelectorAll('#topology-reset-view, #topology-fit-view')].find(el => el.checkVisibility())`;
+          await until(`Boolean(${fitControl})`);
+          assert.ok(await js(`(() => {
+            const button = ${fitControl};
+            const r = button.getBoundingClientRect();
+            return r.bottom <= innerHeight && button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+          })()`), "the footer can receive a touch without scrolling the page");
+        }
+        assert.ok(dimensions.endpoint >= Math.min(100, dimensions.endpointText), "DNS and L7 badges leave the endpoint readable");
+        assert.ok(dimensions.row >= 44, "a flow can be tapped without hitting the next record");
+        assert.ok(dimensions.toolbar <= 62, "tablet log controls fit on one line");
+        if (width >= 1024) {
+          assert.ok(dimensions.graph > dimensions.log * 1.8, "the default tablet split gives the topology room");
+          assert.ok(dimensions.endpoint >= 180, "the destination uses the available width of the connection column");
+        }
+        if (process.env.SCREENSHOT_DIR) {
+          const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+          await writeFile(join(process.env.SCREENSHOT_DIR, `retina-traffic-log-${width}.png`), Buffer.from(shot.data, "base64"));
+        }
+        if (width === 1024) {
+          await tap("#flows-sort-picker");
+          await until(`${listbox}?.querySelector("[role=option]") != null`);
+          const option = await js<{ x: number; y: number }>(`(() => {
+            const r = [...${listbox}.querySelectorAll('[role="option"]')].find(el => el.textContent.trim() === 'Top Bytes').getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })()`);
+          await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [option] });
+          await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          await until('document.querySelector("#flows-sort-picker").textContent.includes("Top Bytes")');
+          const grip = await js<{ x: number; y: number }>(`(() => {
+            const r = document.querySelector('[aria-label="Resize topology graph and live traffic log"]').getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })()`);
+          await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [grip] });
+          for (const dx of [15, 30, 60]) {
+            await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: grip.x - dx, y: grip.y }] });
+          }
+          await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          const logWidth = 'document.querySelector(".observe-flows-panel").clientWidth';
+          await until(`${logWidth} > ${dimensions.log} + 50`);
+          const manualWidth = await js<number>(logWidth);
+          await call("Emulation.setDeviceMetricsOverride", { width: 1194, height, deviceScaleFactor: dpr, mobile: true });
+          await until('document.querySelector(".topology-split").clientWidth > 1100');
+          assert.equal(await js<number>(logWidth), manualWidth, "an explicitly resized tablet log takes precedence over its proportional default");
+          await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: true });
+          await until('document.querySelector(".topology-split").clientWidth < 1000');
+        }
+        await tap(endpoint);
+        const close = width < 1024 ? '[aria-label="Close flow drawer"]' : '#observe-inspector-pane:not([inert]) [aria-label="Close inspector"]';
+        await until(`document.querySelector('${close}')?.checkVisibility()`);
+        const activeTab = 'document.querySelector(":is(#observe-inspector-pane:not([inert]), #observe-flow-drawer) [role=tab][aria-selected=true]")?.textContent';
+        const flowTab = await js<string>(activeTab);
+        assert.match(flowTab, /Overview/, "tapping the endpoint opens its flow overview");
+        const target = await js<{ width: number; height: number }>(`(() => {
+          const button = document.querySelector('${close}'); return { width: button.offsetWidth, height: button.offsetHeight };
+        })()`);
+        assert.ok(target.width >= 44 && target.height >= 44, `close target occupies ${target.width}×${target.height} CSS pixels`);
+        if (width === 1366) {
+          const separator = '[aria-label="Resize traffic log and inspector"]';
+          await until('[...document.querySelectorAll(".topology-split > div, .observe-flows-panel, #observe-inspector-pane")].every(el => !el.getAnimations().length)');
+          const grip = await js<{ x: number; y: number; width: number }>(`(() => {
+            const bar = document.querySelector('${separator}'), r = bar.getBoundingClientRect();
+            const x = r.left - 5, y = r.top + r.height / 2;
+            if (!bar.contains(document.elementFromPoint(x, y))) throw Error("Divider touch target is too narrow");
+            return { x, y, width: document.querySelector(".observe-flows-panel").getBoundingClientRect().width };
+          })()`);
+          await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: grip.x, y: grip.y }] });
+          for (const dx of [20, 44, 72]) {
+            await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: grip.x - dx, y: grip.y }] });
+          }
+          await until(`document.querySelector(".observe-flows-panel").getBoundingClientRect().width < ${grip.width} - 48`);
+          await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        }
+        await tap(close);
+        await until(`!document.querySelector('${close}')`);
+        await until('[...document.querySelectorAll(".topology-split, .topology-split > div, .observe-flows-panel")].every(el => !el.getAnimations().length)');
+        await tap(row + ' [data-copy-field="L7 status"]');
+        await until(`document.querySelector('${close}')?.checkVisibility()`);
+        assert.match(await js<string>(activeTab), /Request/, "tapping the L7 badge opens the exchange request");
+        await tap(close);
+        await until(`!document.querySelector('${close}')`);
+        await until('[...document.querySelectorAll(".topology-split, .topology-split > div, .observe-flows-panel")].every(el => !el.getAnimations().length)');
+        await tap(row + ' label');
+        await until(`document.querySelector('${row} input').checked`);
+        assert.equal(await js(`document.querySelector('${close}')`), null);
+        const start = await js<{ x: number; y: number }>(`(() => {
+          const r = document.querySelector(".observe-flows-scroll").getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.bottom - 24 };
+        })()`);
+        await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [start] });
+        for (const dy of [15, 42, 84, 120]) {
+          await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: start.x, y: start.y - dy }] });
+        }
+        await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await until('document.querySelector(".observe-flows-scroll").scrollTop > 24');
+        assert.equal(await js(`document.querySelector('${close}')`), null, "scrolling the records does not open one");
+      }
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("Touch and hold copies the full flow field without inspecting or interrupting scrolling", async () => {
+    const host = "a-very-long-destination-hostname-for-touch-copying.example.net";
+    const base = observeMock.flows[0]!;
+    observeMock.flows[0] = { ...base, domain: host, sni: host };
+    observeMock.flows.push(...Array.from({ length: 32 }, (_, index) => ({
+      ...base, id: `touch-copy-${index}`, flow_id: String(5000 + index),
+      started_at: new Date(Date.parse(base.started_at) - (index + 1) * 1000).toISOString(),
+    })));
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await call("Emulation.setDeviceMetricsOverride", { width: 1366, height: 1024, deviceScaleFactor: 2, mobile: true });
+    await call("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+    try {
+      await page("#observe/topology");
+      const field = 'tr[data-flow-id="flow-101"] [data-copy-field="destination endpoint"]';
+      const action = '[data-flow-context-action="copy-field"]';
+      await until(`document.querySelector('${field}')?.textContent === "${host}:443"`);
+      await until('[...document.querySelectorAll("#observe-page, #observe-page .ui-panel-enter")].every(el => !el.getAnimations().length)');
+      const point = await js<{ x: number; y: number }>(`(async () => {
+        document.querySelector('${field}').scrollIntoView({block:"nearest"});
+        await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+        const el = document.querySelector('${field}'), r = el.getBoundingClientRect();
+        if (el.scrollWidth <= el.clientWidth) throw Error("Fixture endpoint must be ellipsized");
+        const x = r.x + r.width / 2, y = r.y + r.height / 2;
+        if (!el.contains(document.elementFromPoint(x, y))) throw Error("Endpoint touch target is obscured");
+        return { x, y, id: 1 };
+      })()`);
+      await js(`window.flowNativeMenus = 0;
+        document.addEventListener("contextmenu", e => { window.flowNativeMenus++; e.preventDefault(); e.stopImmediatePropagation(); }, true);`);
+      const start = () => call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      const end = () => call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await start();
+      await delay(700);
+      const held = await js(`!!document.querySelector('${action}')`);
+      await end();
+      assert.ok(held, `long press opened the field menu independently of ${await js("window.flowNativeMenus")} native contextmenu events`);
+      assert.ok(await js(`!!document.querySelector('${action}')`), "releasing the finger keeps the menu open");
+      await tap(action, { scrollIntoView: false });
+      await until(`navigator.clipboard.readText().then(text => text === "${host}:443")`);
+      const stage = 'document.querySelector(".topology-split").dataset.workspaceStage';
+      assert.equal(await js(stage), "topology", "releasing the hold keeps the inspector closed");
+      await start();
+      await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point, { x: point.x + 66, y: point.y, id: 2 }] });
+      await delay(680);
+      await end();
+      assert.equal(await js(`document.querySelector('${action}')`), null, "a second contact cancels the hold");
+      await start();
+      for (const dy of [12, 24, 40]) {
+        await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ ...point, y: point.y - dy }] });
+      }
+      await delay(680);
+      await end();
+      await until('document.querySelector(".observe-flows-scroll").scrollTop > 8');
+      assert.equal(await js(`document.querySelector('${action}')`), null, "scrolling cancels the hold");
+      assert.equal(await js(stage), "topology");
+    } finally {
+      await call("Browser.resetPermissions");
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("Flow field context menu copies full values and handles unavailable clipboard", async () => {
+    await page("#observe/flows");
+    const row = `document.querySelector('[data-flow-id="flow-101"]')`;
+    await until(`Boolean(${row}?.querySelector('[data-copy-field="destination endpoint"]'))`);
+    await js('void Object.defineProperty(navigator, "clipboard", {configurable: true, value: {writeText: async text => { window.__copied = text; }}})');
+    const open = async (field: string) => {
+      await js(`${row}.querySelector('[data-copy-field="${field}"]').dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, clientX: 70, clientY: 90}))`);
+      await until(`document.querySelector('[data-flow-context-action="copy-field"]')?.textContent.trim() === ${JSON.stringify("Copy " + field)}`);
+    };
+    const action = (id: string) => js(`document.querySelector('[data-flow-context-action="${id}"]').click()`);
+    for (const [field, expected] of [["destination endpoint", "api.github.com:443"], ["rule", "domain(geosite:github) -> proxy_jp"]]) {
+      await open(field);
+      await action("copy-field");
+      await until(`!document.querySelector("[data-flows-context-menu]") && window.__copied === ${JSON.stringify(expected)}`);
+    }
+    await open("destination endpoint");
+    await action("copy-ip");
+    await until('window.__copied === "140.82.121.6" && !document.querySelector("[data-flows-context-menu]")');
+    await js('navigator.clipboard.writeText = async () => { throw new DOMException("Clipboard blocked", "NotAllowedError"); }');
+    await open("start time");
+    await action("copy-field");
+    const fieldSelected = `document.activeElement.matches('input[aria-label="Select and copy the field value"]') && document.activeElement.selectionStart === 0 && document.activeElement.selectionEnd === document.activeElement.value.length`;
+    await until(fieldSelected);
+    const timestamp = await js<string>(`${row}.querySelector('[data-copy-field="start time"]').dataset.copyValue`);
+    assert.match(timestamp, /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(await js("document.activeElement.value"), timestamp);
+    await js(`document.activeElement.setSelectionRange(0, 0); document.querySelector('[data-flow-context-action="copy-field"]').focus()`);
+    await action("copy-field");
+    await until(fieldSelected);
+  });
+
+  await test("Flow search previews drafts, restores them after reload and adds independent conditions", async () => {
+    const input = 'document.querySelector("#observe-filter-input")';
+    const searchChips = 'document.querySelectorAll(\'[data-chip-field="search"]\')';
+    const rows = 'document.querySelectorAll(".observe-flows-panel tr[data-flow-id]")';
+    const type = async (value: string) => {
+      await js(`${input}.focus()`);
+      await call("Input.insertText", { text: value });
+    };
+    await page("#observe/flows");
+    await until(`${rows}.length > 1`);
+    await type("macbook");
+    await until(`location.hash.includes("draft=macbook") && ${rows}.length >= 2 && !document.querySelector('[data-flow-id="flow-103"]')`);
+    assert.equal(await js(`${searchChips}.length`), 0);
+    await js(`${input}.form.querySelector('[type="submit"]').click()`);
+    await until(`${searchChips}.length === 1 && ${input}.value === ""`);
+
+    await type("api.github.com");
+    await until(`${rows}.length === 1 && ${rows}[0].dataset.flowId === "flow-101"`);
+    await call("Page.reload");
+    await ready();
+    await until(`${input}?.value === "api.github.com" && ${searchChips}.length === 1 && ${rows}.length === 1`);
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until(`document.querySelector(".traffic-map-view") && ${input}.value === "api.github.com"`);
+    await js('document.querySelector("#observe-live-tab").click()');
+    await until(`${rows}.length === 1 && ${input}.value === "api.github.com"`);
+    await js(`${input}.focus()`);
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await until(`${input}.value === "" && ${searchChips}.length === 2`);
+    assert.ok(observeMock.requests.some(r => {
+      const f = (r.body as { filter?: { search?: string; search_terms?: string[] } })?.filter;
+      return r.path === "/api/moon/stream" && f?.search === "macbook" && f.search_terms?.includes("api.github.com");
+    }));
+    await js('document.querySelector(\'[aria-label="Remove filter search:api.github.com"]\').click()');
+    await until(`${searchChips}.length === 1 && ${rows}.length >= 2`);
+    await type("no-such-flow.example");
+    await until(`${rows}.length === 0`);
+    await js('document.querySelector(\'[aria-label="Clear filter input"]\').click()');
+    await until(`${rows}.length >= 2 && ${searchChips}.length === 1`);
+  });
+
+  await test("Flow expressions complete at the caret and pin separately", async () => {
+    const input = 'document.querySelector("#observe-filter-input")';
+    const exprChips = 'document.querySelectorAll(\'[data-chip-field="expr"]\')';
+    await page("#observe/flows");
+    await until(`!!${input}`);
+    await js(`${input}.focus()`);
+    await call("Input.insertText", { text: "expr:l4p" });
+    await until(`${input}.getAttribute("aria-expanded") === "true"`);
+    await key("Tab", 9);
+    await until(`${input}.value === "expr:l4proto()" && ${input}.selectionStart === 13`);
+    await call("Input.insertText", { text: "t" });
+    await key("Tab", 9);
+    await until(`${input}.value === "expr:l4proto(tcp)"`);
+    await js(`${input}.form.requestSubmit()`);
+    await until(`${exprChips}.length === 1 && ${input}.value === ""`);
+    await call("Input.insertText", { text: "dport(443)" });
+    await js(`${input}.form.requestSubmit()`);
+    await until(`${exprChips}.length === 2 && ${input}.value === ""`);
+    await js(`${exprChips}[1].querySelector("[data-chip-edit-expr]").click()`);
+    await until(`${exprChips}.length === 1 && ${input}.value === "dport(443)"`);
+    await js(`${input}.select()`);
+    await call("Input.insertText", { text: "example.org" });
+    await key("Tab", 9);
+    await until(`document.activeElement !== ${input}`);
+    assert.equal(await js(`${input}.value`), "example.org");
+  });
+
+  await test("Observe regressions preserve the selected traffic window on request failure", async () => {
+    fixture.mode = "lan";
+    unavailableTrafficWindow = "24h";
+    await page("#overview");
+    await until('document.querySelector("#device-traffic .recharts-surface") !== null');
+    await js('document.querySelector("#status-window-24h").click()');
+    await until('document.querySelector("#device-traffic .traffic-empty")?.textContent.includes("unavailable for the 24h window")');
+    assert.equal(await js('document.querySelector("#device-traffic .recharts-surface")'), null);
+    assert.equal(await js('document.querySelector("#device-traffic .traffic-ratio")'), null);
+  });
+
+  await test("Observe regressions keep global rankings out of a pending device scope", async () => {
+    await page("#overview?scope=global", () => { observeCacheEpoch++; });
+    await until('document.querySelector(".overview-top-card [data-breakdown-key]") !== null');
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-tab")?.getAttribute("aria-selected") === "true" && document.querySelector(".overview-top-card [data-breakdown-key]") !== null');
+    const gate = { started: deferred(), release: deferred() };
+    observeMock.holdDeviceStats = { mac: fixture.device.mac, started: gate.started.resolve, release: gate.release.promise };
+    try {
+      await js('document.querySelector("#device-tab").click()');
+      await Promise.race([gate.started.promise, delay(3000).then(() => { throw new Error("Device stats did not start"); })]);
+      await until('document.querySelector(".overview-top-card")?.textContent.includes("Loading top traffic")');
+      assert.equal(await js('document.querySelector(".overview-top-card [data-breakdown-key]")'), null);
+      gate.release.resolve();
+      await until('document.querySelector(".overview-top-card")?.textContent.includes("Top traffic is unavailable")');
+      assert.equal(await js('document.querySelector(".overview-top-card [data-breakdown-key]")'), null);
+    } finally {
+      gate.release.resolve();
+    }
+  });
+
+  await test("Observed HTTPS requests open in Explain with the captured target and identity", async () => {
+    const exchange = observeMock.l7Details["l7-502"]!.exchange;
+    const flow = observeMock.flows.find(row => row.flow_id === exchange.flow_id)!;
+    await page("#observe/inspect");
+    await until('!!document.querySelector("[data-l7-id=l7-502]")');
+    await js('document.querySelector("[data-l7-id=l7-502]").click()');
+    await until('!!document.querySelector("#observe-inspector-pane [role=tab]")');
+    await js('[...document.querySelectorAll("#observe-inspector-pane [role=tab]")].find(tab => tab.textContent.includes("Overview")).click()');
+    await until('[...document.querySelectorAll("#observe-inspector-pane button")].some(b => b.textContent.includes("Open in Explain"))');
+    await js('[...document.querySelectorAll("#observe-inspector-pane button")].find(b => b.textContent.includes("Open in Explain")).click()');
+    await until('location.hash === "#explain" && document.activeElement?.id === "diagnostic-target"');
+    assert.equal(await js('document.querySelector("#diagnostic-target").value'), exchange.url);
+    assert.equal(await js('document.querySelector("#diagnostic-source-ip").value'), flow.source_ip);
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('!!document.querySelector(".trace-outcome, #diagnostic-result .trace-steps") || document.querySelector("#diagnostic-view")?.textContent.includes("Current settings")');
+    const sent = fixture.requests.findLast(entry => entry.path === "/api/diagnostics/explain");
+    assert.ok(sent?.body.flow?.http);
+    assert.equal(sent.body.flow.http.method, exchange.method);
+    assert.equal(sent.body.flow.http.url, exchange.url);
+    assert.equal(sent.body.flow.sni, flow.sni);
+    assert.equal(sent.body.flow.destination.ip, flow.dest_ip);
+  });
+
+  await test("HTTP request replay requires a complete request target and headers", async () => {
+    const id = "l7-502";
+    const target = "https://api.github.com/items/a%2Fb?page=2";
+    for (const [url, incomplete] of [["", false], [target, true], [target, false]] as const) {
+      await page("#observe/inspect", () => {
+        const detail = observeMock.l7Details[id]!;
+        detail.exchange = { ...detail.exchange, path: "/items/a/b", url, request_bytes: 0, has_request_body: false };
+        detail.request_headers = [];
+        detail.request_head_incomplete = incomplete;
+      });
+      await until('!!document.querySelector("[data-l7-id=l7-502]")');
+      await js('document.querySelector("[data-l7-id=l7-502]").click()');
+      const disabled = !url || incomplete;
+      await until(disabled
+        ? 'document.querySelector("#observe-inspector-pane")?.textContent.includes("not retained for replay")'
+        : 'document.querySelector("#inspector-copy-curl")?.disabled === false');
+      for (const button of ["inspector-copy-curl", "inspector-copy-raw"]) {
+        assert.equal(await js(`document.getElementById("${button}").disabled`), disabled);
+      }
+    }
+  });
+
+  await test("gRPC request replay requires the original message frames", async () => {
+    const request = observeMock.l7Bodies["l7-504"]!.request!;
+    for (const decoded of [false, true]) {
+      await page("#observe/inspect", () => {
+        if (decoded) observeMock.l7Bodies["l7-504"]!.request = {
+          ...request, decoded, data: Buffer.from("0a0974656c656d65747279", "hex").toString("base64"),
+        };
+      });
+      await until('!!document.querySelector("[data-l7-id=l7-504]")');
+      await js('document.querySelector("[data-l7-id=l7-504]").click()');
+      await until('document.querySelector(\'[aria-label="Request Body hex and ASCII dump"]\')?.textContent.includes("telemetry")');
+      for (const id of ["inspector-copy-curl", "inspector-copy-raw"]) {
+        assert.equal(await js(`document.getElementById("${id}").disabled`), decoded, id);
+      }
+      assert.equal(await js('document.querySelector("#observe-inspector-pane").textContent.includes("original gRPC frames")'), decoded);
+    }
+  });
+
+  await test("Traffic rankings pack unequal lists and keep narrow rows readable", async () => {
+    await page("#observe/traffic");
+    await until('!!document.querySelector(\'.traffic-map-view [data-breakdown-key="api.github.com"]\')');
+    const stats = await js<ObserveStatsResponse>(`fetch("/api/moon/stats", {
+      method: "POST", headers: {"Content-Type":"application/json","X-Dae-API":"1"}, body: JSON.stringify({window:"15m"})
+    }).then(r => r.json())`);
+    const domains = stats.top_domains!;
+    const names = ["floway.example.net", "d.e.example.edu", "daily-cloudcode-pa.googleapis.example", "ab.chat.example",
+      "aicode.example", "www.video.example", "mobile.events.data.example", "chat.example", "api.example", "play.example"];
+    const snapshot = {
+      ...stats, top_nodes: stats.top_nodes!.slice(0, 1), top_outbounds: stats.top_outbounds!.slice(0, 2),
+      top_devices: stats.top_devices!.slice(0, 1), geo: stats.geo!.slice(0, 3),
+      top_domains: names.map((name, i) => ({ ...domains[i % domains.length]!, key: name, label: name,
+        sublabel: i % 2 === 0 ? "2001:db8:3034::6815:263e" : "192.0.2.12",
+        download_bytes: Math.round(9_000_000 / (i + 1) ** 2), upload_bytes: 0 })),
+      top_rules: ["fallback -> proxy", 'dip(geoip: "cn") -> direct', 'dip(geoip: "private") -> direct'].map((label, i) => ({
+        ...domains[i]!, key: label, label, sublabel: "main",
+      })),
+    };
+    const sendSnapshot = (seq: number) => {
+      const timestamp = new Date(Date.now() + seq).toISOString();
+      const frame = { seq, timestamp, type: "stats", stats: { ...snapshot, observed_at: timestamp } };
+      assert.ok(observeMock.activeStreams.size);
+      for (const stream of observeMock.activeStreams) stream.write(`id: ${seq}\ndata: ${JSON.stringify(frame)}\n\n`);
+    };
+    sendSnapshot(9000);
+    const board = '[aria-label="Traffic rankings"]';
+    await until(`document.querySelector('${board} [data-breakdown-key="play.example"]') != null`);
+    for (const [width, columns] of [[320, 1], [820, 2], [1440, 3], [2560, 3]] as const) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width === 320 });
+      assert.equal(await js("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), true);
+      const cards = await js<{ x: number; top: number; bottom: number; last: number }[]>(`[...document.querySelectorAll('${board} > section')].map(card => {
+        const rect = card.getBoundingClientRect();
+        return { x: rect.x, top: rect.top, bottom: rect.bottom, last: card.querySelector('li:last-child').getBoundingClientRect().bottom };
+      })`);
+      assert.equal(cards.length, 7);
+      assert.equal(new Set(cards.map(card => card.x)).size, columns);
+      for (const [i, card] of cards.entries()) {
+        assert.ok(card.bottom - card.last < 18, "card ends at its last entry");
+        const previous = cards.slice(0, i).findLast(other => other.x === card.x);
+        if (previous) assert.ok(Math.abs(card.top - previous.bottom - 12) < 2, "next card fills the same column");
+      }
+      assert.equal(await js(`[...document.querySelectorAll('${board} [data-breakdown-key]')].every(row =>
+        row.scrollWidth <= row.clientWidth + 1)`), true, `rows fit at ${width}px`);
+      assert.ok(await js<number>(`document.querySelector('[data-breakdown-key="${names[2]}"] span[title]').clientWidth`) > 100,
+        `a long name has readable space at ${width}px`);
+      if (process.env.SCREENSHOT_DIR) {
+        for (const theme of ["light", "dark"]) {
+          await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+          await elementShot(board, `traffic-rankings-${width}-${theme}`);
+        }
+        await call("Emulation.setEmulatedMedia", { features: [] });
+      }
+    }
+    const first = 'document.querySelector(\'[aria-label="Top Domains"] li [data-breakdown-key]\')';
+    await call("Page.bringToFront");
+    await js(`${first}.focus()`);
+    const focusedFirst = `[${first}.dataset.breakdownKey, document.activeElement.dataset.breakdownKey]`;
+    assert.deepEqual(await js(focusedFirst), [names[0], names[0]]);
+    snapshot.top_domains.reverse();
+    snapshot.top_domains[0]!.active_flows = 1234;
+    sendSnapshot(9001);
+    await until(`document.querySelector('[data-breakdown-key="play.example"]').textContent.includes("1,234 live")`);
+    assert.deepEqual(await js(focusedFirst), [names[0], names[0]]);
+    await key("Tab", 9);
+    assert.equal(await js("document.activeElement.dataset.breakdownKey"), names[1]);
+    await js("document.activeElement.blur()");
+    await until(`${first}.dataset.breakdownKey === "play.example"`);
+  });
+
+  await test("Overview Live drills down to the exact displayed SNI", async () => {
+    observeCacheEpoch++;
+    const now = new Date().toISOString();
+    const named = { ...observeMock.flows[0]!, id: "exact-sni", flow_id: "411", domain: "", sni: "API.Example.COM.", started_at: now, updated_at: now };
+    const child = { ...named, id: "subdomain", flow_id: "412", sni: "cdn.api.example.com" };
+    observeMock.flows = [named, child];
+    await page("#overview?scope=global");
+    await until('document.querySelector("[data-overview-flow-id=exact-sni]")?.textContent.includes("api.example.com")');
+    await js('document.querySelector("[data-overview-flow-id=exact-sni]").click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("domain:full:api.example.com")');
+    await until('Boolean(document.querySelector("[data-flow-id=exact-sni]"))');
+    assert.equal(await js('document.querySelector("[data-flow-id=subdomain]")'), null);
+  });
+
+  await test("Traffic rankings drill down using the identity that was counted", async () => {
+    for (const [key, field, expected] of [
+      ["node-tokyo", "nodes", "node-tokyo"],
+      ["api.github.com", "domains", "full:api.github.com"],
+      ["direct", "effective_outbounds", "direct"],
+    ]) {
+      await page("#observe/traffic");
+      const selector = JSON.stringify(`.traffic-map-view [data-breakdown-key="${key}"]`);
+      await until(`!!document.querySelector(${selector})`);
+      const start = observeMock.requests.length;
+      await js(`document.querySelector(${selector}).click()`);
+      await until('!!document.querySelector(".observe-filter-chips")');
+      const bodies = observeMock.requests.slice(start).map(row => row.body as { filter?: Record<string, string[]> } | null);
+      assert.ok(bodies.some(body => body?.filter?.[field]?.includes(expected)), `${field} should include ${expected}`);
+    }
+  });
+
+  await test("Topology cards highlight and inspect their own flows when two routes share a MAC, IP and outbound", async () => {
+    observeCacheEpoch++;
+    const now = new Date().toISOString();
+    const lan = { ...observeMock.flows[0]!, id: "lan-domain", flow_id: "613", origin: "lan" as const,
+      verdict: "proxy" as const, datapath: "userspace" as const, mitm: false, mac: "02:00:00:00:00:10",
+      domain: "x.example", sni: "x.example", dest_ip: "192.0.2.20", started_at: now, updated_at: now };
+    const local = { ...lan, id: "local-ip", flow_id: "612", origin: "local" as const, state: "closed" as const,
+      process_name: "resolver", domain: "", sni: "" };
+    observeMock.flows = [lan, local];
+    observeMock.topology = deriveTopologyFromFlows(observeMock.flows, "15m", observeMock.capabilities.generation);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const highlighted = 'document.querySelectorAll("tr[data-flow-highlighted=true]")';
+    const card = (id: string) => `document.querySelector('[data-node-id="${id}"] > button[aria-pressed]')`;
+    const clickCard = async (id: string, clickCount = 1) => {
+      const point = await js<{ x: number; y: number }>(`(() => {
+        const el = ${card(id)}.parentElement, r = el.getBoundingClientRect();
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        if (!el.contains(document.elementFromPoint(x, y))) throw Error("Topology target is obscured: " + el.dataset.nodeId);
+        return { x, y };
+      })()`);
+      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount, ...point });
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount, ...point });
+    };
+    await until(`!!${card("dst:ip:192.0.2.20")} && document.querySelectorAll("tr[data-flow-id]").length === 2`);
+    for (const [id, flow] of [
+      ["src:dev:02:00:00:00:00:10", lan], ["src:proc:resolver", local],
+      ["dst:domain:x.example", lan], ["dst:ip:192.0.2.20", local],
+    ] as const) {
+      await clickCard(id);
+      await until(`document.querySelector(".topology-split").dataset.workspaceStage === "topology" && ${card(id)}.ariaPressed === "true" && ${highlighted}.length === 1 && ${highlighted}[0].dataset.flowId === "${flow.id}"`);
+    }
+    // A broader destination-IP match would prefer the active, named LAN flow.
+    await clickCard("dst:ip:192.0.2.20");
+    await clickCard("dst:ip:192.0.2.20", 2);
+    await until('document.querySelector(".topology-split").dataset.workspaceStage === "inspector" && document.querySelector("tr[aria-current=true]")?.dataset.flowId === "local-ip"');
+    await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("192.0.2.20")');
+    await js('document.querySelector("#inspector-back-topology").click()');
+    await until('document.querySelector(".topology-split").dataset.workspaceStage === "topology"');
+    const row = (id: string) => `document.querySelector('tr[data-flow-id="${id}"]')`;
+    const opacity = (id: string) => `Number(getComputedStyle(${card(id)}.parentElement).opacity)`;
+    await until('!document.querySelector(".observe-flows-panel").getAnimations().length');
+    await clickCard("src:dev:02:00:00:00:00:10");
+    await js(`${row(lan.id)}.querySelector("input").click()`);
+    await js(`${row(local.id)}.click()`);
+    await until(`${row(local.id)}.ariaCurrent === "true" && ${opacity("dst:ip:192.0.2.20")} === 1 && ${opacity("dst:domain:x.example")} < 0.2`);
+    assert.equal(await js(`${row(lan.id)}.querySelector("input").checked`), true, "preview preserves the existing batch");
+    await js(`${row(local.id)}.querySelector("input").click()`);
+    await until(`${opacity("dst:ip:192.0.2.20")} === 1 && ${opacity("dst:domain:x.example")} === 1 && !document.querySelector("tr[aria-current=true]")`);
+  });
+
+  await test("WAN probe counters stay visible on an empty graph and separate budget drops", async () => {
+    const topology = deriveTopologyFromFlows([], "15m", 1);
+    const badge = 'document.querySelector("[data-topology-inbound-probes]")';
+    for (const section of ["topology", "traffic"] as const) {
+      await page(`#observe/${section}`, () => {
+        observeCacheEpoch++;
+        observeMock.flows = [];
+        observeMock.topology = { ...topology, inbound_probes: { tcp_syn_no_local_listener: 3 } };
+      });
+      await until(`${badge}?.textContent.includes("WAN no local socket 3")`);
+      assert.match(await js<string>(`${badge}.title`), /Cumulative/);
+      const type = section === "topology" ? "topology" : "stats";
+      const snapshot = type === "topology" ? topology : await js<object>(`fetch("/api/moon/stats", {
+        method: "POST", headers: {"Content-Type":"application/json","X-Dae-API":"1"}, body: JSON.stringify({window:"15m"})
+      }).then(r => r.json())`);
+      const timestamp = new Date(Date.now() + 1000).toISOString();
+      const next = { ...snapshot, observed_at: timestamp, inbound_probes: { budget_dropped: 2, by_interface: { wan0: 2 } } };
+      const event = { seq: 9000, type, timestamp, [type]: next };
+      for (let i = 0; !observeMock.activeStreams.size && i < 100; i++) await delay(20);
+      assert.ok(observeMock.activeStreams.size);
+      for (const stream of observeMock.activeStreams) stream.write(`id: 9000\ndata: ${JSON.stringify(event)}\n\n`);
+      await until(`${badge}?.textContent.includes("WAN no local socket 0 · Budget drops 2")`);
+    }
+  });
+
+  await test("Inbound topology selects the matching flow and hides traffic only from the graph", async () => {
+    observeCacheEpoch++;
+    const now = new Date().toISOString();
+    const local = {
+      ...observeMock.flows[0]!, id: "wan-ssh", flow_id: "811", origin: "wan" as const, direction: "inbound" as const,
+      verdict: "direct" as const, datapath: "kernel" as const, mitm: false, interface: "wan0", ingress_interface: "wan0", hostname: undefined,
+      egress_interface: undefined, mac: undefined, domain: undefined, sni: undefined, process_name: "sshd",
+      source_ip: "203.0.113.22", dest_ip: "198.51.100.1", dest_port: 22, started_at: now, updated_at: now,
+    };
+    const dnat = {
+      ...local, id: "wan-https", flow_id: "812", process_name: undefined, egress_interface: "br-lan",
+      hostname: "home-server", mac: "02:00:00:00:00:50", bridge_port: "wlan0",
+      dest_ip: "192.168.1.50", dest_port: 8443, nat_dest_ip: "198.51.100.1", nat_dest_port: 443,
+    };
+    observeMock.flows = [local, dnat];
+    observeMock.topology = deriveTopologyFromFlows(observeMock.flows, "15m", observeMock.capabilities.generation);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const wanPeer = '[data-node-id="in:wan:wan0/203.0.113.22"]';
+    const sshdNode = '[data-node-id="src:proc:sshd"]';
+    const rows = 'document.querySelectorAll("tr[data-flow-id]")';
+    const highlighted = 'document.querySelectorAll("tr[data-flow-highlighted=true]")';
+    await until(`!!document.querySelector('${wanPeer}') && !!document.querySelector('${sshdNode}') && ${rows}.length === 2`);
+    assert.ok(
+      await js<boolean>(`document.querySelector('${wanPeer}').getBoundingClientRect().left < document.querySelector('${sshdNode}').getBoundingClientRect().left`),
+      "Col 0 inbound WAN peer sits strictly left of Col 1 unified LAN/Local target",
+    );
+    await js(`document.querySelector('${sshdNode} > button[aria-pressed]').click()`);
+    await until(`${highlighted}.length === 1 && ${highlighted}[0].dataset.flowId === "wan-ssh"`);
+    await key("Escape", 27);
+    await js('document.querySelector("#topology-inbound-toggle").click()');
+    await until(`!document.querySelector('${wanPeer}') && ${rows}.length === 2`);
+    assert.equal(await js('document.querySelector("#topology-inbound-toggle").ariaPressed'), "false");
+    const translation = "198.51.100.1:443 → 192.168.1.50:8443";
+    for (const [mode, layout] of [["side", "compact"], ["stack", "wide"]]) {
+      await js(`document.querySelector("#topology-split-${mode}").click()`);
+      await until(`!!document.querySelector('[data-log-layout="${layout}"] tr[data-flow-id="wan-https"]')`);
+      const row = `document.querySelector('tr[data-flow-id="wan-https"]')`;
+      assert.equal(await js(`${row}.querySelector('[data-copy-field="DNAT translation"]').dataset.copyValue`), translation);
+      assert.match(await js<string>(`${row}.innerText`), /home-server/);
+      assert.equal(await js(`${row}.querySelector('[data-copy-field="interfaces"]')?.title`), "wan0 → br-lan/wlan0");
+    }
+    const inboundRow = 'document.querySelector(\'tr[data-flow-id="wan-https"]\')';
+    await js(`${inboundRow}.querySelector('[data-copy-field="destination endpoint"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 70, clientY: 90 }))`);
+    const sourceAction = 'document.querySelector(\'[data-flow-context-action="include-source"]\')';
+    await until(`${sourceAction}?.textContent.trim() === "Filter by source (203.0.113.22)"`);
+    await js(`${sourceAction}.click()`);
+    await until('new URLSearchParams(location.hash.split("?")[1]).get("src") === "203.0.113.22"');
+    const pane = 'document.querySelector("#observe-inspector-pane")';
+    for (const expired of [false, true]) {
+      if (expired) observeMock.flows = [];
+      for (const flow of [dnat, local]) {
+        await js(`document.querySelector('tr[data-flow-id="${flow.id}"]').dispatchEvent(new MouseEvent("dblclick", {bubbles:true}))`);
+        await until(`${pane}?.textContent.includes("Explain supports outbound traffic only")`);
+        if (expired) await until(`${pane}.textContent.includes("captured snapshot of this expired flow")`);
+        assert.doesNotMatch(await js<string>(`${pane}.textContent`), /Open in Explain|Replay Explain/);
+        const endpoints = await js<string[]>(`[...document.querySelectorAll(".inspector-connection dl > div")].slice(0, 2).map(el => el.textContent)`);
+        assert.match(endpoints[0]!, /203\.0\.113\.22/);
+        assert.doesNotMatch(endpoints[0]!, /sshd|home-server/);
+        assert.ok(endpoints[1]!.includes(flow.hostname || flow.process_name!));
+        if (flow === dnat) {
+          await js(`[...${pane}.querySelectorAll('[role=tab]')].find(el => el.textContent.includes("DNS & Context")).click()`);
+          await until(`document.querySelector("#inspector-dns-context-panel")?.textContent.includes(${JSON.stringify(translation)})`);
+        }
+        await js('document.querySelector("#inspector-back-topology").click()');
+        await until('document.querySelector(".topology-split").dataset.workspaceStage === "topology"');
+      }
+    }
+    assert.ok(!observeMock.requests.some(r => r.path.endsWith("/explain")));
+    assert.ok(!fixture.requests.some(r => r.path === "/api/diagnostics/explain"));
+  });
+
+  await test("A retained kernel flow reveals its exact missing destination on preview and selection", async () => {
+    observeCacheEpoch++;
+    const now = new Date().toISOString();
+    const flow = {
+      ...observeMock.flows[0]!, id: "kernel-trailing-dot", flow_id: "614", state: "closed" as const,
+      datapath: "kernel" as const, verdict: "direct" as const, mitm: false, domain: "BAIDU.COM.", sni: undefined,
+      node_id: undefined, node_name: undefined, outbound: "direct", dest_ip: "192.0.2.1", dest_port: 80,
+      started_at: now, updated_at: now, download_bytes: 95, upload_bytes: 200,
+    };
+    observeMock.flows = [flow, ...observeMock.flows];
+    await page("#observe/topology");
+    const row = `document.querySelector('[data-flow-id="${flow.id}"]')`;
+    const host = `document.querySelector('[data-node-id="dst:domain:baidu.com"]')`;
+    await until(`!!${row} && !!document.querySelector('[data-node-id="out:proxy_jp"]')`);
+    assert.equal(await js(`!!${host}`), false, "fixture snapshot omits this completed request");
+    await js(`${row}.click()`);
+    await until(`!!${host} && document.querySelector(".topology-canvas-wrap").dataset.spotlightActive === "true"`);
+    assert.equal(await js(`${row}.querySelector('input[type=checkbox]').checked`), false);
+    await js(`${row}.querySelector('input[type=checkbox]').click()`);
+    await until(`${row}.querySelector('input[type=checkbox]').checked && !!${host}`);
+    await key("Escape", 27);
+    await until(`!${host}`);
+  });
+
+  await test("Traffic Log keeps the hovered path when a live exchange arrives under the pointer", async () => {
+    await page("#observe/topology?mode=l7");
+    const firstRow = '.observe-flows-scroll tr[data-l7-id]';
+    await until(`!!document.querySelector('${firstRow}') && !!document.querySelector(".topology-canvas-wrap [data-node-id]")`);
+    const point = await js<{ x: number; y: number; id: string }>(`(async () => {
+      const row = document.querySelector('${firstRow}');
+      row.scrollIntoView({ block: "nearest" });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const rect = row.getBoundingClientRect();
+      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2), id: row.dataset.l7Id };
+    })()`);
+    const original = observeMock.l7Details[point.id]!.exchange;
+    const incoming = observeMock.l7Exchanges.find(ex => ex.host !== original.host)!;
+    const pointedRow = `document.elementFromPoint(${point.x}, ${point.y})?.closest("tr")?.dataset.l7Id`;
+    const spotlight = '.topology-canvas-wrap [data-spotlight-arc]';
+    const showsHost = (host: string) => `[...document.querySelectorAll('${spotlight}')].some(el => el.dataset.spotlightArc.endsWith(${JSON.stringify(host)}))`;
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+    await until(showsHost(original.host));
+
+    const timestamp = new Date().toISOString();
+    const l7 = { ...incoming, id: "l7-incoming", started_at: timestamp };
+    for (const stream of observeMock.activeStreams) {
+      stream.write(`id: 999\ndata: ${JSON.stringify({ seq: 999, type: "l7", timestamp, l7 })}\n\n`);
+    }
+    await until(`${pointedRow} === "l7-incoming"`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+    assert.ok(await js(showsHost(original.host)), "layout changes and same-position events keep the original preview");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x + 3, y: point.y });
+    await until(showsHost(incoming.host));
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+    await until(`!document.querySelector('${spotlight}')`);
+  });
+
+  await test("Desktop split Traffic Log keeps mode, counts, sorting and refresh on one line", async () => {
+    observeCacheEpoch++;
+    const base = observeMock.flows[0]!;
+    observeMock.flows = Array.from({ length: 500 }, (_, i) => ({
+      ...base, id: `flow-${1000 + i}`, flow_id: String(1000 + i), datapath: "userspace", state: i < 169 ? "active" : "closed",
+    }));
+    for (const [width, paneWidth] of [[1440, 480], [2560, 600]]) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      await page("#observe/topology");
+      await until(`document.querySelector(".observe-flows-panel")?.offsetWidth === ${paneWidth} && document.querySelector(".observe-flows-panel tr[data-flow-id]") !== null`);
+      for (const mode of ["All flows", "Userspace"]) {
+        if (mode === "Userspace") await choose("#flows-mode-picker", mode);
+        const counts = mode === "All flows" ? ["500/12,345", "2,381 live"] : ["500", "169 active"];
+        await until(`document.querySelector(".observe-flows-counts").dataset.flowActive === "${mode === "All flows" ? 2381 : 169}"`);
+        assert.deepEqual(await js('[...document.querySelectorAll(".observe-flows-counts > span > span")].map(el => el.textContent)'), counts);
+        assert.equal(await js(`(() => {
+          const rect = selector => document.querySelector(selector).getBoundingClientRect();
+          const mode = rect("#flows-mode-picker");
+          const sorting = rect("#flows-pin-selected");
+          const countLabels = [...document.querySelectorAll(".observe-flows-counts > span > span")];
+          return rect(".observe-flows-panel > div").height <= 45
+            && countLabels.every(el => el.getBoundingClientRect().left >= mode.right && el.getBoundingClientRect().right <= sorting.left && el.scrollWidth <= el.clientWidth)
+            && [".observe-flows-counts", "#flows-pin-selected", '[aria-label="Sort flows"]', '[aria-label="Refresh traffic log snapshot"]']
+              .map(rect).every(control => Math.max(mode.top, control.top) < Math.min(mode.bottom, control.bottom));
+        })()`), true, `${mode} controls share a row at ${paneWidth}px`);
+      }
+    }
+    await js('document.querySelector("#topology-split-stack").click()');
+    await until('document.querySelector("#flows-mode-userspace")?.getAttribute("aria-pressed") === "true"');
+    assert.equal(await js('document.querySelector("#flows-mode-picker")'), null, "the wider log exposes the individual mode buttons");
+  }, { init: `const fetchOriginal = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await fetchOriginal(url, options);
+      if (new URL(url, location.href).pathname !== "/api/moon/flows/query") return response;
+      return Response.json({ ...await response.json(), total: 12345, active: 2381, next_cursor: "older" });
+    };` });
+
+  await test("Traffic Log filter hints, inactive modes and row badges have readable contrast", async () => {
+    for (const width of [390, 1440]) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 500 });
+      for (const theme of ["light", "dark"]) {
+        await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+        await page("#observe/flows");
+        await until('!!document.querySelector(".observe-flows-panel tr[data-flow-id]")');
+        await readableText("#observe-filter-input", "::placeholder");
+        await readableText('#flows-pin-selected, #flows-sort-rate, #flows-mode-picker, #flows-mode-kernel, #flows-mode-l7 span');
+        await readableText('.observe-flows-panel tbody span.bg-kumo-recessed');
+        if (width === 1440) await readableText(".observe-flows-panel .flow-rule-chip");
+      }
+    }
+  });
+
+  await test("Phone flow log keeps selected topology paths while newer topology reaches the device picker", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await page("#observe/topology");
+    const panes = '[aria-label="Live view"]';
+    const showTopology = () => js(`document.querySelector('${panes} button:nth-child(2)').click()`);
+    const showLog = () => js(`document.querySelector('${panes} button:first-child').click()`);
+    await until(`!!document.querySelector('${panes}')`);
+    await showTopology();
+    const node = '[data-node-id="dst:dom:api.github.com"] button[aria-pressed]';
+    // The phone overview folds long tiers. Reveal the underlying paths before
+    // exercising selection across pane changes.
+    await until('!!document.querySelector(".topology-canvas-wrap [data-node-id]")');
+    await js('document.querySelector(\'.topology-view-controls [aria-label="Expand all hidden nodes"]\')?.click()');
+    await until(`!!document.querySelector('${node}') && !!document.querySelector("[data-trunk-hit]")`);
+    await js(`document.querySelector('${node}').click()`);
+    for (const path of ["[data-edge-hit]", "[data-trunk-hit]"]) {
+      await js(`document.querySelector('${path}').dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }))`);
+    }
+    const chip = 'document.querySelector("[data-selection-scope-chip]")';
+    await until(`${chip}?.textContent.includes("+2")`);
+    const selection = await js(`${chip}.textContent`);
+    await showLog();
+    await until('!document.querySelector(".topology-canvas-wrap")');
+    const timestamp = new Date().toISOString();
+    const device = {
+      id: "src:dev:02:00:00:00:00:ee", column: "source", kind: "device", origin: "lan",
+      label: "new-lan-peer", sublabel: "192.0.2.18", active_flows: 1, total_flows: 1,
+      upload_bytes: 0, download_bytes: 0, upload_rate_bps: 0, download_rate_bps: 0,
+    };
+    const topology = { schema: 1, window: "15m", observed_at: timestamp, generation: 1, nodes: [device], edges: [] };
+    for (const stream of observeMock.activeStreams) {
+      stream.write(`id: 999\ndata: ${JSON.stringify({ seq: 999, type: "topology", timestamp, topology })}\n\n`);
+    }
+    await js('document.querySelector("#observe-device-picker-trigger").click()');
+    await until('document.querySelector(".observe-device-popover")?.textContent.includes("new-lan-peer")');
+    assert.equal(await js(`${chip}.textContent`), selection);
+    await key("Escape", 27);
+    await showTopology();
+    await until(`!!document.querySelector('[data-node-id="${device.id}"]')`);
+  });
+
+  await test("Traffic Log paginates history at the reading position and through an empty mode", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    const base = observeMock.flows[0]!;
+    observeMock.flows = Array.from({ length: 36 }, (_, i) => ({
+      ...base, id: `initial-${i}`, flow_id: String(i), started_at: new Date(Date.parse(base.started_at) - i * 1000).toISOString(),
+    }));
+    const old = { ...base, id: "historical", state: "closed", started_at: "2026-11-21T05:57:00Z" };
+    const live = { ...base, id: "live-during-page", started_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+    const blocked = { ...old, id: "old-block", verdict: "block" };
+    await page("#explain", () => { observeCacheEpoch++; });
+    await js(`(() => {
+      const original = window.fetch;
+      let attempts = 0;
+      window.fetch = async (url, options) => {
+        if (new URL(url, location.href).pathname !== "/api/moon/flows/query") return original(url, options);
+        const { cursor } = JSON.parse(options.body);
+        const result = await (await original(url, options)).json();
+        if (!cursor) return Response.json({ ...result, next_cursor: "older" });
+        if (cursor === "older") {
+          if (++attempts === 1) return new Response("History temporarily unavailable", { status: 503 });
+          await new Promise(resolve => { window.releaseHistory = resolve; });
+          return Response.json({ ...result, flows: ${JSON.stringify([old, live])}, next_cursor: "oldest" });
+        }
+        if (cursor === "oldest") return Response.json({ ...result, flows: [${JSON.stringify(blocked)}], next_cursor: "end" });
+        if (cursor === "end") return Response.json({ ...result, flows: [${JSON.stringify(blocked)}] });
+        throw Error("Unexpected flow cursor: " + cursor);
+      };
+      location.hash = "#observe/flows";
+    })()`);
+    const list = 'document.querySelector(".observe-flows-scroll")';
+    const load = 'document.querySelector("#flows-load-older")';
+    const newFlows = 'document.querySelector("#flows-jump-latest")';
+    await until(`${list}?.contains(${load}) && !!${list}.querySelector("tr[data-flow-id]")`);
+    await until('[...document.querySelectorAll("#observe-page, #observe-page .ui-panel-enter")].every(el => !el.getAnimations().some(a => a.playState === "running"))');
+    assert.ok(await js(`${load}.getBoundingClientRect().top >= ${list}.getBoundingClientRect().bottom`));
+    assert.ok(await js(`${load}.getBoundingClientRect().height >= 44`));
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await tap("#flows-load-older");
+      await until(`${list}.querySelector('[role=alert]')?.textContent === 'History temporarily unavailable'`);
+      assert.equal(await js(`document.activeElement === ${load}`), true, "failed page keeps the retry action focused");
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await until('typeof window.releaseHistory === "function"');
+    const listTop = await js<number>(`${list}.getBoundingClientRect().top`);
+    const frame = { seq: 999, type: "flow_open", timestamp: live.started_at, flow: live };
+    for (const stream of observeMock.activeStreams) stream.write(`id: 999\ndata: ${JSON.stringify(frame)}\n\n`);
+    await until(`${newFlows}?.getAttribute('aria-label') === "Show 1 new flow"`);
+    assert.equal(await js(`${list}.getBoundingClientRect().top`), listTop, "live arrivals keep the table in place");
+    const scroll = await js<number>(`${list}.scrollTop`);
+    assert.ok(scroll > 24);
+    await js('window.releaseHistory()');
+    await until(`${list}.querySelector('tr[data-flow-id="historical"]') && ${load}.getAttribute("aria-disabled") !== "true"`);
+    assert.equal(await js(`${list}.scrollTop`), scroll, "the old page appends below the reading position");
+    assert.equal(await js(`${newFlows}?.getAttribute('aria-label')`), "Show 1 new flow");
+    assert.equal(await js(`${list}.querySelector('tr[data-flow-id="live-during-page"]')`), null);
+    assert.equal(await js(`document.activeElement === ${list}`), true);
+    await js(`${newFlows}.click()`);
+    await until(`!!${list}.querySelector('tr[data-flow-id="live-during-page"]')`);
+
+    await choose("#flows-mode-picker", "Blocked");
+    await until(`${list}.textContent.includes("No matching flows") && ${list}.contains(${load})`);
+    await js(`${list}.focus()`);
+    await key("Tab", 9);
+    await until(`document.activeElement === ${load}`);
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await until(`!!${list}.querySelector('tr[data-flow-id="old-block"]')`);
+    assert.equal(await js(`document.activeElement === ${list}`), true);
+    await choose("#flows-mode-picker", "All flows");
+    await js(`${list}.scrollTop = ${list}.scrollHeight`);
+    await until(`${list}.scrollTop > 24 && !!${list}.querySelector('tr[data-flow-id="historical"]')`);
+    const bottom = await js<number>(`${list}.scrollTop`);
+    await js(`${load}.click()`);
+    await until(`!${load} && ${list}.textContent.includes("End of history")`);
+    assert.equal(await js(`${list}.scrollTop`), bottom, "a duplicate final page keeps the reading position");
+  });
+
+  await test("Phone flow log opens recent records and switches directly to topology and back", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await page("#observe/topology");
+    await until('!!document.querySelector(".observe-flows-scroll [data-flow-inspect]")');
+    await until('[...document.querySelectorAll("#observe-page, #observe-page .ui-panel-enter")].every(el => !el.getAnimations().some(a => a.playState === "running"))');
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap")'), null);
+    const visibleRows = await js<{ top: number; bottom: number }[]>('[...document.querySelectorAll(".observe-flows-scroll tr[data-flow-id]")].map(row => row.getBoundingClientRect().toJSON()).filter(row => row.top >= 0 && row.bottom <= innerHeight)');
+    assert.ok(visibleRows.length >= 3, "at least three whole records fit in the initial viewport");
+    const phoneShot = async (name: string) => {
+      if (!process.env.SCREENSHOT_DIR) return;
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.SCREENSHOT_DIR, `dae-phone-live-${name}.png`), Buffer.from(shot.data, "base64"));
+    };
+    await phoneShot("log");
+    console.log(`390px Live: ${visibleRows.length} whole records, first row starts at ${Math.round(visibleRows[0]!.top)}px`);
+    const panes = '[aria-label="Live view"]';
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await tap("#flows-pin-selected");
+      await js('document.querySelector(".observe-flows-scroll").scrollTop = 60');
+      await tap(`${panes} button:nth-child(2)`);
+      await until('document.querySelector(".topology-canvas-wrap [data-port-row]") && !document.querySelector(".observe-flows-panel").checkVisibility()');
+      await phoneShot("topology");
+      assert.equal(await js('document.querySelector(".topology-legend").checkVisibility()'), false);
+      await tap('[aria-controls="live-topology-legend"]');
+      assert.equal(await js('document.querySelector(".topology-legend").checkVisibility()'), true);
+      await tap('[aria-controls="live-topology-legend"]');
+      assert.equal(await js('document.querySelector(".topology-canvas-wrap [data-port-row]").checkVisibility()'), true);
+      await tap('[aria-label="Reset zoom to 100%"]');
+      await until('document.querySelector(".topology-canvas-wrap [data-port-row]").checkVisibility()');
+      await tap(`${panes} button:first-child`);
+      await until('document.querySelector(".observe-flows-panel") && !document.querySelector(".topology-canvas-wrap")');
+      assert.equal(await js('document.querySelector("#flows-pin-selected").ariaPressed'), "true");
+      assert.equal(await js('document.querySelector(".observe-flows-scroll").scrollTop'), 60);
+      await js('document.querySelector(".observe-flows-scroll").scrollTop = 0');
+      assert.equal(await js('document.querySelector("#observe-window-15m").checkVisibility()'), false);
+      await tap('[aria-controls~="live-context-tools"]');
+      await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 844, deviceScaleFactor: 1, mobile: true });
+      assert.ok(await js('[...document.querySelectorAll("[id^=observe-window-]")].every(b => b.getBoundingClientRect().width >= 44 && b.getBoundingClientRect().height >= 44)'));
+      await tap('[aria-controls~="live-context-tools"]');
+      for (const flow of ["flow-101", "flow-106"]) {
+        await js('window.scrollTo(0, document.documentElement.scrollHeight)');
+        if (flow === "flow-106") {
+          await js('const list = document.querySelector(".observe-flows-scroll"); list.scrollTop = list.scrollHeight');
+        }
+        await tap(`[data-flow-inspect="${flow}"]`, { scrollIntoView: false });
+        const close = '[aria-label="Close flow drawer"]';
+        await until(`document.querySelector('${close}')?.checkVisibility()`);
+        await tap(close);
+        await until('!document.querySelector("#observe-flow-drawer")');
+      }
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/flows?log=0");
+    await until('document.querySelector(".topology-canvas-wrap")?.checkVisibility() && !document.querySelector(".observe-flows-panel")');
+  });
+
+  await test("Phone flow log keeps the endpoint and detail action visible and explains invalid filters", async () => {
+    const inspect = '[data-flow-inspect="flow-101"]';
+    for (const width of [320, 390]) {
+      const height = width === 320 ? 568 : 844;
+      await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+      await page("#observe/flows");
+      await until(`document.querySelector('${inspect}')?.getBoundingClientRect().width >= 44`);
+      await until('document.querySelector("#flows-mode-picker")?.checkVisibility() && [...document.querySelectorAll("#observe-page, #observe-page .ui-panel-enter")].every(el => !el.getAnimations().some(a => a.playState === "running"))');
+      const geometry = await js(`(() => {
+        const action = document.querySelector('${inspect}'), row = action.closest("tr");
+        const endpoint = [...row.querySelectorAll("span")].find(el => el.textContent === "api.github.com:443");
+        const device = document.querySelector("#observe-device-picker-trigger").getBoundingClientRect();
+        const pause = document.querySelector("#observe-pause-toggle").getBoundingClientRect();
+        return { endpointReadable: endpoint.clientWidth >= endpoint.scrollWidth && endpoint.clientWidth > 0,
+          rowHeights: [...new Set([...row.parentElement.querySelectorAll("tr[data-flow-id]")].map(el => el.offsetHeight))],
+          actionOpacity: getComputedStyle(action).opacity, contextAligned: device.top === pause.top,
+          touchTargets: [device, pause].every(r => r.width >= 44 && r.height >= 44) };
+      })()`);
+      assert.deepEqual(geometry, { endpointReadable: true, rowHeights: [68], actionOpacity: "1", contextAligned: true, touchTargets: true }, `phone log at ${width}px`);
+      const secondBottom = await js<number>('document.querySelectorAll(".observe-flows-scroll tr[data-flow-id]")[1].getBoundingClientRect().bottom');
+      assert.ok(secondBottom <= height, `second flow ends at ${secondBottom}px at ${width}px wide`);
+      const picker = "#flows-mode-picker";
+      const options = await optionLabels(picker);
+      assert.equal(options.length, 7);
+      assert.ok(options.includes("All flows") && options.includes("Userspace"));
+      assert.equal(await js(`(() => {
+        const rect = selector => document.querySelector(selector).getBoundingClientRect();
+        const mode = rect("#flows-mode-picker"), refresh = rect('[aria-label="Refresh traffic log snapshot"]');
+        return mode.left < refresh.left && Math.min(mode.bottom, refresh.bottom) > Math.max(mode.top, refresh.top);
+      })()`), true, "mode and refresh share a toolbar row");
+    }
+    await elementShot(".observe-flows-panel", "dae-phone-flows");
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await tap(inspect);
+      await until(`document.querySelector('[aria-label="Close flow drawer"]')?.checkVisibility()`);
+      assert.equal(await js('document.querySelector("#inspector-toggle-split")'), null);
+      await tap('[aria-label="Close flow drawer"]');
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+    await js('document.querySelector("#observe-filter-input").focus()');
+    await call("Input.insertText", { text: "dport:70000" });
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await until('document.querySelector("#observe-filter-input")?.getAttribute("aria-invalid") === "true"');
+    assert.equal(await js('document.querySelector("#observe-filter-input").value'), "dport:70000");
+    assert.match(await js<string>('document.querySelector("#observe-filter-error").textContent'), /1 to 65535/);
+    assert.equal(await js('document.querySelector(".observe-filter-chips")'), null);
+    await js('document.querySelector("#observe-filter-input").select()');
+    await call("Input.insertText", { text: "dport:443" });
+    await js('document.querySelector("#observe-filter-input").closest("form").querySelector("[type=submit]").click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("443")');
+    assert.equal(await js('document.querySelector("#observe-filter-error")'), null);
+  });
+
+  await test("Kernel capture notice explains filtered history and requires an explicit start", async () => {
+    observeMock.capabilities.kernel_flow_events_configured = false;
+    observeMock.capabilities.kernel_flow_events_enabled = false;
+    const notice = 'document.querySelector("#kernel-capture-notice")';
+    const writes = () => observeMock.requests.filter(r => r.method === "PUT" && r.path === "/api/moon/settings");
+    await page("#observe/topology?dp=kernel");
+    await until(`${notice}?.checkVisibility() && !!document.querySelector(".observe-flows-scroll tr[data-flow-id]")`);
+    assert.match(await js<string>(`${notice}.textContent`), /is off.*new kernel connections/);
+    const historyID = await js<string>('document.querySelector(".observe-flows-scroll tr[data-flow-id]").dataset.flowId');
+    assert.equal(writes().length, 0);
+    await readableText("#kernel-capture-notice .inline-notice, #kernel-capture-notice button");
+    await elementShot(".observe-filter-bar", "kernel-capture-filter");
+
+    await page("#observe/topology?dp=kernel&dp=userspace");
+    await until(`${notice}?.checkVisibility()`);
+    await page("#observe/topology?dp=userspace&x_dp=kernel");
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("userspace")');
+    assert.equal(await js(`Boolean(${notice})`), false);
+
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await page("#observe/topology?dp=kernel");
+    await until(`${notice}?.querySelector("button")?.checkVisibility()`);
+    await elementShot(".observe-filter-bar", "kernel-capture-filter-mobile");
+    assert.equal(await js("document.documentElement.scrollWidth <= innerWidth"), true);
+    assert.equal(writes().length, 0);
+    fixture.mode = "denied";
+    await js(`${notice}.querySelector("button").click()`);
+    await until(`${notice}?.querySelector('[role=alert]')?.textContent.includes("Access denied")`);
+    assert.equal(observeMock.capabilities.kernel_flow_events_enabled, false);
+    fixture.mode = "admin";
+    await js(`${notice}.querySelector("button").click()`);
+    await until(`!${notice}`);
+    assert.deepEqual(writes().map(r => r.body), [{ kernel_flow_events: true }, { kernel_flow_events: true }]);
+    assert.equal(observeMock.capabilities.kernel_flow_events_enabled, true);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await until(`!!document.querySelector('.observe-flows-scroll tr[data-flow-id="${historyID}"]')`);
+
+    observeMock.capabilities.kernel_flow_events_supported = false;
+    observeMock.capabilities.kernel_flow_events_enabled = false;
+    observeMock.capabilities.kernel_flow_events_configured = false;
+    await page("#observe/topology?dp=kernel");
+    await until(`${notice}?.textContent.includes("does not support")`);
+    assert.equal(await js(`${notice}.querySelector("button")`), null);
+  });
+
+  await test("Capture popover follows keylog counters without exporting any keys", async () => {
+    await page("#observe/flows");
+    const capture = 'document.querySelector("#capture-settings-trigger")';
+    await until(`${capture}?.textContent.includes("TLS keys")`);
+    const subscriptions = () => observeMock.requests.filter(r => r.path === "/api/moon/stream" && (r.body as { channels: string[] }).channels.includes("keylog_status"));
+    const reads = (path: string) => observeMock.requests.filter(r => r.method === "GET" && r.path === "/api/moon/" + path).length;
+    observeMock.capabilities.inspect_enabled = false;
+    const focusReads = await js<number>(`(() => {
+      const original = window.fetch;
+      let reads = 0;
+      window.fetch = (url, options) => {
+        if (new URL(url, location.href).pathname === "/api/moon/capabilities") reads++;
+        return original(url, options);
+      };
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("focus"));
+      window.fetch = original;
+      return reads;
+    })()`);
+    assert.equal(focusReads, 1, "a slower poll survives overlapping focus and timer refreshes");
+    await until(`${capture}.textContent.includes("TLS keys") && !${capture}.textContent.includes("L7")`);
+    assert.deepEqual([reads("inspect"), reads("keylog")], [0, 0], "the closed trigger uses the capability summary");
+    assert.equal(subscriptions().length, 0);
+    await key("c", 67);
+    await until('document.querySelector("#keylog-clear-ring-button")?.disabled === false');
+    assert.deepEqual([reads("inspect"), reads("keylog")], [1, 1]);
+    await until('document.querySelector("#capture-inspect-toggle").getAttribute("aria-pressed") === "true"');
+    for (let i = 0; i < 100 && !subscriptions().length; i++) await delay(20);
+    assert.equal(subscriptions().length, 1);
+    const updated = { ...observeMock.keylog, ring_used: 719 };
+    const frame = `data: ${JSON.stringify({seq: 99, timestamp: new Date().toISOString(), type: "keylog_status", keylog_status: updated})}\n\n`;
+    for (const stream of observeMock.activeStreams) stream.write(frame);
+    await until('document.querySelector(".observe-capture-popover")?.textContent.includes("719 /")');
+    assert.equal(observeMock.requests.filter(r => r.path === "/api/moon/keylog/export").length, 0);
+    await key("Escape", 27);
+  });
+
+  await test("Capture settings close with Live and clearing buffered keys requires confirmation", async () => {
+    await js('document.querySelector(".page-nav a[href^=\'#observe/\']").click()');
+    const openCapture = async () => {
+      await until('!!document.querySelector("#capture-settings-trigger")');
+      await js('document.querySelector("#capture-settings-trigger").click()');
+      await until('document.querySelector("#keylog-clear-ring-button")?.disabled === false');
+    };
+    const toggle = 'document.querySelector("#keylog-clear-ring-button")';
+    const confirm = 'document.querySelector("#keylog-clear-confirmation button")';
+    const deletes = () => observeMock.requests.filter(r => r.method === "DELETE" && r.path === "/api/moon/keylog").length;
+    await openCapture();
+    await js(`${toggle}.click()`);
+    assert.match(await js<string>('document.querySelector("#keylog-clear-confirmation").textContent'), /96/);
+    await js(`${toggle}.click()`);
+    assert.equal(await js(confirm), null);
+    await js(`${toggle}.click(); history.back()`);
+    await until('document.querySelector("#overview-page").checkVisibility() && !document.querySelector(".observe-capture-popover")');
+    assert.equal(await js('document.activeElement.id'), "page-title");
+    await js('history.forward()');
+    await openCapture();
+    assert.equal(await js(confirm), null);
+    assert.equal(deletes(), 0);
+    await js(`${toggle}.click()`);
+    await js(`${confirm}.click()`);
+    await until(`${toggle}?.disabled === true && document.querySelector(".observe-capture-popover").textContent.includes("Cleared the router")`);
+    assert.equal(deletes(), 1);
+    assert.equal(observeMock.keylog.ring_used, 0);
+  });
+
+  await pollTest("Capture capabilities in Traffic & Map follow a reload while the previous read is pending", async poll => {
+    await page("#observe/traffic?map=2d");
+    const view = 'document.querySelector("#observe-view")';
+    await until(`${view}.textContent.includes("GeoIP:")`);
+    await js(`(() => {
+      const original = window.fetch;
+      window.fetch = async (url, options) => {
+        if (new URL(url, location.href).pathname !== "/api/moon/capabilities") return original(url, options);
+        window.fetch = original;
+        const response = await original(url, options);
+        await new Promise(resolve => { window.releaseCapabilities = resolve; });
+        return response;
+      };
+    })()`);
+    fixture.generation = observeMock.capabilities.generation = 8;
+    await poll();
+    await until("!!window.releaseCapabilities");
+    fixture.generation = observeMock.capabilities.generation = 9;
+    observeMock.capabilities.geoip.available = false;
+    await poll();
+    await until(`${view}.textContent.includes("GeoIP unavailable")`);
+    await js("window.releaseCapabilities()");
+    await delay(80);
+    assert.ok(await js(`${view}.textContent.includes("GeoIP unavailable")`));
+  });
+
+  await test("Capture keeps failed actions visible and requires a loaded Inspect draft before saving", async () => {
+    await page("#observe/flows", () => {
+      observeMock.capabilities.keylog_enabled = observeMock.keylog.enabled = false;
+    });
+    const trigger = 'document.querySelector("#capture-settings-trigger")';
+    const panel = 'document.querySelector(".observe-capture-popover")';
+    const save = 'document.querySelector("#inspect-save-button")';
+    await until(`${trigger}?.textContent.includes("L7")`);
+    await js(`(() => {
+      const original = window.fetch;
+      window.failInspectRead = true;
+      window.holdKeylogRead = true;
+      window.inspectWrites = 0;
+      window.fetch = async (url, options) => {
+        if (new URL(url, location.href).pathname === "/api/moon/inspect") {
+          if (options?.method === "PUT") {
+            window.inspectWrites++;
+            if (window.allowInspectWrite) return original(url, options);
+            await new Promise(resolve => { window.releaseInspectWrite = resolve; });
+            return Response.json({ error: "Save rejected" }, { status: 503 });
+          }
+          if (window.failInspectRead) return Response.json({ error: "Inspect unavailable" }, { status: 503 });
+        }
+        if (new URL(url, location.href).pathname === "/api/moon/keylog" && options?.method !== "PUT") {
+          if (window.holdKeylogRead) await new Promise(resolve => { window.releaseKeylogRead = resolve; });
+          if (window.failKeylogRead) return Response.json({ error: "Keylog unavailable" }, { status: 503 });
+        }
+        return original(url, options);
+      };
+    })()`);
+    await js(`${trigger}.click()`);
+    await until(`${panel}?.textContent.includes("Inspect unavailable")`);
+    assert.ok(await js(`${save}.disabled && document.querySelector("#inspect-hosts-input").disabled`));
+    await js(`${save}.form.requestSubmit()`);
+    assert.equal(await js("window.inspectWrites"), 0);
+
+    // A slow TLS read must leave Inspect free to recover on focus.
+    await until("!!window.releaseKeylogRead");
+    await js('window.failInspectRead = false; window.dispatchEvent(new Event("focus"))');
+    await until(`!${save}.disabled && !${panel}.textContent.includes("Inspect unavailable")`);
+    assert.ok(await js('document.querySelector("#keylog-enabled-switch").disabled'));
+    await js("window.holdKeylogRead = false; window.releaseKeylogRead()");
+    await until('!document.querySelector("#keylog-enabled-switch").disabled');
+    await js(`${panel}.querySelector('[aria-label="Close capture settings"]').click()`);
+    await until(`!${panel}`);
+    observeMock.inspect.config.hosts = ["new-router-scope.example"];
+    await js(`window.failInspectRead = window.failKeylogRead = true; ${trigger}.click()`);
+    await until(`${panel}?.textContent.includes("Inspect unavailable")`);
+    await until(`${panel}?.textContent.includes("Keylog unavailable")`);
+    assert.ok(await js(`(() => {
+      const legs = ${panel}.querySelectorAll('[aria-labelledby="capture-keylog-heading"] [role=checkbox]');
+      return legs.length > 0 && [...legs].every(leg => leg.matches(':disabled,[aria-disabled=true],[data-disabled]'));
+    })()`), "TLS legs cannot overwrite changes with a previous read");
+    await js(`${save}.form.requestSubmit()`);
+    assert.ok(await js(`${save}.disabled && window.inspectWrites === 0`), "previously loaded rules cannot overwrite another administrator's changes");
+    await js('window.failInspectRead = false; window.dispatchEvent(new Event("focus"))');
+    await until('document.querySelector("#inspect-hosts-input").value === "new-router-scope.example"');
+    await js('document.querySelector("#capture-inspect-toggle").click()');
+    await until('!!window.releaseInspectWrite');
+    await js(`${panel}.querySelector('[aria-label="Close capture settings"]').click()`);
+    await until(`!${panel}`);
+    await js("window.releaseInspectWrite()");
+    await until(`${panel} && !${save}.disabled && ${panel}.textContent.includes("Save rejected")`);
+    await js(`${panel}.querySelector('[aria-label="Close capture settings"]').click()`);
+    await until(`!${panel}`);
+    await js(`window.failInspectRead = true; window.allowInspectWrite = true; ${trigger}.click()`);
+    await until(`${panel}?.textContent.includes("Inspect unavailable")`);
+    await js('document.querySelector("#capture-inspect-toggle").click()');
+    await until(`${panel}.textContent.includes("L7 inspection paused.") && !${panel}.textContent.includes("Inspect unavailable")`);
+  });
+
+  await test("Observe regressions keep capture scope during a quick toggle with a late read", async () => {
+    const gate = { started: deferred(), release: deferred() };
+    const { hosts, ports, capture_body, max_body_bytes } = observeMock.inspect.config;
+    observeMock.holdInspectRead = { started: gate.started.resolve, release: gate.release.promise };
+    try {
+      await page("#observe/topology");
+      await until('!!document.querySelector("#capture-settings-trigger")');
+      assert.equal(await js('document.querySelector("#capture-inspect-toggle")'), null);
+      await js('document.querySelector("#capture-settings-trigger").click()');
+      await until('document.querySelector("#capture-inspect-toggle")?.getAttribute("aria-pressed") === "true"');
+      await Promise.race([gate.started.promise, delay(3000).then(() => { throw new Error("Inspect read did not start"); })]);
+      await js('document.querySelector("#capture-inspect-toggle").click()');
+      await until('document.querySelector("#capture-inspect-toggle")?.getAttribute("aria-pressed") === "false"');
+      assert.deepEqual(
+        observeMock.requests.find(r => r.method === "PUT" && r.path === "/api/moon/inspect")?.body,
+        { enabled: false },
+      );
+      assert.deepEqual(observeMock.inspect.config, {
+        enabled: false, hosts, ports, capture_body, max_body_bytes, redact_headers: true,
+      });
+      gate.release.resolve();
+      await delay(150);
+      assert.equal(await js('document.querySelector("#capture-inspect-toggle")?.getAttribute("aria-pressed")'), "false");
+    } finally {
+      gate.release.resolve();
+    }
+  });
+
+  await test("Observe regressions refresh external capture changes without replacing a pending draft", async () => {
+    await page("#observe/topology");
+    await until('!!document.querySelector("#capture-settings-trigger")');
+    await js('document.querySelector("#capture-settings-trigger").click()');
+    await until('document.querySelector("#capture-inspect-toggle")?.getAttribute("aria-pressed") === "true"');
+    await until('!document.querySelector("#inspect-hosts-input")?.disabled && !!document.querySelector("#inspect-hosts-input")');
+    await js('document.querySelector("#inspect-hosts-input").focus(); document.querySelector("#inspect-hosts-input").select()');
+    await call("Input.insertText", { text: "draft.example.com" });
+    await until('document.querySelector("#inspect-hosts-input")?.value === "draft.example.com"');
+    observeMock.capabilities.inspect_enabled = false;
+    observeMock.inspect.active = false;
+    observeMock.inspect.config.enabled = false;
+    observeMock.inspect.config.hosts = ["other.example.com"];
+    await js('window.dispatchEvent(new FocusEvent("focus"))');
+    await until('document.querySelector("#capture-inspect-toggle")?.getAttribute("aria-pressed") === "false"');
+    assert.equal(await js('document.querySelector("#inspect-hosts-input")?.value'), "draft.example.com");
+  });
+
+  await test("Observe regressions recover body data across Inspector tabs and select DNS rows with the keyboard", async () => {
+    // This administrator never saw the parent before it expired.
+    observeCacheEpoch++;
+    observeMock.flows = observeMock.flows.filter(flow => flow.flow_id !== "101");
+    await page("#observe/inspect");
+    await until('document.querySelector(\'[data-l7-id="l7-502"]\') !== null');
+    const gate = { started: deferred(), release: deferred() };
+    observeMock.holdL7Body = { id: "l7-502", started: gate.started.resolve, release: gate.release.promise };
+    try {
+      await js('document.querySelector(\'[data-l7-id="l7-502"]\').click()');
+      await Promise.race([gate.started.promise, delay(3000).then(() => { throw new Error("Body read did not start"); })]);
+      await js('[...document.querySelectorAll("#observe-inspector-pane [role=tab]")].find(el => el.textContent.startsWith("Response")).click()');
+      await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("Response Body")');
+      gate.release.resolve();
+      await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("4982")');
+      assert.equal(observeMock.requests.filter(r => r.path === "/api/moon/l7/l7-502/body").length, 1);
+    } finally {
+      gate.release.resolve();
+    }
+    for (const tab of ["DNS & Context", "Overview & Explain"]) {
+      await js(`[...document.querySelectorAll("#observe-inspector-pane [role=tab]")].find(el => el.textContent.startsWith(${JSON.stringify(tab)})).click()`);
+      await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("The parent flow is no longer in server history.")');
+      assert.doesNotMatch(await js<string>('document.querySelector("#observe-inspector-pane").textContent'), /Could not load full flow correlation|Could not explain this flow/);
+    }
+    assert.ok(await js('document.querySelector("#flows-mode-dns").checkVisibility()'));
+    await key("Escape", 27);
+    await until('document.querySelector(".topology-split").dataset.workspaceStage === "topology" && document.querySelector("#flows-mode-picker")?.checkVisibility()');
+    await choose("#flows-mode-picker", "DNS", { ignoreCount: true });
+    await until('document.querySelector("tr[data-dns-id]") !== null');
+    await js('document.querySelector(\'[aria-label="Scrollable DNS queries table"]\').focus()');
+    await key("ArrowDown", 40);
+    await key("Enter", 13);
+    await until('document.querySelector("#observe-dns-detail-strip") !== null');
+    assert.equal(await js('document.querySelector(".topology-split")?.dataset.workspaceStage'), "topology");
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    observeMock.dnsQueries.unshift({
+      ...observeMock.dnsQueries[0]!,
+      id: "dns-during-pause",
+      timestamp: new Date().toISOString(),
+    });
+    assert.equal(await js('document.querySelector(\'[data-dns-id="dns-during-pause"]\')'), null);
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    await until('document.querySelector(\'[data-dns-id="dns-during-pause"]\') !== null');
+  });
+
+  await test("Observe regressions expose paused, unified FilterBar, square 3D globe, and country-scoped statistics on the map", async () => {
+    await page("#observe/topology");
+    await until('document.querySelector("#observe-pause-toggle") !== null');
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until('document.querySelector(".traffic-map-view")?.textContent.includes("Paused")');
+    await until('document.querySelector(".traffic-map-view #observe-filter-input") !== null && document.querySelector(".traffic-map-view #observe-device-picker-trigger") !== null');
+    assert.equal(
+      await js('document.querySelector(".traffic-map-view [data-map-layout]")?.getAttribute("data-map-layout")'),
+      "globe-split",
+      "Traffic & Map renders Square 3D Globe side-by-side with KPIs and Transfer Rate chart",
+    );
+    await until('document.querySelector(".world-map-route-ticker button") !== null');
+    await js('document.querySelector(".world-map-route-ticker button").click()');
+    await until('document.querySelector("#traffic-map-title")?.textContent === "Filtered Traffic Map"');
+    assert.match(await js('document.querySelector(".traffic-map-view .observe-filter-chips").textContent'), /country:[A-Z]{2}/);
+    await until('document.querySelector("#observe-page .recharts-surface") !== null');
+    assert.ok(observeMock.requests.some(r => r.path === "/api/moon/stats" &&
+      (r.body as { filter?: { countries?: string[] } }).filter?.countries?.length));
+    // Verify typing a filter token works directly inside Traffic & Map's unified FilterBar!
+    await js('document.querySelector(".traffic-map-view #observe-filter-input").focus()');
+    await call("Input.insertText", { text: "outbound:proxy_jp" });
+    await js('document.querySelector(".traffic-map-view #observe-filter-input").closest("form").requestSubmit()');
+    await until('document.querySelector(".traffic-map-view .observe-filter-chips")?.textContent.includes("outbound:proxy_jp")');
+    await js('document.querySelector(".traffic-map-view #observe-pause-toggle").click()');
+    await until('[...document.querySelectorAll(".traffic-map-view span")].some(el => el.textContent === "Live")');
+    await js('[...document.querySelectorAll(".traffic-map-view button")].find(el => el.textContent === "Reset all").click()');
+    await until('document.querySelector("#traffic-map-title")?.textContent === "Global Traffic Map"');
+  });
+
+  await test("Observe regressions preserve the Live window, log state, and keyboard focus", async () => {
+    await page("#observe/topology?w=all");
+    await until('document.querySelector(".topology-split")?.dataset.splitMode === "side"');
+    await js('document.querySelector("#flows-pin-selected").click()');
+    await js('document.querySelector("#topology-split-stack").click()');
+    await until('document.querySelector(".topology-split")?.dataset.splitMode === "stack"');
+    assert.equal(await js('document.querySelector("#flows-pin-selected")?.getAttribute("aria-pressed")'), "true");
+
+    await js('document.querySelector("#flows-mode-l7").click()');
+    await until('document.querySelectorAll("tr[data-l7-id]").length >= 2');
+    await js('document.querySelector(\'[aria-label="Scrollable L7 exchanges table"]\').focus()');
+    await key("ArrowDown", 40);
+    await key("ArrowDown", 40);
+    assert.equal(await js('document.activeElement?.getAttribute("aria-label")'), "Scrollable L7 exchanges table");
+    await key("Enter", 13);
+    await until('document.activeElement?.id === "observe-inspector-pane"');
+
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until('document.querySelector("#traffic-window-24h") !== null');
+    await js('document.querySelector("#traffic-window-24h").click()');
+    await js('document.querySelector("#observe-live-tab").click()');
+    await until('document.querySelector("#observe-window-all")?.getAttribute("aria-pressed") === "true"');
+    await js('history.back()');
+    await until('location.hash.startsWith("#observe/traffic?w=24h") && document.querySelector(".traffic-map-view") !== null');
+    await js('document.querySelector("#observe-live-tab").click()');
+    await until('document.querySelector("#observe-window-all")?.getAttribute("aria-pressed") === "true"');
+  });
+
+  await test("Escape on Explain leaves the hidden Observe inspector open", async () => {
+    await page("#observe/topology");
+    await until('document.querySelector("button[data-flow-inspect]") !== null');
+    await js('document.querySelector("button[data-flow-inspect]").click()');
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "inspector"');
+
+    await js('document.querySelector(\'.page-nav a[href="#explain"]\').click()');
+    await until('location.hash === "#explain" && document.querySelector("#observe-page").hidden');
+    await key("Escape", 27);
+    await js('document.querySelector(\'.page-nav a[href="#observe/topology"]\').click()');
+    await until('location.hash === "#observe/topology" && !document.querySelector("#observe-page").hidden');
+    assert.equal(await js('document.querySelector(".topology-split")?.dataset.workspaceStage'), "inspector");
+
+    await key("Escape", 27);
+    await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+  });
+
+  await test("Observe shortcut and command navigation preserve target view settings", async () => {
+    await page("#observe/traffic?w=1h&dir=inbound&map=2d");
+    await until('document.querySelector("#traffic-window-1h")?.ariaPressed === "true" && document.querySelector(".world-map-2d canvas") !== null');
+    await js('document.querySelector("#observe-live-tab").click()');
+    await until('document.querySelector("#observe-window-24h") !== null');
+    await js('document.querySelector("#observe-window-24h").click()');
+    await js('document.activeElement?.blur()');
+    await key("g", 71);
+    await key("m", 77);
+    await until('document.querySelector("#traffic-window-1h")?.ariaPressed === "true" && document.querySelector(".world-map-2d canvas") !== null');
+    assert.equal(await js("location.hash"), "#observe/traffic?w=1h&dir=inbound&map=2d");
+
+    await js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+    await until('document.querySelector("#cmd-opt-nav-live") !== null');
+    await js('document.querySelector("#cmd-opt-nav-live").click()');
+    await until('document.querySelector("#observe-window-24h")?.ariaPressed === "true"');
+    assert.equal(await js("location.hash"), "#observe/topology?w=24h&dir=inbound");
+
+    await js('document.activeElement?.blur()');
+    await key("g", 71);
+    await key("i", 73);
+    await until('location.hash === "#observe/inspect?w=24h&dir=inbound" && Boolean(document.querySelector(\'[aria-label="L7 exchanges list"]\'))');
+    await js('location.hash = "#observe/topology?w=24h&dir=inbound&mode=dns&log=0"');
+    await until('location.hash.includes("mode=dns") && document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+    await js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+    await until('document.querySelector("#cmd-opt-nav-inspect") !== null');
+    await js('document.querySelector("#cmd-opt-nav-inspect").click()');
+    await until('location.hash === "#observe/inspect?w=24h&dir=inbound" && Boolean(document.querySelector(\'[aria-label="L7 exchanges list"]\'))');
+  });
+
+  await test("Observe Route Mix counts inbound once and offers only exact drilldowns", async () => {
+    observeMock.statsSummary = {
+      active_connections: 2,
+      total_flows: 3,
+      direct_flows: 1,
+      proxy_flows: 1,
+      blocked_flows: 1,
+      mitm_flows: 1,
+      direct_upload_bytes: 40,
+      direct_download_bytes: 60,
+      proxy_upload_bytes: 20,
+      proxy_download_bytes: 30,
+      inbound_flows: 1,
+      inbound_upload_bytes: 40,
+      inbound_download_bytes: 60,
+    };
+    await page("#observe/traffic");
+    const mix = 'document.querySelector(\'[aria-label="Route Mix"]\')';
+    await until(`${mix}?.querySelector('[title="Direct: 100 B (67%)"]') != null`);
+    assert.equal(await js(`${mix}.querySelector('[data-breakdown-key="mix:inbound"]')`), null);
+    assert.equal(await js(`document.querySelector('button[data-breakdown-key="mix:direct"], button[data-breakdown-key="mix:proxy"]') === null`), true);
+    assert.equal(await js(`Boolean(document.querySelector('button[data-breakdown-key="mix:block"]'))`), true);
+    await until('document.querySelector(\'button[title^="Open inbound flows"]\')?.textContent.trim() === "1 inbound · 100 B"');
+    observeMock.statsSummary.mitm_flows = 0;
+    await js('[...document.querySelectorAll(".traffic-map-view button")].find(button => button.textContent.trim() === "Refresh").click()');
+    await until(`document.querySelectorAll('button[data-breakdown-key="mix:direct"], button[data-breakdown-key="mix:proxy"]').length === 2`);
+    await js('document.querySelector(\'button[title^="Open inbound flows"]\').click()');
+    await until('location.hash === "#observe/topology?dir=inbound"');
+  });
+
+  await test("URL hash state persists filters, windows, and view settings across reload", async () => {
+    fixture.groups = statusGroups(fixture.stats);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // 1. Observe Live (#observe/topology): include + exclude + IPv6 + window + view settings.
+    await page("#observe/topology");
+    await until('document.querySelector("#observe-live-workspace") !== null && document.querySelector("#observe-filter-userspace") !== null');
+    assert.equal(await js("location.search"), "", "URL state must never use location.search");
+    assert.equal(await js("location.hash"), "#observe/topology", "default Observe Live URL has no noise");
+
+    await js('document.querySelector("#observe-filter-userspace").click()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("datapath:userspace")');
+    await js('document.querySelector("#observe-filter-input").focus()');
+    await call("Input.insertText", { text: "-mac:02:00:00:00:00:10" });
+    await js('document.querySelector("#observe-filter-input").closest("form").requestSubmit()');
+    await until('document.querySelector(\'.observe-filter-chips [data-negated="true"]\')?.textContent.includes("≠ mac:02:00:00:00:00:10")');
+    await js('document.querySelector("#observe-filter-input").focus()');
+    await call("Input.insertText", { text: "src:fd00::10" });
+    await js('document.querySelector("#observe-filter-input").closest("form").requestSubmit()');
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("src:fd00::10")');
+    await js('document.querySelector("#observe-window-1h").click()');
+    await until('document.querySelector("#observe-window-1h")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#topology-policy-toggle").click()');
+    await until('document.querySelector("#topology-policy-toggle")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#topology-split-stack").click()');
+    await until('document.querySelector("#topology-split-stack")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#flows-sort-rate").click()');
+    await until('document.querySelector("#flows-sort-rate")?.getAttribute("aria-pressed") === "true"');
+    await js('document.querySelector("#flows-mode-userspace").click()');
+    await until('document.querySelector("#flows-mode-userspace")?.getAttribute("aria-pressed") === "true"');
+
+    const liveHash = await js<string>("location.hash");
+    assert.equal(await js("location.search"), "", "Observe Live keeps query strictly in location.hash");
+    assert.ok(liveHash.startsWith("#observe/topology?"), `expected query in hash, got ${liveHash}`);
+    const liveParams = new URLSearchParams(liveHash.slice("#observe/topology?".length));
+    assert.equal(liveParams.get("w"), "1h");
+    assert.deepEqual(liveParams.getAll("dp"), ["userspace"]);
+    assert.deepEqual(liveParams.getAll("src"), ["fd00::10"]);
+    assert.deepEqual(liveParams.getAll("x_mac"), ["02:00:00:00:00:10"]);
+    assert.equal(liveParams.get("rules"), "1");
+    assert.equal(liveParams.get("split"), "stack");
+    assert.equal(liveParams.get("mode"), "userspace");
+    assert.equal(liveParams.get("sort"), "rate");
+
+    // Reload and verify synchronous hydration (no unfiltered SSE/API requests) + full UI restoration.
+    await until(`document.querySelector('[aria-label="Refresh topology"]')?.disabled === false`);
+    await call("Page.reload");
+    await ready();
+    await until('document.querySelector("#observe-live-workspace") !== null && document.querySelector("#topology-policy-toggle")?.getAttribute("aria-pressed") === "true"');
+    await delay(150);
+
+    assert.equal(await js("location.search"), "");
+    assert.equal(await js('document.querySelector("#observe-window-1h")?.getAttribute("aria-pressed")'), "true");
+    assert.equal(await js('document.querySelector("#topology-policy-toggle")?.getAttribute("aria-pressed")'), "true");
+    assert.equal(await js('document.querySelector("#topology-split-stack")?.getAttribute("aria-pressed")'), "true");
+    assert.equal(await js('document.querySelector("#flows-sort-rate")?.getAttribute("aria-pressed")'), "true");
+    assert.equal(await js('document.querySelector("#flows-mode-userspace")?.getAttribute("aria-pressed")'), "true");
+    const restoredChips = await js<string>('document.querySelector(".observe-filter-chips")?.textContent ?? ""');
+    assert.ok(restoredChips.includes("datapath:userspace"), `restored chips should include datapath:userspace: ${restoredChips}`);
+    assert.ok(restoredChips.includes("src:fd00::10"), `restored chips should include src:fd00::10: ${restoredChips}`);
+    assert.ok(restoredChips.includes("≠ mac:02:00:00:00:00:10"), `restored chips should include excluded mac: ${restoredChips}`);
+
+    await until(`document.querySelector('[aria-label="Refresh topology"]')?.disabled === false`);
+    const postReloadLiveReqs = await js<typeof observeMock.requests>("window.liveRequests");
+    const liveStreamReqs = postReloadLiveReqs.filter(r => r.path === "/api/moon/stream");
+    const liveTopoReqs = postReloadLiveReqs.filter(r => r.path === "/api/moon/topology");
+    const liveFlowReqs = postReloadLiveReqs.filter(r => r.path === "/api/moon/flows/query");
+    assert.ok(liveStreamReqs.length >= 1, "reloaded Live view opens SSE stream");
+    assert.equal(liveTopoReqs.length, 0, "the reloaded document uses the first topology frame from its subscription");
+    assert.ok(liveFlowReqs.length >= 1, "reloaded Live view queries flows");
+    const viewStreams = liveStreamReqs.filter(req => (req.body as { channels: string[] }).channels.includes("topology"));
+    assert.equal(viewStreams.length, 1, "open a single filtered topology subscription at the measured size");
+    assert.ok((viewStreams[0]!.body as ObserveStreamRequest).topology_column_limits?.destination);
+    for (const req of [...viewStreams, ...liveTopoReqs, ...liveFlowReqs]) {
+      const body = req.body as { window?: string; filter?: { window?: string; datapaths?: string[]; exclude?: { macs?: string[] } } };
+      assert.deepEqual(body.filter?.datapaths, ["userspace"], `${req.path} must hydrate dp=userspace before initial fetch`);
+      assert.deepEqual(body.filter?.exclude?.macs, ["02:00:00:00:00:10"], `${req.path} must hydrate x_mac before initial fetch`);
+      assert.equal(body.window ?? body.filter?.window, "1h", `${req.path} must hydrate w=1h before initial fetch`);
+    }
+
+    // 2. Switching views shares filters but keeps each view's window and chart settings.
+    const mapLink = await js<string>('document.querySelector("#observe-traffic-tab").hash');
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until('document.querySelector("#traffic-map-title") !== null && location.hash.startsWith("#observe/traffic?")');
+    const carriedHash = await js<string>("location.hash");
+    assert.equal(carriedHash, mapLink, "copying the Map link preserves the same scope as activating it");
+    const carriedParams = new URLSearchParams(carriedHash.slice("#observe/traffic?".length));
+    assert.equal(carriedParams.get("w"), null);
+    assert.deepEqual(carriedParams.getAll("dp"), ["userspace"]);
+    assert.deepEqual(carriedParams.getAll("x_mac"), ["02:00:00:00:00:10"]);
+    assert.equal(carriedParams.get("rules"), null, "Live-only settings are omitted on Traffic & Map");
+    assert.equal(carriedParams.get("sort"), null, "Live-only sort is omitted on Traffic & Map");
+    const liveLink = await js<string>('document.querySelector("#observe-live-tab").hash');
+    await withTab(async other => {
+      await other.call("Page.navigate", { url: origin + liveLink });
+      await until('document.querySelector("#observe-window-1h")?.ariaPressed === "true"', other.js);
+      assert.equal(await other.js("location.hash"), liveLink);
+      assert.equal(new URLSearchParams(liveLink.split("?")[1]).get("x_mac"), "02:00:00:00:00:10");
+    });
+
+    await js('document.querySelector("#traffic-window-1h").click()');
+    await js('[...document.querySelectorAll(\'[aria-label="Map projection mode"] button\')].find(b => b.textContent.includes("2D")).click()');
+    await until('document.querySelector(\'.world-map-2d canvas[aria-label="Interactive world traffic map"]\') !== null');
+    await js('[...document.querySelectorAll(\'[aria-label="Visible route limit"] button\')].find(b => b.textContent.includes("Top 60")).click()');
+    await js('[...document.querySelectorAll(\'[aria-label="Chart breakdown mode"] button\')].find(b => b.textContent.includes("Proxy vs Direct")).click()');
+    await until('location.hash.includes("map=2d") && location.hash.includes("arcs=top60") && location.hash.includes("chart=datapath")');
+
+    const trafficReloadReqStart = observeMock.requests.length;
+    await call("Page.reload");
+    await ready();
+    await until('document.querySelector("#traffic-map-title") !== null && document.querySelector(\'.world-map-2d canvas[aria-label="Interactive world traffic map"]\') !== null');
+    await delay(150);
+
+    assert.equal(await js('document.querySelector("#traffic-window-1h")?.getAttribute("aria-pressed")'), "true");
+    assert.equal(
+      await js('[...document.querySelectorAll(\'[aria-label="Map projection mode"] button\')].find(b => b.textContent.includes("2D"))?.getAttribute("aria-pressed")'),
+      "true",
+    );
+    assert.equal(
+      await js('[...document.querySelectorAll(\'[aria-label="Visible route limit"] button\')].find(b => b.textContent.includes("Top 60"))?.getAttribute("aria-pressed")'),
+      "true",
+    );
+    assert.equal(
+      await js('[...document.querySelectorAll(\'[aria-label="Chart breakdown mode"] button\')].find(b => b.textContent.includes("Proxy vs Direct"))?.getAttribute("aria-pressed")'),
+      "true",
+    );
+    const trafficFilterText = await js<string>('document.querySelector(".traffic-map-view .observe-filter-chips")?.textContent ?? ""');
+    assert.ok(trafficFilterText.includes("datapath:userspace"));
+    assert.ok(trafficFilterText.includes("≠ mac:02:00:00:00:00:10"));
+    const postReloadTrafficReqs = observeMock.requests.slice(trafficReloadReqStart);
+    const trafficStatsReqs = postReloadTrafficReqs.filter(r => r.path === "/api/moon/stats");
+    assert.ok(trafficStatsReqs.length >= 1, "reloaded Traffic & Map fetches stats");
+    for (const req of trafficStatsReqs) {
+      const body = req.body as { window?: string; filter?: { datapaths?: string[] } };
+      assert.equal(body.window, "1h", "reloaded Traffic & Map sends w=1h immediately");
+      assert.deepEqual(body.filter?.datapaths, ["userspace"], "reloaded Traffic & Map sends hydrated filter immediately");
+    }
+
+    // Direct pasted hash URL / hashchange syncs Observe state without full reload.
+    await js('location.hash = "#observe/topology?dp=kernel&w=24h&sort=bytes"');
+    await until('document.querySelector("#observe-window-24h")?.getAttribute("aria-pressed") === "true" && document.querySelector("#flows-sort-bytes")?.getAttribute("aria-pressed") === "true" && document.querySelector(".observe-filter-chips")?.textContent.includes("datapath:kernel")');
+
+    // 3. Overview (#overview): scope + window + chart breakdown + Top Traffic category persist across reload.
+    await page("#overview");
+    await until('document.querySelector("#global-tab") !== null && document.querySelector("#global-tab").getAttribute("aria-disabled") !== "true"');
+    assert.equal(await js("location.hash"), "#overview", "default Overview URL has no noise");
+
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-traffic .recharts-surface") !== null');
+    await js('document.querySelector("#status-window-1h").click()');
+    await until('document.querySelector("#status-window-1h")?.getAttribute("aria-pressed") === "true"');
+    await js('[...document.querySelectorAll(\'#global-traffic [aria-label="Chart breakdown mode"] button\')].find(b => b.textContent.includes("Proxy / Direct")).click()');
+    await until('document.querySelector(".overview-top-card [role=tab]") !== null');
+    await js('[...document.querySelectorAll(".overview-top-card [role=tab]")].find(b => b.textContent.includes("Countries")).click()');
+    await until('location.hash.includes("scope=global") && location.hash.includes("w=1h") && location.hash.includes("top=countries") && location.hash.includes("chart=datapath")');
+    assert.equal(await js("location.search"), "");
+
+    await call("Page.reload");
+    await ready();
+    await until('document.querySelector("#global-tab")?.getAttribute("aria-selected") === "true" && document.querySelector("#global-traffic .recharts-surface") !== null');
+    await until('document.querySelector(".overview-top-card [role=tab]") !== null');
+    assert.equal(await js('document.querySelector("#status-window-1h")?.getAttribute("aria-pressed")'), "true");
+    assert.equal(
+      await js('[...document.querySelectorAll(\'#global-traffic [aria-label="Chart breakdown mode"] button\')].find(b => b.textContent.includes("Proxy / Direct"))?.getAttribute("aria-pressed")'),
+      "true",
+    );
+    assert.equal(
+      await js('[...document.querySelectorAll(".overview-top-card [role=tab]")].find(b => b.textContent.includes("Countries"))?.getAttribute("aria-selected")'),
+      "true",
+    );
+
+    // Resetting Overview back to defaults strips query params cleanly back to #overview.
+    await js('document.querySelector("#device-tab").click()');
+    await js('document.querySelector("#status-window-1m").click()');
+    await js('[...document.querySelectorAll(".overview-top-card [role=tab]")].find(b => b.textContent.includes("Domains")).click()');
+    await until('location.hash === "#overview"');
+  }, { init: `{
+    const originalFetch = window.fetch;
+    window.liveRequests = [];
+    window.fetch = function(url, options) {
+      if (options?.method === "POST" && options.body && String(url).includes("/api/moon/")) {
+        liveRequests.push({ path: new URL(url, location.href).pathname, body: JSON.parse(options.body) });
+      }
+      return originalFetch.call(this, url, options);
+    };
+  }` });
+
+  await test("Observe filters and Clear history remain isolated from Overview across scopes", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology?v=block&cc=US&dom=blocked.example");
+    await until('document.querySelector(".observe-filter-chips")?.textContent.includes("verdict:block") && document.querySelector(".observe-filter-chips")?.textContent.includes("country:US") && document.querySelector(".observe-filter-chips")?.textContent.includes("domain:blocked.example")');
+
+    // Clear history inside Observe must not wipe Overview stats snapshots or leak filters.
+    await js('document.querySelector("#observe-clear-flows")?.click()');
+
+    const overviewReqStart = observeMock.requests.length;
+    await js('document.querySelector(\'#page-navigation a[href="#overview"]\').click()');
+    await until('location.hash === "#overview" && document.querySelector(".overview-top-card [data-breakdown-key]") !== null');
+    await delay(150);
+
+    const deviceOverviewStats = observeMock.requests.slice(overviewReqStart).filter(r => r.path === "/api/moon/stats");
+    assert.ok(deviceOverviewStats.length >= 1, "Overview (This device) fetches /api/moon/stats");
+    for (const req of deviceOverviewStats) {
+      const filterObj = (req.body as { filter?: { verdicts?: string[]; countries?: string[]; domains?: string[] } }).filter ?? {};
+      assert.equal(filterObj.verdicts, undefined, "Overview (This device) must not inherit Observe verdict filter");
+      assert.equal(filterObj.countries, undefined, "Overview (This device) must not inherit Observe country filter");
+      assert.equal(filterObj.domains, undefined, "Overview (This device) must not inherit Observe domain filter");
+    }
+
+    const globalReqStart = observeMock.requests.length;
+    await js('document.querySelector("#global-tab").click()');
+    await until('document.querySelector("#global-tab")?.getAttribute("aria-selected") === "true" && document.querySelector(".overview-top-card [data-breakdown-key]") !== null');
+    await delay(150);
+
+    const globalOverviewStats = observeMock.requests.slice(globalReqStart).filter(r => r.path === "/api/moon/stats");
+    assert.ok(globalOverviewStats.length >= 1, "Overview (All devices) fetches /api/moon/stats");
+    for (const req of globalOverviewStats) {
+      const filterObj = (req.body as { filter?: { verdicts?: string[]; countries?: string[]; domains?: string[]; macs?: string[] } }).filter ?? {};
+      assert.equal(filterObj.verdicts, undefined, "Overview (All devices) must not inherit Observe verdict filter");
+      assert.equal(filterObj.countries, undefined, "Overview (All devices) must not inherit Observe country filter");
+      assert.equal(filterObj.domains, undefined, "Overview (All devices) must not inherit Observe domain filter");
+      assert.equal(filterObj.macs, undefined, "Overview (All devices) must not inherit device MAC filter");
+    }
+
+    // Returning to Observe preserves its own saved filter state cleanly.
+    await js('document.querySelector(\'#page-navigation a[href^="#observe"]\').click()');
+    await until('location.hash.startsWith("#observe/topology") && document.querySelector(".observe-filter-chips")?.textContent.includes("verdict:block")');
+  });
+
+  await test("Audit Groups C/D/E & Kumo overlays: L7/L4 export scope, copy readiness, inspect form concurrency, and command palette flows", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const origExchanges = [...observeMock.l7Exchanges];
+    const origDetails = { ...observeMock.l7Details };
+    const origBodies = { ...observeMock.l7Bodies };
+    const origInspect = structuredClone(observeMock.inspect);
+    const origCaps = { ...observeMock.capabilities };
+    const origFlows = [...observeMock.flows];
+
+    try {
+      // Seed 2 devices hitting the same host + 2 HTTP/2 requests sharing flow_id "h2-shared".
+      const waitForHost = async (pred: () => boolean, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred()) {
+          if (Date.now() > deadline) throw new Error("Timed out waiting for mock server condition");
+          await delay(30);
+        }
+      };
+      const baseEx = origExchanges[0]!;
+      const sharedHost = "shared-export.example";
+      const exDevA1 = {
+        ...baseEx,
+        id: "ex-dev-a-1", flow_id: "h2-shared", protocol: "h2" as const, kind: "http" as const,
+        started_at: "2026-11-26T10:00:01Z", duration_ms: 22, method: "POST", scheme: "https",
+        host: sharedHost, path: "/v1/a/b", url: `https://${sharedHost}/v1/a%2Fb?page=2`, status: 200,
+        has_request_body: true, has_response_body: true,
+        client: { source_ip: "192.168.1.10", mac: "aa:bb:cc:dd:ee:01", hostname: "laptop-a" },
+      };
+      const exDevA2 = {
+        ...baseEx,
+        id: "ex-dev-a-2", flow_id: "h2-shared", protocol: "h2" as const, kind: "http" as const,
+        started_at: "2026-11-26T10:00:02Z", duration_ms: 19, method: "PUT", scheme: "https",
+        host: sharedHost, path: "/v1/beta", url: `https://${sharedHost}/v1/beta`, status: 200,
+        has_request_body: true, has_response_body: true,
+        client: { source_ip: "192.168.1.10", mac: "aa:bb:cc:dd:ee:01", hostname: "laptop-a" },
+      };
+      const exDevB1 = {
+        ...baseEx,
+        id: "ex-dev-b-1", flow_id: "h2-other", protocol: "h2" as const, kind: "http" as const,
+        started_at: "2026-11-26T10:00:03Z", duration_ms: 30, method: "POST", scheme: "https",
+        host: sharedHost, path: "/v1/other-device", url: `https://${sharedHost}/v1/other-device`, status: 200,
+        has_request_body: true, has_response_body: true,
+        client: { source_ip: "192.168.1.20", mac: "aa:bb:cc:dd:ee:02", hostname: "phone-b" },
+      };
+      observeMock.l7Exchanges = [exDevA1, exDevA2, exDevB1, ...origExchanges];
+      for (const ex of [exDevA1, exDevA2, exDevB1]) {
+        observeMock.l7Details[ex.id] = {
+          schema: 1,
+          exchange: ex,
+          timings: { ttfb_ms: ex.duration_ms },
+          request_headers: [
+            { name: "Host", value: sharedHost },
+            { name: "X-Trace-Id", value: `trace-${ex.id}` },
+          ],
+          response_headers: [{ name: "Content-Type", value: "application/json" }],
+        };
+        observeMock.l7Bodies[ex.id] = {
+          schema: 1,
+          id: ex.id,
+          request: ex.has_request_body
+            ? { encoding: "utf8", data: `{"req":"${ex.id}"}`, raw_bytes: 20, captured_bytes: 20 }
+            : undefined,
+          response: { encoding: "utf8", data: `{"resp":"${ex.id}"}`, raw_bytes: 21, captured_bytes: 21 },
+        };
+      }
+
+      // #1: Log L7 export restricts to visible exchange_ids (device A only, excluding device B on same host).
+      await page("#observe/topology?mac=aa:bb:cc:dd:ee:01");
+      await until('document.querySelector("#flows-mode-l7") !== null || document.querySelector("#flows-mode-picker") !== null');
+      await js(`(() => {
+        window.__capturedBlobs = [];
+        const origCreate = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = (blob) => { window.__capturedBlobs.push(blob); return origCreate(blob); };
+      })()`);
+      const hasInlineL7 = await js<boolean>('document.querySelector("#flows-mode-l7")?.checkVisibility() ?? false');
+      if (hasInlineL7) await js('document.querySelector("#flows-mode-l7").click()');
+      else await choose("#flows-mode-picker", "L7", { ignoreCount: true });
+      await until('document.querySelector(\'[data-l7-id="ex-dev-a-1"]\') !== null && document.querySelector(\'[data-l7-id="ex-dev-b-1"]\') === null');
+
+      const l7ReqStart = observeMock.requests.length;
+      await js('document.querySelector("#flows-export-trigger").click()');
+      await until('[...document.querySelectorAll("[role=menuitem]")].some(el => el.textContent?.includes("Export HAR 1.2"))');
+      await js('[...document.querySelectorAll("[role=menuitem]")].find(el => el.textContent?.includes("Export HAR 1.2")).click()');
+      await until('window.__capturedBlobs.length >= 1');
+
+      const logExportReq = observeMock.requests.slice(l7ReqStart).find(r => r.path === "/api/moon/l7/export");
+      assert.ok(logExportReq, "Log L7 export sent POST /api/moon/l7/export");
+      const logIds = (logExportReq.body as { exchange_ids?: string[] }).exchange_ids ?? [];
+      assert.deepEqual([...logIds].sort(), ["ex-dev-a-1", "ex-dev-a-2"], "Log L7 export sends only device A visible exchange IDs");
+      assert.equal((logExportReq.body as { filter?: unknown }).filter, undefined, "export keeps the visible selection fixed");
+      const logHar = JSON.parse(await js<string>('window.__capturedBlobs.at(-1).text()')) as {
+        log: { entries: { _id: string; request: { postData?: { text: string } }; response: { content: { text: string } } }[] };
+      };
+      assert.deepEqual(logHar.log.entries.map(e => e._id).sort(), ["ex-dev-a-1", "ex-dev-a-2"]);
+      assert.ok(logHar.log.entries.every(e => !e.request.postData && !e.response.content.text),
+        "L7 exports default to metadata even with retained bodies");
+
+      // #1 + #2 + #26: Open Inspector on ex-dev-a-1 while holding /body -> Copy disabled until loaded, HAR exports ONLY ex-dev-a-1.
+      const bodyGate = Promise.withResolvers<void>();
+      const bodyStarted = Promise.withResolvers<void>();
+      observeMock.l7Bodies[exDevA1.id]!.request = { encoding: "base64", data: "/w==", captured_bytes: 1, raw_bytes: 1 };
+      observeMock.holdL7Body = { id: "ex-dev-a-1", started: () => bodyStarted.resolve(), release: bodyGate.promise };
+      await js(`(() => {
+        window.__copiedTexts = [];
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { writeText: async (t) => { window.__copiedTexts.push(t); } },
+        });
+      })()`);
+      await js('document.querySelector(\'[data-l7-id="ex-dev-a-1"]\').click()');
+      await Promise.race([bodyStarted.promise, delay(3000).then(() => { throw new Error("L7 body request did not start"); })]);
+      await until('document.querySelector("#inspector-copy-curl") !== null');
+      assert.equal(await js('document.querySelector("#inspector-copy-curl").disabled'), true, "Copy cURL disabled while body is loading");
+      assert.equal(await js('document.querySelector("#inspector-copy-raw").disabled'), true, "Copy Raw HTTP disabled while body is loading");
+      await js('document.querySelector("#inspector-copy-curl").click()');
+      assert.equal(await js('window.__copiedTexts.length'), 0, "clicking disabled copy never writes clipboard");
+      assert.ok(!(await js<string>('document.querySelector("#inspector-copy-curl").textContent')).includes("Copied"), "never flashes Copied while loading");
+
+      bodyGate.resolve();
+      await until('document.querySelector("#inspector-copy-curl")?.disabled === false');
+      await js('document.querySelector("#inspector-copy-curl").click()');
+      await until('window.__copiedTexts.length === 1');
+      const copiedCurl = await js<string>('window.__copiedTexts[0]');
+      assert.ok(copiedCurl.includes("-X \\\n  'POST'"), "copied cURL quotes method");
+      assert.ok(copiedCurl.includes("X-Trace-Id: trace-ex-dev-a-1"), "copied cURL includes loaded headers");
+      assert.ok(copiedCurl.includes("'/w==' | base64 -d | curl"), "copied cURL carries the captured binary body");
+      assert.ok(copiedCurl.endsWith("-- \\\n  'https://shared-export.example/v1/a%2Fb?page=2'"), "copied cURL preserves the escaped URL");
+      assert.equal(await js('document.querySelector("#inspector-copy-raw").textContent.trim()'), "Download Raw HTTP");
+      await js('document.querySelector("#inspector-copy-raw").click()');
+      await until('window.__capturedBlobs.length === 2');
+      const raw = Buffer.from(await js<number[]>('window.__capturedBlobs[1].arrayBuffer().then(buf => Array.from(new Uint8Array(buf)))'));
+      assert.match(raw.toString("latin1"), /^POST \/v1\/a%2Fb\?page=2 HTTP\/1\.1\r\n/);
+      assert.ok(raw.subarray(0, -1).toString().endsWith("Content-Length: 1\r\n\r\n"));
+      assert.equal(raw.at(-1), 255);
+      assert.equal(await js("window.__copiedTexts.length"), 1);
+
+      const inspExportStart = observeMock.requests.length;
+      await js('document.querySelector("#inspector-export-har").parentElement.querySelector("input[type=checkbox]").click()');
+      await js('document.querySelector("#inspector-export-har").click()');
+      await until('window.__capturedBlobs.length === 3');
+      const inspExportReq = observeMock.requests.slice(inspExportStart).find(r => r.path === "/api/moon/l7/export");
+      assert.deepEqual((inspExportReq?.body as { exchange_ids?: string[] }).exchange_ids, ["ex-dev-a-1"], "Inspector HAR export restricts strictly to selected exchange ID");
+      const inspHar = JSON.parse(await js<string>('window.__capturedBlobs.at(-1).text()')) as { log: { entries: { _id: string }[] } };
+      assert.deepEqual(inspHar.log.entries.map(e => e._id), ["ex-dev-a-1"]);
+      assert.equal((inspExportReq!.body as { include_bodies: boolean }).include_bodies, true);
+      assert.equal(await js('document.querySelector("#inspector-export-har").parentElement.querySelector("input[type=checkbox]").checked'), false,
+        "including bodies requires a fresh choice for the next export");
+      const retainedExchanges = observeMock.l7Exchanges;
+      observeMock.l7Exchanges = retainedExchanges.filter(ex => ex.id !== "ex-dev-a-1");
+      await js('document.querySelector("#inspector-export-har").click()');
+      await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("HAR export failed") && document.querySelector("#observe-inspector-pane")?.textContent.includes("is no longer retained")');
+      await js('document.querySelector(\'[aria-label="Close inspector"]\')?.click()');
+      await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+      await js('document.querySelector("#flows-export-trigger").click()');
+      await until('[...document.querySelectorAll("[role=menuitem]")].some(el => el.textContent?.includes("Export JSONL"))');
+      await js('[...document.querySelectorAll("[role=menuitem]")].find(el => el.textContent?.includes("Export JSONL")).click()');
+      await until('[...document.querySelectorAll("[role=alert]")].some(el => el.checkVisibility() && el.textContent.includes("is no longer retained"))');
+      assert.equal(await js("window.__capturedBlobs.length"), 3, "a missing exchange yields an error and no download in either view");
+      observeMock.l7Exchanges = retainedExchanges;
+
+      await js('document.querySelector("#flows-export-trigger").click()');
+      await until('document.querySelector("[role=menuitemcheckbox]")?.getAttribute("aria-checked") === "false"');
+      await js('document.querySelector("[role=menuitemcheckbox]").click()');
+      await until('document.querySelector("[role=menuitemcheckbox]")?.getAttribute("aria-checked") === "true"');
+      await js('[...document.querySelectorAll("[role=menuitem]")].find(el => el.textContent?.includes("Export JSONL")).click()');
+      await until('window.__capturedBlobs.length === 4');
+      const withBodies = await js<string>('window.__capturedBlobs.at(-1).text()');
+      assert.equal(JSON.parse(withBodies.trim().split("\n").find(line => line.includes("ex-dev-a-1"))!).body.request.data, "/w==");
+
+      const requestBody = observeMock.l7Bodies[exDevA1.id]!;
+      observeMock.l7Bodies[exDevA2.id]!.request = { ...requestBody.request!, truncated: true };
+      delete observeMock.l7Bodies[exDevA1.id];
+      for (const [id, message] of [[exDevA2.id, "was truncated"], [exDevA1.id, "L7 body not found"]]) {
+        await js(`document.querySelector('[data-l7-id="${id}"]').click()`);
+        await until(`document.querySelector("#observe-inspector-pane")?.textContent.includes(${JSON.stringify(message)})`);
+        assert.equal(await js('document.querySelector("#inspector-copy-curl").disabled && document.querySelector("#inspector-copy-raw").disabled'), true,
+          "a truncated or missing request body cannot be replayed");
+        await js(`document.querySelector('[aria-label="Close inspector"]')?.click()`);
+        await until('document.querySelector(".topology-split")?.dataset.workspaceStage === "topology"');
+      }
+      observeMock.l7Bodies[exDevA1.id] = requestBody;
+
+      // #12 (Web): Admin A pauses capture concurrently while Admin B saves open L7 form -> capture stays paused.
+      observeMock.inspect = {
+        ...origInspect,
+        mitm_enabled: true,
+        active: true,
+        config: { ...origInspect.config, enabled: true, hosts: ["initial.example"] },
+      };
+      observeMock.capabilities = { ...origCaps, inspect_enabled: true };
+      await js('document.querySelector("#capture-settings-trigger").click()');
+      await until('document.querySelector("#inspect-hosts-input") !== null && document.querySelector("#inspect-save-button")?.disabled === false');
+      // Concurrent Admin A pauses capture on server while Admin B's form is open.
+      observeMock.inspect = {
+        ...observeMock.inspect,
+        active: false,
+        config: { ...observeMock.inspect.config, enabled: false },
+      };
+      observeMock.capabilities = { ...observeMock.capabilities, inspect_enabled: false };
+      const inspectPutStart = observeMock.requests.length;
+      await js(`(() => {
+        const input = document.querySelector("#inspect-hosts-input");
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(input, "updated.example");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await until('document.querySelector("#inspect-hosts-input")?.value === "updated.example"');
+      await js('document.querySelector("#inspect-save-button").click()');
+      await waitForHost(() => observeMock.requests.slice(inspectPutStart).some(r => r.method === "PUT" && r.path === "/api/moon/inspect"));
+      const inspectPut = observeMock.requests.slice(inspectPutStart).find(r => r.method === "PUT" && r.path === "/api/moon/inspect")!;
+      assert.equal("enabled" in (inspectPut.body as Record<string, unknown>), false, "saving L7 form omits enabled field");
+      assert.equal(observeMock.inspect.active, false, "concurrent pause by Admin A stays paused after Admin B saves");
+      await js('document.querySelector("#capture-settings-trigger").click()');
+
+      // #13: L4 CSV/JSONL export uses current visible or selected rows (Block, Kernel, and browser-retained closed flows when flow_history_size=0).
+      await page("#observe/topology");
+      await until('document.querySelector("[data-flow-id]") !== null');
+      await js(`(() => {
+        window.__l4Blobs = [];
+        const origCreate = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = (blob) => { window.__l4Blobs.push(blob); return origCreate(blob); };
+      })()`);
+      // Inject a zero-retention closed blocked flow over SSE so it lives only in browser history.
+      const closedBlocked = {
+        ...origFlows[0]!,
+        id: "zero-ret-blocked-1",
+        flow_id: "99001",
+        state: "closed" as const,
+        verdict: "block" as const,
+        datapath: "userspace" as const,
+        domain: "ads-zero-ret.example",
+        started_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      const direct = { ...closedBlocked, id: "selection-direct", flow_id: "99002", verdict: "direct" };
+      for (const stream of observeMock.activeStreams) {
+        stream.write(`event: flow_close\ndata: ${JSON.stringify({ type: "flow_close", seq: 9901, timestamp: closedBlocked.updated_at, flow: closedBlocked })}\n\n`);
+        stream.write(`event: flow_close\ndata: ${JSON.stringify({ type: "flow_close", seq: 9902, timestamp: direct.updated_at, flow: direct })}\n\n`);
+      }
+      await until('document.querySelector(\'[data-flow-id="zero-ret-blocked-1"]\') !== null');
+      await js('document.querySelector("#topology-split-stack")?.click()');
+      await until('document.querySelector("#flows-export-trigger") !== null');
+      await until('document.querySelector(\'[data-flow-id="selection-direct"] input[type=checkbox]\') !== null');
+      await js('document.querySelector(\'[data-flow-id="selection-direct"] input[type=checkbox]\').click()');
+      await until('document.querySelector("[data-flow-selection-bar]")?.textContent.includes("1 selected")');
+      const hasInlineBlock = await js<boolean>('document.querySelector("#flows-mode-block")?.checkVisibility() ?? false');
+      if (hasInlineBlock) await js('document.querySelector("#flows-mode-block").click()');
+      else await choose("#flows-mode-picker", "Blocked", { ignoreCount: true });
+      await until('document.querySelector(\'[data-flow-id="zero-ret-blocked-1"]\') !== null');
+      await until('document.querySelector("#flows-export-trigger")?.disabled === true');
+      await js('document.querySelector(\'[data-flow-id="zero-ret-blocked-1"] input[type=checkbox]\').click()');
+      await until('document.querySelector("#flows-export-trigger")?.disabled === false');
+      await js('document.querySelector("#flows-export-trigger").click()');
+      await until('[...document.querySelectorAll("[role=menuitem]")].some(el => el.textContent.includes("Selected (1) CSV"))');
+      await js('[...document.querySelectorAll("[role=menuitem]")].find(el => el.textContent.includes("Selected (1) JSONL")).click()');
+      await until('window.__l4Blobs.length === 1');
+      assert.equal(JSON.parse(await js<string>('window.__l4Blobs[0].text()')).id, closedBlocked.id);
+      await js('document.querySelector("#flows-clear-selected").click()');
+      const flowExportReqsBefore = observeMock.requests.filter(r => r.path === "/api/moon/flows/export").length;
+      await js('document.querySelector("#flows-export-trigger").click()');
+      await until('[...document.querySelectorAll("[role=menuitem]")].some(el => el.textContent?.includes("Export JSONL"))');
+      await js('[...document.querySelectorAll("[role=menuitem]")].find(el => el.textContent?.includes("Export JSONL")).click()');
+      await until('window.__l4Blobs.length === 2');
+      assert.equal(observeMock.requests.filter(r => r.path === "/api/moon/flows/export").length, flowExportReqsBefore, "L4 log export uses visible client rows rather than server-only export");
+      const exportedBlocked = (await js<string>('window.__l4Blobs.at(-1).text()')).trim().split("\n").map(line => JSON.parse(line) as { id: string; verdict: string });
+      assert.ok(exportedBlocked.some(f => f.id === "zero-ret-blocked-1"), "L4 Block export retains zero-retention browser closed flow");
+      assert.ok(exportedBlocked.every(f => f.verdict === "block"), "L4 Block export contains only blocked rows");
+
+      // #21 + Kumo CommandPalette & Dialog: Opening Capture from Traffic & Map switches to Live and mounts Capture popover.
+      await page("#observe/topology");
+      await until('document.querySelector(".flow-divider-grip") !== null');
+      await js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+      await until('document.querySelector("#command-palette-input") !== null');
+      // Verify #popup-layer stacks Kumo CommandPalette cleanly above Observe's split-pane resize divider (#98).
+      assert.equal(
+        await js<boolean>(`(() => {
+          const grip = document.querySelector(".flow-divider-grip");
+          const palette = document.querySelector("#command-palette-input")?.closest("[role=dialog]");
+          if (!grip || !palette) return false;
+          const gr = grip.getBoundingClientRect();
+          const pr = palette.getBoundingClientRect();
+          const x = Math.max(pr.left + 4, Math.min(pr.right - 4, gr.left + gr.width / 2));
+          const y = Math.max(pr.top + 4, Math.min(pr.bottom - 4, gr.top + gr.height / 2));
+          const hit = document.elementFromPoint(x, y);
+          return Boolean(hit && palette.contains(hit) && !hit.closest('[role="separator"]'));
+        })()`),
+        true,
+        "CommandPalette paints cleanly above Observe split-pane resize divider",
+      );
+      await js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+      await until('document.querySelector("#command-palette-input") === null');
+
+      // Verify consecutive topology-matched hoisted rows have uniform highlight surface (no zebra-stripe barcode, #108).
+      const hasInlineAll = await js<boolean>('document.querySelector("#flows-mode-all")?.checkVisibility() ?? false');
+      if (hasInlineAll) await js('document.querySelector("#flows-mode-all").click()');
+      else await choose("#flows-mode-picker", "All flows", { ignoreCount: true });
+      await until('document.querySelector(\'.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]\') !== null');
+      await until(layoutSettled(".topology-split"));
+      const srcPoint = await js<{ x: number; y: number }>(`(() => {
+        const el = document.querySelector('.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]');
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...srcPoint });
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...srcPoint });
+      await until('document.querySelectorAll(\'.observe-flows-scroll tbody tr[data-flow-highlighted="true"]\').length >= 2');
+      const highlightBgs = await js<string[]>(
+        '[...document.querySelectorAll(\'.observe-flows-scroll tbody tr[data-flow-highlighted="true"]\')].slice(0, 4).map(r => getComputedStyle(r).backgroundColor)',
+      );
+      assert.ok(highlightBgs.length >= 2, "at least 2 consecutive highlighted flow rows rendered");
+      assert.equal(new Set(highlightBgs).size, 1, `consecutive highlighted flow rows must share uniform background (got ${JSON.stringify(highlightBgs)})`);
+
+      await page("#observe/traffic");
+      await until('location.hash.startsWith("#observe/traffic") && document.querySelector("#traffic-map-title") !== null');
+      await js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+      await until('document.querySelector("#command-palette-input") !== null');
+      await js('document.querySelector("#cmd-opt-live-capture").click()');
+      await until('location.hash.startsWith("#observe/topology") && document.querySelector(".observe-capture-popover") !== null');
+      await js('document.querySelector("#capture-settings-trigger").click()');
+
+      // Kumo Dialog for ShortcutsModal opens & closes cleanly under CSP.
+      await js('window.dispatchEvent(new CustomEvent("dae-open-shortcuts"))');
+      await until('document.querySelector("#shortcuts-help-dialog") !== null');
+      await js('document.querySelector(\'[aria-label="Close keyboard shortcuts"]\').click()');
+      await until('document.querySelector("#shortcuts-help-dialog") === null');
+
+      // #20 + #16: On Overview first open (fresh tab before Observe mounts):
+      // 1) Wait for exact persisted key `dae.observe.v1/flow/<id>`, clear history, and verify that exact key disappears.
+      // 2) Trigger `Pause Live Stream` from Command Palette before Observe mounts and verify Live opens already paused.
+      await withTab(async tab => {
+        await until('document.querySelector("#overview-page")?.checkVisibility()', tab.js);
+        await waitForHost(() => observeMock.activeStreams.size >= 1);
+        // Push a flow into the Overview metadata SSE stream so tab history is populated before Observe mounts.
+        const tabFlow = {
+          ...origFlows[0]!,
+          id: "overview-first-open-flow",
+          flow_id: "99099",
+          state: "closed" as const,
+          domain: "clear-me-on-overview.example",
+          started_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        for (const stream of observeMock.activeStreams) {
+          stream.write(`event: flow_close\ndata: ${JSON.stringify({ type: "flow_close", seq: 9909, timestamp: tabFlow.updated_at, flow: tabFlow })}\n\n`);
+        }
+        const persistKey = "dae.observe.v1/flow/overview-first-open-flow";
+        await until(`sessionStorage.getItem(${JSON.stringify(persistKey)}) !== null`, tab.js);
+        await tab.js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+        await until('document.querySelector("#cmd-opt-live-clear") !== null', tab.js);
+        await tab.js('document.querySelector("#cmd-opt-live-clear").click()');
+        await until('document.querySelector("#message")?.textContent?.includes("Cleared local traffic history")', tab.js);
+        await until(`sessionStorage.getItem(${JSON.stringify(persistKey)}) === null`, tab.js);
+
+        // #16: Pause Live Stream from Overview before Observe mounts -> Observe opens already paused.
+        await tab.js('window.dispatchEvent(new CustomEvent("dae-open-command-palette"))');
+        await until('document.querySelector("#cmd-opt-live-pause") !== null', tab.js);
+        await tab.js('document.querySelector("#cmd-opt-live-pause").click()');
+        await until('location.hash.startsWith("#observe/topology") && document.querySelector("#observe-pause-toggle") !== null', tab.js);
+        await until('document.querySelector("#observe-pause-toggle")?.textContent?.includes("Resume")', tab.js);
+      });
+      await call("Page.bringToFront");
+    } finally {
+      observeMock.holdL7Body = null;
+      observeMock.l7Exchanges = origExchanges;
+      observeMock.l7Details = origDetails;
+      observeMock.l7Bodies = origBodies;
+      observeMock.inspect = origInspect;
+      observeMock.capabilities = origCaps;
+      observeMock.flows = origFlows;
+    }
   });
 
   if (isWorker) {

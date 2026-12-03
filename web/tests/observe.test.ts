@@ -320,8 +320,8 @@ test("ObserveStreamClient streams POST SSE with X-Dae-API, Last-Event-ID, and fa
       });
       return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
     }
-    return new Response(JSON.stringify({ error: "administrator access required" }), {
-      status: 403,
+    return new Response(JSON.stringify({ error: "unsupported stream request" }), {
+      status: 400,
       headers: { "Content-Type": "application/json" },
     });
   };
@@ -348,7 +348,29 @@ test("ObserveStreamClient streams POST SSE with X-Dae-API, Last-Event-ID, and fa
   assert.equal(calls[0]!.headers["x-dae-api"], "1");
   assert.equal(calls[0]!.headers["last-event-id"], undefined);
   assert.equal(calls[1]!.headers["last-event-id"], "11");
-  assert.ok(statuses.some(([s, e]) => s === "error" && e === "administrator access required"));
+  assert.ok(statuses.some(([s, e]) => s === "error" && e === "unsupported stream request"));
+});
+
+test("ObserveStreamClient recovers when a session check confirms access after a denial", { timeout: 1000 }, async t => {
+  const received = Promise.withResolvers<void>();
+  let calls = 0, denials = 0;
+  const client = new ObserveStreamClient({
+    requestBody: { channels: ["flows"] },
+    onEvent: () => received.resolve(),
+    onAccessDenied: () => { denials++; },
+    fetchFn: async () => {
+      if (++calls === 1) return new Response(null, { status: 401 });
+      return new Response('data: {"seq":1,"type":"heartbeat","timestamp":"2026-12-01T00:00:00Z"}\n\n', {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+    originFn: () => "https://router.test", minBackoffMs: 1,
+  });
+  t.after(() => client.stop());
+  client.start();
+  await received.promise;
+  assert.equal(denials, 1);
+  assert.equal(calls, 2);
 });
 
 test("ObserveStreamClient keeps retrying protocol and consumer failures and honors an empty cursor", { timeout: 1_000 }, async t => {
@@ -358,7 +380,7 @@ test("ObserveStreamClient keeps retrying protocol and consumer failures and hono
   const encoder = new TextEncoder();
   const heartbeat = (seq: number) => JSON.stringify({ type: "heartbeat", seq, timestamp: "2026-11-21T05:00:00Z" });
   const frames = [
-    `id: wire-cursor\ndata: ${heartbeat(1)}\n\nid: unusable\ndata: {\n\n`,
+    `retry: 30000\nid: wire-cursor\ndata: ${heartbeat(1)}\n\nid: unusable\ndata: {\n\n`,
     'data: {"type":null}\n\n',
     `id:\n\nid: unapplied\ndata: ${heartbeat(3)}\n\n`,
     `data: ${heartbeat(4)}\n\n`,
@@ -805,6 +827,9 @@ test("topology freshness follows its own samples across reconnects and queued fl
     assert.equal(status(), "waiting", "an older frame does not restart the animation");
     sample(6);
     assert.equal(status(), "live");
+    store.setPaused(true);
+    view.onStatus("error", "late disconnect");
+    assert.equal(status(), "live", "pause freezes the last topology status");
   } finally {
     store.destroy();
     history.close();
