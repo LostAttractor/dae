@@ -161,17 +161,20 @@ func (r *Runtime) prepareKernelPins() error {
 }
 
 func (r *Runtime) prepareKernelPinsAt(pinPath string) error {
-	if !r.IsReload() && !r.staged {
-		for _, name := range []string{replacementMarker, "guards"} {
-			if _, err := os.Stat(filepath.Join(pinPath, name)); err == nil {
-				r.recoveringGuards = true
-				break
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
+	// The current generation still uses the published pin policy during reload.
+	if !r.IsReload() {
+		if !r.staged {
+			for _, name := range []string{replacementMarker, "guards"} {
+				if _, err := os.Stat(filepath.Join(pinPath, name)); err == nil {
+					r.recoveringGuards = true
+					break
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 			}
 		}
+		r.kernelLinks.privatePins = r.kernelLinks.privatePins || r.staged || r.recoveringGuards
 	}
-	r.kernelLinks.privatePins = r.kernelLinks.privatePins || r.staged || r.recoveringGuards
 	if err := os.MkdirAll(pinPath, 0755); err != nil {
 		return fmt.Errorf("failed to prepare BPF pin directory %s: %w; verify bpffs is mounted read-write at %s and is writable by this process", pinPath, err, consts.BpfPinRoot)
 	}

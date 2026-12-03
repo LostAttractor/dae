@@ -30,6 +30,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestReloadKeepsPublishedPinPolicy(t *testing.T) {
+	root := t.TempDir()
+	r := &Runtime{current: &ControlPlane{}}
+	k := &r.kernelLinks
+	k.privatePins = true
+	if err := k.preparePins(root); err != nil {
+		t.Fatal(err)
+	}
+	// Interface callbacks can use the previous generation throughout preparation.
+	done := make(chan error, 1)
+	go func() { done <- k.pinHostTCXLink(nil, 1, hostTCXLanIngress) }()
+	if err := r.prepareKernelPinsAt(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHostTCXPinNames(t *testing.T) {
 	for _, role := range []hostTCXRole{hostTCXLanIngress, hostTCXLanEgress, hostTCXWanIngress, hostTCXWanEgress} {
 		index, actual, ok := parseHostTCXPinName(hostTCXPinName(27, role))
