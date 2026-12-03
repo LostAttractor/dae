@@ -80,6 +80,23 @@ func TestPoolContextFrame(t *testing.T) {
 	}
 }
 
+func TestDispatchSettlesEarlierPromise(t *testing.T) {
+	vm := acquire(t, testPool(t, 64<<20))
+	if err := vm.Eval(`
+		let finish, result;
+		new Promise(resolve => finish = resolve).then(value => result = value);
+		globalThis.__daeDispatch = (id, data) => finish(data);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Dispatch(1, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Eval(`if (result !== "done") throw Error("missing dispatch result")`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPoolPrewarmsWithoutRunningBootstrap(t *testing.T) {
 	// Kernel cgroup limits are page-rounded; the configured budget need not be.
 	p, err := NewPool(t.Context(), "", (64<<20)+1, 3, `throw Error("bootstrap must only be compiled during warmup")`)
