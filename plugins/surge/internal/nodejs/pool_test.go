@@ -526,8 +526,9 @@ func TestPoolRejectedPromisesReleaseContexts(t *testing.T) {
 			t.Fatal("rejected promises exhausted the persistent worker's heap")
 		}
 		previous = vm.worker
-		// These reasons exceed the entire heap when retained across calls.
-		if err := vm.Eval(`Promise.reject(new Array(100000).fill(42));`); err != nil {
+		// Retained reasons exceed the heap across calls. Keep each allocation
+		// out of V8's large-object space to test retention at the 16 MiB limit.
+		if err := vm.Eval(`Promise.reject(Array.from({length: 8}, () => new Array(12_500).fill(42)));`); err != nil {
 			t.Fatal(err)
 		}
 		vm.Close()
