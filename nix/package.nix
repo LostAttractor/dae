@@ -47,7 +47,7 @@ buildGo127Module (finalAttrs: {
       inherit (finalAttrs) pname src;
       pnpm = pnpm_12;
       fetcherVersion = 5;
-      hash = "sha256-TzCJU4qwZmAKfdeIL8wL8lBe4AbEji2e0mkovMWT1GU=";
+      hash = "sha256-BfW4jzBQuywqbamL1dRd4Wz6eNPieEMFxl30rUiMb3E=";
     }).overrideAttrs
       (old: {
         name = depsName "pnpm-deps" [
