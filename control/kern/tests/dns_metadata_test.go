@@ -160,7 +160,7 @@ func TestDNSImmutableMetadata(t *testing.T) {
 				}
 			}
 			// Saturation never wraps into a previous request's identity.
-			if err := obj.DnsCookieMap.Update(uint32(0), bpftestDnsCookie{Value: math.MaxInt64 - 1}, ebpf.UpdateAny); err != nil {
+			if err := obj.DnsCookieMap.Update(uint32(0), bpftestCookieSequence{Value: math.MaxInt64 - 1}, ebpf.UpdateAny); err != nil {
 				t.Fatal(err)
 			}
 			status, _, last, err := runBpfProgram(obj.LanIngressL2, packet, ctx)
@@ -171,7 +171,7 @@ func TestDNSImmutableMetadata(t *testing.T) {
 			if err != nil || status != 2 {
 				t.Fatalf("saturated counter accepted packet: status=%d err=%v", status, err)
 			}
-			var counter bpftestDnsCookie
+			var counter bpftestCookieSequence
 			if err := obj.DnsCookieMap.Lookup(uint32(0), &counter); err != nil || counter.Value != math.MaxInt64 {
 				t.Fatalf("counter wrapped: %+v err=%v", counter, err)
 			}

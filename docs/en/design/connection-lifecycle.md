@@ -31,7 +31,7 @@ Userspace `routingResult` embeds `routing_result` and keeps either the local sen
 
 ### Direct flow properties (`tcp_flow_map`)
 
-- `tcp_flow_map` is a bounded LRU of kernel-forwarded flow properties locked in by the SYN's routing decision. Its 32-byte `tcp_flow_state` stores device-policy version, mark, fallback token, SYN sequence number, and separate explicit-direct and traffic-observation fields.
+- `tcp_flow_map` is a bounded LRU of kernel-forwarded flow properties locked in by the SYN's routing decision. Its 64-byte `tcp_flow_state` stores device-policy version, mark, fallback token, SYN sequence number, and separate explicit-direct and traffic-observation fields.
 - Only a dae-routed SYN creates or replaces an entry (including unmarked direct flows, sparing later packets a socket lookup). A sender's RST forwards with the saved mark and deletes the entry.
 
 | Fallback token | Meaning |

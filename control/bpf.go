@@ -40,6 +40,8 @@ type BPFState struct {
 	*bpfObjects
 	*Runtime
 	routingGeneration          uint32
+	routeLogMu                 sync.Mutex
+	routeLogClosed             bool
 	routeLog                   *kernelEventStream
 	compiledRouting            bool
 	closeOnce                  sync.Once
@@ -50,10 +52,17 @@ type BPFState struct {
 func (b *BPFState) Close() error {
 	b.closeOnce.Do(func() {
 		b.clearRoutingRegistrations()
-		if b.routeLog != nil {
-			b.routeLog.stop(true)
+		b.routeLogMu.Lock()
+		b.routeLogClosed = true
+		rl := b.routeLog
+		b.routeLog = nil
+		b.routeLogMu.Unlock()
+		if rl != nil {
+			rl.stop(true)
 		}
+		b.routeLogMu.Lock()
 		b.closeErr = b.bpfObjects.Close()
+		b.routeLogMu.Unlock()
 	})
 	return b.closeErr
 }
@@ -140,8 +149,7 @@ func fullLoadBpfObjects(
 		return 0, err
 	}
 	constants := map[string]any{
-		"proxy_netns_id":      GetDaeNetns().ID(),
-		"route_debug_enabled": kernelRouteLogValue(kernelRouteLog),
+		"proxy_netns_id": GetDaeNetns().ID(),
 		"PARAM": bpfDaeParam{
 			ControlPlanePid:      kernelPID,
 			Dae0Ifindex:          uint32(GetDaeNetns().Dae0().Attrs().Index),

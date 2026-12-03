@@ -245,7 +245,7 @@ Override rule-scale and traffic-state capacities in `control/kern/tproxy.c` via 
 
 | Parameter | Default | Purpose |
 | --- | ---: | --- |
-| `MAX_MATCH_SET_LEN` | 1024 | Routing instruction capacity and domain bitmap width (multiple of 32, `32`–`65536`) |
+| `MAX_MATCH_SET_LEN` | 1024 | Routing instruction capacity and domain bitmap width (multiple of 32, `32`–`65536`). A 65536-bit build supports 65535 physical routing instructions because rule ID 65535 is reserved. |
 | `MAX_DOMAIN_ROUTING_NUM` | 65536 | Complete IP states resident in the kernel domain projection |
 | `MAX_DST_MAPPING_NUM` | 262144 | Native TCP routing properties in LRU `tcp_flow_map` |
 | `MAX_DST_MAPPING_NUM_UDP` | 131072 | UDP connection state in `udp_conn_state_map` |

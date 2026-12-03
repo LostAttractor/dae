@@ -41,6 +41,10 @@ type ControlPlane struct {
 
 	kernelReady            bool
 	kernelRouteLog         bool
+	observeMu              sync.Mutex
+	observeFlags           atomic.Uint32
+	observeRateLimit       atomic.Uint32
+	flowEventSink          atomic.Pointer[KernelFlowEventSink]
 	logNames               atomic.Pointer[routeLogNames]
 	routingGeneration      uint32
 	deviceRoutes           *deviceRoutes

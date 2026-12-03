@@ -207,6 +207,7 @@ func (r *Runtime) retainMaps(b *bpfObjects) error {
 		"exited_map":            b.ExitedMap,
 		"fallback_lease_map":    b.FallbackLeaseMap,
 		"fallback_sequence_map": b.FallbackSequenceMap,
+		"flow_id_seq":           b.FlowIdSeq,
 		"listen_socket_map":     b.ListenSocketMap, "redirect_track": b.RedirectTrack,
 		"routing_tuples_map":     b.RoutingTuplesMap,
 		"tcp_flow_map":           b.TcpFlowMap,
@@ -218,6 +219,10 @@ func (r *Runtime) retainMaps(b *bpfObjects) error {
 		"dns_handoff_map":         b.DnsHandoffMap,
 		"dns_reply_map":           b.DnsReplyMap,
 		"udp_inbound_pending_map": b.UdpInboundPendingMap,
+		"udp_pending_bytes_map":   b.UdpPendingBytesMap,
+		"udp_pending_guards":      b.UdpPendingGuards,
+		"inbound_tcp_pending_map": b.InboundTcpPendingMap,
+		"inbound_tcp_flow_map":    b.InboundTcpFlowMap,
 		"udp_routing_cache_map":   b.UdpRoutingCacheMap,
 	} {
 		owned, err := m.Clone()

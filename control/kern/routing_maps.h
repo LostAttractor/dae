@@ -32,14 +32,19 @@ struct {
 	__array(values, struct map_lpm_type);
 } lpm_array_map SEC(".maps");
 
-/* Keep the LPM key out of the inline rule walker and packet classifier frames. */
-static __noinline bool api_ingress_matches(__u32 slot, __u32 ifindex)
+static __always_inline bool api_ingress_matches_inline(__u32 slot, __u32 ifindex)
 {
 	struct map_lpm_type *table = bpf_map_lookup_elem(&lpm_array_map, &slot);
 	struct lpm_key key = { .trie_key.prefixlen = 128 };
 
 	key.data[3] = bpf_htonl(ifindex);
 	return ifindex && table && bpf_map_lookup_elem(table, &key);
+}
+
+/* Keep the LPM key out of the packet classifier frame. */
+static __noinline bool api_ingress_matches(__u32 slot, __u32 ifindex)
+{
+	return api_ingress_matches_inline(slot, ifindex);
 }
 
 /* One namespace for each predicate kind keeps IPv4, IPv6 and MAC disjoint. */
@@ -68,6 +73,34 @@ struct {
 	__uint(max_entries, 1);
 	__array(values, struct http_client_map);
 } http_clients_map SEC(".maps");
+
+/* One table holds the port mapping and the masks for candidate destinations. */
+struct inspect_config {
+	__u32 mask;
+	__u16 ports[INSPECT_MAX_PORTS]; /* host byte order */
+};
+
+_Static_assert(sizeof(struct inspect_config) == 36, "inspect config ABI size");
+
+struct inspect_key {
+	__be32 address[4];
+	__u32 config;
+};
+
+struct inspect_targets {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct inspect_key);
+	__type(value, struct inspect_config);
+	__uint(max_entries, MAX_DOMAIN_ROUTING_NUM + 1);
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__type(key, __u32);
+	__uint(max_entries, 1);
+	__array(values, struct inspect_targets);
+} inspect_targets_map SEC(".maps");
 
 struct port_range {
 	__u16 port_start;

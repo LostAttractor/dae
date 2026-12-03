@@ -14,6 +14,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 func TestRuntimeKernelGenerationIsolationAndLinkUpdate(t *testing.T) {
@@ -96,10 +97,25 @@ func TestRuntimeKernelGenerationIsolationAndLinkUpdate(t *testing.T) {
 		return cookie, handoff
 	}
 	cookie, snapshot := captureDNS(old)
+	inboundReply := tuplesKey(netip.MustParseAddrPort("192.0.2.1:45002"), netip.MustParseAddrPort("198.51.100.1:443"), unix.IPPROTO_TCP)
+	inbound := bpfInboundTcpFlowState{FlowId: 1<<63 | 1, StartNs: 1, UploadBytes: 128, DownloadBytes: 256}
+	if err := old.InboundTcpFlowMap.Put(inboundReply, inbound); err != nil {
+		t.Fatal(err)
+	}
 	for range 3 {
 		next := load()
 		if mapID(old.BridgeRxMap) != mapID(next.BridgeRxMap) {
 			t.Fatal("reload disconnected the classifiers from the bridge observer")
+		}
+		if mapID(old.InboundTcpPendingMap) != mapID(next.InboundTcpPendingMap) {
+			t.Fatal("reload lost pending inbound TCP handshakes")
+		}
+		if mapID(old.FlowIdSeq) != mapID(next.FlowIdSeq) {
+			t.Fatal("reload reset the kernel flow ID sequence")
+		}
+		var got bpfInboundTcpFlowState
+		if err := next.InboundTcpFlowMap.Lookup(inboundReply, &got); err != nil || got != inbound {
+			t.Fatalf("reload lost active inbound TCP state: %+v, err=%v", got, err)
 		}
 		plane := &ControlPlane{core: &controlPlaneCore{bpf: &BPFState{bpfObjects: old, Runtime: r}}}
 		source := netip.MustParseAddrPort("192.0.2.1:45000")

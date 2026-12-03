@@ -61,7 +61,7 @@ func (c *ControlPlane) PrepareKernel() error {
 	if err := c.core.publishOutboundConnectivity(); err != nil {
 		return err
 	}
-	c.startKernelRouteLog()
+	c.startKernelFlowEvents()
 	c.kernelReady = true
 	return nil
 }
@@ -123,6 +123,9 @@ func (c *ControlPlane) commitKernelState() error {
 	}
 	if err := c.routingMatcher.BuildKernspace(); err != nil {
 		return fmt.Errorf("publish routing: %w", err)
+	}
+	if err := c.publishObserveConfigLocked(); err != nil {
+		return err
 	}
 	// An exec successor reaches kernel preparation only after the old writer exits.
 	return c.restoreDomainRegistry()

@@ -16,6 +16,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/internal/kernel"
 	"golang.org/x/sys/unix"
 )
 
@@ -110,7 +111,7 @@ func TestRoutingTupleMapLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	var result bpfRoutingResult
-	if size := unsafe.Sizeof(result); size != 40 || spec.Maps["routing_tuples_map"].ValueSize != 64 || spec.Maps["tcp_flow_map"].ValueSize != 32 || unsafe.Sizeof(bpfTcpFlowState{}) != 32 {
+	if size := unsafe.Sizeof(result); size != 48 || spec.Maps["routing_tuples_map"].ValueSize != 72 || spec.Maps["tcp_flow_map"].ValueSize != 64 || unsafe.Sizeof(bpfTcpFlowState{}) != 64 {
 		t.Fatalf("routing layouts: result=%d handoff=%d flow=%d", size, spec.Maps["routing_tuples_map"].ValueSize, spec.Maps["tcp_flow_map"].ValueSize)
 	}
 	if spec.Maps["udp_routing_scratch_map"] != nil {
@@ -121,12 +122,34 @@ func TestRoutingTupleMapLayout(t *testing.T) {
 	}
 	cache := spec.Maps["udp_routing_cache_map"]
 	var value bpfUdpRoutingCacheValue
-	if cache.KeySize != uint32(unsafe.Sizeof(bpfUdpRoutingCacheKey{})) || cache.ValueSize != uint32(unsafe.Sizeof(value)) || unsafe.Offsetof(value.CachedUntil) != 40 || unsafe.Sizeof(value) != 72 || unsafe.Sizeof(value.Result) != 40 {
+	if cache.KeySize != uint32(unsafe.Sizeof(bpfUdpRoutingCacheKey{})) || cache.ValueSize != uint32(unsafe.Sizeof(value)) || unsafe.Offsetof(value.CachedUntil) != 48 || unsafe.Sizeof(value) != 80 || unsafe.Sizeof(value.Result) != 48 {
 		t.Fatalf("UDP cache layout: key=%d value=%d cached_until=%d", cache.KeySize, cache.ValueSize, unsafe.Offsetof(value.CachedUntil))
 	}
 	binding := spec.Maps["udp_bindings_map"]
 	if binding.KeySize != cache.KeySize || binding.ValueSize != 16 || unsafe.Sizeof(bpfUdpBinding{}) != 16 {
 		t.Fatalf("UDP binding layout: key=%d value=%d", binding.KeySize, binding.ValueSize)
+	}
+	if spec.Maps["udp_conn_state_map"].ValueSize != 72 || unsafe.Sizeof(bpfUdpConnState{}) != 72 {
+		t.Fatalf("UDP conn state layout: map=%d go=%d", spec.Maps["udp_conn_state_map"].ValueSize, unsafe.Sizeof(bpfUdpConnState{}))
+	}
+	inspect := spec.Maps["inspect_targets_map"].InnerMap
+	if inspect == nil || inspect.ValueSize != uint32(unsafe.Sizeof(bpfInspectConfig{})) || inspect.KeySize != uint32(unsafe.Sizeof(inspectTargetKey{})) {
+		t.Fatalf("inspect target map layout: %+v", inspect)
+	}
+	if unsafe.Sizeof(bpfKernelFlowEvent{}) != 160 || unsafe.Sizeof(KernelFlowEvent{}) != 160 {
+		t.Fatalf("kernel flow event layout: bpf=%d go=%d", unsafe.Sizeof(bpfKernelFlowEvent{}), unsafe.Sizeof(KernelFlowEvent{}))
+	}
+	if spec.Maps["inbound_tcp_flow_map"].ValueSize != 64 || unsafe.Sizeof(bpfInboundTcpFlowState{}) != 64 {
+		t.Fatalf("inbound TCP flow layout: map=%d go=%d", spec.Maps["inbound_tcp_flow_map"].ValueSize, unsafe.Sizeof(bpfInboundTcpFlowState{}))
+	}
+	if size := unsafe.Sizeof(bpfInboundTcpPending{}); size != 88 || spec.Maps["inbound_tcp_pending_map"].ValueSize != uint32(size) {
+		t.Fatalf("inbound TCP pending layout: map=%d go=%d", spec.Maps["inbound_tcp_pending_map"].ValueSize, size)
+	}
+	if size := unsafe.Sizeof(bpfInboundPendingMeta{}); size != 40 || spec.Maps["udp_inbound_pending_map"].ValueSize != uint32(size) {
+		t.Fatalf("inbound UDP pending layout: map=%d go=%d", spec.Maps["udp_inbound_pending_map"].ValueSize, size)
+	}
+	if spec.Maps["flow_event_budget"].MaxEntries != 2 {
+		t.Fatalf("flow_event_budget max_entries=%d, want 2", spec.Maps["flow_event_budget"].MaxEntries)
 	}
 	// Validate every member against compiled C BTF, including tail padding.
 	// Equal sizeof alone would miss reordered fields or generated padding bytes.
@@ -134,9 +157,16 @@ func TestRoutingTupleMapLayout(t *testing.T) {
 		"routing_result":          reflect.TypeFor[bpfRoutingResult](),
 		"routing_handoff":         reflect.TypeFor[bpfRoutingHandoff](),
 		"tcp_flow_state":          reflect.TypeFor[bpfTcpFlowState](),
+		"udp_conn_state":          reflect.TypeFor[bpfUdpConnState](),
 		"udp_routing_cache_value": reflect.TypeFor[bpfUdpRoutingCacheValue](),
 		"udp_routing_scratch":     reflect.TypeFor[bpfUdpRoutingScratch](),
 		"udp_binding":             reflect.TypeFor[bpfUdpBinding](),
+		"inspect_config":          reflect.TypeFor[bpfInspectConfig](),
+		"kernel_flow_event":       reflect.TypeFor[bpfKernelFlowEvent](),
+		"inbound_pending_meta":    reflect.TypeFor[bpfInboundPendingMeta](),
+		"inbound_tcp_flow_state":  reflect.TypeFor[bpfInboundTcpFlowState](),
+		"inbound_probe_key":       reflect.TypeFor[bpfInboundProbeKey](),
+		"inbound_probe_value":     reflect.TypeFor[bpfInboundProbeValue](),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var layout *btf.Struct
@@ -223,19 +253,22 @@ func TestTCPFlowMapLayoutsAreIncompatible(t *testing.T) {
 	}
 	current := spec.Maps["tcp_flow_map"]
 	current.MaxEntries, current.Pinning = 4, ebpf.PinNone
-	legacy := current.Copy()
-	legacy.ValueSize, legacy.Value = 24, nil
-	for _, layouts := range [][2]*ebpf.MapSpec{{legacy, current}, {current, legacy}} {
-		m, err := ebpf.NewMap(layouts[0])
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = layouts[1].Compatible(m)
-		m.Close()
-		if !errors.Is(err, ebpf.ErrMapIncompatible) {
-			t.Fatalf("%d-byte layout accepted a %d-byte map: %v", layouts[1].ValueSize, layouts[0].ValueSize, err)
+	for _, size := range []uint32{24, 32} {
+		legacy := current.Copy()
+		legacy.ValueSize, legacy.Value = size, nil
+		for _, layouts := range [][2]*ebpf.MapSpec{{legacy, current}, {current, legacy}} {
+			m, err := ebpf.NewMap(layouts[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = layouts[1].Compatible(m)
+			m.Close()
+			if !errors.Is(err, ebpf.ErrMapIncompatible) {
+				t.Fatalf("%d-byte layout accepted a %d-byte map: %v", layouts[1].ValueSize, layouts[0].ValueSize, err)
+			}
 		}
 	}
+
 }
 
 // Exercise the actual map metadata check, using pins isolated from dae state.
@@ -405,5 +438,45 @@ func TestSocketOwnerStorageIsReusedAcrossLoads(t *testing.T) {
 	entries, err := os.ReadDir(pinPath)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("pins after reload = %v, %v", entries, err)
+	}
+}
+
+func TestBPFProgramStackBudget(t *testing.T) {
+	check := func(t *testing.T, spec *ebpf.CollectionSpec) {
+		t.Helper()
+		reports, err := kernel.CheckCollectionStack(spec, kernel.MaxBPFStack)
+		for _, r := range reports {
+			t.Logf("%-26s calls=%d stack=%3d/%d  %s", r.Program, r.Calls, r.Combined, kernel.MaxBPFStack, r.FormatChain())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("embedded-tproxy", func(t *testing.T) {
+		spec, err := loadBpf()
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, spec)
+	})
+	t.Run("embedded-map-usage", func(t *testing.T) {
+		spec, err := loadBpfusage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, spec)
+	})
+	for _, obj := range []string{"bpf_bpfel.o", "bpf_bpfeb.o", "bpfusage_bpfel.o", "bpfusage_bpfeb.o"} {
+		if _, err := os.Stat(obj); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		t.Run(obj, func(t *testing.T) {
+			spec, err := ebpf.LoadCollectionSpec(obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, spec)
+		})
 	}
 }

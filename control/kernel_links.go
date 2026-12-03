@@ -11,6 +11,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/daeuniverse/dae/component/network"
 )
 
 // Attachments share Runtime's lifetime. Reload stops the old plane's
@@ -34,6 +35,107 @@ type kernelLinks struct {
 	bridgeObserver       io.Closer
 	bridgeObserverTried  bool
 	bridgeObserverWarned bool
+	bridgeFDB            *network.BridgeFDBTracker
+	bridgeFDBTried       bool
+	wanIfindexMap        *ebpf.Map
+}
+
+func (k *kernelLinks) ensureBridgeFDB(ifMgr *network.InterfaceManager) *network.BridgeFDBTracker {
+	if k == nil || ifMgr == nil {
+		return nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.bridgeFDB != nil || k.bridgeFDBTried {
+		return k.bridgeFDB
+	}
+	k.bridgeFDBTried = true
+	tracker, err := network.NewBridgeFDBTracker(ifMgr)
+	if err == nil {
+		k.bridgeFDB = tracker
+	}
+	return k.bridgeFDB
+}
+
+func (k *kernelLinks) attachedInterfaceRoles() (lan, wan map[uint32]struct{}) {
+	if k == nil {
+		return nil, nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	lan = make(map[uint32]struct{})
+	wan = make(map[uint32]struct{})
+	for _, owned := range k.hostTCXLinks {
+		if owned.linkIndex <= 0 {
+			continue
+		}
+		idx := uint32(owned.linkIndex)
+		switch owned.role {
+		case hostTCXLanIngress, hostTCXLanEgress:
+			lan[idx] = struct{}{}
+		case hostTCXWanIngress, hostTCXWanEgress:
+			wan[idx] = struct{}{}
+		}
+	}
+	return lan, wan
+}
+
+func (k *kernelLinks) putWanIfindexLocked(index int) {
+	if k.wanIfindexMap == nil || index <= 0 {
+		return
+	}
+	key := uint32(index)
+	val := uint8(1)
+	_ = k.wanIfindexMap.Put(&key, &val)
+}
+
+func (k *kernelLinks) delWanIfindexLocked(index int) {
+	if k.wanIfindexMap == nil || index <= 0 {
+		return
+	}
+	for _, owned := range k.hostTCXLinks {
+		if owned.linkIndex == index && owned.role == hostTCXWanIngress {
+			return
+		}
+	}
+	key := uint32(index)
+	_ = k.wanIfindexMap.Delete(&key)
+}
+
+func (k *kernelLinks) syncWanIfindexMapLocked() {
+	if k.wanIfindexMap == nil {
+		return
+	}
+	active := make(map[uint32]struct{})
+	for _, owned := range k.hostTCXLinks {
+		if owned.role == hostTCXWanIngress && owned.linkIndex > 0 {
+			key := uint32(owned.linkIndex)
+			active[key] = struct{}{}
+			val := uint8(1)
+			_ = k.wanIfindexMap.Put(&key, &val)
+		}
+	}
+	var (
+		key   uint32
+		val   uint8
+		stale []uint32
+	)
+	iter := k.wanIfindexMap.Iterate()
+	for iter.Next(&key, &val) {
+		if _, ok := active[key]; !ok {
+			stale = append(stale, key)
+		}
+	}
+	for _, s := range stale {
+		_ = k.wanIfindexMap.Delete(&s)
+	}
+}
+
+func (k *kernelLinks) setWanIfindexMap(m *ebpf.Map) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.wanIfindexMap = m
+	k.syncWanIfindexMapLocked()
 }
 
 func (k *kernelLinks) ownHostTCXLink(owned hostTCXLink) bool {
@@ -49,6 +151,9 @@ func (k *kernelLinks) ownHostTCXLink(owned hostTCXLink) bool {
 	}
 	owned.generation = k.generation
 	k.hostTCXLinks = append(k.hostTCXLinks, owned)
+	if owned.role == hostTCXWanIngress {
+		k.putWanIfindexLocked(owned.linkIndex)
+	}
 	return true
 }
 
@@ -90,6 +195,11 @@ func (k *kernelLinks) closeHostTCXLinks(index int, roles ...hostTCXRole) error {
 		}
 	}
 	k.hostTCXLinks = kept
+	for _, owned := range removed {
+		if owned.role == hostTCXWanIngress {
+			k.delWanIfindexLocked(owned.linkIndex)
+		}
+	}
 	k.mu.Unlock()
 	var err error
 	for i := len(removed) - 1; i >= 0; i-- {
@@ -172,6 +282,10 @@ func (k *kernelLinks) updatePrograms(old, next *bpfObjects) error {
 			owned.program = program
 		}
 	}
+	if next != nil {
+		k.wanIfindexMap = next.WanIfindexMap
+		k.syncWanIfindexMapLocked()
+	}
 	return nil
 }
 
@@ -204,6 +318,7 @@ func (k *kernelLinks) finishRebind() error {
 		}
 	}
 	k.hostTCXLinks = kept
+	k.syncWanIfindexMapLocked()
 	return err
 }
 
@@ -224,6 +339,10 @@ func (k *kernelLinks) Close(retainPins bool) error {
 	if k.bridgeObserver != nil {
 		err = errors.Join(err, k.bridgeObserver.Close())
 		k.bridgeObserver = nil
+	}
+	if k.bridgeFDB != nil {
+		err = errors.Join(err, k.bridgeFDB.Close())
+		k.bridgeFDB = nil
 	}
 	if k.exitLink != nil {
 		err = errors.Join(err, k.exitLink.Close())

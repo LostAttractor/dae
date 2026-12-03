@@ -379,18 +379,10 @@ int test_save_udp_route(struct __sk_buff *skb)
 SEC("tc/benchmark/parser")
 int test_parser_benchmark(struct __sk_buff *skb)
 {
-	struct ethhdr ethh;
-	struct l3_hdr l3h;
-	struct l4_hdr l4h;
-	__u8 l4proto;
-	__u32 offset = 0;
-	__u32 packet_end;
-	enum fragment_state fragment_state;
-	int ret;
+	struct parsed_pkt pkt;
+	int ret = parse_transport_pkt(skb, ETH_HLEN, &pkt);
 
-	ret = parse_transport(skb, ETH_HLEN, &ethh, &l3h, &l4h,
-			      &l4proto, &offset, &packet_end, &fragment_state);
-	if (fragment_state == FRAGMENT_NONFIRST)
+	if (pkt.fragment_state == FRAGMENT_NONFIRST)
 		return 0;
 	return ret;
 }
@@ -1396,19 +1388,15 @@ int testcheck_ipv6_invalid_version_nonfirst_fragment(struct __sk_buff *skb)
 
 static __always_inline int test_utp_classification(struct __sk_buff *skb)
 {
-	struct ethhdr ethh;
-	struct l3_hdr l3h;
-	struct l4_hdr l4h;
-	__u8 l4proto;
-	__u32 offset = 0;
-	__u32 packet_end;
-	enum fragment_state fragment_state;
-
-	if (parse_transport(skb, ETH_HLEN, &ethh, &l3h, &l4h, &l4proto,
-			    &offset, &packet_end, &fragment_state) ||
-	    l4proto != IPPROTO_UDP)
+	struct ingress_scratch *scratch = bpf_map_lookup_elem(&ingress_scratch_map, &zero_key);
+	if (!scratch)
 		return TC_ACT_SHOT;
-	return is_utp(skb, &l4h.udph, offset, packet_end);
+	struct parsed_pkt *pkt = scratch_pkt(scratch);
+	if (parse_transport_pkt(skb, ETH_HLEN, pkt) || pkt->l4proto != IPPROTO_UDP)
+		return TC_ACT_SHOT;
+	get_tuples(skb, &scratch->tuples, &pkt->l3h, &pkt->l4h, pkt->l4proto);
+	fill_route_params(skb, scratch, NULL, false);
+	return !!(scratch->params.l4proto_type & L4ProtoType_uTP);
 }
 
 SEC("tc/pktgen/utp_extension_outside_datagram")
@@ -2928,7 +2916,8 @@ int test_route_connectivity_snapshot(struct __sk_buff *skb)
 
 	set_outbound_connectivity_dead_userspace(dead);
 	set_outbound_connectivity(alive);
-	if (route_apply(&state, &params, skip | ((__u32)dead << ROUTE_ACTION_OUTBOUND_SHIFT), 0) != ROUTE_CONTINUE ||
+	if (route_apply(&state, &params, skip | ((__u32)dead << ROUTE_ACTION_OUTBOUND_SHIFT),
+			0, ROUTE_RULE_NONE) != ROUTE_CONTINUE ||
 	    !state.skipped_noalive || state.offline != was_offline)
 		return TC_ACT_SHOT;
 
@@ -2937,7 +2926,9 @@ int test_route_connectivity_snapshot(struct __sk_buff *skb)
 	 */
 	if (bpf_map_update_elem(&exited_map, &zero_key, &next, BPF_ANY))
 		return TC_ACT_SHOT;
-	enum route_step_result result = route_apply(&state, &params, skip | ((__u32)alive << ROUTE_ACTION_OUTBOUND_SHIFT), 0);
+	enum route_step_result result = route_apply(
+		&state, &params, skip | ((__u32)alive << ROUTE_ACTION_OUTBOUND_SHIFT),
+		0, ROUTE_RULE_NONE);
 
 	if (result != (was_offline ? ROUTE_CONTINUE : ROUTE_STOP) ||
 	    state.offline != was_offline || route_connectivity_offline() == state.offline)
@@ -3702,7 +3693,7 @@ int testsetup_tcp_unowned_packets_pass(struct __sk_buff *skb)
 	    tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x42 ||
 	    bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
-	if (save_tcp_flow(&key, &result, 0, &tcp, 0) ||
+	if (save_tcp_flow(&key, &result, 0, &tcp, 0, 0, 0, 0, 0) ||
 	    tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55)
 		goto out;
 	/* A changed device policy ends the flow through the listener. */
@@ -3719,7 +3710,7 @@ int testsetup_tcp_unowned_packets_pass(struct __sk_buff *skb)
 		goto out;
 	/* Only routed SYNs change properties: a SYN-ACK follows the tuple's flow. */
 	tcp.syn = 1;
-	if (save_tcp_flow(&key, &result, 0, &tcp, 0) ||
+	if (save_tcp_flow(&key, &result, 0, &tcp, 0, 0, 0, 0, 0) ||
 	    tcp_packet_action(skb, &key, &tcp, 4, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55 ||
 	    !bpf_map_lookup_elem(&tcp_flow_map, &key))
 		goto out;
@@ -3757,7 +3748,7 @@ int testsetup_tcp_new_syn_replaces_flow(struct __sk_buff *skb)
 
 	if (!gate)
 		return ret;
-	if (save_tcp_flow(&key, &result, 0, &tcp, 0) ||
+	if (save_tcp_flow(&key, &result, 0, &tcp, 0, 0, 0, 0, 0) ||
 	    tcp_packet_action(skb, &key, &tcp, 0, 0) != TCP_PACKET_NATIVE || skb->mark != 0x55)
 		goto out;
 	tcp.seq = bpf_htonl(22);
@@ -3963,4 +3954,299 @@ int test_guard_udp_timers(struct __sk_buff *skb)
 	value->cached_until = 1;
 	bpf_spin_unlock(&value->lock);
 	return bpf_timer_start(&value->timer, 100000000, 0) ? TCX_DROP : TCX_NEXT;
+}
+
+SEC("tc/pktgen/inbound_syn_no_listener_probe")
+int testpktgen_inbound_syn_no_listener_probe(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(203, 0, 113, 55), IPV4(198, 51, 100, 10), 44001, 2222);
+}
+
+SEC("tc/setup/inbound_syn_no_listener_probe")
+int testsetup_inbound_syn_no_listener_probe(struct __sk_buff *skb)
+{
+	__u32 prev_flags = observe_flags;
+	__u8 online = DAEMON_ONLINE;
+	int ret = TCX_DROP;
+
+	observe_flags = OBSERVE_FLOW_EVENTS;
+	bpf_map_update_elem(&exited_map, &zero_key, &online, BPF_ANY);
+
+	struct inbound_probe_key pkey = {
+		.ifindex = skb->ifindex,
+		.l4proto = IPPROTO_TCP,
+		.reason = INBOUND_PROBE_NO_LOCAL_LISTENER,
+	};
+	bpf_map_delete_elem(&inbound_probe_stats, &pkey);
+
+	if (tproxy_wan_ingress_l2(skb) != TCX_NEXT)
+		goto out;
+
+	struct tuples_key rev = {
+		.l4proto = IPPROTO_TCP,
+		.sport = bpf_htons(2222),
+		.dport = bpf_htons(44001),
+	};
+	rev.sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+	rev.sip.u6_addr32[3] = bpf_htonl(IPV4(198, 51, 100, 10));
+	rev.dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+	rev.dip.u6_addr32[3] = bpf_htonl(IPV4(203, 0, 113, 55));
+
+	if (bpf_map_lookup_elem(&inbound_tcp_pending_map, &rev) ||
+	    bpf_map_lookup_elem(&inbound_tcp_flow_map, &rev))
+		goto out;
+
+	struct inbound_probe_value *pval = bpf_map_lookup_elem(&inbound_probe_stats, &pkey);
+
+	if (!pval || pval->packets != 1 || !pval->bytes)
+		goto out;
+	ret = TCX_NEXT;
+out:
+	bpf_map_delete_elem(&inbound_probe_stats, &pkey);
+	observe_flags = prev_flags;
+	return ret;
+}
+
+SEC("tc/check/inbound_syn_no_listener_probe")
+int testcheck_inbound_syn_no_listener_probe(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_NEXT);
+}
+
+SEC("tc/pktgen/inbound_dnat_tcp_handshake")
+int testpktgen_inbound_dnat_tcp_handshake(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192, 168, 1, 50), IPV4(203, 0, 113, 56), 8443, 44002);
+}
+
+static __noinline int make_inbound_test_tcp_packet(struct __sk_buff *skb, bool reply, __u8 flags,
+						  __u32 seq, __u32 ack_seq)
+{
+	__u32 server = IPV4(192, 168, 1, 50);
+	__u32 client = IPV4(203, 0, 113, 56);
+	__u32 src = reply ? server : client;
+	__u32 dst = reply ? client : server;
+	__u16 sport = reply ? 8443 : 44002;
+	__u16 dport = reply ? 44002 : 8443;
+	__be32 seqs[] = { bpf_htonl(seq), bpf_htonl(ack_seq) };
+	int ret = flags & 0x08 ?
+		set_ipv4_tcp_fragment(skb, src, dst, sport, dport, 0) :
+		set_ipv4_tcp(skb, src, dst, sport, dport);
+
+	return ret ||
+		bpf_skb_store_bytes(skb, ETH_HLEN + IP4_HLEN + 4, seqs, sizeof(seqs), 0) ||
+		bpf_skb_store_bytes(skb, ETH_HLEN + IP4_HLEN + 13, &flags, 1, 0);
+}
+
+static __always_inline int inbound_test_tcp_packet(struct __sk_buff *skb, bool reply, __u8 flags,
+						    __u32 seq, __u32 ack_seq)
+{
+	if (make_inbound_test_tcp_packet(skb, reply, flags, seq, ack_seq))
+		return TCX_DROP;
+	return reply ? lan_ingress_l2(skb) : lan_egress_l2(skb);
+}
+
+static __noinline int seed_inbound_tcp_pending(struct __sk_buff *skb, const struct tuples_key *reply_key,
+					       __u32 wan_if, __u32 seq)
+{
+	struct inbound_tcp_pending pending = {
+		.meta = {
+			.seen_sec = udp_conn_now(),
+			.wan_ifindex = wan_if,
+			.lan_ifindex = skb->ifindex,
+			.flags = FLOW_EVENT_FLAG_DNAT,
+			.nat_dport = bpf_htons(443),
+		},
+		.syn_seq = seq,
+		.syn_end_seq = seq + 1,
+	};
+
+	pending.meta.nat_daddr[10] = 0xff;
+	pending.meta.nat_daddr[11] = 0xff;
+	__be32 vip = bpf_htonl(IPV4(198, 51, 100, 10));
+
+	__builtin_memcpy(pending.meta.nat_daddr + 12, &vip, sizeof(vip));
+	return bpf_map_update_elem(&inbound_tcp_pending_map, reply_key, &pending, BPF_ANY);
+}
+
+SEC("tc/setup/inbound_dnat_tcp_handshake")
+int testsetup_inbound_dnat_tcp_handshake(struct __sk_buff *skb)
+{
+	__u32 prev_flags = observe_flags;
+	__u8 online = DAEMON_ONLINE;
+	__u32 wan_if = 99;
+	int ret = TCX_DROP;
+
+	observe_flags = OBSERVE_FLOW_EVENTS;
+	observe_flow_since_ns = 0;
+	bpf_map_update_elem(&exited_map, &zero_key, &online, BPF_ANY);
+
+	struct tuples_key reply_key = {
+		.l4proto = IPPROTO_TCP,
+		.sport = bpf_htons(8443),
+		.dport = bpf_htons(44002),
+	};
+
+	reply_key.sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+	reply_key.sip.u6_addr32[3] = bpf_htonl(IPV4(192, 168, 1, 50));
+	reply_key.dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+	reply_key.dip.u6_addr32[3] = bpf_htonl(IPV4(203, 0, 113, 56));
+
+	if (seed_inbound_tcp_pending(skb, &reply_key, wan_if, 1000))
+		goto out;
+
+	/* SYN-ACK, its retransmission and an unrelated ACK leave the flow pending. */
+	if (inbound_test_tcp_packet(skb, true, 0x12, 2000, 1001) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, true, 0x12, 2000, 1001) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, false, 0x10, 1001, 2000) != TCX_NEXT ||
+	    bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key))
+		goto out;
+
+	if (inbound_test_tcp_packet(skb, false, 0x10, 1001, 2001) != TCX_NEXT)
+		goto out;
+	struct inbound_tcp_flow_state *inb = bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key);
+
+	if (!inb || !inb->flow_id || inb->ingress_ifindex != wan_if ||
+	    inb->egress_ifindex != skb->ifindex ||
+	    inb->nat_dport != bpf_htons(443) ||
+	    (inb->flags & (FLOW_EVENT_FLAG_INBOUND | FLOW_EVENT_FLAG_DNAT)) !=
+	    (FLOW_EVENT_FLAG_INBOUND | FLOW_EVENT_FLAG_DNAT))
+		goto out;
+	__u64 first_id = inb->flow_id;
+
+	/* Repeated ACKs keep the flow ID. Both FINs close the first flow. */
+	if (inbound_test_tcp_packet(skb, false, 0x10, 1001, 2001) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, false, 0x11, 1001, 2001) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, true, 0x11, 2001, 1002) != TCX_NEXT)
+		goto out;
+	inb = bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key);
+	if (!inb || inb->flow_id != first_id || !(inb->start_ns & TCP_FLOW_CLOSE_EMITTED))
+		goto out;
+
+	if (seed_inbound_tcp_pending(skb, &reply_key, wan_if, 3000) ||
+	    inbound_test_tcp_packet(skb, true, 0x12, 4000, 3001) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, false, 0x10, 3001, 4001) != TCX_NEXT)
+		goto out;
+	inb = bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key);
+	if (!inb || inb->flow_id == first_id || (inb->start_ns & TCP_FLOW_CLOSE_EMITTED))
+		goto out;
+
+	if (inbound_test_tcp_packet(skb, true, 0x18, 4001, 3001) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, false, 0x18, 3001, 4005) != TCX_NEXT)
+		goto out;
+	inb = bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key);
+	if (!inb || inb->upload_bytes != 4 || inb->download_bytes != 4)
+		goto out;
+
+	/* Inbound bytes belong only to the Observe session that admitted the flow. */
+	observe_flow_since_ns = (inb->start_ns & TCP_FLOW_START_NS_MASK) + 1;
+	if (inbound_test_tcp_packet(skb, true, 0x18, 4005, 3005) != TCX_NEXT ||
+	    inbound_test_tcp_packet(skb, false, 0x18, 3005, 4009) != TCX_NEXT)
+		goto out;
+	struct direct_traffic *traffic = bpf_map_lookup_elem(&direct_traffic_map, &zero_key);
+
+	inb = bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key);
+	if (!traffic || traffic->upload_bytes || traffic->download_bytes ||
+	    !inb || inb->upload_bytes != 4 || inb->download_bytes != 4)
+		goto out;
+
+	if (inbound_test_tcp_packet(skb, true, 0x04, 4009, 0) != TCX_NEXT ||
+	    bpf_map_lookup_elem(&inbound_tcp_flow_map, &reply_key))
+		goto out;
+	ret = TCX_NEXT;
+out:
+	bpf_map_delete_elem(&inbound_tcp_pending_map, &reply_key);
+	bpf_map_delete_elem(&inbound_tcp_flow_map, &reply_key);
+	observe_flags = prev_flags;
+	return ret;
+}
+
+SEC("tc/check/inbound_dnat_tcp_handshake")
+int testcheck_inbound_dnat_tcp_handshake(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_NEXT);
+}
+
+SEC("tc/pktgen/inbound_outbound_budget_isolation")
+int testpktgen_inbound_outbound_budget_isolation(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192, 168, 1, 51), IPV4(198, 51, 100, 11), 50001, 443);
+}
+
+SEC("tc/setup/inbound_outbound_budget_isolation")
+int testsetup_inbound_outbound_budget_isolation(struct __sk_buff *skb)
+{
+	__u32 prev_flags = observe_flags;
+	__u32 prev_limit = observe_rate_limit;
+	__u32 out_slot = FLOW_BUDGET_OUTBOUND;
+	__u32 in_slot = FLOW_BUDGET_INBOUND;
+	__u64 now = bpf_ktime_get_ns();
+	__u64 sec = now / NSEC_PER_SEC;
+	int ret = TCX_DROP;
+
+	observe_flags = OBSERVE_FLOW_EVENTS;
+	observe_rate_limit = 0;
+
+	struct flow_event_window *out_win = bpf_map_lookup_elem(&flow_event_budget, &out_slot);
+	struct flow_event_window *in_win = bpf_map_lookup_elem(&flow_event_budget, &in_slot);
+
+	if (!out_win || !in_win)
+		goto out;
+	out_win->second = sec;
+	out_win->attempts = 0;
+	in_win->second = sec;
+	in_win->attempts = 256;
+
+	/* Exhausting inbound budget must never block outbound flow admission. */
+	if (flow_event_admit_slot(now, FLOW_BUDGET_INBOUND))
+		goto out;
+	if (!flow_event_admit_slot(now, FLOW_BUDGET_OUTBOUND))
+		goto out;
+	ret = TCX_NEXT;
+out:
+	if (out_win)
+		out_win->attempts = 0;
+	if (in_win)
+		in_win->attempts = 0;
+	observe_flags = prev_flags;
+	observe_rate_limit = prev_limit;
+	return ret;
+}
+
+SEC("tc/check/inbound_outbound_budget_isolation")
+int testcheck_inbound_outbound_budget_isolation(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_NEXT);
+}
+
+SEC("tc/pktgen/wan_egress_fib_lookup")
+int testpktgen_wan_egress_fib_lookup(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192, 168, 1, 52), IPV4(198, 51, 100, 12), 50002, 443);
+}
+
+SEC("tc/setup/wan_egress_fib_lookup")
+int testsetup_wan_egress_fib_lookup(struct __sk_buff *skb)
+{
+	struct route_params params = {
+		.ifindex = skb->ifindex,
+		.l4proto_type = L4ProtoType_TCP,
+		.ipversion_type = IpVersionType_4,
+		.sport = bpf_htons(50002),
+		.dport = bpf_htons(443),
+	};
+	params.saddr[3] = bpf_htonl(IPV4(192, 168, 1, 52));
+	params.daddr[3] = bpf_htonl(IPV4(198, 51, 100, 12));
+
+	__u32 unmark_if = lookup_wan_egress_ifindex(skb, &params, 0);
+	__u32 mark_if = lookup_wan_egress_ifindex(skb, &params, 37);
+
+	/* Both calls must verify cleanly and return a valid non-negative ifindex (0 if unrouted). */
+	return (unmark_if <= 0x7fffffffU && mark_if <= 0x7fffffffU) ? TCX_NEXT : TCX_DROP;
+}
+
+SEC("tc/check/wan_egress_fib_lookup")
+int testcheck_wan_egress_fib_lookup(struct __sk_buff *skb)
+{
+	return check_status_code(skb, TCX_NEXT);
 }

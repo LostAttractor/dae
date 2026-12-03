@@ -73,8 +73,7 @@ func (c *ControlPlane) CheckProductionBPF(ctx context.Context) error {
 	}
 	var objects bpfObjects
 	if err := loadBpfObjectsWithConstants(&objects, nil, map[string]any{
-		"proxy_netns_id":      int32(-1),
-		"route_debug_enabled": kernelRouteLogValue(c.kernelRouteLog),
+		"proxy_netns_id": int32(-1),
 		"PARAM": bpfDaeParam{
 			ControlPlanePid:      1,
 			Dae0Ifindex:          1,

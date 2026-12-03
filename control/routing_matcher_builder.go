@@ -74,8 +74,9 @@ func (b *RoutingMatcherBuilder) validate() error {
 	// The kernel routing_map is a fixed-size ARRAY and both the eBPF program
 	// and the userspace matcher index match sets by position; overflowing it
 	// must be a configuration error, not a runtime panic.
-	if b.routing.end > consts.MaxMatchSetLen {
-		return fmt.Errorf("too many routing match sets: %v > %v (MaxMatchSetLen); please reduce routing rules (e.g. merge domains into a routing.dls file)", b.routing.end, consts.MaxMatchSetLen)
+	const physicalLimit = min(consts.MaxMatchSetLen, int(RouteRuleNone))
+	if b.routing.end > physicalLimit {
+		return fmt.Errorf("too many routing match sets: %v > %v; please reduce routing rules (e.g. merge domains into a routing.dls file)", b.routing.end, physicalLimit)
 	}
 	if len(b.rules)-b.routing.end > consts.MaxMatchSetLen*2 {
 		return fmt.Errorf("too many destination match sets: %d", len(b.rules)-b.routing.end)

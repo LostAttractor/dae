@@ -54,13 +54,14 @@ _Static_assert(sizeof(struct utp_header) == 20, "uTP wire header size");
  *   otherwise only legacy ext_bits (type 2, len 8) chained to 0 with offset == datagram_end.
  */
 static __noinline bool
-is_utp(const struct __sk_buff *skb, const struct udphdr *udph, __u32 offset,
-       __u32 packet_end)
+is_utp(const struct __sk_buff *skb, const struct parsed_pkt *pkt)
 {
-	if (udph->dest == bpf_htons(53) || udph->source == bpf_htons(53))
+	if (pkt->l4h.udph.dest == bpf_htons(53) ||
+	    pkt->l4h.udph.source == bpf_htons(53))
 		return false;
 
-	__u32 udp_len = bpf_ntohs(udph->len);
+	__u32 offset = pkt->offset;
+	__u32 udp_len = bpf_ntohs(pkt->l4h.udph.len);
 
 	if (udp_len < sizeof(struct udphdr) + sizeof(struct utp_header))
 		return false;
@@ -68,7 +69,7 @@ is_utp(const struct __sk_buff *skb, const struct udphdr *udph, __u32 offset,
 
 	if (payload_len > UTP_SYN_MAX_LEN)
 		return false;
-	if (offset > packet_end || packet_end - offset < payload_len)
+	if (offset > pkt->packet_end || pkt->packet_end - offset < payload_len)
 		return false;
 	__u32 datagram_end = offset + payload_len;
 	struct utp_header header;
