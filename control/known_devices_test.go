@@ -4,6 +4,8 @@ package control
 
 import (
 	"context"
+	"errors"
+	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -11,8 +13,10 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/api"
+	apiclient "github.com/daeuniverse/dae/api/client"
 	"github.com/daeuniverse/dae/component/settings"
 	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/internal/testutil"
 	"github.com/daeuniverse/dae/pkg/dnscache"
 	"github.com/vishvananda/netlink"
 )
@@ -299,6 +303,52 @@ func TestControlPlaneKnownDevicesMergesObserveHubAndSortsDeterministically(t *te
 	}
 	if laptop.LastSeen.IsZero() {
 		t.Fatalf("closed-flow device should preserve last_seen: %+v", laptop)
+	}
+}
+
+func TestKnownDevicesHTTPIntegration(t *testing.T) {
+	c := diagnosticPlane(t, "client(work) -> block", "")
+	mac := "02:00:00:00:00:10"
+	server := httptest.NewTLSServer(c.apiHandlerWithPolicy(config.API{UserKey: "user-secret", AdminKey: "admin-secret", AllowLANAnonymous: true}, "test", testClientIngress, nil, nil))
+	defer server.Close()
+
+	admin, err := apiclient.New(apiclient.Options{RootCAs: testutil.TLSRoots(server), Endpoint: server.URL, APIKey: "admin-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	user, err := apiclient.New(apiclient.Options{RootCAs: testutil.TLSRoots(server), Endpoint: server.URL, APIKey: "user-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.Close()
+	guest, err := apiclient.New(apiclient.Options{RootCAs: testutil.TLSRoots(server), Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guest.Close()
+
+	if _, err := admin.SetClientMember(t.Context(), "work", mac, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := guest.KnownDevices(t.Context()); err == nil {
+		t.Fatal("guest accessed GET /api/devices")
+	} else if e, ok := errors.AsType[*apiclient.Error](err); !ok || e.StatusCode != 401 {
+		t.Fatalf("guest error = %v, want 401", err)
+	}
+	if _, err := user.KnownDevices(t.Context()); err == nil {
+		t.Fatal("user accessed GET /api/devices")
+	} else if e, ok := errors.AsType[*apiclient.Error](err); !ok || e.StatusCode != 403 {
+		t.Fatalf("user error = %v, want 403", err)
+	}
+
+	devices, err := admin.KnownDevices(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices.Devices) != 1 || devices.Devices[0].MAC != mac || !slices.Equal(devices.Devices[0].ClientSets, []string{"work"}) {
+		t.Fatalf("admin KnownDevices = %+v", devices)
 	}
 }
 
