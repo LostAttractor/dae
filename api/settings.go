@@ -80,3 +80,15 @@ type Session struct {
 	Role      string    `json:"role"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
+
+type SessionContext struct {
+	AuthMode          string          `json:"auth_mode"`
+	AdminEnabled      bool            `json:"admin_enabled"`
+	Features          SessionFeatures `json:"features"`
+	ObserveCacheScope string          `json:"observe_cache_scope,omitempty"`
+}
+
+// SessionFeatures lists optional APIs available to the caller.
+type SessionFeatures struct {
+	Moon bool `json:"moon"`
+}

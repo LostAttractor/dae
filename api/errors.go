@@ -15,4 +15,5 @@ var (
 	ErrOperationsBusy    = errors.New("operation queue is full, a resource refresh is pending, or process replacement is in progress")
 	ErrOperationsClosed  = errors.New("daemon is stopping")
 	ErrOperationInvalid  = errors.New("invalid operation kind or abort option")
+	ErrInvalidWindow     = errors.New("invalid traffic window")
 )
