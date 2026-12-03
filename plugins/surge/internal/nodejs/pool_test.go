@@ -519,19 +519,37 @@ func TestPoolHeapFailureRecovery(t *testing.T) {
 
 func TestPoolRejectedPromisesReleaseContexts(t *testing.T) {
 	p := testPool(t, 16<<20)
-	var previous *worker
-	for range 64 {
-		vm := acquire(t, p)
-		if previous != nil && vm.worker != previous {
-			t.Fatal("rejected promises exhausted the persistent worker's heap")
-		}
-		previous = vm.worker
-		// Retained reasons exceed the heap across calls. Keep each allocation
-		// out of V8's large-object space to test retention at the 16 MiB limit.
-		if err := vm.Eval(`Promise.reject(Array.from({length: 8}, () => new Array(12_500).fill(42)));`); err != nil {
-			t.Fatal(err)
-		}
-		vm.Close()
+	dir := t.TempDir()
+	if err := os.Symlink(p.path, filepath.Join(dir, "node")); err != nil {
+		t.Fatal(err)
+	}
+	p.path = filepath.Join(dir, "probe")
+	// queryObjects runs a full GC. A marker in this host-only WeakMap
+	// survives exactly as long as its script context is reachable.
+	if err := os.WriteFile(p.path, []byte(`#!/bin/sh
+exec "${0%/*}/node" --import='data:text/javascript,
+import vm from "node:vm";
+import {queryObjects} from "node:v8";
+class ContextMarker {}
+const markers = new WeakMap();
+const createContext = vm.createContext;
+vm.createContext = (...args) => {
+  if (queryObjects(ContextMarker) !== 0) throw Error("previous script context is still reachable");
+  const context = createContext(...args);
+  markers.set(context, new ContextMarker());
+  return context;
+};' "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	vm := acquire(t, p)
+	if err := vm.Eval(`Promise.reject({})`); err != nil {
+		t.Fatal(err)
+	}
+	previous := vm.worker
+	vm.Close()
+	if next := acquire(t, p); next.worker != previous {
+		t.Fatal("rejected promise replaced the worker")
 	}
 }
 
