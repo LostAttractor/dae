@@ -151,6 +151,8 @@ docker pull ghcr.io/lostattractor/dae:next
 
 镜像包含 dae，不含配置文件和 Geo 数据。请从宿主机挂载 `/etc/dae/config.dae`、持久化状态目录 `/var/lib/dae`（存放托管 CA、运行时设置与缓存）以及所需 Geo 数据。详情见[容器构建文档（英文）](../en/user-guide/build-by-yourself.md#docker)。
 
+发布构建按摘要固定基础镜像和 BuildKit，并从 Debian 镜像对应的签名快照安装 Clang。Dependabot 配置合入默认分支后，在分叉仓库的设置中启用版本更新，即可按周检查镜像更新。更新 PR 会用 LLVM 15–23 编译 dae，并构建四个发布架构。CI 对 amd64 做两次冷构建，比较可运行镜像摘要。发布索引另含每次构建的来源证明。
+
 也可以使用 Docker Compose 构建并启动：
 
 ```shell

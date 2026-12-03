@@ -165,7 +165,11 @@ scripts/check-static.sh dae
 
 ### Docker
 
-The Dockerfile builds static musl binaries in an Ubuntu/Clang 23 stage and copies only the daemon into the final Alpine image. `.dockerignore` lists the build inputs sent to the builder, including the versioned `plugins.cfg.example`. Local deployment settings, dotenv files, and previous Web output stay outside the build context. Pass `--build-arg VERSION=...` to set the embedded version.
+The Dockerfile builds a static musl daemon with Clang 23 and copies it into Alpine. The Go, Node.js, Debian and Alpine images are pinned by digest. The Debian builder installs LLVM from the signed package snapshot used for its own root filesystem. Dependabot checks the image pins and the BuildKit pin weekly. On a fork, enable Dependabot version updates in the repository settings after the configuration reaches the default branch. Update PRs compile the daemon with LLVM 15–23 and build the four release platforms. CI builds amd64 twice from a cold cache and compares the runnable manifest digests.
+
+To reproduce a published platform manifest, check out the release commit with its submodules. Use the BuildKit image in `.github/buildkit/Dockerfile`, an amd64 Linux builder, and the same target platform, embedded `VERSION` and OCI source, revision and version labels as the release workflow. Pass the commit's Unix timestamp (`git show -s --format=%ct HEAD`) as `SOURCE_DATE_EPOCH` and enable `rewrite-timestamp=true` with OCI media types on export. The published index also carries per-build provenance.
+
+`.dockerignore` lists the compiler inputs, including `plugins.cfg.example`, and excludes local deployment settings, dotenv files and previous Web output.
 
 Default entrypoint command is `dae run -c /etc/dae/config.dae`. Mount your config, persistent state directory `/var/lib/dae` (for managed CA, runtime settings, and caches), and optional Geo data from the host:
 

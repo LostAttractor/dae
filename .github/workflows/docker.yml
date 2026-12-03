@@ -1,7 +1,12 @@
-name: Publish container image
+name: Container image
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Run the pull request checks without publishing
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       tag:
@@ -13,10 +18,12 @@ on:
   push:
     branches:
       - next
-    paths:
+    paths: &image-inputs
       - "**/*.go"
       - "**/*.c"
       - "**/*.h"
+      - "**/*.s"
+      - "**/*.S"
       - "third_party/**"
       - "web/**"
       - "plugins.cfg.*"
@@ -30,7 +37,6 @@ on:
       - ".gitmodules"
       - "Dockerfile"
       - ".dockerignore"
-      - "scripts/setup-llvm.sh"
       - "scripts/setup-musl.sh"
       - "scripts/setup-mips64-softfloat.sh"
       - "scripts/musl-cross.sha256"
@@ -39,7 +45,11 @@ on:
       - "scripts/tests/test_container_publish.py"
       - "Makefile"
       - ".github/workflows/docker.yml"
+      - ".github/dependabot.yml"
+      - ".github/buildkit/Dockerfile"
       - "kern/headers"
+  pull_request:
+    paths: *image-inputs
   release:
     types: [ published ]
 
@@ -47,8 +57,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ghcr-${{ inputs.tag || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: ghcr-${{ inputs.verify_only && 'verify-' || '' }}${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -58,25 +68,29 @@ jobs:
       image: ${{ steps.prep.outputs.IMAGE }}
       commit: ${{ steps.prep.outputs.COMMIT }}
       version: ${{ steps.prep.outputs.VERSION }}
+      epoch: ${{ steps.prep.outputs.EPOCH }}
+      buildkit-image: ${{ steps.prep.outputs.BUILDKIT_IMAGE }}
       tags: ${{ steps.prep.outputs.TAGS }}
       matrix: ${{ steps.prep.outputs.MATRIX }}
     steps:
-      - name: Checkout codebase
+      - name: Checkout publication tools and source history
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || github.workflow_sha }}
+          persist-credentials: false
       - name: Test image publication
         run: python3 scripts/tests/test_container_publish.py
       - name: Prepare
         id: prep
         env:
           REF: ${{ github.ref }}
+          SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
           IS_PRERELEASE: ${{ inputs.prerelease || github.event.release.prerelease || false }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          commit=$(git rev-parse HEAD)
+          commit=$(git rev-parse --verify "$SOURCE_REF^{commit}")
           tags=("$image:sha-${commit:0:12}")
           if [[ -n "$RELEASE_TAG" ]]; then
             if [[ "$RELEASE_TAG" != v* ]]; then
@@ -92,7 +106,7 @@ jobs:
             tag=${REF#refs/tags/v}
             version=${REF#refs/tags/}
           else
-            date=$(git log -1 --format=%cd --date=format:%Y%m%d)
+            date=$(git show -s --format=%cd --date=format:%Y%m%d "$commit")
             version="unstable-${date}.${commit:0:12}"
             tag="sha-${commit:0:12}"
             if [[ "$REF" == refs/heads/next ]]; then
@@ -106,38 +120,100 @@ jobs:
           if [[ "$tag" != "sha-${commit:0:12}" ]]; then
             tags+=("$image:$tag")
           fi
+          pin=.github/buildkit/Dockerfile
+          pin_revision=$commit
+          # Tags predating the builder pin use the publication workflow's toolchain.
+          if [[ -n "$RELEASE_TAG" && "$GITHUB_EVENT_NAME" != pull_request && -z $(git rev-list -1 "$commit" -- "$pin") ]]; then
+            pin_revision=HEAD
+          fi
+          buildkit_image=$(git show "$pin_revision:$pin" | awk '$1 == "FROM" {print $2}')
+          [[ "$buildkit_image" =~ ^(docker\.io/)?moby/buildkit:[a-zA-Z0-9_.-]+@sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Expected a digest-pinned moby/buildkit image" >&2
+            exit 1
+          }
           matrix=$(jq -cn '
             {include: ["linux/amd64", "linux/arm64", "linux/arm/v7", "linux/386"]
               | map({platform: ., id: gsub("/"; "-")})}
           ')
           {
             echo "IMAGE=$image"
+            echo "BUILDKIT_IMAGE=$buildkit_image"
             echo "VERSION=$version"
             echo "COMMIT=$commit"
+            echo "EPOCH=$(git show -s --format=%ct "$commit")"
             echo "MATRIX=$matrix"
             echo 'TAGS<<EOF'
             printf '%s\n' "${tags[@]}"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Verify image (${{ matrix.platform }})
+    if: github.event_name == 'pull_request' || inputs.verify_only
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy: &platform-strategy
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - &checkout-source
+        name: Checkout resolved source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - &setup-buildx
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        with:
+          driver-opts: image=${{ needs.prepare.outputs.buildkit-image }}
+      - name: Build the runtime image
+        id: first
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with: &verify-inputs
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: &image-args |
+            VERSION=${{ needs.prepare.outputs.version }}
+            SOURCE_DATE_EPOCH=${{ needs.prepare.outputs.epoch }}
+          labels: &image-labels |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.commit }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          no-cache: true
+          # Run-specific attestations are kept on published images.
+          provenance: false
+          outputs: type=oci,dest=${{ runner.temp }}/dae.tar,rewrite-timestamp=true
+      - name: Release first-build cache on the ephemeral runner
+        if: matrix.platform == 'linux/amd64'
+        run: docker buildx prune --all --force
+      - name: Rebuild the amd64 image without layer cache
+        if: matrix.platform == 'linux/amd64'
+        id: second
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with: *verify-inputs
+      - name: Compare rebuilt manifest digests
+        if: matrix.platform == 'linux/amd64'
+        env:
+          FIRST: ${{ steps.first.outputs.digest }}
+          SECOND: ${{ steps.second.outputs.digest }}
+        run: |
+          echo "First build: $FIRST, rebuild: $SECOND"
+          [[ "$FIRST" =~ ^sha256:[0-9a-f]{64}$ && "$FIRST" == "$SECOND" ]]
+
   build:
+    if: github.event_name != 'pull_request' && !inputs.verify_only
     name: Build image (${{ matrix.platform }})
     needs: prepare
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    strategy: *platform-strategy
     steps:
-      - name: Checkout resolved source
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          submodules: recursive
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - *checkout-source
+      - *setup-buildx
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -154,12 +230,9 @@ jobs:
           file: Dockerfile
           pull: true
           platforms: ${{ matrix.platform }}
-          build-args: VERSION=${{ needs.prepare.outputs.version }}
-          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ needs.prepare.outputs.commit }}
-            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          build-args: *image-args
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true,oci-mediatypes=true
+          labels: *image-labels
           cache-from: type=gha,scope=container-${{ matrix.id }}
           cache-to: type=gha,scope=container-${{ matrix.id }},mode=max
       - name: Record image digest
@@ -187,18 +260,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Checkout resolved source
+      - name: Checkout publication tools
         uses: actions/checkout@v5
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
       - name: Download image digests
         uses: actions/download-artifact@v7
         with:
           pattern: image-digest-*
           merge-multiple: true
           path: ${{ runner.temp }}/digests
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - *setup-buildx
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
