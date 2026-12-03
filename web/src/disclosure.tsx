@@ -38,10 +38,10 @@ export function Disclosure({ title, meta, className = "", name, nested = false, 
           <CaretDownIcon aria-hidden size={12} weight="bold" className="block size-3 origin-center transition-transform duration-100 ease-out [[data-panel-open]_&]:rotate-180" />
         </span>
       </Collapsible.Trigger>
-      : <Collapsible.Trigger nativeButton={false} render={<div ref={triggerRef} />} className="disclosure-trigger flex min-h-10 w-full cursor-pointer items-center justify-between gap-3 rounded-md py-2 text-left text-base font-medium text-kumo-default select-text outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
-        <span className="disclosure-title min-w-0">{title}</span>
-        <span className="flex shrink-0 items-center gap-2 text-kumo-subtle">
-          {meta != null && <span className="count text-sm font-normal tabular-nums">{meta}</span>}
+      : <Collapsible.Trigger nativeButton={false} render={<div ref={triggerRef} />} className="disclosure-trigger flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-md py-2 text-left text-base font-medium text-kumo-default select-text outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
+        <span className="disclosure-title shrink-0 break-normal">{title}</span>
+        <span className="flex min-w-0 items-center justify-end gap-2 text-kumo-subtle">
+          {meta != null && <span className="count truncate text-right text-sm font-normal tabular-nums">{meta}</span>}
           <CaretDownIcon aria-hidden size={14} weight="bold" className="block shrink-0 transition-transform duration-100 ease-out [[data-panel-open]_&]:rotate-180" />
         </span>
       </Collapsible.Trigger>}

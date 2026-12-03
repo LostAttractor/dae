@@ -225,32 +225,72 @@ test("SSE parser handles split UTF-8 chunks, CRLF, comments, multi-line data, id
   const frames: Array<{ id?: string; event?: string; data: string; retry?: number }> = [];
   const parser = createSSEParser(frame => frames.push(frame));
 
-  parser.feed(": keepalive\r\n\r\n");
-  parser.feed("id: 42\r\nevent: flow\r\nretry: 1500\r\ndata: {\"seq\":42,");
-  parser.feed("\"type\":\"heartbeat\"}\r\n\r\n");
-  parser.feed("data: line1\ndata: line2\n\n");
-  parser.feed("id: 43\ndata: trailing");
-  parser.flush();
+  const feed = (text: string) => parser.feed(new TextEncoder().encode(text));
+  feed(": keepalive\r\n\r\n");
+  feed("id: 42\r\nevent: flow\r\nretry: 1500\r\ndata: {\"seq\":42,");
+  feed("\"type\":\"heartbeat\"}\r\n\r\n");
+  feed("data: line1\ndata: line2\n\n");
+  feed("id: 43\ndata: trailing");
 
-  assert.equal(frames.length, 3);
+  assert.equal(frames.length, 2);
   assert.deepEqual(frames[0], { id: "42", event: "flow", retry: 1500, data: '{"seq":42,"type":"heartbeat"}' });
   assert.deepEqual(frames[1], { data: "line1\nline2" });
-  assert.deepEqual(frames[2], { id: "43", data: "trailing" });
+});
+
+test("clearing cold history removes unparsed rows and preserves Overview snapshots", () => {
+  const p = "dae.observe.v1/";
+  const backing = new Map([
+    [p + "flow/a", "broken flow"], [p + "dns/b", "broken dns"],
+    [p + "stats/overview/1m", JSON.stringify({ observed_at: "2026-11-21T05:00:00Z" })],
+  ]);
+  const reads: string[] = [];
+  const storage: Storage = {
+    get length() { return backing.size; }, key: i => [...backing.keys()][i] ?? null,
+    getItem(key) { reads.push(key); return backing.get(key) ?? null; },
+    setItem: (key, value) => backing.set(key, value), removeItem: key => backing.delete(key), clear: () => backing.clear(),
+  };
+  const history = new ObserveHistory(storage);
+  history.clearObserve();
+  assert.deepEqual(reads, [p + "cleared-through"]);
+  assert.deepEqual([...backing.keys()].sort(), [p + "cleared-through", p + "stats/overview/1m"]);
+  assert.equal(history.get("stats", "overview/1m")?.observed_at, "2026-11-21T05:00:00Z");
+  history.clear();
+  assert.equal(backing.size, 0);
 });
 
 test("SSE parser joins a fragmented snapshot line and consumes a split CRLF once", () => {
   const frames: string[] = [];
   const parser = createSSEParser(frame => frames.push(frame.data));
   const chunk = "a".repeat(256);
-  parser.feed("data: ");
-  for (let i = 0; i < 4096; i++) parser.feed(chunk);
-  parser.feed("\r");
-  parser.feed("");
-  parser.feed("\ndata: done\r");
-  parser.feed("\n\r");
-  parser.feed("\ndata: next\r\r");
-  parser.flush();
+  const feed = (text: string) => parser.feed(new TextEncoder().encode(text));
+  feed("data: ");
+  for (let i = 0; i < 4096; i++) feed(chunk);
+  feed("\r");
+  feed("");
+  feed("\ndata: done\r");
+  feed("\n\r");
+  feed("\ndata: next\r\r");
   assert.deepEqual(frames, [chunk.repeat(4096) + "\ndone", "next"]);
+});
+
+test("SSE bounds fragmented lines and multiline payloads by wire bytes", () => {
+  const frames: string[] = [];
+  const parser = createSSEParser(frame => frames.push(frame.data));
+  const encoder = new TextEncoder();
+  for (const byte of encoder.encode("\ufeffdata: ☀️\r\n\r\n")) parser.feed(Uint8Array.of(byte));
+  assert.deepEqual(frames, ["☀️"]);
+
+  const segment = encoder.encode("é".repeat(512 * 1024));
+  for (let i = 0; i < 16; i++) parser.feed(segment);
+  assert.throws(() => parser.feed(Uint8Array.of(97)), /exceeds 16 MiB/);
+
+  const multiline = createSSEParser(() => assert.fail("oversized frame was delivered"));
+  const prefix = encoder.encode("data: ");
+  const line = encoder.encode("data: " + "a".repeat(1024 * 1024 - 1) + "\n");
+  for (let i = 0; i < 16; i++) multiline.feed(line);
+  multiline.feed(prefix);
+  multiline.feed(Uint8Array.of(97));
+  assert.throws(() => multiline.feed(Uint8Array.of(10)), /exceeds 16 MiB/);
 });
 
 test("ObserveStreamClient streams POST SSE with X-Dae-API, Last-Event-ID, and fatal-error stop", async () => {
@@ -274,7 +314,7 @@ test("ObserveStreamClient streams POST SSE with X-Dae-API, Last-Event-ID, and fa
             timestamp: "2026-11-21T05:00:00Z",
             flow: makeFlow({ id: "f-11", flow_id: "11" }),
           };
-          controller.enqueue(encoder.encode(`id: 11\ndata: ${JSON.stringify(ev)}\n\n`));
+          controller.enqueue(encoder.encode(`id: 11\ndata: ${JSON.stringify(ev)}\n\nid: 12\ndata: ${JSON.stringify(ev)}\n`));
           controller.close();
         },
       });
@@ -2083,7 +2123,11 @@ test("tab storage coalesces counters, excludes sensitive L7 fields and preserves
   assert.ok(history.get("flow", flow.id), "a scoped removal cannot erase raw observations");
   history.flush();
   const hydrated = new ObserveHistory(storage);
+  assert.equal(hydrated.hasUnread("flow"), true);
+  assert.equal(hydrated.hasUnread("l7"), true);
   assert.equal(hydrated.get("flow", flow.id)?.download_bytes, 222);
+  hydrated.flush();
+  assert.equal(hydrated.hasUnread("l7"), true, "reading or flushing flows leaves cold L7 rows untouched");
   assert.equal(hydrated.get("l7", exchange.id)?.path, "/path");
   assert.equal(hydrated.get("l7", exchange.id)?.url, "https://example.com/path");
   const waiting = Promise.withResolvers<void>();

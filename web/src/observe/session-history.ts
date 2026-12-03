@@ -1,11 +1,10 @@
+import { activeHistoryScope, PREFIX, SCOPE_KEY, storageKeys } from "./history-scope.ts";
 import { readSamples, rememberCounters, type CounterSample } from "./flow-samples.ts";
 import { normalizeDeviceIdentity } from "./filter.ts";
 import { compareObserveTimes } from "./observe-time.ts";
 import { isActiveFlow, lastSeenFlow } from "./types.ts";
 import type { DNSQueryRecord, FlowRecord, L7Exchange, ObserveStatsResponse, ObserveStreamEvent, StreamStatus, TopologyResponse } from "./types.ts";
 
-const PREFIX = "dae.observe.v1/";
-const SCOPE_KEY = PREFIX + "scope";
 const CLEAR_KEY = PREFIX + "cleared-through";
 type RecordGroups = {
   flow: FlowRecord;
@@ -72,15 +71,6 @@ function persistedExchange(row: L7Exchange): L7Exchange {
       original_outbound: upstream.original_outbound, outbound: upstream.outbound, policy: upstream.policy,
       reused: upstream.reused, target: upstream.target && urlWithoutQuery(upstream.target) },
   };
-}
-
-function storageKeys(storage: Storage) {
-  const keys: string[] = [];
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    if (key?.startsWith(PREFIX)) keys.push(key);
-  }
-  return keys;
 }
 
 /** One authorized tab. Only typed stream summaries and aggregate snapshots enter this cache. */
@@ -417,30 +407,12 @@ export class ObserveHistory {
   }
 }
 
-let current: ObserveHistory | undefined;
-let identity: string | null | undefined;
-let tabStorage: Storage | undefined;
 export function currentObserveHistory() {
-  if (identity && !current) {
-    try { current = new ObserveHistory(tabStorage); }
-    catch { current = new ObserveHistory(); }
+  const scope = activeHistoryScope();
+  if (!scope) return;
+  if (!scope.history) {
+    try { scope.history = new ObserveHistory(scope.storage); }
+    catch { scope.history = new ObserveHistory(); }
   }
-  return current;
-}
-export function flushObserveHistory() { current?.flush(); }
-export function setObserveIdentity(next: string | null, persistent: boolean, allowRestore = true) {
-  if (identity === next) return false;
-  current?.close();
-  current = undefined;
-  identity = next;
-  tabStorage = undefined;
-  try {
-    const storage = globalThis.sessionStorage;
-    if (!allowRestore || !persistent || !next || storage.getItem(SCOPE_KEY) !== next) {
-      for (const key of storageKeys(storage)) storage.removeItem(key);
-      if (persistent && next) storage.setItem(SCOPE_KEY, next);
-    }
-    if (persistent && next) tabStorage = storage;
-  } catch { /* Storage can be unavailable in private browsing. */ }
-  return true;
+  return scope.history;
 }

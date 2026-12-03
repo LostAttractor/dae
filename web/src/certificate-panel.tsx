@@ -38,7 +38,7 @@ export function CertificateDownload() {
 }
 
 export function CertificatePanel({ children }: { children: ReactNode }) {
-  const [roomy] = useState(() => matchMedia("(min-width: 768px) and (min-height: 600px)"));
+  const [roomy] = useState(() => matchMedia("(min-width: 768px) and (min-height: 600px) and (not (pointer: coarse))"));
   const [open, setOpen] = useState(roomy.matches);
   const manuallyToggled = useRef(false);
   useEffect(() => {

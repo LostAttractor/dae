@@ -1,24 +1,21 @@
-import type { FormEvent } from "react";
-import type { APIRequest, DeviceActions, DeviceState, ClientSetState, ClientImpactResponse, ManagedDevice, CertificateMetadata } from "./types.ts";
-import { formValue } from "./dom.ts";
-
-interface ClientActions extends DeviceActions { onCompare: (set: ClientSetState) => void }
-import { Badge } from "@cloudflare/kumo/components/badge";
+import type { APIRequest, DeviceActions, DeviceState, ClientSetState, ClientImpactResponse } from "./types.ts";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
 import { Empty } from "@cloudflare/kumo/components/empty";
-import { Input } from "@cloudflare/kumo/components/input";
-import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { CaretDownIcon } from "@phosphor-icons/react";
-import { createRef, useEffect, useImperativeHandle, useLayoutEffect, useState, type Ref } from "react";
-import { errorMessage } from "./api.ts";
+import { createRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { createPortal } from "react-dom";
+import { DeviceConfigEditor, type DeviceConfigEditorHandle } from "./device-config-editor.tsx";
+import { KnownDevicePicker, type DeviceSelection } from "./known-device-picker.tsx";
+import { findKnownDeviceByMAC, normalizeMAC, refreshKnownDevices, useKnownDevices } from "./known-devices.ts";
 import { createView } from "./react-view.ts";
 import { StatusBanner } from "./notice.tsx";
-import { type MITMChoice, MITMChoiceRow, mitmChoice } from "./mitm.tsx";
-import { cardTitle, groupLabel, nested } from "./ui.ts";
+import { nested } from "./ui.ts";
 import { useRequest } from "./use-request.ts";
 import { TraceSteps } from "./trace.tsx";
+
+interface ClientActions extends DeviceActions { onCompare: (set: ClientSetState) => void }
 
 const note = "text-sm text-kumo-subtle";
 
@@ -65,6 +62,7 @@ function ClientSetRow({ set, contextKey, actions, allowed }: { set: ClientSetSta
     {/* The label extends the switch's touch target to 48 by 44 pixels. */}
     <label className={`client-toggle flex h-11 w-12 cursor-pointer items-center ${allowed ? "justify-center" : "justify-end"}`}><Switch aria-label={label} checked={set.joined} onCheckedChange={() => actions.run(async () => {
       actions.update(await actions.request<DeviceState>(`/api/device/sets/${encodeURIComponent(set.name)}`, set.joined ? "DELETE" : "PUT"));
+      if (allowed) void refreshKnownDevices(actions.request);
     }, `${label} turned ${set.joined ? "off" : "on"} for this device.`)} /></label>
     {allowed && <Collapsible.Root className="set-details contents" open={open} onOpenChange={setOpen}>
       <Collapsible.Trigger className="disclosure-trigger col-start-4 grid size-9 place-items-center rounded-lg text-kumo-subtle hover:bg-kumo-tint">
@@ -90,147 +88,155 @@ function ClientSets({ device, generation, actions, allowed }: { device: DeviceSt
   </>;
 }
 
+interface UnavailableNotice {
+  text: string;
+  tone: "error" | "warning";
+}
+
+interface ClientSetsHandle {
+  refresh: () => Promise<void>;
+}
+
+function OverviewDeviceSets({
+  device,
+  unavailable,
+  generation,
+  actions,
+  allowed,
+  ref,
+}: {
+  device: DeviceState | null;
+  unavailable: UnavailableNotice | null;
+  generation: number;
+  actions: ClientActions;
+  allowed: boolean;
+  ref: Ref<ClientSetsHandle>;
+}) {
+  const { devices: knownDevices } = useKnownDevices(allowed, actions.request);
+  const [selectedMac, setSelectedMac] = useState<string | null>(null);
+  const [selectionNonce, setSelectionNonce] = useState(0);
+  const editorRef = useRef<DeviceConfigEditorHandle>(null);
+
+  useImperativeHandle(ref, () => ({
+    async refresh() {
+      if (!allowed) return;
+      await editorRef.current?.refresh();
+    },
+  }));
+
+  useLayoutEffect(() => {
+    if (!allowed) setSelectedMac(null);
+  }, [allowed]);
+
+  const selfMac = normalizeMAC(device?.mac);
+  const effectiveMac = allowed && selectedMac !== selfMac ? selectedMac : null;
+  const managingOtherDevice = effectiveMac !== null;
+  const needsSelection = allowed && !device && unavailable !== null && !managingOtherDevice;
+  const hideSelfSection = managingOtherDevice || needsSelection;
+
+  useLayoutEffect(() => {
+    const selfContainer = document.getElementById("overview-self-device");
+    if (selfContainer) selfContainer.hidden = hideSelfSection;
+    return () => {
+      const container = document.getElementById("overview-self-device");
+      if (container) container.hidden = false;
+    };
+  }, [hideSelfSection]);
+
+  const pickerTarget = typeof document !== "undefined" ? document.getElementById("overview-device-picker") : null;
+  const managedTarget = typeof document !== "undefined" ? document.getElementById("overview-managed-device") : null;
+
+  function handleSelect(selection: DeviceSelection) {
+    if (selection.kind === "self" || selection.mac === selfMac) {
+      setSelectedMac(null);
+      return;
+    }
+    setSelectedMac(selection.mac);
+    setSelectionNonce(n => n + 1);
+  }
+
+  return <>
+    {device ? (
+      <ClientSets
+        key={`${device.mac}/${device.source_ip}/${allowed}`}
+        device={device}
+        generation={generation}
+        actions={actions}
+        allowed={allowed}
+      />
+    ) : unavailable ? (
+      <StatusBanner tone={unavailable.tone} title={unavailable.text} />
+    ) : null}
+
+    {allowed && pickerTarget && createPortal(
+      <KnownDevicePicker
+        id="overview-device-picker-trigger"
+        enabled={allowed}
+        request={actions.request}
+        allowSelf={Boolean(device)}
+        selfDevice={device ? { mac: device.mac, source_ip: device.source_ip } : null}
+        selectedSelf={Boolean(device && effectiveMac === null)}
+        selectedMac={effectiveMac}
+        placeholder="Select device…"
+        compact
+        align="end"
+        onSelect={handleSelect}
+      />,
+      pickerTarget,
+    )}
+
+    {allowed && managedTarget && createPortal(
+      managingOtherDevice && effectiveMac ? (
+        <DeviceConfigEditor
+          ref={editorRef}
+          key={effectiveMac}
+          mac={effectiveMac}
+          knownDevice={findKnownDeviceByMAC(knownDevices, effectiveMac)}
+          request={actions.request}
+          reloadKey={generation * 10000 + selectionNonce}
+          idPrefix="overview-managed"
+          layout="stacked"
+          borderedTop={false}
+        />
+      ) : needsSelection ? (
+        <p className="py-2 text-sm text-kumo-subtle" role="status">
+          Select a known device above to view and edit its routing rules and HTTPS modules.
+        </p>
+      ) : null,
+      managedTarget,
+    )}
+  </>;
+}
+
 export function createClientSets(container: HTMLElement, actions: ClientActions) {
-  const render = createView(container);
-  let allowed = false, device: DeviceState | null = null, generation = 0;
-  const update = () => { if (device) render(<ClientSets key={`${device.mac}/${device.source_ip}/${allowed}`} device={device} generation={generation} actions={actions} allowed={allowed} />); };
+  let render: ReturnType<typeof createView> | undefined;
+  let allowed = false;
+  let device: DeviceState | null = null;
+  let unavailable: UnavailableNotice | null = null;
+  let generation = 0;
+  const handleRef = createRef<ClientSetsHandle>();
+  const update = () => {
+    render?.(
+      <OverviewDeviceSets
+        ref={handleRef}
+        device={device}
+        unavailable={unavailable}
+        generation={generation}
+        actions={actions}
+        allowed={allowed}
+      />,
+    );
+  };
   return {
+    mount() {
+      if (render) return;
+      render = createView(container);
+      update();
+    },
     setAccess: (next: boolean) => { if (allowed !== next) { allowed = next; update(); } },
     setGeneration: (next: number) => { if (generation !== next) { generation = next; update(); } },
-    show: (next: DeviceState) => { device = next; update(); },
-    unavailable: (text: string, tone: "error" | "warning" = "error") => { device = null; render(<StatusBanner tone={tone} title={text} />); },
-  };
-}
-
-// After a lookup, another device's settings use the same rows and controls as this
-// device's: a switch per routing rule and the HTTPS module choice. Its router default
-// depends on the source IP the device connects from, which this page cannot see.
-interface ManagedActions { refresh: () => Promise<void> }
-
-function ManagedClients({ allowed, request, ref }: { allowed: boolean; request: APIRequest; ref: Ref<ManagedActions> }) {
-  const lookup = useRequest<ManagedDevice>();
-  // Keep the previous settings only while loading; failed reads must not leave stale controls usable.
-  const [device, setDevice] = useState<ManagedDevice | null>(null);
-  useLayoutEffect(() => {
-    if (!allowed) { lookup.reset(); setDevice(null); }
-  }, [allowed, lookup.reset]);
-  useEffect(() => { if (lookup.value) setDevice(lookup.value); }, [lookup.value]);
-  useImperativeHandle(ref, () => ({ async refresh() {
-    if (!allowed) return;
-    if (lookup.pending) throw new Error("A device action is still in progress. Refresh again after it finishes.");
-    if (!device) return;
-    const error = await load(device.mac);
-    if (error) throw new Error(error);
-  } }));
-
-  async function load(mac: string, change?: (base: string) => Promise<ManagedDevice | null>, focusTarget = document.activeElement) {
-    const operation = lookup.start(focusTarget);
-    let saved = false;
-    try {
-      const base = `/api/devices/${encodeURIComponent(mac)}`;
-      const result = change ? await change(base) : null;
-      saved = Boolean(change);
-      if (operation.current()) operation.resolve(result ?? await request<ManagedDevice>(base));
-    } catch (error) {
-      if (!operation.current()) return;
-      setDevice(null);
-      const message = saved ? `Changes were saved, but the updated settings could not be loaded. Show settings again. ${errorMessage(error)}` : errorMessage(error);
-      operation.reject(message);
-      return message;
-    }
-  }
-  function show(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!allowed || lookup.pending) return;
-    setDevice(null);
-    load(formValue(new FormData(event.currentTarget), "mac").trim());
-  }
-  function toggle(set: ClientSetState, id: string) {
-    if (!device || lookup.pending) return;
-    load(device.mac, async () => {
-      await request(`/api/clients/${encodeURIComponent(set.name)}/members/${encodeURIComponent(device.mac)}`, set.joined ? "DELETE" : "PUT");
-      return null;
-    }, document.getElementById(id));
-  }
-  function choose(next: MITMChoice) {
-    if (!device?.mitm_available || lookup.pending || next === mitmChoice(device.mitm_override)) return;
-    load(device.mac, async (base) => {
-      const certificate = await request<CertificateMetadata>("/api/certificate");
-      return request<ManagedDevice>(`${base}/mitm`, next === "default" ? "DELETE" : "PUT", next === "default" ? undefined : { enabled: next === "on" }, { "X-Dae-MITM": certificate.fingerprint });
-    }, document.getElementById("managed-mitm-choice"));
-  }
-
-  const enabledCount = device ? device.sets.filter(set => set.joined).length : 0;
-  const mitmSummary = !device ? ""
-    : !device.mitm_available ? "HTTPS modules unavailable"
-    : device.mitm_override === null ? "HTTPS: Router default"
-    : device.mitm_override ? "HTTPS: On" : "HTTPS: Off";
-
-  return <LayerCard id="managed-clients" render={<section aria-labelledby="managed-clients-title" />} className="setting-section" hidden={!allowed}>
-    <LayerCard.Secondary className="setting-heading"><h2 id="managed-clients-title" className={cardTitle}>Device Settings</h2></LayerCard.Secondary>
-    <LayerCard.Primary className="gap-0 p-4 md:p-5">
-      <form id="managed-client-form" onSubmit={show} onInput={event => {
-        if (event.target instanceof HTMLInputElement && event.target.name === "mac") { lookup.reset(); setDevice(null); }
-      }}>
-        <fieldset className="managed-device-lookup flex max-w-xl min-w-0 flex-wrap items-end gap-2" disabled={!allowed || lookup.pending}>
-          <legend className="sr-only">Device</legend>
-          <div className="managed-client-fields min-w-0 flex-[1_1_16rem]">
-            <Input id="managed-client-mac" name="mac" label="Device MAC" placeholder="02:00:00:00:00:10" autoCapitalize="none" spellCheck={false} required className="w-full" />
-          </div>
-          <Button type="submit" variant="primary" value="show">Show settings</Button>
-        </fieldset>
-        {!device && !lookup.pending && !lookup.error && <p className={`mt-2 ${note}`}>Enter a LAN device’s MAC address to view and edit its routing rules and HTTPS module setting.</p>}
-      </form>
-      <div id="managed-client-result" className="empty:hidden" aria-live="polite" aria-busy={lookup.pending}>
-        {lookup.pending && !device && <p className="mt-5">Loading device settings…</p>}
-        {lookup.error && <StatusBanner tone="error" title="Device settings unavailable" description={lookup.error} />}
-        {device && <fieldset className="managed-device-settings min-w-0" disabled={lookup.pending}>
-          <legend className="sr-only">Settings for {device.mac}</legend>
-          <div className="managed-device-header mt-5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-kumo-hairline pt-5">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className={groupLabel}>Device</span>
-              <code className="font-mono text-sm font-medium text-kumo-default">{device.mac}</code>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="secondary">{enabledCount} of {device.sets.length} rules on</Badge>
-              <Badge variant={device.mitm_available && device.mitm_override === true ? "success" : "secondary"}>{mitmSummary}</Badge>
-            </div>
-          </div>
-          <div className={`managed-device-sections mt-5 border-t border-kumo-hairline pt-5 ${device.mitm_available ? "grid gap-y-2 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] lg:gap-8" : "max-w-2xl"}`}>
-            <section className="min-w-0" aria-labelledby="managed-routing-title">
-              <h3 id="managed-routing-title" className={groupLabel}>Routing Rules</h3>
-              {device.sets.length ? <div className="managed-sets mt-1.5">{device.sets.map((set, index) => {
-                const label = set.description || set.name, id = `managed-set-${index}`;
-                return <div key={set.name} className="managed-set grid grid-cols-[minmax(0,1fr)_max-content_max-content] items-center gap-x-3 border-t border-kumo-hairline py-1 first:border-t-0" data-name={set.name}>
-                  <strong className="min-w-0 font-medium">{label}</strong>
-                  <span className={`managed-set-state w-[3ch] text-center text-sm ${set.joined ? "text-kumo-default" : "text-kumo-subtle"}`} aria-hidden="true">{set.joined ? "On" : "Off"}</span>
-                  <label className="flex h-11 w-12 cursor-pointer items-center justify-end"><Switch id={id} aria-label={label} checked={set.joined} onCheckedChange={() => toggle(set, id)} /></label>
-                </div>;
-              })}</div> : <Empty size="sm" title="No routing options" />}
-            </section>
-            {/* The routing rows' 44px touch targets already leave space below the last row on narrow screens. */}
-            {device.mitm_available ? <section className="min-w-0 border-t border-kumo-hairline pt-5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-8" aria-labelledby="managed-https-title">
-              <h3 id="managed-https-title" className={groupLabel}>HTTPS Modules</h3>
-              <StatusBanner tone="warning" title="Install and trust the CA certificate on that device first"
-                description="Otherwise its HTTPS connections fail while HTTPS modules are on." />
-              <div className="mt-3"><MITMChoiceRow id="managed-mitm-choice" value={mitmChoice(device.mitm_override)} defaultLabel="Router default" onChange={choose} /></div>
-              <p className="mt-2 text-sm text-kumo-subtle">Its router default depends on the source IP the device connects from.</p>
-            </section> : <p className={`mt-2 border-t border-kumo-hairline pt-4 ${note}`}>HTTPS modules are not enabled on this router.</p>}
-          </div>
-        </fieldset>}
-      </div>
-    </LayerCard.Primary>
-  </LayerCard>;
-}
-
-export function createManagedClients(container: HTMLElement, request: APIRequest) {
-  const render = createView(container);
-  let allowed = false;
-  const actions = createRef<ManagedActions>();
-  const update = () => render(<ManagedClients allowed={allowed} request={request} ref={actions} />);
-  update();
-  return {
-    setAccess: (next: boolean) => { if (next !== allowed) { allowed = next; update(); } },
-    refresh: () => actions.current?.refresh(),
+    show: (next: DeviceState) => { device = next; unavailable = null; update(); },
+    unavailable: (text: string, tone: "error" | "warning" = "error") => { device = null; unavailable = { text, tone }; update(); },
+    refresh: () => handleRef.current?.refresh(),
   };
 }

@@ -49,10 +49,9 @@ export type DiagnosticFlow = Schema<"DiagnosticFlow">;
 export type DiagnosticKind = NonNullable<ExplainRequest["kind"]>;
 export type AuthMode = SessionContext["auth_mode"];
 
-export type Page = "overview" | "setting";
-export type SettingSection = "devices" | "selector" | "explain";
-export type Route = "overview" | `setting/${SettingSection}`;
+export type Page = "overview" | "observe" | "explain";
 export type ObserveSection = "topology" | "flows" | "traffic" | "inspect";
+export type Route = "overview" | `observe/${ObserveSection}` | "explain";
 export type APIRequest = typeof request;
 export type RunAction = (action: () => Promise<unknown>, success?: string, pending?: string) => Promise<boolean>;
 export interface DeviceActions {

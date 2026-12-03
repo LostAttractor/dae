@@ -1,18 +1,243 @@
 @import "tailwindcss" source(none);
 @import "@cloudflare/kumo/styles/tailwind";
+@custom-variant dark {
+  &:where([data-mode="dark"], [data-mode="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-mode="light"]) & {
+      @slot;
+    }
+  }
+}
 @source "./**/*.{html,ts,tsx}";
 @source not "./public";
 @source "../node_modules/@cloudflare/kumo/dist";
 
-/* Kumo's categorical chart palette for the two traffic series. */
+/* Kumo's categorical chart palette, WCAG AA light subtle text contrast & cohesive semantic chart tokens. */
 :root {
+  --text-color-kumo-subtle: #595959;
   --chart-download: #4290f0;
   --chart-upload: #8d58ee;
+  --chart-direct: #10b981;
+  --chart-mitm: #8b5cf6;
+  --chart-error: #ef4444;
+  --chart-series-1: #3b82f6;
+  --chart-series-2: #10b981;
+  --chart-series-3: #8b5cf6;
+  --chart-series-4: #06b6d4;
+  --chart-series-5: #f59e0b;
+  --chart-series-6: #ec4899;
+  --chart-series-7: #6366f1;
+  --chart-series-8: #14b8a6;
+}
+:root[data-mode="dark"] {
+  --text-color-kumo-subtle: #a3a3a3;
+  --chart-download: #7dd3fc;
+  --chart-upload: #c4b5fd;
+  --chart-direct: #34d399;
+  --chart-mitm: #c4b5fd;
+  --chart-error: #f87171;
+  --chart-series-1: #60a5fa;
+  --chart-series-2: #34d399;
+  --chart-series-3: #c4b5fd;
+  --chart-series-4: #22d3ee;
+  --chart-series-5: #fbbf24;
+  --chart-series-6: #f472b6;
+  --chart-series-7: #818cf8;
+  --chart-series-8: #2dd4bf;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mode="light"]) {
+    --text-color-kumo-subtle: #a3a3a3;
+    --chart-download: #7dd3fc;
+    --chart-upload: #c4b5fd;
+    --chart-direct: #34d399;
+    --chart-mitm: #c4b5fd;
+    --chart-error: #f87171;
+    --chart-series-1: #60a5fa;
+    --chart-series-2: #34d399;
+    --chart-series-3: #c4b5fd;
+    --chart-series-4: #22d3ee;
+    --chart-series-5: #fbbf24;
+    --chart-series-6: #f472b6;
+    --chart-series-7: #818cf8;
+    --chart-series-8: #2dd4bf;
+  }
 }
 
 @layer base {
-  html { scrollbar-gutter: stable; }
-  body { @apply min-h-dvh bg-kumo-canvas font-sans text-base text-kumo-default antialiased; overflow-wrap: anywhere; }
+  html {
+    scrollbar-gutter: stable;
+    scrollbar-color: color-mix(in srgb, var(--color-kumo-line) 85%, transparent) transparent;
+  }
+  body {
+    @apply min-h-dvh bg-kumo-canvas font-sans text-base text-kumo-default antialiased;
+    overflow-wrap: anywhere;
+    caret-color: var(--color-kumo-brand);
+  }
+  ::selection {
+    background-color: color-mix(in srgb, var(--color-kumo-brand) 22%, transparent);
+    color: inherit;
+  }
+}
+
+/* CSPProvider stops Base UI from injecting this rule under dae's style-src 'self'. */
+.base-ui-disable-scrollbar { scrollbar-width: none; }
+.base-ui-disable-scrollbar::-webkit-scrollbar { display: none; }
+
+#controls:not([data-lan]) #jump-device-settings,
+.shell:not([data-view="overview"]) #jump-device-settings,
+#controls[data-login-required] :is(#device-identity, .refresh-status, .page-tools > [aria-hidden], #overview-page > *, #explain-page > *) {
+  display: none;
+}
+@media (min-width: 768px) {
+  #jump-device-settings { display: none; }
+}
+#controls[data-login-required] .page-header {
+  @apply mx-auto my-6 grid max-w-md grid-cols-[minmax(0,1fr)_auto] gap-y-3 rounded-xl bg-kumo-base p-4 ring ring-kumo-line sm:my-14 sm:p-6;
+}
+#controls[data-login-required] .shell > :first-child { @apply border-0 bg-transparent; }
+#controls[data-login-required] .page-header > :has(> #page-navigation) { grid-column: 1 / -1; grid-row: 2; }
+#controls[data-login-required] #access-description { white-space: normal; }
+#controls[data-login-required] .page-tools { display: contents; }
+#controls[data-login-required] #login-form { width: 100%; }
+#api-key::placeholder, #diagnostic-form :is(input, textarea)::placeholder { color: var(--text-color-kumo-subtle); }
+
+@media (min-width: 64rem) and (max-width: 79.999rem) {
+  .page-header:has(#page-navigation:not([hidden])) {
+    column-gap: .625rem;
+    .page-tools { flex-wrap: nowrap; column-gap: .5rem; }
+    .device-identity {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0;
+      max-width: clamp(9.75rem, calc(100vw / 3 - 11.5rem), 15rem);
+      margin-right: 0;
+      line-height: 1.25;
+    }
+  }
+}
+@media (min-width: 64rem) and (max-width: 71.999rem) {
+  .page-header:has(#page-navigation:not([hidden])) .page-title-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+}
+@media (min-width: 48rem) and (pointer: coarse) {
+  .page-header:has(#page-navigation:not([hidden])) {
+    padding-block: .25rem;
+    row-gap: .125rem;
+    .page-nav { height: 2.75rem; padding-block: 0; }
+    #observe-navigation [role=tablist] { height: 2.75rem; }
+    #refresh, #logout { min-height: 2.75rem; min-width: 2.75rem; height: auto; }
+    #observe-navigation a { min-height: 2.75rem; }
+  }
+}
+
+@media (pointer: coarse) and (50rem <= width < 64rem) {
+  .page-header:has(#logout:not([hidden])):has(#page-navigation:not([hidden])) {
+    display: grid;
+    grid-template-columns: auto minmax(max-content, 1fr) auto;
+    column-gap: .5rem;
+    .page-heading { grid-area: 1 / 1; }
+    .page-title-row { flex-direction: column; align-items: start; gap: 0; }
+    > :has(> #page-navigation) { grid-area: 1 / 2; flex-wrap: nowrap; gap: .5rem; }
+    .page-nav a { font-size: .875rem; padding-inline: .5rem; }
+    #observe-navigation { padding-left: .5rem; }
+    .page-tools { grid-area: 1 / 3; flex-wrap: nowrap; gap: .375rem; }
+    .device-identity { flex-direction: column; align-items: stretch; gap: 0; margin: 0; max-width: 11rem; line-height: 1.2; }
+    #refresh, #logout { width: 44px; justify-content: center; padding-inline: 0; }
+    #theme-toggle, .header-quick-tools { display: none; }
+    #refresh-label, #logout-label { display: none; }
+    #logout svg { display: block; }
+  }
+}
+
+@media (pointer: coarse) and (64rem <= width < 92rem) {
+  #overview-page { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+}
+@media (pointer: coarse) and (48rem <= width < 92rem) {
+  #selectors > .selector-row:only-child {
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: 0;
+    box-shadow: none;
+    .selector-heading, .selector-control { flex-basis: 100%; margin: 0; }
+    .selector-monitoring { flex: 1 1 12rem; margin: 0; }
+    .selector-footer-actions, .selector-actions { margin: 0; border: 0; padding: 0; }
+    button { min-height: 44px; }
+  }
+}
+
+/* Keep informative labels and empty-state text selectable across Kumo wrappers. */
+label, [data-kumo-component="Empty"] * { user-select: text; }
+
+/* Architectural dot grid for the Hubble free-canvas service map (CSP-safe, zero inline <style>). */
+.topology-canvas-wrap { container: topology / inline-size; }
+.topology-legend-toggle { display: none; }
+.live-trim-picker { display: none; }
+.observe-filter-bar[data-compact-live] {
+  form { flex: 1 1 9rem; }
+  .observe-context-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; }
+  .observe-device-selector { flex-wrap: nowrap; }
+  .observe-device-selector [aria-label="Quick device focus"] {
+    flex: 1 1 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    button { flex-shrink: 0; }
+  }
+  #observe-device-picker-trigger { white-space: nowrap; }
+  .capture-active-count { display: inline; }
+  .capture-active-names { display: none; }
+}
+@media (pointer: coarse) and (40rem <= width <= 92rem) {
+  .live-trim-picker { display: inline-flex; }
+  .live-trim-segments { display: none; }
+}
+@container topology (max-width: 60rem) {
+  .topology-legend-toggle { display: inline-flex; }
+  .topology-legend { position: absolute; bottom: calc(100% + .5rem); right: 0; max-width: min(28rem, 100%); }
+  .topology-legend:not([data-open]) { display: none; }
+}
+@container topology (max-width: 32rem) {
+  .topology-action-label, .topology-view-controls:has(#topology-reset-view) #topology-fit-view { display: none; }
+}
+@media (pointer: coarse) {
+  .observe-search-group, #observe-filter-input, .observe-filter-chips [data-chip-field] { min-height: 44px; }
+  .observe-context-bar [role="group"] { height: auto; }
+  #observe-filter-input, #observe-device-search { font-size: max(16px, 1rem); }
+  .observe-filter-bar button, .topology-view-controls button, .topology-legend-toggle {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (pointer: coarse) and (max-width: 1440px) {
+  #observe-filter-errors { display: none; }
+}
+.hubble-canvas-grid {
+  background-image: radial-gradient(circle, rgba(15, 23, 42, 0.085) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+:root[data-mode="dark"] .hubble-canvas-grid {
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mode="light"]) .hubble-canvas-grid {
+    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .topology-canvas-wrap[data-manual-positions="false"]:not([data-dragging]) .hubble-zone-frames > g > rect { transition: width 220ms ease-out, height 220ms ease-out; }
+}
+
+.hubble-highlight-fade {
+  transition: opacity 220ms ease;
 }
 
 .topology-packet {
@@ -33,9 +258,128 @@
       left center / calc(26 * var(--packet-size)) calc(5 * var(--packet-size)) no-repeat;
 }
 
-/* CSPProvider stops Base UI from injecting this rule under dae's style-src 'self'. */
-.base-ui-disable-scrollbar { scrollbar-width: none; }
-.base-ui-disable-scrollbar::-webkit-scrollbar { display: none; }
+/* Crisp GPU-composited micro-motion for tab switches, popovers, filter chips, live rows & bars (CSP-safe). */
+@keyframes uiPageEnter {
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes uiPanelEnter {
+  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes uiPopoverEnter {
+  from { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.97); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes uiChipEnter {
+  from { opacity: 0; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes uiRowEnter {
+  from { background-color: color-mix(in srgb, var(--color-kumo-brand, #3b82f6) 12%, transparent); }
+  to { background-color: transparent; }
+}
+.ui-page-enter {
+  animation: uiPageEnter 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ui-panel-enter {
+  animation: uiPanelEnter 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ui-popover-enter {
+  animation: uiPopoverEnter 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: top center;
+}
+.ui-chip-enter {
+  animation: uiChipEnter 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ui-row-enter {
+  animation: uiRowEnter 420ms ease-out both;
+}
+.ui-bar-smooth {
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes uiCardCascade {
+  from { opacity: 0; transform: translate3d(0, 8px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes uiCardFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes uiBarReveal {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+.ui-card-cascade {
+  animation: uiCardCascade 540ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+.ui-card-fade {
+  animation: uiCardFade 480ms cubic-bezier(0.22, 1, 0.36, 1) 60ms backwards;
+}
+.ui-card-cascade-1 { animation-delay: 70ms; }
+.ui-card-cascade-2 { animation-delay: 140ms; }
+.ui-card-cascade-3 { animation-delay: 210ms; }
+.ui-bar-reveal {
+  transform-origin: left center;
+  animation: uiBarReveal 760ms cubic-bezier(0.22, 1, 0.36, 1) 180ms backwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .hubble-highlight-fade,
+  .ui-bar-smooth {
+    transition: none !important;
+  }
+  .ui-page-enter,
+  .ui-panel-enter,
+  .ui-popover-enter,
+  .ui-chip-enter,
+  .ui-row-enter,
+  .ui-card-cascade,
+  .ui-card-fade,
+  .ui-bar-reveal {
+    animation: none !important;
+  }
+}
 
-/* Keep informative labels and empty-state text selectable across Kumo wrappers. */
-label, [data-kumo-component="Empty"] * { user-select: text; }
+@media (any-pointer: coarse) {
+  .observe-flows-scroll [data-copy-field] {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  :is([data-flows-context-menu], [data-topology-context-menu]) [role="menuitem"] { min-height: 44px; }
+  .observe-flows-panel tr[data-flow-id],
+  .flow-list-toolbar button,
+  :is(#observe-inspector-pane, #observe-flow-drawer) :is(button, [role="tab"]) {
+    touch-action: manipulation;
+  }
+  .flow-list-toolbar [role="group"] { height: auto; }
+  .flow-list-toolbar button,
+  :is(#observe-inspector-pane, #observe-flow-drawer) [role="tab"] {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .observe-flows-panel [data-col-resize] { width: 24px; }
+  .flow-divider-grip, .observe-flows-panel [data-flow-inspect] { position: relative; }
+  .observe-flows-panel [data-flow-inspect] { opacity: 1; }
+  .flow-divider-grip::after, .observe-flows-panel [data-flow-inspect]:not([data-flow-metrics])::after {
+    content: "";
+    position: absolute;
+    width: 44px;
+    height: 44px;
+    top: 50%;
+    right: 0;
+    transform: translateY(-50%);
+  }
+  .flow-divider-grip::after { left: 50%; transform: translate(-50%, -50%); }
+}
+
+/* The Inspector can share a desktop with the log in either proportion. */
+#observe-inspector-pane { container: flow-inspector / inline-size; }
+@container flow-inspector (min-width: 54rem) {
+  .inspector-overview:has(.inspector-captured-rule) {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+  .inspector-overview > * { grid-column: 1 / -1; }
+  .inspector-overview > .inspector-connection:has(+ .inspector-captured-rule) { grid-column: 1; }
+  .inspector-overview > .inspector-connection + .inspector-captured-rule { grid-column: 2; }
+}

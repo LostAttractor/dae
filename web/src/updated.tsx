@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { createView } from "./react-view.ts";
+import { setHeaderMeta } from "./shell.tsx";
 
 function age(timestamp: number, now: number) {
   const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
@@ -31,16 +32,30 @@ export function UpdatedAt({ timestamp, compact = false }: { timestamp: number; c
   const elapsed = age(timestamp, now);
   const shortAge = elapsed === "just now" ? "now" : elapsed.replace(" ago", "");
   const label = `Updated ${elapsed}`;
-  return <time dateTime={date.toISOString()} title={date.toLocaleString()} aria-label={compact ? label : undefined}>
-    {compact ? <><span className="xl:hidden">{shortAge}</span><span className="hidden xl:inline">{label}</span></> : label}
-  </time>;
+  useEffect(() => {
+    if (!compact) return;
+    setHeaderMeta({ updatedLabel: label });
+  }, [compact, label]);
+  return (
+    <time
+      dateTime={date.toISOString()}
+      title={date.toLocaleString()}
+      aria-label={compact ? label : undefined}
+      className={compact ? "md:sr-only" : undefined}
+    >
+      {compact ? shortAge : label}
+    </time>
+  );
 }
 
 export function createUpdatedLabel(container: HTMLElement) {
   const render = createView(container);
-  render("Not refreshed yet");
+  render(<span className="sr-only">Not refreshed yet</span>);
   return {
     refresh: () => render(<UpdatedAt timestamp={Date.now()} compact />),
-    message: (text: string) => render(text),
+    message: (text: string) => {
+      setHeaderMeta({ updatedLabel: text });
+      render(text);
+    },
   };
 }

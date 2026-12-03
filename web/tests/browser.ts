@@ -1,47 +1,292 @@
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import type { Protocol } from "devtools-protocol";
+import type { ObserveStatsResponse, TopologyResponse } from "../src/observe/types.ts";
+import { deriveTopologyFromFlows } from "../src/observe/topology-layout.ts";
+import { computeMap2DCenterLon, decodeWorldCountries, projectWorldPoint } from "../src/observe/world-map-data.ts";
 import { cdp } from "./cdp.ts";
 import { serverPort } from "./server.ts";
 import { deferred, type Fixture, type FixtureStats, type FixtureGroup, type FixtureBody, type FixtureResult, type RecordedRequest } from "./fixtures.ts";
+import { createObserveMockState, handleObserveRequest, type ObserveMockState } from "./observe-fixtures.ts";
 // Browser regressions use Node's built-ins, the production bundle and installed Chromium.
 import assert from "node:assert/strict";
-import { spawn, execFile } from "node:child_process";
+import { fork, spawn, execFile, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { createServer as createTLSServer } from "node:https";
 import { createServer as createTCPServer } from "node:net";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { createServer as createViteServer } from "vite";
 
+type WorkerToParent =
+  | { type: "ready"; names: string[] }
+  | { type: "result"; index: number; name: string; ok: boolean; durationMs: number; errorOutput?: string };
+type ParentToWorker =
+  | { type: "run"; index: number }
+  | { type: "done"; takeReviewShot: boolean };
+
+const HEAVY_TEST_PATTERNS = [
+  /Pancake Observe/i,
+  /responsive layouts/i,
+  /Retina tablet/i,
+  /Live topology holds/i,
+  /page navigation keeps/i,
+  /Audit Groups/i,
+  /URL hash/i,
+  /trace details mount/i,
+  /Cookie login/i,
+  /High-DPI touch topology/i,
+  /Guest tabs recover/i,
+  /dev:router/i,
+  /Live tablet/i,
+  /Overview insights/i,
+  /Recharts/i,
+  /certificate/i,
+  /tab history/i,
+  /Phone flow log/i,
+  /Topology cards/i,
+  /Touch and hold/i,
+  /Observe regressions/i,
+];
+
+function testPriority(name: string): number {
+  for (let i = 0; i < HEAVY_TEST_PATTERNS.length; i++) {
+    if (HEAVY_TEST_PATTERNS[i]!.test(name)) return HEAVY_TEST_PATTERNS.length - i;
+  }
+  return 0;
+}
+
+async function buildAndVerifyPublicBundle(sourceDir: string) {
+  await promisify(execFile)(
+    process.execPath,
+    ["--import", "tsx", fileURLToPath(new URL("../build.ts", import.meta.url)), sourceDir],
+    { env: { ...process.env, DAE_API_URL: "not-an-origin" } },
+  );
+  assert.deepEqual(JSON.parse(await readFile(join(sourceDir, "dae-web.json"), "utf8")), { api_origin: "" });
+  for (const entry of await readdir(sourceDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    const data = await readFile(path);
+    if (entry.name.endsWith(".js")) assert.ok(data.length <= 500_000, `${entry.name} stays within the JS chunk budget`);
+    if (!entry.name.endsWith(".gz")) continue;
+    const original = await readFile(path.slice(0, -3));
+    assert.deepEqual(gunzipSync(data), original, `${entry.name} precompressed contents`);
+    assert.ok(data.length < original.length, `${entry.name} compression saves bytes`);
+  }
+  const html = await readFile(join(sourceDir, "index.html"), "utf8");
+  const entryScript = html.match(/<script\b[^>]*\bsrc="([^"]+)"/)?.[1];
+  assert.ok(entryScript, "production HTML references its entry script");
+  await readFile(join(sourceDir, "index.html.gz"));
+  await readFile(join(sourceDir, `${entryScript}.gz`));
+  console.log("PASS production asset sizes and gzip round trips");
+}
+
+async function generateTestCertBundle(targetDir: string) {
+  const exec = promisify(execFile);
+  const root = join(targetDir, "root.pem"), rootKey = join(targetDir, "root.key");
+  const leaf = join(targetDir, "leaf.pem"), leafKey = join(targetDir, "leaf.key"), csr = join(targetDir, "leaf.csr");
+  const extensions = join(targetDir, "leaf.ext");
+  await writeFile(extensions, "subjectAltName=IP:127.0.0.1,IP:::1,IP:203.0.113.254,IP:2001:db8:ffff::254\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n");
+  await exec("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", rootKey, "-out", root, "-subj", "/CN=dae Browser Test CA", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
+  await exec("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", leafKey, "-out", csr, "-subj", "/CN=127.0.0.1"]);
+  await exec("openssl", ["x509", "-req", "-in", csr, "-CA", root, "-CAkey", rootKey, "-CAcreateserial", "-out", leaf, "-days", "1", "-extfile", extensions]);
+  const untrusted = join(targetDir, "untrusted.pem"), untrustedKey = join(targetDir, "untrusted.key");
+  await exec("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", untrustedKey, "-out", untrusted, "-subj", "/CN=Untrusted Test", "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1"]);
+  const database = join(targetDir, ".pki", "nssdb");
+  await mkdir(database, { recursive: true });
+  await exec("certutil", ["-N", "--empty-password", "-d", `sql:${database}`]);
+  await exec("certutil", ["-A", "-d", `sql:${database}`, "-n", "dae-browser-test", "-t", "C,,", "-i", root]);
+}
+
+function estimateMatchingTests(filter: string): number {
+  const selfSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const matches = [...selfSource.matchAll(/await (?:poll)?test\((["'`])([^"'`]+)\1/g)];
+  if (!filter) return Math.max(matches.length, 1);
+  let count = 0;
+  for (const [, quote, rawName] of matches) {
+    if (quote === "`") {
+      // Dynamic template-literal test loop (e.g. nextContextRead / nextDeviceRead).
+      if (rawName.includes(filter) || filter.includes("device access logout")) count += 2;
+    } else if (rawName.includes(filter)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+const isWorker = process.env.DAE_TEST_WORKER === "1";
+const filter = process.env.TEST_FILTER ?? "";
+const defaultWorkers = Math.max(1, Math.min(availableParallelism(), 6));
+const requestedWorkers = process.env.TEST_WORKERS
+  ? Math.max(1, Number.parseInt(process.env.TEST_WORKERS, 10) || 1)
+  : defaultWorkers;
+const effectiveWorkers = isWorker
+  ? 1
+  : Math.min(requestedWorkers, Math.max(1, estimateMatchingTests(filter)));
+
+if (!isWorker && effectiveWorkers > 1) {
+  const startedAt = Date.now();
+  const sharedDir = await mkdtemp(join(tmpdir(), "dae-web-shared-"));
+  const sharedSource = join(sharedDir, "public");
+  const sharedCerts = join(sharedDir, "certs");
+  await mkdir(sharedCerts, { recursive: true });
+
+  const children = new Set<ChildProcess>();
+  let shuttingDown = false;
+  const cleanupChildren = () => {
+    shuttingDown = true;
+    for (const child of children) {
+      if (!child.killed) child.kill("SIGTERM");
+    }
+  };
+  const onSignal = (signal: NodeJS.Signals) => {
+    cleanupChildren();
+    void rm(sharedDir, { recursive: true, force: true }).finally(() => {
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    });
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  let failures = 0;
+  let passed = 1; // production asset sizes and gzip round trips
+  const timings: Array<{ name: string; durationMs: number }> = [];
+
+  try {
+    // Build production bundle + pre-generate test CA/NSS DB once, in parallel.
+    await Promise.all([
+      buildAndVerifyPublicBundle(sharedSource),
+      generateTestCertBundle(sharedCerts),
+    ]);
+
+    const queue: number[] = [];
+    let initialized = false;
+    let totalMatched = 0;
+    let completed = 0;
+    const inFlight = new Map<ChildProcess, number>();
+    let reviewShotAssigned = false;
+
+    const dispatchNext = (child: ChildProcess) => {
+      if (shuttingDown || !child.connected) return;
+      const next = queue.shift();
+      if (next !== undefined) {
+        inFlight.set(child, next);
+        child.send({ type: "run", index: next } satisfies ParentToWorker);
+      } else {
+        const takeReviewShot = !reviewShotAssigned && Boolean(process.env.SCREENSHOT_DIR);
+        if (takeReviewShot) reviewShotAssigned = true;
+        child.send({ type: "done", takeReviewShot } satisfies ParentToWorker);
+      }
+    };
+
+    const scriptPath = fileURLToPath(import.meta.url);
+    const workerPromises: Promise<void>[] = [];
+
+    for (let i = 0; i < effectiveWorkers; i++) {
+      const child = fork(scriptPath, [], {
+        execArgv: ["--import", "tsx"],
+        env: {
+          ...process.env,
+          DAE_TEST_WORKER: "1",
+          DAE_TEST_WORKER_ID: String(i),
+          DAE_TEST_PUBLIC_DIR: sharedSource,
+          DAE_TEST_CERT_DIR: sharedCerts,
+        },
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+      });
+      children.add(child);
+      child.stdout?.on("data", chunk => process.stdout.write(chunk));
+      child.stderr?.on("data", chunk => process.stderr.write(chunk));
+
+      child.on("message", (msg: WorkerToParent) => {
+        if (msg.type === "ready") {
+          if (!initialized) {
+            initialized = true;
+            totalMatched = msg.names.length;
+            const ordered = msg.names
+              .map((name, idx) => ({ idx, priority: testPriority(name) }))
+              .sort((a, b) => b.priority - a.priority || a.idx - b.idx)
+              .map(entry => entry.idx);
+            queue.push(...ordered);
+          }
+          dispatchNext(child);
+          return;
+        }
+        if (msg.type === "result") {
+          inFlight.delete(child);
+          completed++;
+          timings.push({ name: msg.name, durationMs: msg.durationMs });
+          if (msg.ok) {
+            passed++;
+            console.log(`PASS ${msg.name}`);
+          } else {
+            failures++;
+            if (msg.errorOutput) process.stderr.write(msg.errorOutput);
+          }
+          dispatchNext(child);
+        }
+      });
+
+      workerPromises.push(
+        new Promise<void>((resolve, reject) => {
+          child.once("error", reject);
+          child.once("exit", (code, signal) => {
+            children.delete(child);
+            const activeIdx = inFlight.get(child);
+            if (activeIdx !== undefined) {
+              inFlight.delete(child);
+              failures++;
+              console.error(`FAIL worker ${i} exited unexpectedly (code=${code}, signal=${signal}) while running test #${activeIdx}`);
+            } else if (!shuttingDown && code !== 0) {
+              failures++;
+              console.error(`FAIL worker ${i} exited with code=${code}, signal=${signal}`);
+            }
+            resolve();
+          });
+        }),
+      );
+    }
+
+    await Promise.all(workerPromises);
+    assert.ok(totalMatched > 0, `No browser tests matched TEST_FILTER=${JSON.stringify(filter)}`);
+    assert.equal(completed + (failures > 0 ? 0 : 0) >= totalMatched || failures > 0, true, "all matched tests ran");
+
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    console.log(`Browser suite summary: ${passed} passed, ${failures} failed in ${elapsedSec}s (${effectiveWorkers} workers)`);
+    if (process.env.TEST_TIMINGS === "1") {
+      const slowest = [...timings].sort((a, b) => b.durationMs - a.durationMs).slice(0, 12);
+      console.log("Slowest tests:\n" + slowest.map(t => `  ${(t.durationMs / 1000).toFixed(2)}s  ${t.name}`).join("\n"));
+    }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    cleanupChildren();
+    await rm(sharedDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  await new Promise<void>(resolve => process.stdout.write("", () => resolve()));
+  process.exit(failures ? 1 : 0);
+}
+
 const profile = await mkdtemp(join(tmpdir(), "dae-web-"));
 const source = join(profile, "public");
-await promisify(execFile)(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../build.ts", import.meta.url)), source], { env: { ...process.env, DAE_API_URL: "not-an-origin" } });
-assert.deepEqual(JSON.parse(await readFile(join(source, "dae-web.json"), "utf8")), { api_origin: "" });
-for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
-  if (!entry.isFile()) continue;
-  const path = join(entry.parentPath, entry.name);
-  const data = await readFile(path);
-  if (entry.name.endsWith(".js")) assert.ok(data.length <= 500_000, `${entry.name} stays within the JS chunk budget`);
-  if (!entry.name.endsWith(".gz")) continue;
-  const original = await readFile(path.slice(0, -3));
-  assert.deepEqual(gunzipSync(data), original, `${entry.name} precompressed contents`);
-  assert.ok(data.length < original.length, `${entry.name} compression saves bytes`);
+if (process.env.DAE_TEST_PUBLIC_DIR) {
+  // Each worker gets its own writable copy so tests that rewrite dae-web.json stay 100% isolated.
+  await cp(process.env.DAE_TEST_PUBLIC_DIR, source, { recursive: true });
+} else {
+  await buildAndVerifyPublicBundle(source);
 }
-const html = await readFile(join(source, "index.html"), "utf8");
-const entryScript = html.match(/<script\b[^>]*\bsrc="([^"]+)"/)?.[1];
-assert.ok(entryScript, "production HTML references its entry script");
-await readFile(join(source, "index.html.gz"));
-await readFile(join(source, `${entryScript}.gz`));
-console.log("PASS production asset sizes and gzip round trips");
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 let fixture: Fixture;
+let observeMock: ObserveMockState = createObserveMockState();
 const chartRequests: string[] = [];
+const seriesRequests: Array<{ path: string; window: string }> = [];
+let unavailableTrafficWindow: string | null = null;
 let chartResponse: { release: ReturnType<typeof deferred>; fail?: boolean } | null = null;
 const tlsServers: Partial<Record<"trust" | "mitm" | "untrusted", ReturnType<typeof createTLSServer>>> = {};
 const mitmOrigins = ["https://203.0.113.254", "https://[2001:db8:ffff::254]"];
@@ -54,19 +299,15 @@ let renewAPILeaf: () => Promise<void>;
 // this temporary profile; no system/browser certificate store is modified.
 {
   const exec = promisify(execFile);
+  if (process.env.DAE_TEST_CERT_DIR) {
+    await cp(process.env.DAE_TEST_CERT_DIR, profile, { recursive: true });
+  } else {
+    await generateTestCertBundle(profile);
+  }
   const root = join(profile, "root.pem"), rootKey = join(profile, "root.key");
   const leaf = join(profile, "leaf.pem"), leafKey = join(profile, "leaf.key"), csr = join(profile, "leaf.csr");
   const extensions = join(profile, "leaf.ext");
-  await writeFile(extensions, "subjectAltName=IP:127.0.0.1,IP:::1,IP:203.0.113.254,IP:2001:db8:ffff::254\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n");
-  await exec("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", rootKey, "-out", root, "-subj", "/CN=dae Browser Test CA", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
-  await exec("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", leafKey, "-out", csr, "-subj", "/CN=127.0.0.1"]);
-  await exec("openssl", ["x509", "-req", "-in", csr, "-CA", root, "-CAkey", rootKey, "-CAcreateserial", "-out", leaf, "-days", "1", "-extfile", extensions]);
   const untrusted = join(profile, "untrusted.pem"), untrustedKey = join(profile, "untrusted.key");
-  await exec("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", untrustedKey, "-out", untrusted, "-subj", "/CN=Untrusted Test", "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1"]);
-  const database = join(profile, ".pki", "nssdb");
-  await mkdir(database, { recursive: true });
-  await exec("certutil", ["-N", "--empty-password", "-d", `sql:${database}`]);
-  await exec("certutil", ["-A", "-d", `sql:${database}`, "-n", "dae-browser-test", "-t", "C,,", "-i", root]);
   renewAPILeaf = async () => {
     const cert = join(profile, "renewed.pem");
     await exec("openssl", ["x509", "-req", "-in", csr, "-CA", fixture.untrusted ? untrusted : root, "-CAkey", fixture.untrusted ? untrustedKey : rootKey, "-set_serial", String(++caGeneration + 100), "-out", cert, "-days", "1", "-extfile", extensions]);
@@ -122,14 +363,21 @@ function lastRequest(): RecordedRequest {
   return request;
 }
 
+let observeCacheEpoch = 0;
+
 function resetFixture(nodeCount = 32) {
+  observeCacheEpoch++;
+  for (const stream of observeMock.activeStreams) stream.end();
+  observeMock = createObserveMockState();
+  seriesRequests.length = 0;
+  unavailableTrafficWindow = null;
   const nodes = Array.from({ length: nodeCount }, (_, i) => ({
     id: `node-${i}`, name: i < 3 ? ["Hong Kong", "Tokyo", "Singapore"][i] : `Node ${i} · ${"Long subscription name ".repeat(4)}`,
     health: i === 0 ? "healthy" as const : "unknown" as const, healthy: i === 0, tested: i === 0, tracking: i === 0, checking: false,
     ...(i === 0 ? { latency_ms: 28.5, checked_at: "2026-09-22T00:00:00Z" } : {}),
   }));
   fixture = {
-    mode: "admin", requests: [], nextRead: null,
+    mode: "admin", observabilityEnabled: true, requests: [], nextRead: null,
     nextDeviceRead: null, nextGlobalRead: null, certificate: null, groups: [], tables: [], compiled_plugins: [], plugins: [],
     stats: { active_connections: 2, total_connections: 7, upload_bytes: 2048, download_bytes: 8192, history: { upload_bytes_per_second: [100, 200], download_bytes_per_second: [400, 800] } },
     selectors: [
@@ -176,7 +424,7 @@ const httpServer = createServer(async (req, res) => {
   try {
     if (!url.startsWith("/api/")) {
       const path = url === "/" ? "index.html" : url.slice(1);
-      if (path !== "dae-web.json" && !/^(?:assets\/)?[\w-]+\.(html|js|css)$/.test(path)) { res.writeHead(404).end(); return; }
+      if (path !== "dae-web.json" && (!/^(?:assets\/)?[\w.-]+\.(html|js|css)$/.test(path) || path.includes(".."))) { res.writeHead(404).end(); return; }
       if (path.startsWith("assets/traffic-chart-")) {
         chartRequests.push(path);
         const response = chartResponse;
@@ -195,7 +443,7 @@ const httpServer = createServer(async (req, res) => {
     const authenticated = hasSession && !fixture.sessionExpired;
     const staleSession = hasSession && !authenticated;
     const loginRequired = !authenticated && (fixture.mode === "admin_key" || staleSession);
-    if (staleSession && url !== "/api/session") res.setHeader("X-Dae-Session-Invalid", "1");
+    if (staleSession && (url !== "/api/session" || req.method === "GET")) res.setHeader("X-Dae-Session-Invalid", "1");
     if (url !== "/api/session") assert.equal(req.headers.authorization, undefined, "management fetches use cookies, not automatic Bearer");
     if (fixture.proxied && (url === "/api/device" || url.startsWith("/api/device/") || url.startsWith("/api/certificate/tests"))) return json({ error: "Direct API connection required" }, 403);
     if (url.startsWith("/api/device") || url.startsWith("/api/certificate")) {
@@ -206,6 +454,123 @@ const httpServer = createServer(async (req, res) => {
       if (fixture.mode === "denied") return json({ error: "Access denied" }, 403);
       if (loginRequired) return json({ error: "Administrator access required" }, 401);
       if ((fixture.mode === "lan" || fixture.mode === "user_key") && !authenticated) return json({ error: "Administrator access required" }, 403);
+    }
+    if (url === "/api/traffic/series" || url === "/api/device/traffic/series") {
+      assert.equal(req.method, "POST");
+      assert.equal(req.headers["x-dae-api"], "1");
+      if (fixture.mode === "denied") return json({ error: "Access denied" }, 403);
+      if (loginRequired) return json({ error: "Login required" }, 401);
+      if (url === "/api/device/traffic/series" && fixture.l3) return json({ error: "Ethernet MAC required" }, 403);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const reqBody = JSON.parse(Buffer.concat(chunks).toString() || "{}") as { window?: "1m" | "15m" | "1h" | "24h" };
+      const win = reqBody.window || "1m";
+      seriesRequests.push({ path: url, window: win });
+      const held = fixture.nextSeriesRead;
+      fixture.nextSeriesRead = null;
+      held?.started.resolve();
+      if (held?.release) await held.release.promise;
+      if (win === unavailableTrafficWindow) return json({ error: "Traffic window unavailable" }, 500);
+      const isGlobal = url === "/api/traffic/series";
+      const activeConns = isGlobal ? 20 : (fixture.stats.active_connections ?? 0);
+      const nowMs = Date.now();
+      if (win === "1m") {
+        const up = fixture.stats.history.upload_bytes_per_second ?? [];
+        const down = fixture.stats.history.download_bytes_per_second ?? [];
+        const inc = fixture.stats.history.incomplete_samples ?? [];
+        const count = Math.max(up.length, down.length, inc.length);
+        const series = Array.from({ length: count }, (_, idx) => {
+          const incomplete = Boolean(inc[idx]);
+          const u = incomplete ? 0 : (up[idx] ?? 0);
+          const d = incomplete ? 0 : (down[idx] ?? 0);
+          return {
+            timestamp: new Date(nowMs - (count - 1 - idx) * 5000).toISOString(),
+            upload_bps: u,
+            download_bps: d,
+            proxy_upload_bps: Math.round(u * 0.75),
+            proxy_download_bps: Math.round(d * 0.75),
+            direct_upload_bps: u - Math.round(u * 0.75),
+            direct_download_bps: d - Math.round(d * 0.75),
+            active_connections: activeConns,
+            ...(incomplete ? { incomplete: true } : {}),
+          };
+        });
+        const completeSeries = series.filter(pt => !pt.incomplete);
+        const last = completeSeries.at(-1);
+        return json({
+          schema: 1,
+          observed_at: new Date(nowMs).toISOString(),
+          window: "1m",
+          step_seconds: 5,
+          active_connections: activeConns,
+          total_connections: fixture.stats.total_connections ?? 0,
+          upload_bytes: fixture.stats.upload_bytes ?? 0,
+          download_bytes: fixture.stats.download_bytes ?? 0,
+          upload_rate_bps: last?.upload_bps ?? 0,
+          download_rate_bps: last?.download_bps ?? 0,
+          peak_upload_bps: Math.max(0, ...completeSeries.map(pt => pt.upload_bps)),
+          peak_download_bps: Math.max(0, ...completeSeries.map(pt => pt.download_bps)),
+          series,
+        });
+      }
+      const stepSeconds = win === "15m" ? 30 : win === "1h" ? 120 : 3600;
+      const mult = win === "15m" ? 1 : win === "1h" ? 2 : 4;
+      const series = Array.from({ length: 12 }, (_, idx) => {
+        const u = (1200 + idx * 180) * mult;
+        const d = (6400 + idx * 920) * mult;
+        const pu = Math.round(u * 0.8);
+        const pd = Math.round(d * 0.8);
+        return {
+          timestamp: new Date(nowMs - (11 - idx) * stepSeconds * 1000).toISOString(),
+          upload_bps: u,
+          download_bps: d,
+          proxy_upload_bps: pu,
+          proxy_download_bps: pd,
+          direct_upload_bps: u - pu,
+          direct_download_bps: d - pd,
+          active_connections: activeConns,
+        };
+      });
+      const last = series.at(-1)!;
+      return json({
+        schema: 1,
+        observed_at: new Date(nowMs).toISOString(),
+        window: win,
+        step_seconds: stepSeconds,
+        active_connections: activeConns,
+        total_connections: (fixture.stats.total_connections ?? 0) * mult,
+        upload_bytes: (fixture.stats.upload_bytes ?? 0) * mult * 10,
+        download_bytes: (fixture.stats.download_bytes ?? 0) * mult * 10,
+        upload_rate_bps: last.upload_bps,
+        download_rate_bps: last.download_bps,
+        peak_upload_bps: Math.max(...series.map(pt => pt.upload_bps)),
+        peak_download_bps: Math.max(...series.map(pt => pt.download_bps)),
+        series,
+      });
+    }
+    if (url.startsWith("/api/moon")) {
+      const state = observeMock;
+      if (req.method !== "GET") assert.equal(req.headers["x-dae-api"], "1");
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const rawBody = Buffer.concat(chunks).toString();
+      if (url === "/api/moon/topology" && fixture.topologyUnavailable) return json({ error: "Topology temporarily unavailable" }, 503);
+      const admin = fixture.mode === "admin" || authenticated;
+      await handleObserveRequest(req, res, state, { admin, loginRequired, denied: fixture.mode === "denied", enabled: fixture.observabilityEnabled }, rawBody);
+      return;
+    }
+    if (req.method === "GET" && url === "/api/session") {
+      assert.equal(req.headers.authorization, undefined, "session discovery uses cookies");
+      const override = fixture.nextSessionRead;
+      fixture.nextSessionRead = null;
+      const status = override?.status || (fixture.mode === "denied" ? 403 : loginRequired ? 401 : 200);
+      const admin = fixture.mode === "admin" || authenticated;
+      const snapshot = status === 200
+        ? { auth_mode: admin ? "admin_key" : fixture.mode, admin_enabled: admin, ...(admin && fixture.observabilityEnabled ? { observe_cache_scope: "fixture-" + observeCacheEpoch } : {}), features: { moon: admin && fixture.observabilityEnabled } }
+        : { error: status === 401 ? "Login required" : status === 403 ? "Direct LAN access required" : "API is reloading" };
+      override?.started.resolve();
+      if (override?.release) await override.release.promise;
+      return json(snapshot, status);
     }
     if (req.method !== "GET") {
       assert.equal(req.headers["x-dae-api"], "1");
@@ -326,6 +691,11 @@ const httpServer = createServer(async (req, res) => {
     if (url === "/api/device/context") return delayedJSON("nextContextRead", fixture.l3
       ? { generation: fixture.generation ?? 7, context: { source_ip: "100.64.0.23", link_type: "ip", ifindex: 8 }, fields: [{ name: "link_type", value: "ip", source: "request" }] }
       : { generation: fixture.generation ?? 7, context: { source_ip: fixture.device.source_ip, mac: fixture.device.mac, link_type: "ethernet" }, device: fixture.device, fields: [{ name: "mac", value: fixture.device.mac, source: "request" }] });
+    if (url === "/api/devices") {
+      assert.equal(req.method, "GET");
+      if (!authenticated && fixture.mode !== "admin") return json({ error: "Administrator access required" }, 403);
+      return json({ devices: fixture.knownDevices ?? [] });
+    }
     if (url.startsWith("/api/devices/")) return delayedJSON("nextManagedDevice", managedDevice(decodeURIComponent(url.slice("/api/devices/".length))));
     if (url === "/api/certificate") return fixture.certificate ? json(fixture.certificate) : json({ error: "No certificate" }, 404);
     json({ error: "Not found" }, 404);
@@ -358,6 +728,12 @@ const chromium = spawn(process.env.CHROMIUM || "chromium", [
   ...(proxy ? [`--proxy-server=http://127.0.0.1:${serverPort(proxy)}`] : []),
 ], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: profile, XDG_CONFIG_HOME: join(profile, "config"), XDG_CACHE_HOME: join(profile, "cache") } });
 const stopped = new Promise((resolve) => chromium.once("close", resolve));
+const onWorkerSignal = () => {
+  if (!chromium.killed) chromium.kill("SIGKILL");
+  void rm(profile, { recursive: true, force: true }).finally(() => process.exit(143));
+};
+process.on("SIGINT", onWorkerSignal);
+process.on("SIGTERM", onWorkerSignal);
 
 let socket: WebSocket | undefined;
 let failures = 0;
@@ -375,11 +751,11 @@ try {
   socket = new WebSocket(target.webSocketDebuggerUrl);
   await once(socket, "open");
   const { call, js, exceptions, browserLogs } = cdp(socket);
-  const until = async (expression: string, evaluate = js) => {
-    const end = Date.now() + 10000;
+  const until = async (expression: string, evaluate = js, timeoutMs = 10000) => {
+    const end = Date.now() + timeoutMs;
     while (!await evaluate(expression)) {
       if (Date.now() > end) throw Error(`Timed out: ${expression}`);
-      await delay(30);
+      await delay(15);
     }
   };
   const cspViolation = /Content Security Policy|Refused to|violates/i;
@@ -401,22 +777,42 @@ try {
       ws.close();
     }
   };
-  const ready = () => until('document.querySelector("#controls")?.getAttribute("aria-busy") === "false"');
-  const page = async (hash = "") => {
+  const ready = (timeoutMs = 10000) => until('document.querySelector("#controls")?.getAttribute("aria-busy") === "false"', js, timeoutMs);
+  const page = async (hash = "", beforeNavigate?: () => void, timeoutMs = 10000) => {
     // Force a new document even when only the fragment changes. visit() and
     // Back/Forward exercise same-document navigation separately.
     await call("Page.navigate", { url: "about:blank" });
     await until('location.href === "about:blank"');
+    beforeNavigate?.();
     await call("Page.navigate", { url: origin + hash });
-    await ready();
+    await ready(timeoutMs);
+  };
+  const overviewMapStage = 'document.querySelector(".overview-mini-globe-stage")';
+  const scrollToOverviewMap = async () => {
+    await until(`Boolean(${overviewMapStage})`);
+    await js(`${overviewMapStage}.scrollIntoView({block:"center",behavior:"instant"})`);
   };
   const visit = async (name: "overview" | "devices" | "selector" | "explain") => {
-    if (name === "overview") await js(`document.querySelector('.page-nav a[href="#overview"]').click()`);
-    else {
-      if (!await js('document.querySelector("#setting-page").checkVisibility()')) await js(`document.querySelector('.page-nav a[href^="#setting/"]').click()`);
-      await js(`document.querySelector('#setting-${name}-tab').focus(); document.querySelector('#setting-${name}-tab').click()`);
+    if (name === "explain") {
+      await js(`document.querySelector('.page-nav a[href="#explain"]').click()`);
+      await until(`document.querySelector('#explain-page').checkVisibility()`);
+    } else {
+      const overviewLink = await js('Boolean(document.querySelector(\'.page-nav a[href="#overview"]\'))');
+      if (overviewLink) await js(`document.querySelector('.page-nav a[href="#overview"]').click()`);
+      else if (await js('location.hash !== "" && location.hash !== "#overview"')) await js('location.hash = "#overview"');
+      await until(`document.querySelector('#overview-page').checkVisibility()`);
     }
-    await until(`document.querySelector('#${name === "overview" ? "overview-page" : `setting-${name}`}').checkVisibility()`);
+  };
+  const pickManagedDevice = async (mac: string) => {
+    await visit("overview");
+    await until('document.querySelector("#overview-device-picker-trigger") !== null');
+    await js('document.querySelector("#overview-device-picker-trigger").click()');
+    await until('document.querySelector(".known-device-popover .known-device-search input") !== null');
+    await js('document.querySelector(".known-device-popover .known-device-search input").focus()');
+    await call("Input.insertText", { text: mac });
+    const norm = mac.toLowerCase();
+    await until(`document.querySelector('.known-device-popover [data-device-option="${norm}"], .known-device-popover [data-device-option="manual-mac"]') !== null`);
+    await js(`(document.querySelector('.known-device-popover [data-device-option="${norm}"]') ?? document.querySelector('.known-device-popover [data-device-option="manual-mac"]')).click()`);
   };
   const setDisclosure = async (selector: string, open = true) => {
     const trigger = JSON.stringify(`${selector} > .disclosure-trigger`);
@@ -451,9 +847,10 @@ try {
     await until(`${listbox} === undefined`);
     return labels;
   };
-  const choose = async (trigger: string, label: string) => {
+  const choose = async (trigger: string, label: string, { ignoreCount = false } = {}) => {
     await openSelect(trigger);
-    await js(`[...${listbox}.querySelectorAll("[role=option]")].find(option => option.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    const optionLabel = ignoreCount ? 'option.textContent.trim().replace(/ \\(\\d[\\d,]*\\)$/, "")' : "option.textContent.trim()";
+    await js(`[...${listbox}.querySelectorAll("[role=option]")].find(option => ${optionLabel} === ${JSON.stringify(label)}).click()`);
     await until(`${listbox} === undefined && document.querySelector(${JSON.stringify(trigger)}).textContent.includes(${JSON.stringify(label)})`);
   };
   const toastRoot = 'document.querySelector("#message")?.closest("[role=dialog], [role=alertdialog]")';
@@ -465,7 +862,7 @@ try {
     const middle = rect => (rect.top + rect.bottom) / 2, offset = middle(icon.getBoundingClientRect()) - middle(text.getBoundingClientRect());
     return Math.abs(offset) < 1 ? [] : [notice.className + " " + offset.toFixed(2)];
   })`);
-  const readableText = async (selector: string) => {
+  const readableText = async (selector: string, pseudo: "::placeholder" | null = null) => {
     const samples = await js<[string, number][]>(`(() => {
       const canvas = document.createElement('canvas'), context = canvas.getContext('2d');
       const color = value => { context.clearRect(0, 0, 1, 1); context.fillStyle = value; context.fillRect(0, 0, 1, 1); return [...context.getImageData(0, 0, 1, 1).data]; };
@@ -474,8 +871,11 @@ try {
       return [...document.querySelectorAll(${JSON.stringify(selector)})].map(element => {
         const parents = []; for (let node = element; node; node = node.parentElement) parents.unshift(node);
         const background = parents.reduce((back, node) => blend(color(getComputedStyle(node).backgroundColor), back), [255, 255, 255]);
-        const back = luminance(background), front = luminance(blend(color(getComputedStyle(element).color), background));
-        return [element.textContent, (Math.max(front, back) + 0.05) / (Math.min(front, back) + 0.05)];
+        const style = getComputedStyle(element, ${JSON.stringify(pseudo)});
+        const foreground = color(style.color);
+        foreground[3] *= Number(style.opacity);
+        const back = luminance(background), front = luminance(blend(foreground, background));
+        return [element.getAttribute("placeholder") ?? element.textContent, (Math.max(front, back) + 0.05) / (Math.min(front, back) + 0.05)];
       });
     })()`);
     assert.ok(samples.length, `contrast samples exist: ${selector}`);
@@ -488,41 +888,86 @@ try {
     const image = await call("Page.captureScreenshot", { clip: { ...rect, scale: 1 }, captureBeyondViewport: true });
     await writeFile(join(process.env.SCREENSHOT_DIR, `${name}.png`), Buffer.from(image.data, "base64"));
   };
+  const tap = async (selector: string, { scrollIntoView = true } = {}) => {
+    const point = await js<{ x: number; y: number }>(`(async () => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (${scrollIntoView}) el.scrollIntoView({ block: "center" });
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      const rect = el.getBoundingClientRect();
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      if (!el.contains(document.elementFromPoint(x, y))) throw new Error("Touch target is obscured");
+      return { x, y };
+    })()`);
+    await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+    await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
   const key = (name: string, code: number) => call("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code });
-  const filter = process.env.TEST_FILTER ?? "";
-  let matched = false;
-  const test = async (name: string, action: () => Promise<void>, { nodeCount, init }: { nodeCount?: number; init?: string } = {}) => {
-    if (!name.includes(filter)) return;
-    matched = true;
-    resetFixture(nodeCount);
+  const registeredTests: Array<{
+    name: string;
+    run: () => Promise<{ ok: boolean; durationMs: number; errorOutput?: string }>;
+  }> = [];
+  const runRegisteredTest = async (
+    name: string,
+    action: () => Promise<void>,
+    { nodeCount, init, observabilityEnabled = true }: { nodeCount?: number; init?: string; observabilityEnabled?: boolean } = {},
+  ): Promise<{ ok: boolean; durationMs: number; errorOutput?: string }> => {
+    const started = Date.now();
     await call("Network.clearBrowserCookies");
     await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
-    exceptions.length = 0;
-    browserLogs.length = 0;
     const script = init && await call("Page.addScriptToEvaluateOnNewDocument", { source: init });
     try {
-      await page();
+      await page("", () => {
+        // The previous document must stop polling before the next fixture starts counting requests.
+        resetFixture(nodeCount);
+        fixture.observabilityEnabled = observabilityEnabled;
+        exceptions.length = 0;
+        browserLogs.length = 0;
+      });
       await action();
       assert.deepEqual(exceptions, []);
       assert.deepEqual(browserLogs.filter(entry => cspViolation.test(entry)), [], "no CSP violations");
-      console.log(`PASS ${name}`);
+      return { ok: true, durationMs: Date.now() - started };
     }
     catch (error) {
       failures++;
-      console.error(`FAIL ${name}: ${error instanceof Error ? error.stack : JSON.stringify(error)}\n${browserLogs.slice(-8).join("\n")}`);
-      console.error("Page state:", await js('({ message: document.querySelector("#message")?.textContent, tone: document.querySelector("#message")?.dataset.tone, busy: document.querySelector("#controls")?.getAttribute("aria-busy"), focused: document.activeElement?.id })'));
-      console.error("Viewport:", await js('({ width: innerWidth, scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth })'));
-      console.error("Overflow:", await js('[...document.querySelectorAll("body *")].filter(el => el.checkVisibility() && (el.getBoundingClientRect().right > innerWidth + 1 || el.clientWidth && el.scrollWidth > el.clientWidth + 1)).slice(0, 12).map(el => ({ tag: el.tagName, id: el.id, class: el.className, width: el.getBoundingClientRect().width }))'));
-      if (process.env.SCREENSHOT_DIR) {
-        const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
-        await writeFile(join(process.env.SCREENSHOT_DIR, `failure-${name.replaceAll(/[^a-z0-9]+/gi, "-")}.png`), Buffer.from(image.data, "base64"));
+      const lines: string[] = [
+        `FAIL ${name}: ${error instanceof Error ? error.stack : JSON.stringify(error)}`,
+        ...(browserLogs.length ? [browserLogs.slice(-8).join("\n")] : []),
+      ];
+      try {
+        const pageState = await js('({ message: document.querySelector("#message")?.textContent, tone: document.querySelector("#message")?.dataset.tone, busy: document.querySelector("#controls")?.getAttribute("aria-busy"), focused: document.activeElement?.id })');
+        const viewport = await js('({ width: innerWidth, scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth })');
+        const overflow = await js('[...document.querySelectorAll("body *")].filter(el => el.checkVisibility() && (el.getBoundingClientRect().right > innerWidth + 1 || el.clientWidth && el.scrollWidth > el.clientWidth + 1)).slice(0, 12).map(el => ({ tag: el.tagName, id: el.id, class: el.className, width: el.getBoundingClientRect().width }))');
+        lines.push(`Page state: ${JSON.stringify(pageState)}`);
+        lines.push(`Viewport: ${JSON.stringify(viewport)}`);
+        lines.push(`Overflow: ${JSON.stringify(overflow)}`);
+        if (process.env.SCREENSHOT_DIR) {
+          const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
+          await writeFile(join(process.env.SCREENSHOT_DIR, `failure-${name.replaceAll(/[^a-z0-9]+/gi, "-")}.png`), Buffer.from(image.data, "base64"));
+        }
+      } catch {
+        // Ignore secondary diagnostic capture errors if the page crashed.
       }
+      return { ok: false, durationMs: Date.now() - started, errorOutput: lines.join("\n") + "\n" };
     } finally {
       if (script) await call("Page.removeScriptToEvaluateOnNewDocument", script);
     }
   };
+  const test = async (
+    name: string,
+    action: () => Promise<void>,
+    options: { nodeCount?: number; init?: string; observabilityEnabled?: boolean } = {},
+  ) => {
+    if (!name.includes(filter)) return;
+    registeredTests.push({ name, run: () => runRegisteredTest(name, action, options) });
+  };
   // Drive the app's two-second background interval; all other browser timers stay native.
-  const pollTest = (name: string, action: (poll: () => Promise<void>) => Promise<void>, options: { nodeCount?: number } = {}) =>
+  const pollTest = (
+    name: string,
+    action: (poll: () => Promise<void>) => Promise<void>,
+    options: { nodeCount?: number; observabilityEnabled?: boolean } = {},
+  ) =>
     test(name, () => action(() => js<void>("window.pollNow()")), { ...options, init: `
       const interval = window.setInterval.bind(window);
       window.setInterval = (callback, ms, ...args) => {
@@ -536,6 +981,532 @@ try {
   await call("Runtime.enable");
   await call("Network.enable");
   await call("Log.enable");
+
+  await pollTest("a slow traffic series read survives faster status polls", async poll => {
+    const held = { started: deferred(), release: deferred() };
+    fixture.nextSeriesRead = held;
+    seriesRequests.length = 0;
+    try {
+      await js('document.querySelector("#status-window-15m").click()');
+      await held.started.promise;
+      for (let i = 0; i < 2; i++) await poll();
+      held.release.resolve();
+      await until('document.querySelector("#device-traffic .chart-caption")?.textContent.includes("15m") && document.querySelector("#device-traffic .recharts-surface") !== null');
+      assert.equal(seriesRequests.filter(r => r.window === "15m").length, 1);
+    } finally { held.release.resolve(); }
+  });
+
+  await test("Live tablet initial Fit keeps the closed legend and tools clear of every card", async () => {
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    try {
+      for (const [width, height] of [[834, 1194], [834, 751], [1024, 768], [1024, 460]] as const) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: true });
+        await page("#observe/topology");
+        const map = 'document.querySelector(".topology-canvas-wrap")';
+        await until(`${map}?.querySelector("[data-node-id]") && Number(${map}.dataset.scale) < 1`);
+        await until(`!${map}.getAnimations({ subtree: true }).some(a => a.id === "topology-camera" || a.id === "topology-placement" || ["d", "cx", "cy", "width", "height"].includes(a.transitionProperty))`);
+        assert.ok(await js(`(() => {
+          const footer = ${map}.querySelector(".topology-view-controls").getBoundingClientRect();
+          const legendButton = ${map}.querySelector(".topology-legend-toggle").getBoundingClientRect();
+          const boxes = ${map}.querySelectorAll("[data-node-id], [data-zone-frame] > rect:first-child");
+          const canvas = ${map}.getBoundingClientRect();
+          const title = ${map}.querySelector("[data-node-id] .font-semibold.truncate").getBoundingClientRect();
+          return title.height >= 7 && legendButton.height >= 44 && legendButton.top >= footer.top && legendButton.bottom <= footer.bottom &&
+            [...boxes].every(item => {
+              const b = item.getBoundingClientRect();
+              return b.left >= canvas.left && b.right <= canvas.right && b.top >= canvas.top && b.bottom <= footer.top - 3;
+            });
+        })()`), `initial Fit keeps every frame and card clear of the closed legend and controls at ${width}px`);
+        if (process.env.SCREENSHOT_DIR) {
+          const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+          await writeFile(join(process.env.SCREENSHOT_DIR, `tablet-topology-fit-${width}x${height}.png`), Buffer.from(shot.data, "base64"));
+        }
+      }
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("Live tablet search and topology controls fit their pane with touch targets", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1366, height: 834, deviceScaleFactor: 2, mobile: true });
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    const toggle = '[aria-controls="live-topology-legend"]';
+    try {
+      await page("#observe/topology");
+      await until('!!document.querySelector(".topology-canvas-wrap [data-node-id]")');
+      await choose("#observe-trim-picker", "1h");
+      await until('document.querySelector("#observe-window-1h").ariaPressed === "true"');
+      assert.ok(await js('!document.querySelector("#observe-window-1h").checkVisibility()'), "touch tablets keep one visible trim control");
+      assert.ok(await js('parseFloat(getComputedStyle(document.querySelector("#observe-filter-input")).fontSize) >= 16'), "search avoids mobile focus zoom");
+      for (const selector of ["#observe-filter-input", "#observe-pause-toggle", ".topology-view-controls [aria-label='Zoom in']", toggle]) {
+        assert.ok(await js(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return r.width >= 44 && r.height >= 44 })()`), selector);
+      }
+      await tap(toggle);
+      await until(`document.querySelector('${toggle}').ariaExpanded === 'true'`);
+      assert.ok(await js(`(() => {
+        const legend = document.querySelector(".topology-legend").getBoundingClientRect();
+        const controls = document.querySelector(".topology-view-controls").getBoundingClientRect();
+        return legend.width > 0 && legend.bottom < controls.top;
+      })()`), "the open legend stays clear of its bottom toolbar");
+      await tap("#observe-filter-input");
+      assert.ok(await js('document.activeElement.id === "observe-filter-input" && visualViewport.scale === 1'));
+      await tap("#topology-log-toggle");
+      await until('!document.querySelector(".topology-legend-toggle").checkVisibility() && !document.querySelector(".topology-split").getAnimations({ subtree: true }).some(a => a.playState === "running")');
+      await tap('.topology-view-controls [aria-label="Zoom in"]');
+      await until('!!document.querySelector("#topology-reset-view")');
+      assert.ok(await js(`(() => {
+        const legend = document.querySelector(".topology-legend").getBoundingClientRect();
+        const controls = document.querySelector(".topology-view-controls").getBoundingClientRect();
+        return legend.width > 0 && legend.right < controls.left;
+      })()`), "the wide pane fits the legend next to the expanded toolbar");
+      await page("#observe/topology?device=02%3A00%3A00%3A00%3A00%3A10");
+      const scope = '.observe-device-selector .observe-filter-chips';
+      await until(`Boolean(document.querySelector('${scope} [data-chip-invert]'))`);
+      assert.equal(await js('document.querySelectorAll(".observe-filter-chips").length'), 1);
+      assert.equal(await js('Boolean(document.querySelector(\'[aria-label="Quick device focus"]\'))'), false);
+      assert.ok(await js('document.querySelector(".observe-filter-bar").getBoundingClientRect().height < 120'), "a single device fits on the second toolbar row");
+      await tap(scope + ' [aria-label^="Remove filter"]');
+      await until('!document.querySelector(".observe-filter-chips") && !location.hash.includes("device=")');
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("Live tablet toolbar gives search and devices one row each", async () => {
+    const view = '[aria-label="View options"]';
+    try {
+      for (const width of [640, 834, 1024]) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 2, mobile: true });
+        await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+        await page("#observe/topology");
+        await until('document.querySelector("[data-compact-live] #observe-device-picker-trigger")?.checkVisibility() && !!document.querySelector(".topology-canvas-wrap [data-node-id]")');
+        await js('window.scrollTo({top: 0, behavior: "instant"})');
+        const bar = 'document.querySelector(".observe-filter-bar")';
+        const height = await js<number>(`${bar}.offsetHeight`);
+        assert.ok(height <= 120, `${width}px toolbar took ${height}px`);
+        const unreachable = await js(`["#observe-filter-input", "#observe-filter-kernel", "#observe-device-picker-trigger", "#capture-settings-trigger", "#observe-pause-toggle", '${view}'].flatMap(s => {
+          const el = ${bar}.querySelector(s), r = el.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+          return el.offsetWidth >= 44 && el.offsetHeight >= 44 && el.contains(hit) ? [] : [{s, rect: r.toJSON(), hit: hit?.outerHTML.slice(0, 100)}];
+        })`);
+        assert.deepEqual(unreachable, [], `unreachable controls at ${width}px`);
+        assert.ok(await js("document.documentElement.scrollWidth === innerWidth"), "the toolbar fits the page");
+        assert.ok(await js('!document.querySelector("#observe-trim-picker").checkVisibility()'));
+        await tap(view);
+        await until('document.querySelector("#observe-trim-picker").checkVisibility()');
+        await choose("#observe-trim-picker", "1h");
+        await until('document.querySelector("#observe-window-1h").ariaPressed === "true"');
+        await tap(view);
+        await until(`${bar}.offsetHeight === ${height} && !document.querySelector("#observe-trim-picker").checkVisibility()`);
+      }
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("Retry clears the topology error and keeps the requested column limits", async () => {
+    fixture.topologyUnavailable = true;
+    await page("#observe/topology");
+    const retry = '[...document.querySelectorAll("#observe-live-workspace button")].find(b => b.textContent.trim() === "Retry")';
+    await until(`Boolean(${retry})`);
+    fixture.topologyUnavailable = false;
+    await js(`(${retry}).click()`);
+    await until(`!(${retry}) && Boolean(document.querySelector(".topology-canvas-wrap [data-node-id]"))`);
+    const latest = observeMock.requests.filter(r => r.path === "/api/moon/topology").at(-1);
+    assert.ok((latest?.body as { column_limits?: Record<string, number> })?.column_limits?.destination);
+  });
+
+  await test("Dense topology mounts newly visible cards while dragging and zooming", async () => {
+    const flows = Array.from({ length: 110 }, (_, i) => ({
+      ...observeMock.flows[0]!, id: `dense-${i}`, flow_id: String(1000 + i),
+      source_ip: `192.168.9.${i + 1}`, domain: `host${i}.example`, sni: `host${i}.example`,
+      mac: undefined, hostname: undefined, process_name: undefined, node_id: undefined, node_name: undefined,
+      verdict: "direct" as const, datapath: "kernel" as const, mitm: false, outbound: "direct",
+    }));
+    await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1200, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology", () => { observeMock.topology = deriveTopologyFromFlows(flows, "15m", 1); });
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const world = `${canvas}.querySelector(".hubble-world")`;
+    const expand = `${canvas}?.querySelector('[aria-label="Expand all hidden nodes"]')`;
+    const zoom = `${canvas}.querySelector('[aria-label="Zoom in"]')`;
+    const settled = `!${world}.style.transform && !${world}.getAnimations().some(a => a.id === "topology-camera")`;
+    const visible = `(() => {
+      const view = ${canvas}.getBoundingClientRect();
+      return [...${canvas}.querySelectorAll('[data-node-id]')].filter(el => {
+        const box = el.getBoundingClientRect();
+        return box.left < view.right && box.right > view.left && box.top < view.bottom && box.bottom > view.top;
+      }).map(el => el.dataset.nodeId).sort();
+    })()`;
+    await until(`Boolean(${expand})`);
+    await js(`${expand}.click()`);
+    // Expanded 221-node overview enters WebGL2 instanced card proxy LOD (>100 visible cards) with lean DOM.
+    await until(`${canvas}.dataset.cardLod === "webgl" && ${settled}`);
+    assert.ok(await js<number>(`${canvas}.querySelectorAll('[data-node-id]').length`) <= 20, "WebGL2 LOD keeps dense overview DOM lean");
+
+    // Hovering & clicking a WebGL2 LOD proxy card inside the LAN frame mounts its interactive HTML card via AABB hit-testing.
+    const lanHit = await js<{ x: number; y: number } | null>(`(() => {
+      const r = document.querySelector('[data-zone-frame-id="zone:lan"] > rect')?.getBoundingClientRect();
+      return r ? { x: r.left + r.width * 0.25, y: r.top + Math.min(r.height * 0.25, 42) } : null;
+    })()`);
+    assert.ok(lanHit, "LAN zone frame is visible in fitted WebGL2 LOD overview");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: lanHit.x, y: lanHit.y });
+    await until(`${canvas}.querySelectorAll('[data-node-id]').length >= 1`);
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: lanHit.x, y: lanHit.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: lanHit.x, y: lanHit.y });
+    await until(`${canvas}.querySelector('[data-node-id][data-selected="true"]') !== null`);
+    // Clear selection via Escape before zoom/pan test.
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
+    await until(`${canvas}.querySelector('[data-node-id][data-selected="true"]') === null`);
+
+    // Zooming in reduces visible cards <= 100, automatically switching back to rich HTML DOM cards.
+    for (let i = 0; i < 10; i++) await js(`${zoom}.click()`);
+    await until(`Number(${canvas}.dataset.scale) > 1 && ${canvas}.dataset.cardLod === "dom" && ${settled}`);
+    const zoomed = await js<string[]>(visible);
+    assert.ok(zoomed.length > 0 && zoomed.length <= 100, "zoomed-in region mounts crisp HTML cards while leaving offscreen cards culled");
+
+    const start = await js<{ x: number; y: number }>(`(() => {
+      const box = ${canvas}.getBoundingClientRect();
+      return { x: box.left + box.width / 2, y: box.bottom - 65 };
+    })()`);
+    const end = { ...start, y: start.y - 820 };
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "middle", buttons: 4, clickCount: 1, ...start });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", button: "middle", buttons: 4, ...end });
+    await until(`Boolean(${world}.style.transform)`);
+    const held = await js<string[]>(visible);
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "middle", clickCount: 1, ...end });
+    await until(settled);
+    assert.ok(held.some(id => !zoomed.includes(id)), "the held pointer reveals new cards");
+    assert.deepEqual(held, await js<string[]>(visible), "releasing the pointer adds no missing cards");
+
+    const wheel = await js<string[]>(`(async () => {
+      for (let i = 0; i < 3; i++) ${canvas}.dispatchEvent(new WheelEvent("wheel", {
+        deltaY: 100, clientX: ${start.x}, clientY: ${start.y}, bubbles: true, cancelable: true,
+      }));
+      await new Promise(requestAnimationFrame);
+      return ${visible};
+    })()`);
+    await until(settled);
+    assert.ok(wheel.some(id => !held.includes(id)), "zooming out brings new cards into view");
+    assert.deepEqual(wheel, await js<string[]>(visible), "wheel zoom-out reveals cards before the gesture settles");
+
+    // Fitting the full 221-node graph back into view re-engages WebGL2 card LOD cleanly.
+    await js(`${canvas}.querySelector('[aria-label="Fit graph to view"]').click()`);
+    await until(`${canvas}.dataset.cardLod === "webgl" && ${settled}`);
+  });
+
+  await test("Paused topology repaints its WebGL edges when context returns", async () => {
+    await page("#observe/topology");
+    const canvas = 'document.querySelector("[data-edge-canvas=retained]")';
+    await until(`Boolean(${canvas}?.dataset.renderer)`);
+    if (await js(`${canvas}.dataset.renderer`) !== "webgl2") return;
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    await until('document.querySelector("#observe-pause-toggle")?.textContent.includes("Resume")');
+    await js(`(() => {
+      const canvas = ${canvas};
+      const gl = canvas.getContext("webgl2");
+      const extension = gl.getExtension("WEBGL_lose_context");
+      if (!extension) throw new Error("Missing WEBGL_lose_context");
+      window.edgeRecovery = { lost: false, restored: false, repainted: false, extension };
+      for (const name of ["drawElements", "drawElementsInstanced", "drawArrays", "drawArraysInstanced"]) {
+        const draw = gl[name].bind(gl);
+        gl[name] = (...args) => {
+          if (edgeRecovery.lost && !gl.isContextLost()) edgeRecovery.repainted = true;
+          return draw(...args);
+        };
+      }
+      canvas.addEventListener("webglcontextlost", () => { edgeRecovery.lost = true; }, { once: true });
+      canvas.addEventListener("webglcontextrestored", () => { edgeRecovery.restored = true; }, { once: true });
+      extension.loseContext();
+    })()`);
+    await until("edgeRecovery.lost");
+    await js("edgeRecovery.extension.restoreContext()");
+    await until("edgeRecovery.restored && edgeRecovery.repainted");
+  });
+
+  await test("Fitting a dense topology animates into its viewport and zoom paints at native resolution", async () => {
+    await page("#observe/topology");
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const world = `${canvas}.querySelector(".hubble-world")`;
+    await until(`Boolean(${canvas}?.querySelector("[data-node-id]"))`);
+    await js(`void Object.assign(${canvas}.style, {width:"300px", height:"280px", minHeight:"0", flex:"none"})`);
+    await until(`${canvas}.getBoundingClientRect().width < 310`);
+    const fit = () => js(`${canvas}.querySelector('[aria-label="Fit graph to view"]').click()`);
+    const zoomIn = () => js(`${canvas}.querySelector('[aria-label="Zoom in"]').click()`);
+    const settled = `!${world}.getAnimations().some(a => a.id === "topology-camera")`;
+    const contained = `(() => {
+      const r = ${canvas}.getBoundingClientRect();
+      return [...${world}.querySelectorAll("[data-node-id], [data-zone-frame] > rect:first-child")].every(e => {
+        const b = e.getBoundingClientRect();
+        return b.left >= r.left - 1 && b.top >= r.top - 1 && b.right <= r.right + 1 && b.bottom <= r.bottom - 38;
+      });
+    })()`;
+    await fit();
+    await until(settled);
+    assert.ok(await js(contained), "every frame, node and collapsed bucket is inside the canvas");
+    const scale = await js<number>(`Number(${canvas}.dataset.scale)`);
+    assert.ok(scale > 0 && scale < 0.45, `full extent must fit even below 45%, got ${scale}`);
+    for (let i = 0; i < 20; i++) await zoomIn();
+    await until(`Number(${canvas}.dataset.scale) > 2`);
+    assert.ok(await js(`Math.abs(Number(getComputedStyle(${world}).zoom) - Number(${canvas}.dataset.scale)) < 0.001 &&
+      getComputedStyle(${world}).transform === "none" && getComputedStyle(${world}).willChange === "auto"`),
+      "text and SVG paint at the requested zoom after magnification");
+    await fit();
+    assert.ok(await js(`${world}.getAnimations().some(a => a.id === "topology-camera")`));
+    await until(settled);
+    assert.ok(await js(contained));
+    await call("Emulation.setEmulatedMedia", { features: [{ name:"prefers-reduced-motion", value:"reduce" }] });
+    try {
+      await until(`!${canvas}.hasAttribute("data-transfer-motion")`);
+      await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
+      await zoomIn();
+      await fit();
+      assert.ok(await js(settled));
+      assert.ok(await js(contained));
+    } finally { await call("Emulation.setEmulatedMedia", { features: [] }); }
+  });
+
+  await test("Selecting an offscreen flow minimally reveals its path once", async () => {
+    await page("#observe/topology");
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const world = `${canvas}.querySelector(".hubble-world")`;
+    const target = 'tr[data-flow-id="flow-101"]';
+    await until(`Boolean(document.querySelector('${target}') && ${world})`);
+    const zoom = () => js(`${canvas}.querySelector('[aria-label="Zoom in"]').click()`);
+    for (let i = 0; i < 8; i++) await zoom();
+    await until(`Number(${canvas}.dataset.scale) > 2`);
+    await js(`document.querySelector('${target}').click()`);
+    const visible = `(() => {
+      const view = ${canvas}.getBoundingClientRect();
+      const cards = [...${world}.querySelectorAll('[data-node-id]')].filter(el => !el.className.includes("opacity-[0.12]"));
+      return cards.length >= 2 && cards.every(el => {const box = el.getBoundingClientRect();
+        return box.x >= view.x && box.y >= view.y && box.right <= view.right && box.bottom <= view.bottom - 40;});
+    })()`;
+    await until(`${canvas}.dataset.spotlightActive === "true" && ${visible} && !${world}.getAnimations().length`);
+    const adjusted = await js<number>(`Number(${canvas}.dataset.scale)`);
+    assert.ok(adjusted < 2);
+    await zoom();
+    await delay(350);
+    assert.ok(await js(`Number(${canvas}.dataset.scale) > ${adjusted}`), "the pinned selection leaves subsequent manual zoom alone");
+  });
+
+  await test("Live topology keeps destination cards separate through a refreshed layout", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1100, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const target = "dst:dom:api.github.com";
+    await until(`document.querySelector('[data-node-id="${target}"]') !== null`);
+    const query = observeMock.requests.findLast(r => r.path === "/api/moon/topology")?.body;
+    assert.ok(query);
+    const snapshot = await js<TopologyResponse>(`fetch("/api/moon/topology", {method: "POST",
+      headers: {"Content-Type":"application/json","X-Dae-API":"1"}, body: JSON.stringify(${JSON.stringify(query)})
+    }).then(response => response.json())`);
+    const node = snapshot.nodes.find(n => n.id === target);
+    assert.ok(node?.geo);
+    assert.equal(node.geo.country_code, "US");
+    node.geo.country_code = "DE";
+    await js(`(() => {
+      const cards = () => [...document.querySelectorAll('[data-node-column="destination"]')];
+      const initial = new Map(cards().map(el => [el.dataset.nodeId, el.style.transform]));
+      window.repackFrames = new Promise(resolve => {
+        const start = performance.now();
+        let changedAt, overlapping = false;
+        function sample(now) {
+          const elements = cards(), boxes = elements.map(el => el.getBoundingClientRect());
+          if (changedAt == null && elements.some(el => initial.has(el.dataset.nodeId) && initial.get(el.dataset.nodeId) !== el.style.transform)) changedAt = now;
+          const hits = boxes.some((a, i) => boxes.slice(i + 1).some(b =>
+            Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1));
+          overlapping ||= hits;
+          if ((changedAt != null && now - changedAt >= 400) || now - start > 4000) resolve({ moved: changedAt != null, overlapping, settledOverlap: hits });
+          else requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      });
+    })()`);
+    const event = { seq: 9000, type: "topology", timestamp: new Date().toISOString(), topology: snapshot };
+    for (const stream of observeMock.activeStreams) stream.write(`id: 9000\ndata: ${JSON.stringify(event)}\n\n`);
+    assert.deepEqual(await js("window.repackFrames"), { moved: true, overlapping: false, settledOverlap: false });
+  });
+
+  await test("Live topology shows the first active pulse before the coalescing timer", async () => {
+    const now = Date.now();
+    const source = "src:ip:192.0.2.1";
+    const target = "out:direct:kernel";
+    const counters = { active_flows: 1, total_flows: 1, upload_bytes: 100, download_bytes: 0,
+      upload_rate_bps: 0, download_rate_bps: 0 };
+    const idle: TopologyResponse = {
+      schema: 1, generation: observeMock.capabilities.generation,
+      observed_at: new Date(now).toISOString(), window: "15m",
+      nodes: [
+        { id: source, column: "source", kind: "device", label: "Idle fixture", ...counters },
+        { id: target, column: "outbound", kind: "direct", label: "Direct", ...counters },
+      ],
+      edges: [{ id: `${source}->${target}`, source, target, verdict: "direct", datapath: "kernel", ...counters }],
+    };
+    observeMock.topology = idle;
+    observeMock.flows = [];
+    await page("#observe/topology");
+    const pulse = `document.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`;
+    const refresh = `document.querySelector('[aria-label="Refresh topology"]')`;
+    const label = (text: string) => `document.querySelector('[data-node-id="${source}"]')?.textContent.includes("${text}")`;
+    await until(`${label("Idle fixture")} && ${refresh} && !${refresh}.disabled && !(${pulse})`);
+    await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
+
+    const send = (seq: number, text: string, edge: Partial<TopologyResponse["edges"][number]>) => {
+      const observedAt = new Date(now + seq).toISOString();
+      const destination = edge.verdict === "block"
+        ? { ...idle.nodes[1]!, id: "out:block", kind: "block" as const, label: "Blocked" }
+        : idle.nodes[1]!;
+      const snapshot = {
+        ...idle, observed_at: observedAt,
+        nodes: [{ ...idle.nodes[0]!, label: text }, destination],
+        edges: [{ ...idle.edges[0]!, ...edge, id: `${source}->${destination.id}`, target: destination.id }],
+      };
+      const event = { seq, type: "topology", timestamp: observedAt, topology: snapshot };
+      for (const stream of observeMock.activeStreams) stream.write(`id: ${seq}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    const expectImmediatePulse = async (seq: number, text: string, edge: Partial<TopologyResponse["edges"][number]>) => {
+      send(seq, text, edge);
+      await until(`(${pulse}) || window.topologyCoalesceTimers.size > 0`);
+      assert.ok(await js(`(${pulse}) && ${label(text)}`), `${text} first pulse bypasses coalescing`);
+    };
+    const expectBuffered = async (seq: number, text: string, edge: Partial<TopologyResponse["edges"][number]>, animates: boolean) => {
+      send(seq, text, edge);
+      await until(`(${label(text)}) || window.topologyCoalesceTimers.size > 0`);
+      assert.equal(await js(label(text)), false, "steady-state updates are buffered");
+      await js(`(() => {
+        for (const callback of window.topologyCoalesceTimers.values()) callback();
+        window.topologyCoalesceTimers.clear();
+      })()`);
+      await until(`${label(text)} && (${pulse}) === ${animates}`);
+    };
+
+    await expectImmediatePulse(9000, "Active fixture", { upload_rate_bps: 1234 });
+    await expectBuffered(9001, "Still active", { upload_rate_bps: 2345 }, true);
+    await expectBuffered(9002, "Idle again", {}, false);
+    await expectImmediatePulse(9003, "Blocked fixture", { verdict: "block", blocked_flows: 1 });
+  }, { init: `(() => {
+    Object.defineProperty(performance, "now", { value: () => 1000 });
+    const timers = window.topologyCoalesceTimers = new Map();
+    const setTimer = window.setTimeout.bind(window), clearTimer = window.clearTimeout.bind(window);
+    let token = 0;
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 950 && delay !== 1800) return setTimer(callback, delay, ...args);
+      timers.set(--token, () => callback(...args));
+      return token;
+    };
+    window.clearTimeout = id => { if (!timers.delete(id)) clearTimer(id); };
+  })()` });
+
+  await test("Live topology holds a spotlight and its source frame across consecutive SSE snapshots", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1100, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const id = "src:dev:02:00:00:00:00:10";
+    const card = `[data-node-id="${id}"]`;
+    const frame = '[data-zone-frame-id="zone:lan"] > rect';
+    await until(`Boolean(document.querySelector('${card}') && document.querySelector('${frame}'))`);
+    const query = observeMock.requests.findLast(r => r.path === "/api/moon/topology")?.body;
+    const snapshot = await js<TopologyResponse>(`fetch("/api/moon/topology", {method: "POST",
+      headers: {"Content-Type":"application/json","X-Dae-API":"1"}, body: JSON.stringify(${JSON.stringify(query)})
+    }).then(r => r.json())`);
+    const read = () => js<{ card: number[]; frame: number[]; camera: string }>(`(() => {
+      const rect = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
+      return { card: rect('${card}'), frame: rect('${frame}'), camera: ["left", "top", "zoom"].map(k => document.querySelector(".hubble-world").style[k]).join(" ") };
+    })()`);
+    const stationary = async (before: Awaited<ReturnType<typeof read>>) => {
+      const after = await read();
+      assert.equal(after.camera, before.camera);
+      for (const part of ["card", "frame"] as const) {
+        assert.ok(after[part].every((value, i) => Math.abs(value - before[part][i]!) <= 1),
+          `${part} moved from ${before[part]} to ${after[part]}`);
+      }
+    };
+    await js("document.fonts.ready.then(() => true)");
+    await until('!document.querySelector(".hubble-world").getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")');
+    const original = await read();
+    const x = original.card[0]! + original.card[2]! / 2, y = original.card[1]! + original.card[3]! / 2;
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await until(`document.querySelector(".topology-canvas-wrap").dataset.hoverNode === '${id}'`);
+    const template = snapshot.nodes.find(n => n.id === "dst:dom:api.github.com")!;
+    const incoming = snapshot.edges.find(e => e.target === template.id)!;
+    const refresh = async (step: number) => {
+      const node = { ...template, id: `dst:dom:live-${step}.test`, label: `live-${step}.test`,
+        upload_rate_bps: 1e9, geo: { ...template.geo, country_code: "DE" } };
+      const edge = { ...incoming, id: `${incoming.source}->${node.id}`, target: node.id };
+      snapshot.nodes.push(node);
+      snapshot.edges.push(edge);
+      const event = { seq: 9500 + step, type: "topology", timestamp: new Date().toISOString(), topology: snapshot };
+      for (const stream of observeMock.activeStreams) stream.write(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`);
+      await until(`Boolean(document.querySelector('[data-node-id="${node.id}"]'))`);
+    };
+    await refresh(1);
+    await stationary(original);
+    assert.equal(await js('document.querySelector(".topology-canvas-wrap").dataset.hoverNode'), id);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+    await key("Tab", 9);
+    await js(`document.querySelector('${card} > button[aria-pressed]').focus()`);
+    await refresh(2);
+    await stationary(original);
+    assert.equal(await js('document.activeElement.closest("[data-node-id]")?.dataset.nodeId'), id);
+    await key(" ", 32);
+    await until(`document.querySelector('${card}').dataset.selected === "true"`);
+    await refresh(3);
+    await stationary(original);
+    // Keyboard selection reveals the exclude button. Start on an exposed part of the card.
+    const dragStart = await js<{ x: number; y: number }>(`(() => {
+      const el = document.querySelector('${card}');
+      const r = el.getBoundingClientRect();
+      for (const dy of [0.5, 0.75, 0.25]) for (const dx of [0.35, 0.5, 0.2, 0.7]) {
+        const x = r.left + r.width * dx, y = r.top + r.height * dy;
+        const hit = document.elementFromPoint(x, y);
+        if (el.contains(hit) && !hit.closest("[data-card-action]")) return { x, y };
+      }
+      throw Error("Selected source card has no exposed drag target");
+    })()`);
+    const dragEnd = { x: dragStart.x + 27, y: dragStart.y + 31 };
+    const wires = () => js('[...document.querySelectorAll("[data-edge-hit], [data-trunk-hit], [data-spotlight-arc] path")].map(p => p.getAttribute("d")).join(";")');
+    const initialWires = await wires();
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...dragStart });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", ...dragStart, button: "left", buttons: 1, clickCount: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...dragEnd, buttons: 1 });
+    await until(`document.querySelector('${card}').classList.contains("cursor-grabbing")`);
+    await until(`Math.abs(document.querySelector('${card}').getBoundingClientRect().left - ${original.card[0]! + 27}) <= 1`);
+    assert.notEqual(await wires(), initialWires, "attached wires follow the held card before the drop");
+    await refresh(4);
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", ...dragEnd, button: "left", clickCount: 1 });
+    await until('document.querySelector(".topology-canvas-wrap").dataset.manualPositions === "true"');
+    const dropped = await read();
+    assert.ok(Math.abs(dropped.card[0]! - original.card[0]! - 27) <= 1);
+    assert.ok(Math.abs(dropped.card[1]! - original.card[1]! - 31) <= 1);
+    await refresh(5);
+    await stationary(dropped);
+
+    const handle = await js<{ x: number; y: number }>(`(() => {
+      const r = document.querySelector('[data-zone-drag-handle="zone:lan"][height="28"]').getBoundingClientRect();
+      const y = r.top + r.height / 2;
+      for (let x = r.left + 8; x < r.right - 8; x += 8) {
+        if (document.elementFromPoint(x, y)?.closest('[data-zone-drag-handle="zone:lan"]')) return { x, y };
+      }
+      throw Error("Frame header is covered by " + document.elementFromPoint(r.left + 16, y)?.outerHTML.slice(0, 320));
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...handle });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", ...handle, button: "left", buttons: 1, clickCount: 1 });
+    const moved = { x: handle.x + 18, y: handle.y + 23 };
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...moved, buttons: 1 });
+    await until(`Math.abs(document.querySelector('${frame}').getBoundingClientRect().x - ${dropped.frame[0]! + 18}) <= 1`);
+    const heldGroup = await read();
+    await refresh(6);
+    await stationary(heldGroup);
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", ...moved, button: "left", clickCount: 1 });
+    const afterGroupDrop = await read();
+    assert.ok(Math.abs(afterGroupDrop.frame[0]! - dropped.frame[0]! - 18) <= 1);
+    assert.ok(Math.abs(afterGroupDrop.frame[1]! - dropped.frame[1]! - 23) <= 1);
+    await refresh(7);
+    await stationary(afterGroupDrop);
+    if (process.env.SCREENSHOT_DIR) {
+      const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+      await writeFile(join(process.env.SCREENSHOT_DIR, "live-anchored-group.png"), Buffer.from(shot.data, "base64"));
+    }
+  });
 
   await test("deployed API configuration takes effect on reload", async () => {
     const metadata = join(source, "dae-web.json");
@@ -558,12 +1529,12 @@ try {
 
   await test("review regression: initial access failures retry without a manual refresh", async () => {
     fixture.mode = "lan";
-    fixture.nextRead = { status: 503, started: deferred() };
+    fixture.nextSessionRead = { status: 503, started: deferred() };
     await page();
     assert.match(await js('document.querySelector("#access-description").textContent'), /Checking/);
     assert.equal(await js('document.querySelector("#login-form").checkVisibility() || document.querySelector("#logout").checkVisibility()'), false);
     await until('document.querySelector("#access-title").textContent === "LAN Access"');
-    assert.ok(await js('document.querySelectorAll("#quick-selectors .selector-row").length > 0'));
+    await until('document.querySelectorAll("#selectors .selector-row").length > 0');
   });
 
   await test("review regression: routing impact follows generation changes and rejects old replies", async () => {
@@ -603,56 +1574,70 @@ try {
     await until('!document.querySelector("#diagnostic-run").disabled');
     assert.equal(lastRequest().body.flow?.destination, null, "explicit null replaces a nested value");
     assert.equal(await js('({}).polluted'), undefined, "JSON keys cannot change object prototypes");
-    const requests = fixture.requests.length;
+    const requests = fixture.requests.filter(entry => entry.path.endsWith("/diagnostics/explain")).length;
+    await setDisclosure(".diagnostic-advanced", false);
     await js(`document.querySelector('#diagnostic-overrides').value = '[]'; document.querySelector('#diagnostic-form').requestSubmit()`);
-    await until('document.querySelector("#diagnostic-result").textContent.includes("Advanced request must be a JSON object")');
-    assert.equal(fixture.requests.length, requests, "invalid top-level JSON is rejected before sending");
+    const focusedError = 'document.activeElement.getAttribute("aria-describedby")?.split(" ").map(id => document.getElementById(id)?.textContent).join(" ")';
+    await until('document.activeElement.id === "diagnostic-overrides" && document.activeElement.getAttribute("aria-invalid") === "true"');
+    assert.match(await js(focusedError), /Advanced request must be a JSON object/);
+    assert.equal(await js('document.querySelector(".diagnostic-advanced .disclosure-trigger").getAttribute("aria-expanded")'), "true");
+    await js(`document.querySelector('#diagnostic-overrides').value = '{}'; document.querySelector('#diagnostic-overrides').dispatchEvent(new Event("input", {bubbles:true}));
+      document.querySelector('#diagnostic-target').value = 'https://[bad'; document.querySelector('#diagnostic-form').requestSubmit()`);
+    await until('document.activeElement.id === "diagnostic-target" && document.activeElement.getAttribute("aria-invalid") === "true"');
+    assert.match(await js(focusedError), /valid URL/);
+    assert.notEqual(await js('document.querySelector("#diagnostic-overrides").getAttribute("aria-invalid")'), "true");
+    assert.equal(fixture.requests.filter(entry => entry.path.endsWith("/diagnostics/explain")).length, requests, "invalid fields are rejected before sending");
+    await js(`document.querySelector('#diagnostic-target').value = 'example.com'; document.querySelector('#diagnostic-target').dispatchEvent(new Event("input", {bubbles:true}));`);
+    await until('document.querySelector("#diagnostic-target").getAttribute("aria-invalid") !== "true"');
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-result") !== null');
+    for (const theme of ["light", "dark"]) {
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+      await readableText("#diagnostic-form input[placeholder]", "::placeholder");
+    }
   });
 
   await test("review regression: managed MITM saves use the authoritative mutation response", async () => {
     fixture.certificate = { name: "Test CA", fingerprint: "test-ca" };
     fixture.device.mitm = { enabled: false, override: null, default: false, ca_fingerprint: "test-ca" };
-    await visit("devices");
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form").requestSubmit()');
-    await until('document.querySelector("#managed-mitm-choice") !== null');
+    await pickManagedDevice("02:00:00:00:00:99");
+    await until('document.querySelector("#overview-managed-mitm-choice") !== null');
     const failedRead = { status: 503, started: deferred() };
     fixture.nextManagedDevice = failedRead;
-    await choose("#managed-mitm-choice", "On");
-    await until('document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
+    await choose("#overview-managed-mitm-choice", "On");
+    await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
     assert.equal(fixture.managed?.mitm_override, true);
     assert.equal(fixture.nextManagedDevice, failedRead, "saving MITM does not depend on a second GET");
-    assert.equal(await js('document.querySelector("#managed-client-result .status-banner[data-tone=error]")'), null);
-    await choose("#managed-mitm-choice", "Off");
-    await until('document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
+    assert.equal(await js('document.querySelector(".overview-managed-result .status-banner[data-tone=error]")'), null);
+    await choose("#overview-managed-mitm-choice", "Off");
+    await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
     assert.equal(fixture.managed?.mitm_override, false, "the updated selection can be reversed immediately");
     fixture.nextManagedDevice = null;
   });
 
   await test("review regression: saved membership with a failed reload cannot expose stale controls", async () => {
-    await visit("devices");
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form").requestSubmit()');
-    await until('document.querySelector("#managed-set-0") !== null');
+    await pickManagedDevice("02:00:00:00:00:99");
+    await until('document.querySelector("#overview-managed-set-0") !== null');
     fixture.nextManagedDevice = { status: 503, started: deferred() };
-    await js('document.querySelector("#managed-set-0").click()');
-    await until('document.querySelector("#managed-client-result").textContent.includes("Changes were saved")');
+    await js('document.querySelector("#overview-managed-set-0").click()');
+    await until('document.querySelector(".overview-managed-result").textContent.includes("Changes were saved")');
     assert.equal(fixture.managed?.sets[0].joined, true);
     assert.equal(await js('document.querySelector(".managed-device-settings")'), null);
-    await js('document.querySelector("#managed-client-form").requestSubmit()');
-    await until('document.querySelector("#managed-set-0")?.getAttribute("aria-checked") === "true"');
+    await pickManagedDevice("02:00:00:00:00:99");
+    await until('document.querySelector("#overview-managed-set-0")?.getAttribute("aria-checked") === "true"');
   });
 
   await test("review regression: Refresh updates the displayed managed device and reports failed reads", async () => {
     fixture.certificate = { name: "Test CA", fingerprint: "test-ca" };
     fixture.device.mitm = { enabled: false, override: null, default: false, ca_fingerprint: "test-ca" };
-    await visit("devices");
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form").requestSubmit()');
-    await until('document.querySelector("#managed-set-0") !== null');
+    await pickManagedDevice("02:00:00:00:00:99");
+    await until('document.querySelector("#overview-managed-set-0") !== null');
     fixture.managed = { ...managedDevice("02:00:00:00:00:99"), mitm_override: true };
     fixture.managed.sets[0].joined = true;
     await js('document.querySelector("#refresh").focus(); document.querySelector("#refresh").click()');
     await ready();
-    assert.equal(await js('document.querySelector("#managed-set-0").getAttribute("aria-checked")'), "true");
-    assert.equal(await js('document.querySelector("#managed-mitm-choice").textContent'), "On");
+    assert.equal(await js('document.querySelector("#overview-managed-set-0").getAttribute("aria-checked")'), "true");
+    assert.equal(await js('document.querySelector("#overview-managed-mitm-choice").textContent'), "On");
     assert.equal(await js('document.activeElement.id'), "refresh");
     fixture.nextManagedDevice = { status: 503, started: deferred() };
     await js('document.querySelector("#refresh").click()');
@@ -664,16 +1649,15 @@ try {
 
   await test("review regression: managed HTTPS controls follow capability rather than CA presence", async () => {
     fixture.certificate = { name: "API-only CA", fingerprint: "test-ca" };
-    await visit("devices");
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form").requestSubmit()');
-    await until('document.querySelector("#managed-set-0") !== null');
-    assert.equal(await js('document.querySelector("#managed-mitm-choice")'), null);
-    assert.match(await js('document.querySelector("#managed-client-result").textContent'), /HTTPS modules are not enabled/);
+    await pickManagedDevice("02:00:00:00:00:99");
+    await until('document.querySelector("#overview-managed-set-0") !== null');
+    assert.equal(await js('document.querySelector("#overview-managed-mitm-choice")'), null);
+    assert.match(await js('document.querySelector(".overview-managed-result").textContent'), /HTTPS modules are not enabled/);
     fixture.l3 = true;
     fixture.device.mitm = { enabled: false, override: null, default: false, ca_fingerprint: "test-ca" };
     await js('document.querySelector("#refresh").click()');
     await ready();
-    assert.equal(await js('document.querySelector("#managed-mitm-choice").checkVisibility()'), true, "IP-only administrators can still manage MITM-capable devices");
+    assert.equal(await js('document.querySelector("#overview-managed-mitm-choice").checkVisibility()'), true, "IP-only administrators can still manage MITM-capable devices");
   });
 
   await test("review regression: local async actions preserve keyboard focus without stealing it", async () => {
@@ -682,17 +1666,6 @@ try {
       await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
     };
     for (const status of [undefined, 503]) {
-      await visit("devices");
-      const managed = { started: deferred(), release: deferred(), status };
-      fixture.nextManagedDevice = managed;
-      try {
-        await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form button[value=show]").focus()');
-        await enter();
-        await managed.started.promise;
-        managed.release.resolve();
-        await until('document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
-        assert.equal(await js('document.activeElement.matches("#managed-client-form button[value=show]")'), true);
-      } finally { managed.release.resolve(); }
       await visit("explain");
       await setDisclosure(".diagnostic-advanced");
       for (const context of [false, true]) {
@@ -762,10 +1735,10 @@ try {
   });
 
   await test("traffic chart loads only on demand and leaves controls usable while pending", async () => {
-    await page("#setting/explain");
+    await page("#explain");
     chartRequests.length = 0;
-    await page("#setting/explain");
-    assert.deepEqual(chartRequests, [], "Setting does not request chart code");
+    await page("#explain");
+    assert.deepEqual(chartRequests, [], "Explain does not request chart code");
     const response = { release: deferred() };
     chartResponse = response;
     try {
@@ -800,7 +1773,7 @@ try {
   });
 
   await test("traffic chart download failure preserves statistics and navigation", async () => {
-    await page("#setting/explain");
+    await page("#explain");
     const response = { release: deferred(), fail: true };
     chartResponse = response;
     try {
@@ -898,6 +1871,8 @@ try {
     assert.equal(await js('document.querySelector("#mitm .retest-certificate").textContent'), "Test again");
     assert.deepEqual(await iconsCentered("#mitm .status-banner"), [], "the alert icon is centered like its action");
     await elementShot(".device-settings", "dae-web-https-unverified");
+    // The failed proof is cached. Restore the management certificate for the device refresh.
+    fixture.untrusted = false;
     fixture.device.mitm.enabled = false;
     await js('document.querySelector("#refresh").click()');
     await ready();
@@ -906,7 +1881,6 @@ try {
     assert.deepEqual(await js('(() => { const heading = document.querySelector("#https-title").getBoundingClientRect(), banner = document.querySelector("#mitm .status-banner").getBoundingClientRect(), choice = document.querySelector("#mitm-choice").getBoundingClientRect(); return [Math.round(banner.top - heading.bottom), Math.round(choice.top - banner.bottom)]; })()'), [12, 12], "the warning keeps equal space to its heading and the choice");
     await elementShot(".device-settings", "dae-web-https-warning");
     // Turning modules on tests the CA again.
-    fixture.untrusted = false;
     fixture.device.mitm.enabled = true;
     await js('document.querySelector("#refresh").click()');
     await ready();
@@ -954,7 +1928,8 @@ try {
     fixture.untrusted = true;
     // Switching this fixture's CA must retire pooled connections from earlier
     // cases, or navigation can still use their already trusted TLS handshake.
-    for (const socket of sockets) socket.destroy();
+    for (const stream of observeMock.activeStreams) stream.end();
+  for (const socket of sockets) socket.destroy();
     const previousOrigin = origin;
     const httpOrigin = origin.replace("https:", "http:");
     try {
@@ -973,7 +1948,7 @@ try {
       await page();
       await js('document.querySelector("#test-certificate").click()');
       await ready();
-      assert.equal(await js('document.querySelector("#certificate-trust-result").textContent'), "Verification incomplete", "HTTP setup must not reuse the HTTPS exception");
+      assert.match(await js('document.querySelector("#certificate-trust-result").textContent'), /Could not verify browser trust.*test again/, "HTTP setup provides a recovery step after the TLS check fails");
     } finally { origin = previousOrigin; }
   });
 
@@ -995,50 +1970,1094 @@ try {
     assert.match(await js('document.querySelector("#device-traffic .traffic-tooltip").textContent'), /Upload100 B\/sDownload400 B\/s/);
   });
 
-  await test("Overview and Setting sections have direct links and preserve browser navigation", async () => {
+  await test("Overview and Explain have direct links, page transitions, and preserve browser navigation", async () => {
     assert.equal(await js('document.querySelector("#overview-page").checkVisibility()'), true);
     assert.equal(await js('document.querySelector("#diagnostics").checkVisibility()'), false);
     await openPicker();
     await visit("explain");
     assert.equal(await js('document.querySelector(".node-popover")'), null);
-    assert.equal(await js('document.activeElement.id'), "setting-explain-tab");
-    assert.equal(await js('document.querySelector(".page-nav [aria-current=page]").textContent'), "Setting");
+    assert.equal(await js('document.querySelector("#explain-page").classList.contains("ui-page-enter")'), true, "switching pages triggers smooth GPU enter animation");
+    assert.equal(await js('document.querySelector(".page-nav [aria-current=page]").textContent'), "Explain");
     assert.equal(await js('document.querySelector(".traffic-chart")'), null);
     await js('document.querySelector("#diagnostic-target").value = "example.com:443"');
-    await visit("devices");
-    await js('document.querySelector("#setting-devices-tab").click()');
-    await until('document.querySelector("#managed-client-mac").checkVisibility()');
+    await visit("overview");
     await js('history.back()');
-    await until('document.querySelector("#setting-explain").checkVisibility()');
+    await until('document.querySelector("#explain-page").checkVisibility()');
     assert.equal(await js('document.querySelector("#diagnostic-target").value'), "example.com:443");
     await js('history.forward()');
-    await until('document.querySelector("#setting-page").checkVisibility()');
-    await page("#setting/explain");
+    await until('document.querySelector("#overview-page").checkVisibility()');
+    await page("#explain");
     assert.equal(await js('document.querySelector("#diagnostic-form").checkVisibility()'), true);
-    assert.equal(await js('document.title'), "Network Panel · Setting · Explain");
+    assert.equal(await js('document.title'), "Network Panel · Explain");
     assert.equal(await js('document.querySelector("#diagnostics .setting-heading span[title]").textContent'), "Read-only");
     assert.match(await js('document.querySelector("#updated time").getAttribute("aria-label")'), /^Updated /);
     fixture.mode = "admin_key";
-    await page("#setting/devices");
-    assert.equal(await js('document.querySelector("#devices-locked").checkVisibility()'), true);
-    assert.equal(await js('document.querySelector("#managed-client-form").checkVisibility()'), false);
+    await page("#explain");
+    assert.equal(await js('document.querySelector("#diagnostic-form")'), null);
+    assert.match(await js('document.querySelector("#diagnostic-view").textContent'), /Administrator access required/);
     await js('document.querySelector("#api-key").value = "test-key"; document.querySelector("#login-form").requestSubmit()');
     await ready();
-    assert.equal(await js('document.querySelector("#managed-client-form").checkVisibility()'), true);
-    assert.equal(await js('location.hash'), "#setting/devices");
+    assert.equal(await js('document.querySelector("#diagnostic-form").checkVisibility()'), true);
+    assert.equal(await js('location.hash'), "#explain");
     await page("#unknown");
     assert.equal(await js('location.hash'), "#overview");
     assert.equal(await js('document.querySelector("#sets").checkVisibility()'), true);
   });
 
-  await test("navigation links preserve modified clicks and keyboard activation at both widths", async () => {
-    for (const width of [1280, 390]) {
+  await test("High-DPI touch topology pinches around the fingers and keeps card taps distinct from drags", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 2, mobile: true });
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const node = `${canvas}.querySelector('[data-node-column="outbound"]')`;
+    const world = `${canvas}.querySelector('.hubble-world')`;
+    const center = () => js<{x: number; y: number}>(`(() => {
+      const r = ${node}.getBoundingClientRect(); return {x:r.left+r.width/2, y:r.top+r.height/2};
+    })()`);
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel", points: Array<{id: number; x: number; y: number}>) =>
+      call("Input.dispatchTouchEvent", { type, touchPoints: points });
+    try {
+      await page("#observe/topology");
+      await until(`Boolean(${canvas}) && Boolean(${node}) && Number(${canvas}.dataset.scale) < 1 && Number(${canvas}.dataset.scale) >= 0.5`);
+      await js(`${canvas}.scrollIntoView({block:"center"})`);
+      await until(`!${world}.getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")`);
+      assert.ok(await js(`(() => {
+        const el = ${node}, map = ${canvas}, scale = Number(map.dataset.scale);
+        return devicePixelRatio === 2 && scale >= 0.5 && scale < 1 && Number(getComputedStyle(${world}).zoom) === 1 &&
+          Math.abs(el.getBoundingClientRect().width / el.offsetWidth - scale) < 0.002 &&
+          map.querySelector("[data-port-row]").checkVisibility();
+      })()`), "fit shrinks the complete card, including its protocol label");
+      const a = { id: 1, ...await center() };
+      const b = { id: 2, x: a.x + 45, y: a.y };
+      const before = await js<number>(`Number(${canvas}.dataset.scale)`);
+      await touch("touchStart", [a]);
+      await touch("touchStart", [a,b]);
+      await delay(600);
+      assert.equal(await js('document.querySelector("[data-topology-context-menu]")'), null, "two fingers cancel the hold");
+      await touch("touchMove", [a,{...b,x:b.x+35}]);
+      await touch("touchEnd", []);
+      await until(`Number(${canvas}.dataset.scale) > ${before} * 1.6`);
+      const anchored = await center();
+      assert.ok(Math.hypot(anchored.x-a.x,anchored.y-a.y) < 3, "the card under the stationary finger stays put");
+      assert.equal(await js('visualViewport.scale'), 1);
+      assert.equal(await js(`${canvas}.dataset.selectedNodesCount`), "0");
+      assert.equal(await js(`${canvas}.dataset.manualPositions`), "false");
+      await touch("touchStart", [a]);
+      await touch("touchEnd", []);
+      await until(`${canvas}.dataset.selectedNode === ${node}.dataset.nodeId`);
+      await touch("touchStart", [a]);
+      await touch("touchMove", [{...a,x:a.x+25,y:a.y+12}]);
+      await until(`Boolean(${canvas}.dataset.dragging)`);
+      await delay(600);
+      assert.equal(await js('document.querySelector("[data-topology-context-menu]")'), null, "dragging cancels the hold");
+      await touch("touchCancel", []);
+      await until(`!${canvas}.dataset.dragging && ${canvas}.dataset.manualPositions === "false"`);
+      await touch("touchStart", [a]);
+      await touch("touchMove", [{...a,x:a.x+30,y:a.y+10}]);
+      await touch("touchEnd", []);
+      await until(`${canvas}.dataset.manualPositions === "true"`);
+      const background = await js<{x: number; y: number}>(`(() => {
+        const map = ${canvas}, r = map.getBoundingClientRect();
+        for (let y = Math.max(0,r.top) + 36; y < Math.min(innerHeight, r.bottom) - 50; y += 15) {
+          for (let x = r.left + 36; x < r.right - 50; x += 15) {
+            if ([-25,0,25].every(dx => [-25,0,25].every(dy => document.elementFromPoint(x+dx,y+dy) === map))) return { x, y };
+          }
+        }
+        throw new Error("No reachable map background");
+      })()`);
+      const camera = () => js<{x: number; y: number}>(`${world}.getBoundingClientRect().toJSON()`);
+      const panStart = await camera();
+      await touch("touchStart", [{id: 3, ...background}]);
+      await touch("touchMove", [{id: 3, x: background.x+90, y: background.y+14}]);
+      await touch("touchEnd", []);
+      const panEnd = await camera();
+      const zoomBeforeButton = await js<number>(`Number(${canvas}.dataset.scale)`);
+      const zoomIn = await js<{x: number; y: number}>(`(() => {
+        const button = ${canvas}.querySelector('[aria-label="Zoom in"]'), r = button.getBoundingClientRect();
+        const x = r.x + r.width/2, y = r.y + r.height/2;
+        if (!button.contains(document.elementFromPoint(x,y))) throw new Error("Zoom in is obscured");
+        return { x, y };
+      })()`);
+      await touch("touchStart", [{id: 4, ...zoomIn}]);
+      await touch("touchEnd", []);
+      await until(`Number(${canvas}.dataset.scale) > ${zoomBeforeButton} * 1.2`);
+      assert.ok(Math.abs(panEnd.x - panStart.x - 90) < 2 && Math.abs(panEnd.y - panStart.y - 14) < 2,
+        `one finger on open space pans in screen pixels (${panEnd.x-panStart.x}, ${panEnd.y-panStart.y})`);
+      const wire = await js<{x: number; y: number; id: string}>(`(() => {
+        for (const path of ${world}.querySelectorAll("[data-edge-hit], [data-trunk-hit]")) {
+          const point = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+          if (document.elementFromPoint(point.x, point.y) === path)
+            return {x: point.x, y: point.y, id: path.dataset.edgeHit ?? path.dataset.trunkHit};
+        }
+        throw new Error("No reachable wire");
+      })()`);
+      await touch("touchStart", [{id: 5, x: wire.x, y: wire.y}]);
+      await touch("touchEnd", []);
+      await until(`[${canvas}.dataset.selectedEdge, ${canvas}.dataset.selectedTrunk].includes(${JSON.stringify(wire.id)})`);
+      await elementShot(".topology-canvas-wrap", "tablet-topology-pinch");
+      await until(`!${world}.getAnimations({subtree:true}).some(a => a.id === "topology-camera" || a.id === "topology-placement")`);
+      const visibleCard = await js<{x:number; y:number}>(`(() => {
+        for (const el of ${world}.querySelectorAll('[data-node-id]')) {
+          const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+          if (el.contains(document.elementFromPoint(x, y))) return {x, y};
+        }
+        throw new Error("No reachable card after panning and zooming");
+      })()`);
+      const held = {id: 6, ...visibleCard};
+      await touch("touchStart", [held]);
+      await until('Boolean(document.querySelector("[data-topology-context-menu]"))');
+      await touch("touchEnd", []);
+      assert.equal(await js(`${canvas}.dataset.selectedNodesCount`), "0", "releasing the menu does not tap the card");
+      const nearEdges = await js(`(async () => {
+        const root = ${canvas}, bounds = root.getBoundingClientRect();
+        for (const x of [bounds.left + 1, bounds.right - 1]) for (const y of [bounds.top + 1, bounds.bottom - 1]) {
+          root.querySelector("[data-node-id]").dispatchEvent(new MouseEvent("contextmenu", {clientX:x, clientY:y, bubbles:true, cancelable:true}));
+          await new Promise(requestAnimationFrame);
+          const menu = root.querySelector("[data-topology-context-menu]"), rect = menu.getBoundingClientRect();
+          if (rect.left < bounds.left + 7 || rect.right > bounds.right - 7 || rect.top < bounds.top + 7 || rect.bottom > bounds.bottom - 7) return false;
+          if (![...menu.querySelectorAll("button")].every(b => b.getBoundingClientRect().height >= 44)) return false;
+        }
+        return true;
+      })()`);
+      assert.ok(nearEdges, "the measured four-action touch menu fits at every edge and gives each action a full touch target");
+      await tap('[data-context-action="inspect"]', { scrollIntoView: false });
+      await until('Boolean(document.querySelector("#observe-inspector-pane"))');
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("destination transfer markers and keyboard traces follow the same endpoints in live and static views", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1800, height: 1100, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const canvas = 'document.querySelector(".topology-canvas-wrap")';
+    const basePulseCanvas = `${canvas}.querySelector('[data-pulse-canvas="base"]')`;
+    const spotlightPulseCanvas = `${canvas}.querySelector('[data-pulse-canvas="spotlight"]')`;
+    const activePulseTotal = `(Number(${basePulseCanvas}?.dataset.pulseCount || 0) + Number(${spotlightPulseCanvas}?.dataset.pulseCount || 0))`;
+    await until(`Boolean(${canvas}) && Boolean(${basePulseCanvas}) && ${activePulseTotal} > 0 && Boolean(${canvas}.querySelector('[data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]'))`);
+    const marks = await js(`(async () => {
+      await new Promise(requestAnimationFrame);
+      const trunk = "trunk:out:proxy_jp->cluster:out:proxy_jp";
+      const hit = ${canvas}.querySelector('[data-trunk-hit="' + trunk + '"]');
+      const length = hit.getTotalLength();
+      const centerline = Array.from({ length: Math.ceil(length) + 1 }, (_, i) => hit.getPointAtLength(i));
+      const arrows = [...hit.parentElement.querySelectorAll("[data-edge-arrow]")];
+      const arrowsCentered = arrows.length === 2 && arrows.every(a => {
+        const pt = new DOMPoint().matrixTransform(a.getCTM()).matrixTransform(hit.getCTM().inverse());
+        return centerline.some(point => Math.hypot(point.x - pt.x, point.y - pt.y) <= 0.8);
+      });
+      const styles = getComputedStyle(document.documentElement);
+      const arrow = direction => hit.parentElement.querySelector('[data-edge-arrow="' + direction + '"] path')?.getAttribute("fill");
+      return {
+        arrowsCentered,
+        baseAnimating: ${basePulseCanvas}?.dataset.pulseAnimating === "true",
+        up: arrow("forward") === styles.getPropertyValue("--chart-upload").trim(),
+        down: arrow("backward") === styles.getPropertyValue("--chart-download").trim(),
+      };
+    })()`);
+    assert.deepEqual(marks, { arrowsCentered: true, baseAnimating: true, up: true, down: true });
+
+    const id = "dst:dom:api.github.com";
+    const card = `${canvas}.querySelector('[data-node-id="${id}"]')`;
+    const button = `${card}.querySelector("button[aria-pressed]")`;
+    const trace = `${canvas}.querySelector('path[data-spotlight-edge][data-destination-id="${id}"]')`;
+    const described = 'document.getElementById(document.activeElement.getAttribute("aria-describedby"))';
+    await js(`${canvas}.focus()`);
+    await key("Tab", 9);
+    await js(`${button}.focus()`);
+    await until(`${trace}?.getAttribute("stroke") === ${card}.dataset.destinationColor && ${described}?.getAttribute("role") === "tooltip"`);
+    await until(`Number(${spotlightPulseCanvas}?.dataset.pulseCount || 0) >= 2`);
+    assert.ok(await js(`(() => {
+      const line = ${trace}, scale = line.getScreenCTM().a;
+      return Number(line.getAttribute("stroke-width")) * scale >= 1.74 &&
+        Number(line.previousElementSibling.getAttribute("stroke-width")) * scale >= 3.74;
+    })()`), "the fitted canvas keeps both destination and route strokes legible in screen pixels");
+
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    await until(`${activePulseTotal} === 0 && ${basePulseCanvas}?.dataset.pulseAnimating === "false" && Boolean(${trace})`);
+    await js('document.querySelector("#observe-pause-toggle").click()');
+    await until(`${activePulseTotal} > 0 && ${basePulseCanvas}?.dataset.pulseAnimating === "true"`);
+
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    try {
+      await until(`${activePulseTotal} === 0 && Boolean(${trace})`);
+      const trunk = `${canvas}.querySelector('[data-trunk-hit="trunk:out:proxy_jp->cluster:out:proxy_jp"]')`;
+      await js(`${trunk}.focus()`);
+      await until(`document.activeElement === ${trunk} && ${described}?.getAttribute("role") === "tooltip"`);
+      await key("Escape", 27);
+      await until(`${canvas}.dataset.spotlightActive === "false"`);
+    } finally {
+      await call("Emulation.setEmulatedMedia", { features: [] });
+    }
+    await until(`${activePulseTotal} > 0`);
+    await js('Object.defineProperty(document, "hidden", {configurable: true, value: true}); document.dispatchEvent(new Event("visibilitychange"))');
+    await until(`${activePulseTotal} === 0`);
+    await js('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+    await until(`${activePulseTotal} > 0`);
+    await js(`window.scrollRoom = document.body.appendChild(document.createElement("div"));
+      scrollRoom.style.height = "200vh"; window.scrollTo(0, document.body.scrollHeight)`);
+    await until(`${canvas}.getBoundingClientRect().bottom <= 0 && ${activePulseTotal} === 0`);
+    await js("scrollRoom.remove(); window.scrollTo(0, 0)");
+    await until(`${activePulseTotal} > 0 && ${basePulseCanvas}?.dataset.pulseAnimating === "true"`);
+
+    await js(`${canvas}.focus()`);
+    const trunkId = "trunk:out:proxy_jp->cluster:out:proxy_jp";
+    const trunk = `${canvas}.querySelector('[data-trunk-hit="${trunkId}"]')`;
+    await js(`(() => {
+      const path = ${trunk}, mid = path.getPointAtLength(path.getTotalLength()/2).matrixTransform(path.getScreenCTM());
+      for (let i = 0; i < 7; i++) ${canvas}.dispatchEvent(new WheelEvent("wheel", {
+        clientX: mid.x, clientY: mid.y, deltaY: -80, ctrlKey: true, cancelable: true
+      }));
+    })()`);
+    await until(`Number(${canvas}.dataset.scale) > 2`);
+    await delay(280);
+    const largestArrow = await js<number>(`Math.max(...[...${canvas}.querySelectorAll("[data-edge-arrow]")].map(p => {
+      const r = p.getBoundingClientRect();
+      return Math.max(r.width, r.height);
+    }))`);
+    assert.ok(largestArrow > 4 && largestArrow < 36, "direction arrows remain legible and bounded at maximum zoom");
+    assert.equal(await js(`${basePulseCanvas}?.dataset.pulseAnimating`), "true", "pulse canvas keeps animating at maximum zoom");
+    if (process.env.PANCAKE_SCREENSHOT_DIR) {
+      const clip = await js<{x: number; y: number; width: number; height: number}>(`(() => {
+        const root = ${canvas}.getBoundingClientRect(), path = ${trunk};
+        const mid = path.getPointAtLength(path.getTotalLength()/2).matrixTransform(path.getScreenCTM());
+        return {x: Math.round(Math.min(root.right - 450, Math.max(root.left, mid.x - 225))),
+          y: Math.round(Math.min(root.bottom - 180, Math.max(root.top, mid.y - 90))), width: 450, height: 180};
+      })()`);
+      for (const theme of ["light", "dark"]) {
+        await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+        await delay(180);
+        const shot = await call("Page.captureScreenshot", { clip: { ...clip, scale: 1 }, captureBeyondViewport: false });
+        await writeFile(join(process.env.PANCAKE_SCREENSHOT_DIR, `topology-transfer-zoom-${theme}.png`), Buffer.from(shot.data, "base64"));
+      }
+      await call("Emulation.setEmulatedMedia", { features: [] });
+    }
+  });
+
+  await test("Traffic Log double-click inspects without checking a flow and animates both pane sizes", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1680, height: 960, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/topology");
+    const row = (id: string) => `tr[data-flow-id="${id}"]`;
+    const log = 'document.querySelector(".observe-flows-panel")';
+    const detail = 'document.querySelector("#observe-inspector-pane")';
+    const stage = 'document.querySelector(".topology-split").dataset.workspaceStage';
+    await until(`Boolean(document.querySelector('${row("flow-101")}'))`);
+    const field = `${row("flow-101")} [data-copy-field="destination endpoint"]`;
+    const point = await js<{x: number; y: number}>(`(() => {
+      const el = document.querySelector('${field}'); el.scrollIntoView({ block: "nearest" });
+      const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    const click = async (count: number) => {
+      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: count, ...point });
+      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: count, ...point });
+    };
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await click(1);
+    await until(`document.querySelector('${row("flow-101")}').ariaCurrent === "true"`);
+    assert.equal(await js(stage), "topology");
+    assert.equal(await js('document.querySelector("[data-flow-selection-bar]")'), null);
+    assert.equal(await js(`document.querySelector('${row("flow-101")} input').checked`), false);
+    const initialWidth = await js<number>(`${log}.getBoundingClientRect().width`);
+    const sampleWidths = () => js(`window.logWidths = []; (function sample(until) {
+      logWidths.push(${log}.getBoundingClientRect().width);
+      if (performance.now() < until) requestAnimationFrame(() => sample(until));
+    })(performance.now() + 550)`);
+    await sampleWidths();
+    await click(2);
+    await until(`${stage} === "inspector" && Boolean(${detail}.querySelector(".trace-result"))`);
+    const settled = `!${log}.getAnimations().length && !${detail}.getAnimations().length`;
+    await until(settled);
+    const finalWidth = await js<number>(`${log}.getBoundingClientRect().width`);
+    const hasIntermediateWidth = `logWidths.some(w => w > ${initialWidth} + 2 && w < ${finalWidth} - 2)`;
+    assert.ok(finalWidth > initialWidth + 300 && await js(hasIntermediateWidth), "Traffic Log expands through intermediate widths");
+    assert.equal(await js(`${log}.dataset.logLayout`), "wide");
+    assert.ok(await js('document.querySelector("#flows-mode-dns").checkVisibility()'), "wide logs expose modes directly");
+    assert.ok(await js(`Math.abs(${detail}.getBoundingClientRect().left - ${log}.getBoundingClientRect().right - 12) < 1`));
+    const separator = `document.querySelector('[aria-label="Resize traffic log and inspector"]')`;
+    const detailWidth = await js<number>(`${detail}.getBoundingClientRect().width`);
+    assert.ok(finalWidth / (finalWidth + detailWidth) > 0.55 && finalWidth / (finalWidth + detailWidth) < 0.57);
+    await js(`${separator}.focus()`);
+    await key("ArrowLeft", 37);
+    await until(`Math.abs(${log}.getBoundingClientRect().width - (${finalWidth} - 36)) < 2`);
+    const handle = await js<{x: number; y: number}>(`(() => { const r=${separator}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...handle });
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, ...handle });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, x: handle.x + 85, y: handle.y });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, x: handle.x + 85, y: handle.y });
+    await until(`Math.abs(${log}.getBoundingClientRect().width - (${finalWidth} + 49)) < 3`);
+    await js(`${separator}.dispatchEvent(new MouseEvent("dblclick", {bubbles:true}))`);
+    await until(`Math.abs(${log}.getBoundingClientRect().width - ${finalWidth}) < 2`);
+    assert.equal(await js('document.querySelector("[data-flow-selection-bar]")'), null);
+    await elementShot(".topology-split", "traffic-inspect-wide");
+    await js(`document.querySelector('${row("flow-101")} input').click();
+      document.querySelector('${row("flow-102")}').click()`);
+    await until(`document.querySelector('${row("flow-102")}').ariaCurrent === "true"`);
+    assert.deepEqual(await js('[...document.querySelectorAll("tr[data-flow-selected]")].map(r => r.dataset.flowId)'), ["flow-101"]);
+    await sampleWidths();
+    await key("Escape", 27);
+    await until(`${stage} === "topology" && ${settled}`);
+    assert.equal(await js(`${log}.getBoundingClientRect().width`), initialWidth);
+    assert.ok(await js(hasIntermediateWidth), "closing the inspector restores the original width continuously");
+    await js(`document.querySelector('${row("flow-102")}').dispatchEvent(new MouseEvent("click", {bubbles: true, ctrlKey: true}))`);
+    assert.equal(await js('document.querySelectorAll("tr[data-flow-selected]").length'), 2);
+    await js(`document.querySelector('${row("flow-103")}').dispatchEvent(new MouseEvent("click", {bubbles: true, shiftKey: true}))`);
+    assert.ok(await js(`document.querySelector('${row("flow-103")} input').checked`));
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    try {
+      await js(`document.querySelector('${row("flow-103")}').click()`);
+      await key("Enter", 13);
+      await until(`${stage} === "inspector"`);
+      assert.ok(await js(settled), "reduced motion applies the new layout immediately");
+    } finally {
+      await call("Emulation.setEmulatedMedia", { features: [] });
+    }
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await until('Boolean(document.querySelector("#observe-flow-drawer"))');
+    assert.equal(await js(detail), null);
+    await key("Escape", 27);
+    await until('!document.querySelector("#observe-flow-drawer")');
+    await js('document.querySelector(".observe-flows-scroll").focus()');
+    await key("ArrowDown", 40);
+    assert.equal(await js('document.querySelector("#observe-flow-drawer")'), null, "phone keyboard navigation previews until Enter");
+    await key("Enter", 13);
+    await until('Boolean(document.querySelector("#observe-flow-drawer"))');
+  });
+
+  await test("keyboard inspection restores the topology node", async () => {
+    await page("#observe/topology");
+    const node = '.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"] > button[aria-pressed]';
+    await until(`Boolean(document.querySelector(${JSON.stringify(node)}))`);
+    await js('document.querySelector(".topology-canvas-wrap").focus()');
+    const activateButton = async () => {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    };
+    await key("Tab", 9);
+    assert.equal(await js('document.activeElement.textContent'), "Jump to traffic log");
+    await activateButton();
+    await until('document.activeElement.matches(".observe-flows-panel")');
+    await key("Tab", 9);
+    assert.equal(await js('document.activeElement.textContent'), "Return to topology");
+    await activateButton();
+    await until('document.activeElement.matches(".topology-canvas-wrap")');
+    await js(`document.querySelector(${JSON.stringify(node)}).focus()`);
+    await key(" ", 32);
+    await until(`document.querySelector(${JSON.stringify(node)})?.ariaPressed === "true"`);
+    await key("Enter", 13);
+    await until('document.activeElement?.id === "observe-inspector-pane"');
+    assert.ok(await js('Boolean(document.querySelector(".topology-canvas-wrap")?.closest("[inert]"))'));
+    await key("Escape", 27);
+    await until(`document.querySelector(${JSON.stringify(node)}) === document.activeElement`);
+  });
+
+  await test("Flow batches preserve topology paths and inspection sees a newly opened flow", async () => {
+    const timestamp = new Date().toISOString();
+    const flow = { ...observeMock.flows[0]!, id: "new-inspect-flow", flow_id: "8901", started_at: timestamp, updated_at: timestamp };
+    await page("#observe/topology", () => {
+      observeMock.flows = [];
+      observeMock.topology = deriveTopologyFromFlows([flow], "15m", 1);
+    });
+    const node = 'document.querySelector(\'[data-node-id="src:dev:02:00:00:00:00:10"] > button[aria-pressed]\')';
+    await until(`Boolean(${node}) && document.querySelectorAll('[data-edge-hit], [data-trunk-hit]').length === 3`);
+    for (let i = 0; i < 100 && observeMock.activeStreams.size === 0; i++) await delay(20);
+    assert.ok(observeMock.activeStreams.size > 0);
+    await js("document.fonts.ready.then(() => true)");
+    await until('!document.querySelector(".hubble-world").getAnimations({subtree:true}).length');
+    await js(`window.newTopologyPaths = 0;
+      window.Path2D = new Proxy(window.Path2D, {
+        construct(target, args) {
+          window.newTopologyPaths++;
+          return Reflect.construct(target, args);
+        },
+      });`);
+    observeMock.flows = [flow];
+    for (const stream of observeMock.activeStreams) {
+      stream.write(`id: 9000\ndata: ${JSON.stringify({ seq: 9000, type: "flow_batch", timestamp, flows: [flow] })}\n\n`);
+    }
+    await until('Boolean(document.querySelector(\'[data-flow-id="new-inspect-flow"]\'))');
+    await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+    assert.equal(await js("window.newTopologyPaths"), 0, "an outbound flow batch retains the server topology geometry");
+
+    await js(`${node}.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));`);
+    await until('document.querySelector("#observe-inspector-pane")?.textContent.includes("api.github.com")');
+  });
+
+  // Read the router's filled, outlined core from the painted frame, independently of its zoom or size.
+  const isBeacon = '(this.fillStyle === "#38bdf8" || this.fillStyle === "#0284c7") && (this.strokeStyle === "#ffffff" || this.strokeStyle === "#0b111c")';
+  await test("traffic globe uploads only the written part of each WebGL pulse buffer", async () => {
+    await page("#observe/traffic");
+    const canvas = 'document.querySelector(".traffic-map-view [data-globe-webgl]")';
+    await until(`Boolean(${canvas})`);
+    await js(`${canvas}.scrollIntoView({ block: "center" })`);
+    if (!await js('Boolean(document.createElement("canvas").getContext("webgl2"))')) return;
+    await until(`${canvas}.parentElement.dataset.globeRenderer === "webgl2"`);
+    await js(`(() => {
+      const gl = ${canvas}.getContext("webgl2");
+      const upload = gl.bufferSubData.bind(gl);
+      window.pulseUploads = [];
+      gl.bufferSubData = (...args) => {
+        const [target, byteOffset, data, sourceOffset = 0, count] = args;
+        if (target === gl.ARRAY_BUFFER && data instanceof Float32Array && [98_304, 196_608, 294_912].includes(data.byteLength)
+            && pulseUploads.length < 4) {
+          pulseUploads.push({ capacity: data.byteLength, bytes: (count ?? data.length) * data.BYTES_PER_ELEMENT, sourceOffset, byteOffset });
+        }
+        return upload(...args);
+      };
+    })()`);
+    await until("window.pulseUploads.length === 4");
+    const uploads = await js<{ capacity: number; bytes: number; sourceOffset: number; byteOffset: number }[]>("window.pulseUploads");
+    assert.deepEqual(uploads.map(upload => upload.capacity).sort((a, b) => a - b), [98_304, 196_608, 294_912, 294_912]);
+    for (const { capacity, bytes, sourceOffset, byteOffset } of uploads) {
+      assert.equal(sourceOffset, 0);
+      assert.equal(byteOffset, 0);
+      assert.ok(bytes > 0 && bytes < capacity, `uploaded ${bytes} of ${capacity} pulse bytes`);
+    }
+    if (process.env.TEST_TIMINGS === "1") {
+      console.log(`Globe pulse frame uploaded ${uploads.reduce((sum, upload) => sum + upload.bytes, 0)} of 884736 allocated bytes`);
+    }
+  });
+
+  await test("traffic globe drag and Space respect the auto-rotation preference", async () => {
+    await page("#observe/traffic");
+    await until('Boolean(document.querySelector(".world-map-globe-stage canvas"))');
+    const map = 'document.querySelector(".traffic-map-view .world-map-globe-stage canvas")';
+    const rotate = '.traffic-map-view button[aria-label$="globe auto-rotation"]';
+    const rotationEnabled = `document.querySelector('${rotate}')?.ariaPressed`;
+    assert.equal(await js(rotationEnabled), "true");
+    // Sample the router beacon as actually painted. Traffic pulses continue while the camera is still.
+    await js(`(() => {
+      const canvas = ${map}, ctx = canvas.getContext("2d"), arc = ctx.arc;
+      canvas.scrollIntoView({ block: "center" });
+      window.beacon = { frame: 0 };
+      ctx.arc = function(x, y, r, ...args) {
+        if (${isBeacon}) window.beacon = { x, y, radius: r, frame: beacon.frame + 1 };
+        return arc.call(this, x, y, r, ...args);
+      };
+    })()`);
+    await until("beacon.frame > 1");
+    const rotationSample = await js<{ elapsed: number; cameraSteps: number }>(`new Promise(resolve => {
+      let started = null;
+      let lastX = beacon.x, cameraSteps = 0;
+      const sample = now => {
+        if (started === null) {
+          started = now;
+          lastX = beacon.x;
+          requestAnimationFrame(sample);
+          return;
+        }
+        if (beacon.x !== lastX) {
+          cameraSteps++;
+          lastX = beacon.x;
+        }
+        if (now - started < 750) requestAnimationFrame(sample);
+        else resolve({ elapsed: now - started, cameraSteps });
+      };
+      requestAnimationFrame(sample);
+    })`);
+    assert.ok(rotationSample.cameraSteps > 0, "the default camera keeps moving");
+    const globeRenderer = await js<string>('document.querySelector(".traffic-map-view .world-map-globe-stage")?.dataset.globeRenderer ?? "canvas2d"');
+    if (globeRenderer !== "webgl2") {
+      assert.ok(rotationSample.cameraSteps <= Math.ceil(rotationSample.elapsed * 0.03) + 1, "the Canvas 2D fallback reuses the base map between 30 Hz steps");
+    }
+    const initialX = await js<number>("beacon.x");
+    await until(`beacon.x !== ${initialX}`);
+    const { x, y, left, top } = await js<{ x: number; y: number; left: number; top: number }>(`(() => {
+      const r = ${map}.getBoundingClientRect();
+      return { x: r.left + beacon.x, y: r.top + beacon.y, left: r.left, top: r.top };
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await until('!!document.querySelector(".world-map-globe-stage [role=tooltip]")');
+    const held = await js<{ x: number; frame: number }>("beacon");
+    await until(`beacon.frame >= ${held.frame + 3}`);
+    assert.equal(await js("beacon.x"), held.x, "hover holds the camera while traffic keeps drawing");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: left + 4, y: top + 4 });
+    await until(`beacon.x !== ${held.x}`);
+    // Plain scroll wheel zooms the full Global Traffic Map directly (matching its "Scroll zoom" legend) and pauses auto-rotation.
+    const initialRadius = await js<number>("beacon.radius");
+    assert.equal(await js(`${map}.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -80 }))`), false);
+    await until(`${rotationEnabled} === "false"`);
+    await until(`Number(${map}.parentElement.dataset.zoom) > 1.1 && beacon.radius > ${initialRadius * 1.05}`);
+    // Ctrl+wheel (trackpad pinch) zooms out cleanly too.
+    assert.equal(await js(`${map}.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 120, ctrlKey: true }))`), false);
+    await until(`Number(${map}.parentElement.dataset.zoom) < 1.0 && beacon.radius < ${initialRadius * 0.98}`);
+    await js(`document.querySelector('.traffic-map-view [aria-label="Reset map view"]').click()`);
+    await until(`${map}.parentElement.dataset.zoom === "1.00"`);
+    await js(`document.querySelector('${rotate}').click()`);
+    const beforeDragX = await js<number>("beacon.x");
+    // Chromium can release capture before delivering the final move/up, even inside the canvas.
+    await js(`window.globeCaptureID = null;
+      ${map}.addEventListener("pointerdown", event => { window.globeCaptureID = event.pointerId; }, { once: true })`);
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    await js(`(() => {
+      const canvas = ${map};
+      if (canvas.hasPointerCapture(globeCaptureID)) canvas.releasePointerCapture(globeCaptureID);
+      canvas.dispatchEvent(new PointerEvent("lostpointercapture", {
+        pointerId: globeCaptureID, pointerType: "mouse", clientX: ${x}, clientY: ${y}, bubbles: true,
+      }));
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 40, y, buttons: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", x: x + 40, y, button: "left", clickCount: 1 });
+    assert.equal(await js(rotationEnabled), "true", "dragging preserves the tab's rotation preference");
+    const dropped = await js<number>("beacon.frame");
+    await until(`beacon.frame >= ${dropped + 2}`);
+    const adjusted = await js<{ x: number; frame: number }>("beacon");
+    assert.ok(Math.abs(adjusted.x - beforeDragX) > 20, "the drag changes the camera angle after capture is lost");
+    await until(`beacon.frame >= ${adjusted.frame + 3}`);
+    assert.equal(await js("beacon.x"), adjusted.x, "the angle holds while the pointer stays on the globe");
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: left + 4, y: top + 4 });
+    await until(`beacon.x !== ${adjusted.x}`);
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + 30, y }] });
+      await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      const released = await js<number>("beacon.frame");
+      await until(`beacon.frame >= ${released + 2}`);
+      const afterTouch = await js<number>("beacon.x");
+      await until(`beacon.x !== ${afterTouch}`);
+      assert.equal(await js(rotationEnabled), "true", "lifting the finger releases the camera");
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+    await js(`${map}.focus()`);
+    const scroll = await js<number>("scrollY");
+    await key(" ", 32);
+    await until(`${rotationEnabled} === "false"`);
+    assert.equal(await js("scrollY"), scroll, "Space operates the focused globe without scrolling");
+    await js(`${map}.dispatchEvent(new KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true }))`);
+    assert.equal(await js(rotationEnabled), "false", "holding Space cannot toggle repeatedly");
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + 30, y, buttons: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", x: x + 30, y, button: "left", clickCount: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+    assert.equal(await js(rotationEnabled), "false", "leaving after a drag preserves an explicit pause");
+    await js('document.querySelector("#observe-live-tab").click()');
+    await until('document.querySelector("#observe-live-workspace") !== null');
+    await js('document.querySelector("#observe-traffic-tab").click()');
+    await until(`document.querySelector('${rotate}')?.ariaPressed === "false"`);
+    await page("#observe/traffic");
+    await until(`${rotationEnabled} === "false"`);
+    await js(`${map}.focus()`);
+    await key(" ", 32);
+    await until(`${rotationEnabled} === "true"`);
+    await key("ArrowLeft", 37);
+    await until(`${rotationEnabled} === "false"`);
+    await js(`document.querySelector('${rotate}').click()`);
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    try {
+      await until(`!document.querySelector('${rotate}')`);
+      assert.equal(await js(`${map}.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }))`), true);
+    } finally {
+      await call("Emulation.setEmulatedMedia", { features: [] });
+    }
+    await until(`document.querySelector('${rotate}')?.ariaPressed === "true"`);
+  });
+
+  await test("Global Traffic Map wheel, button and reset zoom work in both 3D Globe and 2D Map", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await page("#observe/traffic");
+    await until('Boolean(document.querySelector(".traffic-map-view .world-map-globe-stage canvas"))');
+
+    for (const mode of ["Globe", "2D"] as const) {
+      await js(`[...document.querySelectorAll('[aria-label="Map projection mode"] button')].find(b => b.textContent.includes('${mode}')).click()`);
+      const stageSel = mode === "Globe" ? ".traffic-map-view .world-map-globe-stage" : ".traffic-map-view .world-map-2d [data-zoom]";
+      await until(`Boolean(document.querySelector('${stageSel}'))`);
+      const zoomVal = `Number(document.querySelector('${stageSel}').dataset.zoom)`;
+      assert.equal(await js(zoomVal), 1, `${mode} starts at 1.00x`);
+
+      // Plain wheel zoom-in & zoom-out on the full Global Traffic Map (no Ctrl required) without scrolling the page.
+      const scrollBefore = await js<number>("window.scrollY");
+      const notPreventedIn = await js<boolean>(`document.querySelector('${stageSel} canvas').dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -120 }))`);
+      assert.equal(notPreventedIn, false, `${mode} wheel zoom-in prevents default page scroll`);
+      await until(`${zoomVal} > 1.2`);
+      const afterWheelIn = await js<number>(zoomVal);
+      assert.equal(await js("window.scrollY"), scrollBefore, `${mode} wheel zoom-in leaves page scroll position alone`);
+
+      // Line-mode mouse wheel (deltaMode = 1) zooms out smoothly.
+      const notPreventedOut = await js<boolean>(`document.querySelector('${stageSel} canvas').dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 6, deltaMode: 1 }))`);
+      assert.equal(notPreventedOut, false, `${mode} line-mode wheel zoom-out prevents default page scroll`);
+      await until(`${zoomVal} < ${afterWheelIn - 0.05}`);
+
+      // Toolbar + / - buttons visibly change zoom scale, and Reset restores 1.00.
+      const beforeBtn = await js<number>(zoomVal);
+      await js(`document.querySelector('${stageSel} [aria-label="Zoom in"]').click()`);
+      await until(`${zoomVal} > ${beforeBtn + 0.1}`);
+      const afterPlus = await js<number>(zoomVal);
+      await js(`document.querySelector('${stageSel} [aria-label="Zoom out"]').click()`);
+      await until(`${zoomVal} < ${afterPlus - 0.1}`);
+      await js(`document.querySelector('${stageSel} [aria-label="Reset map view"]').click()`);
+      await until(`document.querySelector('${stageSel}').dataset.zoom === "1.00"`);
+    }
+
+    // Compact Overview mini-globe still leaves plain page scroll alone when not fullscreen, while Ctrl+wheel zooms.
+    await page("#overview");
+    await scrollToOverviewMap();
+    await until('Boolean(document.querySelector(".overview-mini-globe-card .world-map-globe-stage canvas"))');
+    const miniCanvas = 'document.querySelector(".overview-mini-globe-card .world-map-globe-stage canvas")';
+    assert.equal(await js(`${miniCanvas}.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 40 }))`), true, "compact Overview mini-globe leaves plain wheel to page scroll");
+    assert.equal(await js(`${miniCanvas}.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -80, ctrlKey: true }))`), false, "compact Overview mini-globe zooms on Ctrl+wheel");
+    await until(`Number(document.querySelector(".overview-mini-globe-card .world-map-globe-stage").dataset.zoom) > 1.1`);
+  });
+
+  await test("Traffic Map locates nodes and countries in 2D", async () => {
+    await page("#observe/traffic");
+    await until('Boolean(document.querySelector(\'[aria-label="Map projection mode"]\'))');
+    await js(`[...document.querySelectorAll('[aria-label="Map projection mode"] button')].find(b => b.textContent.includes('2D')).click()`);
+    const map = 'document.querySelector(".traffic-map-view .world-map-2d [data-zoom]")';
+    await until(`${map}?.dataset.zoom === "1.00"`);
+    const canvas = `${map}.querySelector("canvas")`;
+    await js(`${canvas}.scrollIntoView({ block: "center" })`);
+    const rect = await js<{ left: number; top: number; width: number; height: number }>(`${canvas}.getBoundingClientRect().toJSON()`);
+    const countries = decodeWorldCountries(JSON.parse(readFileSync(new URL(import.meta.resolve("world-atlas/countries-110m.json")), "utf8")));
+    const [x, y] = projectWorldPoint(countries, -98, 38, rect.width, rect.height, computeMap2DCenterLon(114.1694))!;
+    const highlighted = 'document.querySelector(\'.traffic-map-view [data-breakdown-key="US"]\')?.classList.contains("ring-1")';
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.left + x, y: rect.top + y });
+    await until(`${map}.querySelector("[role=tooltip]")?.textContent.includes("United States")`);
+    await until(highlighted);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+    await until(`!${map}.querySelector("[role=tooltip]") && !${highlighted}`);
+    const locateNode = 'document.querySelector(\'[aria-label="Locate Tokyo Edge 01 on map"]\')';
+    await until(`Boolean(${locateNode})`);
+    await js(`${locateNode}.click()`);
+    await until(`${map}?.dataset.zoom === "1.80"`);
+
+    await js(`${map}.querySelector('[aria-label="Reset map view"]').click()`);
+    await until(`${map}?.dataset.zoom === "1.00"`);
+    await js(`document.querySelector('[aria-label="Locate Japan on map"]').click()`);
+    await until(`${map}?.dataset.zoom === "1.65" && location.hash.includes("JP")`);
+  });
+
+  await test("traffic globe clears a hovered route when live statistics remove it", async () => {
+    await page("#observe/traffic");
+    const canvasQuery = 'document.querySelector(".traffic-map-view .world-map-globe-stage canvas")';
+    await until(`Boolean(${canvasQuery})`);
+    await until('document.querySelector(".traffic-map-view .world-map-globe-stage").dataset.arcsTotal > 0');
+    const stats = await js<Record<string, unknown>>(`fetch("/api/moon/stats", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dae-API": "1" },
+      body: JSON.stringify({ window: "15m" }),
+    }).then(response => response.json())`);
+    const route = {
+      direction: "outbound",
+      source_country: "GB", source_lon: 65, source_lat: 0,
+      dest_country: "AU", dest_lon: 105, dest_lat: -20,
+      verdict: "direct", active_flows: 3, flows: 12, upload_bytes: 100, download_bytes: 200,
+    };
+    const sendStats = (seq: number, arcs: typeof route[]) => {
+      const event = {
+        seq, type: "stats", timestamp: new Date().toISOString(),
+        stats: {
+          ...stats, arcs, geo: [], node_locations: [],
+          local_origin: { country_code: "GB", country_name: "United Kingdom", latitude: 0, longitude: 1 },
+        },
+      };
+      for (const stream of observeMock.activeStreams) stream.write(`id: ${seq}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    sendStats(1000, []);
+    await until('document.querySelector(".traffic-map-view .world-map-globe-stage").dataset.arcsTotal === "0"');
+    await js(`(() => {
+      const canvas = ${canvasQuery}, ctx = canvas.getContext("2d");
+      canvas.scrollIntoView({ block: "center" });
+      const lineTo = ctx.lineTo, arc = ctx.arc, clearRect = ctx.clearRect;
+      ctx.clearRect = function(...args) {
+        window.routePoint = null;
+        clearRect.apply(this, args);
+      };
+      ctx.lineTo = function(x, y) {
+        const cx = canvas.clientWidth / 2, cy = canvas.clientHeight / 2;
+        const radius = 0.385 * Math.min(canvas.clientWidth, canvas.clientHeight);
+        if (!window.routePoint && x > cx && this.globalAlpha >= 0.15 && Math.hypot(x - cx, y - cy) > radius + 6) {
+          window.routePoint = { x, y };
+        }
+        lineTo.call(this, x, y);
+      };
+      ctx.arc = function(x, y, radius, ...args) {
+        if (${isBeacon}) window.routerX = x;
+        arc.call(this, x, y, radius, ...args);
+      };
+    })()`);
+    sendStats(1001, [route]);
+    await until('document.querySelector(".traffic-map-view .world-map-globe-stage").dataset.arcsTotal === "1" && Boolean(window.routePoint)');
+    const point = await js<{ x: number; y: number }>(`(() => {
+      const rect = ${canvasQuery}.getBoundingClientRect();
+      return { x: rect.left + routePoint.x, y: rect.top + routePoint.y };
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    const tooltip = 'document.querySelector(".world-map-globe-stage [role=tooltip]")';
+    await until(`${tooltip}?.textContent.includes("3 active / 12 total")`);
+    sendStats(1002, [{ ...route, active_flows: 2 }]);
+    await until(`${tooltip}?.textContent.includes("2 active / 12 total")`);
+    const heldX = await js<number>("routerX");
+    sendStats(1003, []);
+    await until(`!${tooltip}`);
+    await until(`routerX !== ${heldX}`);
+    sendStats(1004, [route, {
+      ...route, direction: "inbound",
+      source_country: route.dest_country, source_lat: route.dest_lat, source_lon: route.dest_lon,
+      dest_country: route.source_country, dest_lat: route.source_lat, dest_lon: route.source_lon,
+    }]);
+    const routeTicker = 'document.querySelector(".world-map-route-ticker")';
+    await until(`${routeTicker}?.textContent.includes("Local → AU (Direct)") && ${routeTicker}.textContent.includes("AU → Local (Direct)")`);
+  });
+
+  await test("traffic maps stop painting outside the viewport and resume when scrolled back", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 640, deviceScaleFactor: 1, mobile: true });
+    await page("#observe/traffic");
+    await until(`Boolean(document.querySelector('[aria-label="Map projection mode"] button'))`);
+    assert.equal(await js('document.querySelector(".traffic-map-view #observe-clear-flows")'), null);
+    for (const mode of ["Globe", "2D"]) {
+      const selector = mode === "Globe" ? ".world-map-globe-stage canvas" : ".world-map-2d canvas";
+      await js(`[...document.querySelectorAll('[aria-label="Map projection mode"] button')].find(b => b.textContent.includes('${mode}')).click()`);
+      await until(`Boolean(document.querySelector('.traffic-map-view ${selector}'))`);
+      await js(`(() => {
+        window.mapCanvas = document.querySelector('.traffic-map-view ${selector}');
+        const ctx = mapCanvas.getContext("2d"), clear = ctx.clearRect;
+        window.mapPaints = 0;
+        ctx.clearRect = function(...args) { mapPaints++; return clear.apply(this, args); };
+        mapCanvas.scrollIntoView({ block: "center", behavior: "instant" });
+      })()`);
+      await until("mapPaints >= 2");
+      await js('window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" })');
+      await until("mapCanvas.getBoundingClientRect().bottom < 0");
+      // Allow the intersection notification and its React update to be delivered.
+      await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+      const offscreen = await js<number>("mapPaints");
+      await delay(250);
+      assert.equal(await js("mapPaints"), offscreen, `${mode} paints while offscreen`);
+      await js('mapCanvas.scrollIntoView({ block: "center", behavior: "instant" })');
+      await until(`mapPaints >= ${offscreen + 2}`);
+      assert.equal(await js('mapCanvas.dispatchEvent(new KeyboardEvent("keydown", { key: "r", ctrlKey: true, bubbles: true, cancelable: true }))'), true, "browser reload shortcut stays available");
+      if (mode === "Globe") {
+        await js("mapCanvas.focus()");
+        await key("ArrowRight", 39);
+        await until('mapCanvas.parentElement.querySelector("[role=status]")?.textContent.includes("Centered on")');
+      }
+      if (mode === "2D") {
+        await js("mapCanvas.focus()");
+        await key("=", 187);
+        await until('Number(mapCanvas.parentElement.dataset.zoom) > 1');
+        await js(`(() => {
+          const ctx = mapCanvas.getContext("2d"), translate = ctx.translate;
+          ctx.translate = function(x, y) { if (x < 0 && y < 0) window.mapPanX = x; return translate.call(this, x, y); };
+        })()`);
+        await until("Number.isFinite(window.mapPanX)");
+        const pan = await js<number>("mapPanX");
+        await key("ArrowRight", 39);
+        await until(`mapPanX < ${pan}`);
+        await key("r", 82);
+        await until('mapCanvas.parentElement.dataset.zoom === "1.00"');
+      }
+    }
+  });
+
+  await test("Traffic map fallback fullscreen fits the viewport on a scrolled page", async () => {
+    await page("#observe/traffic");
+    const shell = 'document.querySelector(".traffic-map-view .world-map-globe")';
+    await until(`${shell}?.checkVisibility()`);
+    await js(`${shell}.scrollIntoView({block:"center",behavior:"instant"});
+      ${shell}.requestFullscreen = () => Promise.reject(new DOMException("Unavailable", "NotAllowedError"));
+      ${shell}.querySelector('[aria-label="Toggle fullscreen map"]').click()`);
+    await until(`${shell}.dataset.mapFullscreen === "true" && ${shell}.getBoundingClientRect().top === 0 &&
+      ${shell}.getBoundingClientRect().left === 0 && ${shell}.clientHeight === innerHeight &&
+      ${shell}.querySelector("canvas").getBoundingClientRect().bottom <= innerHeight`);
+    assert.equal(await js("document.fullscreenElement"), null);
+    await key("Escape", 27);
+    await until(`${shell}.dataset.mapFullscreen === "false"`);
+  });
+
+  await test("tablet traffic maps zoom with two fingers and preserve page scrolling", async () => {
+    const metrics = { width: 820, height: 1180, deviceScaleFactor: 2, mobile: true };
+    const initialRotation = await js<string | null>('sessionStorage.getItem("dae.globe.autoRotate")');
+    await call("Emulation.setDeviceMetricsOverride", metrics);
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    try {
+      const canvas = 'document.querySelector(".traffic-map-view canvas")';
+      for (const mode of ["Globe", "2D"]) {
+        await page("#observe/traffic");
+        await until(`Boolean(${canvas})`);
+        await js(`[...document.querySelectorAll('[aria-label="Map projection mode"] button')].find(b => b.textContent.includes('${mode}')).click()`);
+        await until(`Boolean(document.querySelector(".traffic-map-view ${mode === "Globe" ? ".world-map-globe" : ".world-map-2d"} canvas"))`);
+        const center = () => js<{ x: number; y: number }>(`(async () => {
+          const c = ${canvas}; c.scrollIntoView({block:"center",behavior:"instant"});
+          await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+          const r = c.getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+        })()`);
+        const { x, y } = await center();
+        const fingers = (distance: number) => [{ x, y: y - distance, id: 1 }, { x, y: y + distance, id: 2 }];
+        const zoom = `Number(${canvas}.parentElement.dataset.zoom)`;
+        const scrollBefore = await js<number>("scrollY");
+        const hash = await js<string>("location.hash");
+        await js(`(() => {
+          const ctx = ${canvas}.getContext("2d"), arc = ctx.arc;
+          ctx.arc = function(x, y, r, ...args) {
+            if (${isBeacon}) window.touchBeacon = {x,y};
+            return arc.call(this, x, y, r, ...args);
+          };
+        })()`);
+        await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(24) });
+        await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(36) });
+        await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(48) });
+        await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await until(`${zoom} > 1.85 && ${zoom} < 2.15`);
+        assert.equal(await js("visualViewport.scale"), 1, "only the map zooms");
+        assert.equal(await js("scrollY"), scrollBefore, mode + " pinch leaves page position alone");
+        assert.equal(await js("location.hash"), hash, "pinching cannot select a country");
+        await until("Boolean(window.touchBeacon)");
+        const originPoint = await js<{ x: number; y: number }>(`(() => {
+          const rect = ${canvas}.getBoundingClientRect(); return {x: rect.x + touchBeacon.x, y: rect.y + touchBeacon.y};
+        })()`);
+        await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [originPoint] });
+        await until(`${canvas}.parentElement.querySelector('[role=tooltip]')?.textContent.includes("Origin")`);
+        await call("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+        await until(`!${canvas}.parentElement.querySelector('[role=tooltip]')`);
+        const button = `${canvas}.parentElement.querySelector('[aria-label="Zoom in"]')`;
+        assert.ok(await js(`${button}.getBoundingClientRect().width >= 44`));
+        await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+        await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + 42, y }] });
+        await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        const fullscreen = '.traffic-map-view [aria-label="Toggle fullscreen map"]';
+        // Exercise the in-page fullscreen controls used when element fullscreen is unavailable.
+        await js(`${canvas}.closest('[data-map-fullscreen]').requestFullscreen = undefined`);
+        await tap(fullscreen, { scrollIntoView: false });
+        await until(`${canvas}.closest('[data-map-fullscreen]').dataset.mapFullscreen === "true" && ${canvas}.clientHeight > 700`);
+        const point = await center();
+        const paintedFrame = `(() => {
+          const sample = document.createElement("canvas"); sample.width = 48; sample.height = 48;
+          sample.getContext("2d").drawImage(${canvas}, 0, 0, 48, 48);
+          return sample.toDataURL();
+        })()`;
+        const beforeDrag = await js<string>(paintedFrame);
+        await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+        await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: point.x, y: point.y - 60 }] });
+        await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await until(`${paintedFrame} !== ${JSON.stringify(beforeDrag)}`);
+        assert.equal(await js("location.hash"), hash, "dragging and cancelling contacts leave the filter alone");
+        await tap(fullscreen, { scrollIntoView: false });
+        await until(`${canvas}.closest('[data-map-fullscreen]').dataset.mapFullscreen === "false"`);
+        const scrollPoint = await center();
+        const beforeSwipe = await js<number>("scrollY");
+        await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [scrollPoint] });
+        for (const dy of [18, 52, 100]) {
+          await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: scrollPoint.x, y: scrollPoint.y - dy }] });
+        }
+        await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await until(`scrollY > ${beforeSwipe} + 10`);
+        for (const display of [{ ...metrics, width: 1180, height: 820, deviceScaleFactor: 3 }, metrics]) {
+          await call("Emulation.setDeviceMetricsOverride", display);
+          await center();
+          await until(`((c) => c.width === c.clientWidth * ${display.deviceScaleFactor} && c.height === c.clientHeight * ${display.deviceScaleFactor})(${canvas})`);
+        }
+      }
+    } finally {
+      if (initialRotation === null) await js('sessionStorage.removeItem("dae.globe.autoRotate")');
+      else await js(`sessionStorage.setItem("dae.globe.autoRotate", ${JSON.stringify(initialRotation)})`);
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await call("Emulation.setEmulatedMedia", { features: [] });
+    }
+  });
+
+  await test("Overview defers interactive map assets until the map enters the viewport", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 650, deviceScaleFactor: 1, mobile: true });
+    await page("#overview?scope=global");
+    const globe = `${overviewMapStage}?.querySelector(".world-map-globe-stage canvas")`;
+    await until(`Boolean(${overviewMapStage} && document.querySelector(".overview-top-card [data-breakdown-key]"))`);
+    assert.ok(await js(`${overviewMapStage}.getBoundingClientRect().top > innerHeight`), "the map starts below the first viewport");
+    assert.equal(await js(`Boolean(${globe})`), false);
+    assert.equal(await js('performance.getEntriesByType("resource").some(entry => /\\/(world-map(?:-data|-webgl)?|three(?:-core)?)-[^/]+\\.js$/.test(entry.name))'), false);
+    const dimensions = (node: string) => `(() => { const {width,height} = ${node}.getBoundingClientRect(); return [width,height] })()`;
+    const reserved = await js(dimensions(`${overviewMapStage}.firstElementChild`));
+    await scrollToOverviewMap();
+    await until(`Boolean(${globe}?.clientHeight)`);
+    assert.deepEqual(await js(dimensions(globe)), reserved, "the placeholder preserves the globe dimensions");
+    const projection = `document.querySelector('.overview-mini-globe-card [aria-label="Map projection"]')`;
+    await js(`${projection}.querySelector("button:last-child").click()`);
+    await until(`Boolean(${overviewMapStage}.querySelector(".world-map-2d canvas"))`);
+    await js(`${projection}.querySelector("button:first-child").click()`);
+    await until(`Boolean(${globe})`);
+  });
+
+  await test("compact and fullscreen maps draw at their displayed size", async () => {
+    await call("Emulation.setDeviceMetricsOverride", { width: 2560, height: 1440, deviceScaleFactor: 1, mobile: false });
+    await page("#overview");
+    await scrollToOverviewMap();
+    const map = 'document.querySelector(".overview-mini-globe-card canvas")';
+    await until(`Boolean(${map})`);
+    await js(`${map}.scrollIntoView({block:"center"})`);
+    const dimensions = `(() => {
+      const canvas = ${map}, rect = canvas.getBoundingClientRect();
+      return [canvas.width, canvas.height, Math.round(rect.width), Math.round(rect.height)];
+    })()`;
+    const checkSize = async () => {
+      await until(`((d) => d[0] === d[2] && d[1] === d[3] && d[0] > 0)(${dimensions})`);
+    };
+    await checkSize();
+    await js(`(() => {
+      const canvas = ${map}, ctx = canvas.getContext("2d"), arc = ctx.arc, dash = ctx.setLineDash;
+      ctx.arc = function(x, y, r, ...args) {
+        if (${isBeacon}) Object.assign(window, { beaconRadius: r, beaconX: x, beaconY: y });
+        return arc.call(this, x, y, r, ...args);
+      };
+      ctx.setLineDash = function(segments) {
+        if (segments.length === 0 && this.lineCap === "round") window.routeWidth = this.lineWidth;
+        return dash.call(this, segments);
+      };
+    })()`);
+    await until("window.beaconRadius > 0 && window.routeWidth > 0");
+    const symbols = () => js<{ beacon: number; route: number }>("({beacon:beaconRadius,route:routeWidth})");
+    const compact = await symbols();
+    await elementShot(".overview-mini-globe-card .world-map-globe-stage", "globe-compact");
+    await js(`document.querySelector('.overview-mini-globe-card [aria-label="Toggle fullscreen map"]').click()`);
+    await until('document.querySelector(".overview-mini-globe-card [data-map-fullscreen=true]") !== null');
+    await checkSize();
+    assert.ok(await js(`${map}.clientWidth > 1000`), "fullscreen expands the compact globe");
+    assert.equal(await js(`document.activeElement === ${map}`), true, "fullscreen camera shortcuts work immediately");
+    await until(`beaconRadius > ${compact.beacon * 1.8} && routeWidth > ${compact.route * 1.7}`);
+    const full = await symbols();
+    await elementShot(".overview-mini-globe-card .world-map-globe-stage", "globe-fullscreen");
+    const rim = await js<{x: number; y: number}>(`(() => {
+      const r = ${map}.getBoundingClientRect();
+      return {x: r.left + beaconX + beaconRadius + 3, y: r.top + beaconY};
+    })()`);
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", ...rim });
+    await until('document.querySelector(".overview-mini-globe-card [role=tooltip]")?.textContent.includes("Origin")');
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+    await js(`document.querySelector('.overview-mini-globe-card [aria-label="Toggle fullscreen map"]').click()`);
+    await checkSize();
+    await until(`beaconRadius === ${compact.beacon}`);
+    await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 780, deviceScaleFactor: 1, mobile: true });
+    await js(`${map}.scrollIntoView({block:"center"})`);
+    await checkSize();
+    await until(`beaconRadius < ${compact.beacon * 0.9}`);
+    const phone = await symbols();
+    console.log("Globe CSS pixels (beacon radius / route width):", { phone, compact, fullscreen: full });
+    if (process.env.SCREENSHOT_DIR) {
+      await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+      try {
+        await until('document.documentElement.dataset.mode === "dark"');
+        await js(`${map}.scrollIntoView({block:"center",behavior:"instant"})`);
+        const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+        await writeFile(join(process.env.SCREENSHOT_DIR, "globe-phone.png"), Buffer.from(shot.data, "base64"));
+      } finally {
+        await call("Emulation.setEmulatedMedia", { features: [] });
+      }
+    }
+  });
+
+  await test("tablet header fits navigation, identity and session actions", async () => {
+    fixture.device.source_ip = "2001:db8:abcd:1234:5678:90ab:cdef:1234";
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    try {
+      await page("#observe/topology");
+      await until('document.querySelector("#observe-traffic-tab")?.checkVisibility()');
+      for (const width of [820, 1024, 1194, 1366]) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height: 820, deviceScaleFactor: 2, mobile: true });
+        await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+        const fields = { header: ".page-header", heading: ".page-heading", pages: "#page-navigation", views: "#observe-navigation",
+          identity: "#device-identity", refresh: ".refresh-status", logout: "#logout" };
+        type Box = { left: number; right: number; top: number; bottom: number; height: number };
+        const { header, heading, pages, views, identity, refresh, logout } = await js<Record<keyof typeof fields, Box>>(`(async () => {
+          await new Promise(requestAnimationFrame);
+          return Object.fromEntries(Object.entries(${JSON.stringify(fields)}).map(([key, selector]) =>
+            [key, document.querySelector(selector).getBoundingClientRect().toJSON()]));
+        })()`);
+        assert.ok(pages.right <= views.left && Math.abs(pages.top - views.top) < 1);
+        assert.ok(refresh.left >= identity.right && logout.left >= refresh.right);
+        assert.ok(header.height <= 66, `one row at ${width}px: ${JSON.stringify({header,heading,pages,views,identity,refresh,logout})}`);
+        assert.ok(heading.right <= pages.left && views.right <= identity.left && identity.top < heading.bottom);
+        assert.equal(await js('document.querySelector("#identity").textContent'), fixture.device.source_ip);
+        assert.equal(await js('document.querySelector("#device-mac").textContent'), fixture.device.mac);
+        if (width < 1024) {
+          assert.ok(await js(`["#refresh", "#logout"].every(s => {
+            const button = document.querySelector(s), r = button.getBoundingClientRect(), icon = button.querySelector("svg").getBoundingClientRect();
+            return icon.width >= 12 && Math.abs((icon.left + icon.right - r.left - r.right) / 2) <= 1;
+          })`), "both portrait session actions center visible icons");
+          assert.equal(await js('document.querySelector("#logout-label").textContent'), "Log out");
+        }
+        assert.ok(await js(`[...document.querySelectorAll(".page-nav a, #observe-navigation a, #refresh, #logout")].every(el => {
+          const r = el.getBoundingClientRect();
+          return r.width >= 44 && r.height >= 44 && r.right <= innerWidth;
+        })`), `touch navigation and session actions retain 44px targets at ${width}px`);
+        console.log(`Tablet header at ${width}px: ${header.height}px`);
+        await elementShot(".page-header", "header-tablet-" + width);
+      }
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await test("page navigation keeps header controls in place and preserves native link behavior", async () => {
+    fixture.device.source_ip = "2001:db8:abcd:1234:5678:90ab:cdef:1234";
+    for (const width of [320, 390, 768, 1024, 1280, 1536, 2560]) {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
-      await page("#setting/devices");
+      await page("#explain");
       assert.equal(await js('document.querySelector("#page-navigation [role=tab], #page-navigation [role=tablist]")'), null, "page navigation has link semantics, not orphaned tabs");
-      assert.equal(await js('document.querySelector(".page-nav [aria-current=page]").textContent'), "Setting");
-      assert.deepEqual(await js('[...document.querySelectorAll(".page-nav a")].map(link => link.tabIndex)'), [0, 0]);
-      for (const selector of ['#setting-selector-tab', '.page-nav a[href="#overview"]']) {
+      await js(`window.headerControls = [...document.querySelectorAll(".page-header, #page-title, .page-nav a, #device-identity, #refresh, #logout")];
+        window.headerBounds = () => headerControls.map(el => {
+          const { x, y, width, height } = el.getBoundingClientRect();
+          return [x, y, width, height];
+        });`);
+      const headerBounds = await js("headerBounds()");
+      if (width >= 1280) {
+        const headerMetrics = await js<{ left: number; right: number; bodyRight: number; titleRight: number; navLeft: number; navRight: number; toolsLeft: number }>(`(() => {
+          const h = document.querySelector(".page-header").getBoundingClientRect();
+          const bodyRight = document.body.getBoundingClientRect().right;
+          const title = document.querySelector(".page-title-row").getBoundingClientRect();
+          const nav = document.querySelector("#page-navigation").getBoundingClientRect();
+          const tools = document.querySelector(".page-tools").getBoundingClientRect();
+          return { left: h.left, right: h.right, bodyRight, titleRight: title.right, navLeft: nav.left, navRight: nav.right, toolsLeft: tools.left };
+        })()`);
+        assert.ok(headerMetrics.left <= 24 && headerMetrics.bodyRight - headerMetrics.right <= 24, `full-bleed header has zero artificial side pillars at ${width}px (left=${headerMetrics.left}, right=${headerMetrics.right}, bodyRight=${headerMetrics.bodyRight})`);
+        assert.ok(headerMetrics.navLeft >= headerMetrics.titleRight + 8 && headerMetrics.navRight <= headerMetrics.toolsLeft - 8, `centered desktop navigation sits cleanly between title and tools at ${width}px`);
+      }
+      for (const target of ["observe/topology", "overview", "explain"]) {
+        await js(`document.querySelector('.page-nav a[href="#${target}"]').click()`);
+        await until(`location.hash === "#${target}"`);
+        if (target === "observe/topology") {
+          await until('document.querySelector(".observe-flows-scroll")?.checkVisibility()');
+          const subnavClickable = await js<boolean>(`(() => {
+            const link = document.querySelector('#observe-navigation [aria-current="page"]');
+            if (!link) return false;
+            const rect = link.getBoundingClientRect(), x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+            const hit = document.elementFromPoint(x, y)?.closest("a");
+            return hit === link && rect.height >= 28;
+          })()`);
+          assert.ok(subnavClickable, "the active Observe segmented view pill is visible and clickable");
+          await until('[document.querySelector("#observe-page"), document.querySelector("#observe-live-workspace").parentElement].every(el => !el.getAnimations().some(animation => animation.playState === "running"))');
+          const layout = await js<{ sameRow: boolean; aligned: boolean; gap: number; paneHeight: number; expectedHeight: number }>(`(() => {
+            const rect = s => document.querySelector(s).getBoundingClientRect();
+            const nav = rect("#page-navigation"), views = rect("#observe-navigation"), header = rect(".page-header");
+            const workspace = rect("#observe-live-workspace"), pane = rect(".topology-split");
+            const canvas = document.querySelector(".topology-canvas-wrap"), list = document.querySelector(".observe-flows-scroll");
+            const stacked = canvas && document.querySelector(".topology-split").dataset.splitMode === "stack";
+            const minimum = stacked ? parseFloat(getComputedStyle(canvas).minHeight) + list.getBoundingClientRect().top
+              - canvas.getBoundingClientRect().bottom + parseFloat(getComputedStyle(list).minHeight) : 460;
+            return {
+              sameRow: nav.right <= views.left && Math.abs(nav.top - views.top) < 1,
+              aligned: workspace.left === header.left && workspace.right === header.right,
+              gap: workspace.top - header.bottom,
+              paneHeight: pane.height, expectedHeight: Math.max(minimum, innerHeight - pane.top - 8),
+            };
+          })()`);
+          assert.ok(layout.sameRow && layout.aligned, `navigation and workspace align at ${width}px`);
+          assert.ok(layout.gap >= 0 && layout.gap <= 12, `filters follow the header at ${width}px`);
+          assert.ok(Math.abs(layout.paneHeight - layout.expectedHeight) <= 1, `Live uses the remaining height at ${width}px`);
+        } else {
+          assert.equal(await js('document.querySelector("#observe-navigation").checkVisibility()'), false);
+        }
+        const edgeSelector =
+          target === "overview" ? ".selectors-card" : target === "observe/topology" ? "#observe-live-workspace" : "#diagnostics";
+        const edgeDelta = await js<number>(`(() => {
+          const title = document.querySelector("#page-title").getBoundingClientRect();
+          const content = document.querySelector(${JSON.stringify(edgeSelector)}).getBoundingClientRect();
+          return Math.abs(title.left - content.left);
+        })()`);
+        assert.ok(edgeDelta <= 1, `#page-title left edge aligns with ${edgeSelector} on ${target} at ${width}px (delta=${edgeDelta.toFixed(2)}px)`);
+        assert.ok(await js("headerControls.every(el => el.isConnected)"), "route changes reuse header controls");
+        assert.deepEqual(await js("headerBounds()"), headerBounds, `header controls stay put on ${target} at ${width}px`);
+      }
+      assert.equal(await js('document.querySelector(".page-nav [aria-current=page]").textContent'), "Explain");
+      assert.deepEqual(await js('[...document.querySelectorAll(".page-nav a")].map(link => link.tabIndex)'), [0, 0, 0]);
+      for (const selector of ['.page-nav a[href="#overview"]']) {
         for (const modifiers of [2, 4]) {
           const before = await js('({ hash: location.hash, history: history.length })');
           // Observe application handling, then suppress browser tab creation only in the test.
@@ -1050,22 +3069,11 @@ try {
           assert.deepEqual(await js('({ hash: location.hash, history: history.length })'), before, `modified click keeps the current route at ${width}px`);
         }
       }
-      await js('document.querySelector("#setting-selector-tab").click()');
-      await until('location.hash === "#setting/selector"');
-      if (width < 500) {
-        await js('document.querySelector("#setting-selector-tab").focus()');
-        await key("ArrowRight", 39);
-        await until('location.hash === "#setting/explain"');
-        await key("Home", 36);
-        await until('location.hash === "#setting/devices"');
-        await key("End", 35);
-        await until('location.hash === "#setting/explain"');
-        assert.equal(await js('document.activeElement.id'), "setting-explain-tab");
-        assert.equal(await js('document.querySelector("#setting-explain-tab").getAttribute("aria-controls")'), "setting-explain");
-      }
       await js('document.querySelector(".page-nav a").focus()');
       await key("Tab", 9);
-      assert.equal(await js('document.activeElement.textContent'), "Setting");
+      assert.equal(await js('document.activeElement.textContent'), "Observe");
+      await key("Tab", 9);
+      assert.equal(await js('document.activeElement.textContent'), "Explain");
       await js('document.querySelector(".page-nav a").focus()');
       await key("Enter", 13);
       await until('location.hash === "#overview"');
@@ -1160,14 +3168,14 @@ try {
     }
   });
 
-  await pollTest("small screens show live status below settings across navigation and resizing", async poll => {
+  await pollTest("small screens show live status before settings across navigation and resizing", async poll => {
     await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await page();
     await until('document.querySelector("#device-traffic .recharts-surface") !== null');
     assert.equal(await js('document.querySelector("#status-toggle")'), null);
     assert.equal(await js('document.querySelector("#traffic-content").checkVisibility()'), true);
-    assert.equal(await js('document.querySelector("#status-view").getBoundingClientRect().top >= document.querySelector(".dashboard-main").getBoundingClientRect().bottom'), true);
-    assert.equal(await js('document.querySelector("#quick-setting-title").getBoundingClientRect().top < innerHeight'), true);
+    assert.equal(await js('document.querySelector("#status-view").getBoundingClientRect().bottom <= document.querySelector(".dashboard-main").getBoundingClientRect().top'), true);
+    assert.equal(await js('document.querySelector("#traffic-title").getBoundingClientRect().top < innerHeight'), true);
     assert.equal(await js('document.querySelector("#diagnostics").checkVisibility()'), false);
     if (process.env.SCREENSHOT_DIR) {
       const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
@@ -1286,6 +3294,88 @@ try {
     }
   });
 
+  await test("tablet Overview fits the shared time range and node actions on their own rows", async () => {
+    fixture.selectors = fixture.selectors.slice(0, 1);
+    fixture.certificate = {name: "Test CA", fingerprint: "test-ca", mitm_test_generation: "tablet"};
+    try {
+      for (const width of [834, 1044, 1194]) {
+        await call("Emulation.setDeviceMetricsOverride", {width, height: 820, deviceScaleFactor: 2, mobile: true});
+        await call("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 5});
+        await page();
+        await until('document.querySelector("#selectors .test-all")?.checkVisibility() && !!document.querySelector("#device-traffic .traffic-metrics")');
+        const boxes = await js<Record<string,{x:number; y:number; width:number; height:number}>>(`Object.fromEntries(["#device-tab", "#status-window-1m", ".selector-monitoring", ".test-all", ".traffic-metrics dt", ".selectors-card"].map(s => [s, document.querySelector(s).getBoundingClientRect().toJSON()]))`);
+        assert.ok(Math.abs(boxes["#device-tab"]!.y - boxes["#status-window-1m"]!.y) <= 4, `time and scope share one row at ${width}px`);
+        const monitoring = boxes[".selector-monitoring"]!, action = boxes[".test-all"]!;
+        assert.ok(monitoring.y >= action.y - 1 && monitoring.y + monitoring.height <= action.y + action.height + 1 && action.height >= 44);
+        assert.ok(boxes[".traffic-metrics dt"]!.height <= 28, "the connection label fits without breaking a word");
+        assert.ok(boxes[".selectors-card"]!.height <= 230, "a single outbound has no extra frame or action row");
+        for (const section of [".certificate-disclosure", "#device-status .outbounds-section", "#device-status .connection-details"]) {
+          const button = section + " > .disclosure-trigger";
+          assert.equal(await js(`document.querySelector(${JSON.stringify(button)}).ariaExpanded`), "false");
+          await tap(button);
+          await until(`document.querySelector(${JSON.stringify(button)}).ariaExpanded === "true"`);
+        }
+      }
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", {enabled: false});
+    }
+  });
+
+  await test("Overview history controls span traffic panels and only change windowed data", async () => {
+    await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    try {
+      await page("#overview?scope=global");
+      await until('Boolean(document.querySelector("#overview-mini-flows-title") && document.querySelector(".overview-top-card [data-breakdown-key]"))');
+      const history = '#overview-traffic-controls [aria-label="Traffic history window"]';
+      const rect = (selector: string) => `document.querySelector('${selector}').getBoundingClientRect()`;
+      for (const width of [2560, 1280, 390, 320]) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
+        assert.ok(await js(`${rect(history)}.bottom <= ${rect("#status-view")}.top`), "history sits above Status");
+        assert.ok(await js(`${rect(history)}.bottom <= ${rect("#overview-insights")}.top`), "history sits above Insights");
+        if (width >= 1024) {
+          assert.ok(await js(`${rect("#overview-traffic-controls")}.left > ${rect(".dashboard-main")}.right`), "configuration stays outside the shared strip");
+          assert.ok(await js(`Math.abs(${rect("#overview-traffic-controls")}.top - ${rect(".dashboard-main")}.top) < 1`));
+        }
+        if (width === 2560) {
+          assert.ok(await js(`Math.abs(${rect("#overview-insights")}.right - ${rect("#overview-traffic-controls")}.right) < 1
+            && Math.abs(${rect("#overview-insights")}.top - ${rect("#status-view")}.top) < 1`));
+          assert.ok(await js(`${rect("#overview-traffic-controls")}.height < 45`), "shared filters use one compact desktop row");
+        } else if (width < 500) {
+          assert.ok(await js(`${rect("#status-window-1h")}.height >= 44 && ${rect("#status-window-1h")}.width >= 44`));
+        }
+        assert.ok(await js("document.documentElement.scrollWidth <= document.documentElement.clientWidth"));
+        if (process.env.SCREENSHOT_DIR && (width === 2560 || width === 390)) {
+          await js('Promise.all(document.querySelector("#overview-traffic-controls").getAnimations({subtree: true}).map(animation => animation.finished))');
+          const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+          await writeFile(join(process.env.SCREENSHOT_DIR, `overview-history-${width}.png`), Buffer.from(shot.data, "base64"));
+        }
+      }
+      const before = observeMock.requests.length;
+      await js('document.querySelector("#status-window-1h").click()');
+      await until('document.querySelector("#global-traffic .chart-caption")?.textContent.includes("1h") && document.querySelector(".overview-mini-globe-card a")?.hash.includes("w=1h") && document.querySelector(".overview-top-card a")?.hash.includes("w=1h")');
+      assert.ok(seriesRequests.some(r => r.path === "/api/traffic/series" && r.window === "1h"));
+      const requests = observeMock.requests.slice(before);
+      assert.ok(requests.some(r => r.path === "/api/moon/stats" && (r.body as {window?: string}).window === "1h"));
+      assert.ok(!requests.some(r => r.path === "/api/moon/flows/query"), "a history change keeps the current live feed");
+      assert.ok(await js('document.querySelector(".overview-mini-flows-card a").hash.includes("w=1h")'), "drill-down carries the chosen window");
+      await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 850, deviceScaleFactor: 1, mobile: false });
+      for (const mode of ["lan", "admin_key"] as const) {
+        await page("#overview", () => { fixture.mode = mode; observeMock.requests.length = 0; });
+        assert.equal(await js('document.querySelector("#overview-insights").childElementCount'), 0);
+        if (mode === "lan") {
+          await js('document.querySelector("#status-window-15m").click()');
+          await until('document.querySelector("#device-traffic .chart-caption")?.textContent.includes("15m")');
+          assert.equal(await js(`document.querySelector('${history}').getAttribute("aria-description")`), "Sets the transfer history.");
+        } else {
+          assert.equal(await js('document.querySelector("#overview-traffic-controls").checkVisibility()'), false);
+        }
+        assert.equal(observeMock.requests.length, 0);
+      }
+    } finally {
+      await call("Emulation.setEmulatedMedia", { features: [] });
+    }
+  });
+
   await test("traffic scopes switch by keyboard and device identity appears beside access", async () => {
     await call("Emulation.setDeviceMetricsOverride", { width: 960, height: 1000, deviceScaleFactor: 1, mobile: false });
     await until('document.querySelector("#device-tab") !== null');
@@ -1334,55 +3424,22 @@ try {
     assert.equal(await js('document.querySelector("#daemon-version").textContent'), "");
   });
 
-  await test("Overview aggregates quick and device settings while Setting has three focused sections", async () => {
+  await test("Overview aggregates outbound nodes and device settings while Explain is a focused top-level page", async () => {
     await until('document.querySelectorAll(".traffic-chart").length === 1');
-    assert.deepEqual(await js('[...document.querySelectorAll(".page-nav a")].map(link => link.textContent)'), ["Overview", "Setting"]);
+    assert.deepEqual(await js('[...document.querySelectorAll(".page-nav a")].map(link => link.textContent)'), ["Overview", "Observe", "Explain"]);
     assert.equal(await js('document.querySelector("#page-title").textContent'), "Network Panel");
-    assert.equal(await js('document.querySelector("#quick-selectors").checkVisibility()'), true);
-    assert.equal(await js('document.querySelector("#device-setting-title").textContent'), "Device Setting");
-    assert.equal(await js('document.querySelector("#device-tab") !== null'), true, "wide screens use scope tabs inside the status column");
+    assert.equal(await js('document.querySelector("#selectors").checkVisibility()'), true);
+    assert.equal(await js('document.querySelector("#device-setting-title").textContent'), "Device Settings");
+    assert.equal(await js('document.querySelector("#overview-traffic-controls #device-tab") !== null'), true, "scope controls are shared across traffic views");
     assert.match(await js('document.querySelector("#device-traffic .traffic-metrics").textContent'), /Active connections2/);
     await js('document.querySelector("#global-tab").click()');
     await until('document.querySelector("#global-traffic .recharts-surface") !== null');
     assert.match(await js('document.querySelector("#global-traffic .traffic-metrics").textContent'), /Active connections20/);
-    assert.equal(await js('(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(), status = document.querySelector("#status-view").getBoundingClientRect(); return settings.right < status.left && Math.abs(settings.top - status.top) < 1; })()'), true);
-    await visit("devices");
-    await until('document.querySelector("#managed-client-mac").checkVisibility()');
-    assert.deepEqual(await js('[...document.querySelectorAll("#setting-navigation a")].map(link => link.innerText)'), ["Devices", "Selector", "Explain"]);
-    assert.equal(await js('document.querySelectorAll(".traffic-chart").length'), 0);
-    assert.equal(await js('document.querySelector("#managed-client-form").checkVisibility()'), true);
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:44"; document.querySelector("#setting-devices-tab").focus()');
-    // The wide-screen sidebar uses ordinary links: Tab moves focus, Enter follows the link.
-    await key("Tab", 9);
-    assert.equal(await js('document.activeElement.id'), "setting-selector-tab");
-    assert.equal(await js('location.hash'), "#setting/devices", "focusing a sidebar link does not activate it");
-    await key("Enter", 13);
-    await until('document.querySelector("#selectors").checkVisibility()');
-    assert.equal(await js('location.hash'), "#setting/selector");
-    assert.equal(await js('document.activeElement.id'), "setting-selector-tab");
-    assert.equal(await js('document.querySelector("#managed-client-form").checkVisibility()'), false);
-    await key("Tab", 9);
-    await key("Enter", 13);
+    assert.equal(await js('(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(), controls = document.querySelector("#overview-traffic-controls").getBoundingClientRect(); return settings.right < controls.left && Math.abs(settings.top - controls.top) < 1; })()'), true);
+    await visit("explain");
     await until('document.querySelector("#diagnostic-form").checkVisibility()');
-    assert.equal(await js('location.hash'), "#setting/explain");
-    assert.equal(await js('document.activeElement.id'), "setting-explain-tab");
-    await visit("overview");
-    await js(`document.querySelector('.page-nav a[href^="#setting/"]').click()`);
-    assert.equal(await js('document.querySelector("#setting-explain-tab").getAttribute("aria-current")'), "page");
-    await js('document.querySelector("#setting-explain-tab").focus()');
-    // Narrow screens switch to tabs, where arrow keys select the focused section.
-    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-    await until('document.querySelector("#setting-navigation [role=tablist]") !== null');
-    assert.equal(await js('document.activeElement.id'), "setting-explain-tab", "responsive navigation preserves focus");
-    await key("Home", 36);
-    await until('document.querySelector("#setting-devices").checkVisibility()');
-    await key("ArrowRight", 39);
-    await until('document.querySelector("#setting-selector").checkVisibility()');
-    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
-    await until('document.querySelector("#setting-navigation .setting-sidebar") !== null');
-    assert.equal(await js('document.activeElement.id'), "setting-selector-tab");
-    await visit("devices");
-    assert.equal(await js('document.querySelector("#managed-client-mac").value'), "02:00:00:00:00:44");
+    assert.equal(await js('location.hash'), "#explain");
+    assert.equal(await js('document.querySelectorAll(".traffic-chart").length'), 0);
     await visit("overview");
     await until('document.querySelectorAll(".traffic-chart").length === 1');
     fixture.mode = "admin_key";
@@ -1390,18 +3447,18 @@ try {
     await ready();
     assert.equal(await js('document.querySelectorAll(".traffic-chart").length'), 0);
     assert.equal(await js('document.querySelector("#global-status").checkVisibility()'), false);
-    assert.equal(await js('document.querySelector("#quick-selectors-locked").checkVisibility()'), true);
-    await visit("selector");
-    assert.equal(await js('document.querySelector("#selectors-locked").checkVisibility()'), true);
-    assert.equal(await js('document.querySelectorAll(".traffic-chart").length'), 0);
+    assert.equal(await js('document.querySelector("#selectors-locked").checkVisibility()'), false);
+    assert.equal(await js('document.querySelector("#api-key").checkVisibility()'), true);
+    assert.equal(await js('document.querySelector("#device-identity").checkVisibility()'), false);
+    await elementShot(".page-header", "dae-web-guest-login");
   });
 
-  await test("quick and full selectors share saved choices and clear both views after access loss", async () => {
+  await test("Overview outbound selectors probe, save choices, and clear after access loss", async () => {
     await openPicker("overview");
     await delay(250);
     assert.equal(await js('(() => { const menu = document.querySelector(".node-popover").getBoundingClientRect(); return [0.25, 0.5, 0.9].every(y => document.elementFromPoint(menu.left + menu.width / 2, menu.top + menu.height * y)?.closest(".node-popover") !== null); })()'), true, "the node menu paints above the following cards");
     assert.equal(await js('document.querySelector(".node-popover .test-node").checkVisibility()'), true);
-    assert.equal(await js('[...document.querySelectorAll(".test-selected, .test-all")].some(button => button.checkVisibility())'), false);
+    assert.equal(await js('document.querySelector("#selectors .test-selected").checkVisibility()'), true);
     await js('document.querySelector(".node-popover .test-node").focus(); document.querySelector(".node-popover .test-node").click()');
     await ready();
     assert.deepEqual(lastRequest(), { method: "POST", path: "/api/probes", body: { outbound: "On demand", node_id: "node-0" } });
@@ -1411,22 +3468,15 @@ try {
     assert.equal(await js('document.querySelector(".node-popover .test-node").disabled'), true, "a running test cannot be queued again");
     await js('document.querySelectorAll(".select-node")[1].click()');
     await ready();
-    assert.equal(await js('document.querySelector("#quick-selectors .selected-name").textContent'), "Tokyo");
-    await visit("selector");
     assert.equal(await js('document.querySelector("#selectors .selected-name").textContent'), "Tokyo");
-    assert.equal(await js('document.querySelector("#selectors .test-selected").checkVisibility()'), true);
-    await openPicker();
+    await openPicker("overview");
     await js('document.querySelectorAll(".select-node")[2].click()');
     await ready();
-    await visit("overview");
-    assert.equal(await js('document.querySelector("#quick-selectors .selected-name").textContent'), "Singapore");
+    assert.equal(await js('document.querySelector("#selectors .selected-name").textContent'), "Singapore");
     assert.deepEqual(fixture.requests.filter(entry => entry.path.startsWith("/api/selectors/")).map(entry => entry.body.node_id), ["node-1", "node-2"]);
     fixture.mode = "denied";
     await js('document.querySelector("#refresh").click()');
     await ready();
-    assert.equal(await js('document.querySelectorAll(".selector-row").length'), 0);
-    assert.equal(await js('document.querySelector("#quick-access-required").textContent'), "Access denied");
-    await visit("selector");
     assert.equal(await js('document.querySelectorAll(".selector-row").length'), 0);
     assert.equal(await js('document.querySelector("#access-required").textContent'), "Access denied");
   });
@@ -1758,7 +3808,7 @@ try {
 
   await test("late unauthorized poll cannot erase a successful refresh", async () => {
     const read = { status: 401, started: deferred(), release: deferred() };
-    fixture.nextRead = read;
+    fixture.nextSessionRead = read;
     await read.started.promise;
     await js('document.querySelector("#refresh").click()');
     await ready();
@@ -1799,7 +3849,7 @@ try {
     await poll();
     await until('document.querySelector("#updated").textContent.includes("failed")');
     assert.equal(await js('document.querySelector("#updated").checkVisibility()'), true, "refresh errors remain visible on small screens");
-    assert.equal(await js('document.querySelector("#page-navigation li:last-child a").getBoundingClientRect().right < document.querySelector("#refresh").getBoundingClientRect().left'), true, "a long status must not cover page links");
+    assert.equal(await js('document.querySelector("#page-navigation").getBoundingClientRect().bottom <= document.querySelector("#updated").getBoundingClientRect().top'), true, "a long status must not cover page links");
     await poll();
     await until('!document.querySelector("#updated").textContent.includes("failed")');
   });
@@ -1921,9 +3971,9 @@ try {
     await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await call("Emulation.setTouchEmulationEnabled", { enabled: true });
     try {
-      const point = await js<{ x: number; y: number }>('(() => { const button = document.querySelector(".node-picker"); button.scrollIntoView({ block: "center" }); const {x, y, width, height} = button.getBoundingClientRect(); return { x: x + width / 2, y: y + height / 2 }; })()');
-      await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-      await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await page();
+      await until('document.querySelector("#device-traffic .recharts-surface")?.checkVisibility()');
+      await tap(".node-picker");
       await until('document.activeElement.matches(".node-popover")');
     } finally {
       await call("Emulation.setTouchEmulationEnabled", { enabled: false });
@@ -1989,7 +4039,7 @@ try {
     assert.deepEqual(fixture.requests[0], { method: "POST", path: "/api/device/sets/internal%2Fwork/impact", body: { joined: true, context: {} } });
     assert.equal(fixture.device.sets[0].joined, false);
     await js('document.querySelector(".impact-content .compare-target").click(); document.querySelector("#diagnostic-target").value = "198.51.100.10:443"; document.querySelector("#diagnostic-form").requestSubmit()');
-    assert.equal(await js('location.hash'), "#setting/explain");
+    assert.equal(await js('location.hash'), "#explain");
     assert.equal(await js('document.activeElement.id'), "diagnostic-target");
     await until('document.querySelector("#diagnostic-result").textContent.includes("With proposed changes")');
     const sent = lastRequest();
@@ -2243,7 +4293,7 @@ try {
     await page();
     for (const theme of ["light", "dark"]) {
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
-      await readableText("#quick-selectors .selector-row:first-child .node-health");
+      await readableText("#selectors .selector-row:first-child .node-health");
     }
     fixture.explanation = { schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z", context: [], current: {
       decision: { complete: true, verdict: "analysis", mark: 0, must: false },
@@ -2354,6 +4404,28 @@ try {
     assert.equal(await js('document.querySelector("#diagnostic-ip").value'), "", "a cached IP for one hostname must not carry over to another target");
   });
 
+  await test("diagnostics explain read-only QUIC classification without asking for input", async () => {
+    const decision: FixtureResult["decision"] = { complete: false, verdict: "unknown", mark: 0, must: false, missing: ["quic"] };
+    fixture.explanation = {
+      schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z", context: [],
+      current: { decision, steps: [], domains: [], outbounds: [], notes: [] },
+    };
+    await visit("explain");
+    await choose("#diagnostic-protocol", "UDP");
+    await js('document.querySelector("#diagnostic-target").value = "198.51.100.10:443"; document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-missing h4")?.textContent === "Runtime context needed"');
+    assert.equal(lastRequest().body.flow?.protocol, "udp");
+    assert.match(await js('document.querySelector(".trace-missing").textContent'), /The kernel determines whether a UDP packet carries QUIC/);
+    assert.doesNotMatch(await js('document.querySelector(".trace-outcome").textContent'), /Complete it below/);
+    assert.equal(await js('document.querySelector(".trace-missing button")'), null);
+
+    decision.missing = ["quic", "destination.port"];
+    await js('document.querySelector("#diagnostic-form").requestSubmit()');
+    await until('document.querySelector(".trace-missing button")?.textContent === "Edit test context"');
+    await js('document.querySelector(".trace-missing button").click()');
+    assert.equal(await js('document.activeElement.id'), "diagnostic-target");
+  });
+
   await test("diagnostics clear stale cached IP candidates when source address family changes", async () => {
     fixture.explanation = {
       schema: 1, generation: 7, observed_at: "2026-10-09T00:00:00Z",
@@ -2431,7 +4503,7 @@ try {
         { name: "destination.domain", value: "example.com", source: "input" },
       ],
       current: {
-        decision: { complete: true, verdict: "userspace", policy: "main", rule_id: "userspace/1/2", original_target: "198.51.100.42:443", targets: ["example.com:443"], outbound: "proxy", mark: 0, must: false },
+        decision: { complete: true, verdict: "userspace", policy: "main", rule_id: "userspace/1/2", original_target: "198.51.100.42:443", targets: ["[2001:db8:1234:5678:abcd:ef01:2345:6789]:8443"], outbound: "proxy", mark: 0, must: false },
         steps: [
           { id: "kernel/0/0", stage: "kernel", origin: "internal", parent: "main/api_bypass", policy: "main", policy_match: "match", expression: 'dip("<API addresses>") && dport("9080") && l4proto("tcp") -> direct', status: "evaluated", match: "miss", reason: "predicate_miss" },
           { id: "kernel/1/1", stage: "kernel", origin: "internal", parent: "main/flow_control", policy: "main", policy_match: "match", action: "capture", expression: 'l4proto("tcp", "udp") && dip("203.0.113.254") && dport("443") -> capture("http_request")', status: "skipped", match: "unknown", reason: "client_not_allowed" },
@@ -2529,10 +4601,20 @@ try {
     // Collapse it back before taking screenshots so screenshots show the clean default Execution flow.
     await js('document.querySelector(".trace-folded-run[data-fold=injected] .trace-folded-toggle").click()');
     await until('document.querySelector(".trace-folded-run[data-fold=injected] .trace-step") === null');
-    for (const [width, theme] of [[390, "light"], [1280, "light"], [1280, "dark"]] as const) {
+    for (const [width, theme] of [[390, "light"], [900, "light"], [940, "light"], [1280, "light"], [1280, "dark"]] as const) {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
       assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, `structured trace fits ${width}px`);
+      assert.equal(await js(`(() => {
+        const endpoint = document.querySelector(".trace-facts > div:last-child .font-mono");
+        const range = document.createRange();
+        range.selectNodeContents(endpoint);
+        const text = range.getBoundingClientRect();
+        const main = document.querySelector(".trace-outcome-main").getBoundingClientRect();
+        const rule = document.querySelector(".trace-selected").getBoundingClientRect();
+        return endpoint.textContent.includes("2001:db8:") && text.right <= main.right + 1 &&
+          (text.bottom <= rule.top + 1 || text.right <= rule.left + 1);
+      })()`), true, `IPv6 destination fits before the deciding rule at ${width}px`);
       await readableText(".trace-stage .trace-step-badges > :first-child, .trace-stage-header h4, .trace-stage-verdict, .trace-stage .trace-target");
       assert.equal(await js('[...document.querySelectorAll(".trace-folded-toggle")].every(btn => btn.getBoundingClientRect().height >= 36)'), true, `folded rule toggles meet 36px touch target at ${width}px`);
       if (width === 1280) {
@@ -2754,13 +4836,11 @@ try {
         if (change === "mitm") fixture.device.mitm = { enabled: !fixture.device.mitm?.enabled, override: null, default: !fixture.device.mitm?.enabled, ca_fingerprint: "test-ca" };
         else if (change === "generation") fixture.generation = (fixture.generation ?? 7) + 1;
         else {
-          await visit("devices");
-          await until('document.querySelector("#managed-client-mac").checkVisibility()');
-          await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form button[value=show]").click()');
-          await until('document.querySelector("#managed-set-0") !== null');
-          const joined = await js<string>('document.querySelector("#managed-set-0").getAttribute("aria-checked")');
-          await js('document.querySelector("#managed-set-0").click()');
-          await until(`document.querySelector("#managed-set-0")?.getAttribute("aria-checked") === "${joined === "true" ? "false" : "true"}" && !document.querySelector("#managed-client-result").ariaBusy?.includes("true")`);
+          await pickManagedDevice("02:00:00:00:00:99");
+          await until('document.querySelector("#overview-managed-set-0") && document.querySelector(".overview-managed-result").ariaBusy === "false"');
+          const joined = await js<string>('document.querySelector("#overview-managed-set-0").getAttribute("aria-checked")');
+          await js('document.querySelector("#overview-managed-set-0").click()');
+          await until(`document.querySelector("#overview-managed-set-0")?.getAttribute("aria-checked") === "${joined === "true" ? "false" : "true"}" && !document.querySelector(".overview-managed-result").ariaBusy?.includes("true")`);
           await visit("explain");
           return;
         }
@@ -2797,7 +4877,7 @@ try {
       await js('document.querySelector("#refresh").click()');
       await ready();
       assert.equal(await js('document.querySelector("#diagnostic-form")'), null);
-      assert.equal(await js('document.querySelector("#setting-explain-tab")'), null);
+      assert.equal(await js('document.querySelector(\'.page-nav a[href="#explain"]\')'), null);
       assert.match(await js('document.querySelector("#diagnostic-view").textContent'), /Administrator access required/);
       held.release.resolve();
       await delay(100);
@@ -2808,17 +4888,26 @@ try {
   await test("LAN guests retain device controls without diagnostic entry points", async () => {
     fixture.mode = "lan";
     fixture.device.mitm = { enabled: false, override: null, default: false, ca_fingerprint: "test-ca" };
-    await page("#setting/explain");
+    await page("#explain");
     assert.equal(await js('document.querySelector("#diagnostic-form")'), null);
-    assert.equal(await js('document.querySelector("#setting-explain-tab")'), null);
+    assert.equal(await js('document.querySelector(\'.page-nav a[href="#explain"]\')'), null);
     assert.match(await js('document.querySelector("#diagnostic-view").textContent'), /Administrator access required/);
     await visit("overview");
     assert.equal(await js('document.querySelectorAll("#sets .client-toggle").length'), 2);
     assert.equal(await js('document.querySelectorAll("#sets .set-details").length'), 0);
     assert.equal(await js('document.querySelector("#sets .status-banner[data-tone=warning]")?.textContent'), "Changes may interrupt active connections.");
     assert.match(await js('document.querySelector("#mitm .status-banner[data-tone=warning]")?.textContent'), /Install and trust the CA certificate first/);
-    for (const width of [280, 1280]) {
+    for (const width of [280, 390, 1280]) {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 500 });
+      assert.equal(await js('document.querySelector("#jump-device-settings").checkVisibility()'), width < 500);
+      if (width === 390) {
+        assert.ok(await js('document.querySelector("#jump-device-settings").getBoundingClientRect().top < document.querySelector("#page-title").getBoundingClientRect().bottom'), "device settings shares the phone title row");
+      }
+      if (width < 500) {
+        await js('document.querySelector("#jump-device-settings").click()');
+        assert.equal(await js('document.activeElement.id'), "device-setting-title");
+        assert.equal(await js('document.activeElement.getBoundingClientRect().top < innerHeight'), true);
+      }
       assert.deepEqual(await js('[...document.querySelectorAll("#sets .set-row")].map(row => Math.round(row.getBoundingClientRect().right - row.querySelector(".client-toggle").getBoundingClientRect().right))'), [0, 0], `no empty details column at ${width}px`);
       await elementShot(".device-settings", `dae-web-guest-settings-${width}`);
     }
@@ -2887,26 +4976,23 @@ try {
   });
 
   await test("React managed devices cannot restore data after access is revoked", async () => {
-    await visit("devices");
-    await js('document.querySelector("#setting-devices-tab").click()');
-    await until('document.querySelector("#managed-client-mac").checkVisibility()');
     const held = { started: deferred(), release: deferred() };
     fixture.nextManagedDevice = held;
     try {
-      await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form button[value=show]").click()');
+      await pickManagedDevice("02:00:00:00:00:99");
       await held.started.promise;
       fixture.mode = "denied";
       await js('document.querySelector("#refresh").click()');
       await ready();
-      assert.equal(await js('document.querySelector("#managed-clients").hidden'), true);
+      assert.equal(await js('document.querySelector("#overview-device-picker-trigger")'), null);
       held.release.resolve();
       await delay(100);
-      assert.equal(await js('document.querySelector("#managed-client-result").textContent'), "");
+      assert.equal(await js('document.querySelector(".overview-managed-result")'), null);
       fixture.mode = "admin";
       await js('document.querySelector("#refresh").click()');
       await ready();
-      assert.equal(await js('document.querySelector("#managed-client-result").textContent'), "");
-      assert.equal(await js('document.querySelector("#managed-clients").checkVisibility()'), true);
+      assert.equal(await js('document.querySelector(".overview-managed-result")'), null);
+      assert.equal(await js('document.querySelector("#overview-device-picker-trigger").checkVisibility()'), true);
     } finally { held.release.resolve(); }
   });
 
@@ -2940,43 +5026,95 @@ try {
     assert.equal(fixture.device.mitm.override, null);
   });
 
+  await test("managing a device requires a selection and keeps it when the directory reorders", async () => {
+    fixture.l3 = true;
+    fixture.certificate = { name: "Router CA", fingerprint: "test-ca" };
+    const first = "02:00:00:00:00:aa", second = "02:00:00:00:00:bb";
+    fixture.knownDevices = [first, second].map((mac, index) => ({
+      mac, active: true, active_flows: 2 - index, ips: [], client_sets: [],
+      mitm_override: null, upload_rate_bps: 0, download_rate_bps: 0,
+    }));
+    await page("#overview");
+    await until('document.querySelector("#overview-managed-device").textContent.includes("Select a known device")');
+    assert.equal(await js('document.querySelector(".overview-managed-result")'), null);
+    assert.equal(await js('document.querySelector("#certificate-panel").checkVisibility()'), true);
+    await pickManagedDevice(first);
+    const selected = 'document.querySelector(".managed-device-header code")?.textContent';
+    await until(selected + ' === "' + first + '"');
+    assert.equal(await js('document.querySelector("#overview-device-picker [data-return-self]")'), null, "IP-only sessions have no local device to return to");
+    fixture.knownDevices[1]!.active_flows = 10;
+    await js('document.querySelector("#overview-device-picker-trigger").click()');
+    await until(`document.querySelector(".known-device-popover [data-device-option]")?.dataset.deviceOption === "${second}"`);
+    await key("Escape", 27);
+    assert.equal(await js(selected), first);
+    assert.equal(await js('document.querySelector("#certificate-panel").checkVisibility()'), true);
+  });
+
+  await test("restricted Observe deep links return to Overview and Explain keeps a visible back link", async () => {
+    fixture.mode = "admin_key";
+    await page("#observe/traffic");
+    await until('location.hash === "#overview" && document.querySelector("#overview-page").checkVisibility()');
+    assert.equal(await js('document.querySelector("#page-navigation").hidden'), true);
+    await page("#explain");
+    await until('document.querySelector(".page-nav a")?.checkVisibility()');
+    assert.equal(await js('document.querySelectorAll(".page-nav a").length'), 1);
+    await visit("overview");
+    assert.equal(await js('document.querySelector("#page-navigation").hidden'), true);
+  });
+
   await test("administrator device management uses the specified MAC", async () => {
     fixture.certificate = { name: "Test CA", fingerprint: "test-ca" };
     fixture.device.mitm = { enabled: true, override: null, default: true, ca_fingerprint: "test-ca" };
-    await visit("devices");
-    await js('document.querySelector("#setting-devices-tab").click()');
-    await until('document.querySelector("#managed-client-mac").checkVisibility()');
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:99"; document.querySelector("#managed-client-form button[value=show]").click()');
-    await until('document.querySelector("#managed-set-0") !== null');
-    await elementShot("#managed-clients", "dae-web-managed-device");
-    assert.deepEqual(await js('[document.querySelector("#managed-set-0").getAttribute("aria-checked"), document.querySelector(".managed-set-state").textContent, document.querySelector("#managed-mitm-choice").textContent]'), ["false", "Off", "Router default"]);
+    await pickManagedDevice("02:00:00:00:00:99");
+    await until('document.querySelector("#overview-managed-set-0") !== null');
+    await elementShot(".device-settings", "dae-web-managed-device");
+    assert.deepEqual(await js('[document.querySelector("#overview-managed-set-0").getAttribute("aria-checked"), document.querySelector(".managed-set-state").textContent, document.querySelector("#overview-managed-mitm-choice").textContent]'), ["false", "Off", "Router default"]);
     // A membership switch saves for the specified MAC and keeps focus on the switch.
-    await js('document.querySelector("#managed-set-0").focus(); document.querySelector("#managed-set-0").click()');
-    await until('document.querySelector("#managed-set-0").getAttribute("aria-checked") === "true" && document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
+    await js('document.querySelector("#overview-managed-set-0").focus(); document.querySelector("#overview-managed-set-0").click()');
+    await until('document.querySelector("#overview-managed-set-0").getAttribute("aria-checked") === "true" && document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
     assert.deepEqual(lastRequest(), { method: "PUT", path: "/api/clients/internal%2Fwork/members/02%3A00%3A00%3A00%3A00%3A99", body: {} });
     assert.equal(fixture.device.sets[0].joined, false, "this device's own membership is unchanged");
-    assert.equal(await js('document.activeElement.id'), "managed-set-0");
+    assert.equal(await js('document.activeElement.id'), "overview-managed-set-0");
     assert.equal(await js('document.querySelector(".managed-set-state").textContent'), "On");
-    await js('document.querySelector("#managed-set-0").click()');
-    await until('document.querySelector("#managed-set-0").getAttribute("aria-checked") === "false" && document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
+    await js('document.querySelector("#overview-managed-set-0").click()');
+    await until('document.querySelector("#overview-managed-set-0").getAttribute("aria-checked") === "false" && document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
     assert.deepEqual(lastRequest(), { method: "DELETE", path: "/api/clients/internal%2Fwork/members/02%3A00%3A00%3A00%3A00%3A99", body: {} });
     // The HTTPS module choice sets or clears the device override with the CA fingerprint.
-    await choose("#managed-mitm-choice", "On");
-    await until('document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
+    await choose("#overview-managed-mitm-choice", "On");
+    await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
     assert.deepEqual(lastRequest(), { method: "PUT", path: "/api/devices/02%3A00%3A00%3A00%3A00%3A99/mitm", body: { enabled: true } });
     assert.equal(fixture.managed?.mitm_override, true);
-    assert.equal(await js('document.activeElement.id'), "managed-mitm-choice");
-    await choose("#managed-mitm-choice", "Router default");
-    await until('document.querySelector("#managed-client-result").getAttribute("aria-busy") === "false"');
+    assert.equal(await js('document.activeElement.id'), "overview-managed-mitm-choice");
+    await choose("#overview-managed-mitm-choice", "Router default");
+    await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
     assert.deepEqual(lastRequest(), { method: "DELETE", path: "/api/devices/02%3A00%3A00%3A00%3A00%3A99/mitm", body: {} });
     assert.equal(fixture.managed?.mitm_override, null);
-    await js('document.querySelector("#managed-client-mac").value = "02:00:00:00:00:98"; document.querySelector("#managed-client-mac").dispatchEvent(new Event("input", { bubbles: true }))');
-    assert.equal(await js('document.querySelector("#managed-client-result").textContent'), "", "editing the MAC cannot leave another device's settings visible");
+    const back = "#overview-device-picker [data-return-self]";
+    await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 660, deviceScaleFactor: 1, mobile: true });
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      const target = await js<{left: number; right: number; height: number}>(`document.querySelector("${back}").getBoundingClientRect().toJSON()`);
+      assert.ok(target.left >= 0 && target.right <= 320 && target.height >= 44, `return action fits a narrow touch screen: ${JSON.stringify(target)}`);
+      if (process.env.SCREENSHOT_DIR) {
+        await js(`document.querySelector("${back}").scrollIntoView({block: "center"})`);
+        const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
+        await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-managed-device-return-mobile.png"), Buffer.from(shot.data, "base64"));
+      }
+      const mutations = fixture.requests.length;
+      await tap(back);
+      await until('document.querySelector("#overview-self-device").checkVisibility() && !document.querySelector(".overview-managed-result")');
+      assert.equal(await js(`document.querySelector("${back}")`), null);
+      assert.match(await js('document.querySelector("#overview-device-picker-trigger").textContent'), /This device/);
+      assert.equal(await js('document.activeElement.id'), "overview-device-picker-trigger");
+      assert.equal(fixture.requests.length, mutations, "returning changes only the displayed device");
+    } finally {
+      await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
     fixture.mode = "denied";
     await js('document.querySelector("#refresh").click()');
     await ready();
-    assert.equal(await js('document.querySelector("#managed-clients").hidden'), true);
-    assert.equal(await js('document.querySelector("#managed-client-result").textContent'), "");
+    assert.equal(await js('document.querySelector("#overview-device-picker-trigger")'), null);
+    assert.equal(await js('document.querySelector(".overview-managed-result")'), null);
   });
 
   await test("LAN and user access can read global status and browse candidates without administration", async () => {
@@ -2991,6 +5129,7 @@ try {
       assert.equal(await js('document.querySelector("#device-identity").checkVisibility()'), true);
       assert.equal(await js('document.querySelector("#identity").innerText'), role === "lan" ? fixture.device.source_ip : "Unavailable");
       assert.equal(await js('document.querySelector("#device-mac").innerText'), role === "lan" ? fixture.device.mac : "Unavailable");
+      assert.equal(await js('document.querySelector("#page-navigation").hidden'), true, "non-admin hides single-item navigation pill");
       if (role === "user_key") {
         assert.equal(await js('document.querySelector("#refresh").innerText'), "Refresh");
         assert.equal(await js('document.querySelector("#logout").innerText'), "Log out");
@@ -2999,22 +5138,17 @@ try {
           await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
           assert.equal(await js(`(() => {
             const rect = selector => document.querySelector(selector).getBoundingClientRect();
-            const nav = rect("#page-navigation"), refresh = rect("#refresh"), logout = rect("#logout");
+            const refresh = rect("#refresh"), logout = rect("#logout");
             const title = rect("#access-title"), center = r => (r.top + r.bottom) / 2;
-            const toolsBelow = innerWidth >= 768 && innerWidth < 1024;
-            return (toolsBelow || rect("#page-navigation li:last-child a").right < refresh.left)
-              && (toolsBelow ? nav.bottom < refresh.top : Math.abs(center(nav) - center(refresh)) < 1)
-              && Math.abs(logout.right - rect(".page-header").right) < 1
+            return Math.abs(logout.right - rect(".page-header").right) < 1
               && (innerWidth < 768 ? logout.bottom < refresh.top && title.right < logout.left
-                : nav.left > title.right && nav.left - title.right < 28
-                  && refresh.right < logout.left && Math.abs(center(refresh) - center(logout)) < 1);
-          })()`), true, `navigation fits beside the heading on desktop; text actions fit at ${width}px`);
+                : refresh.right < logout.left && Math.abs(center(refresh) - center(logout)) < 1);
+          })()`), true, `header actions align cleanly for non-admin user at ${width}px`);
           await elementShot(".page-header", `dae-web-user-${width}`);
         }
       }
       assert.match(await js('document.querySelector("#daemon-version").textContent'), /test-daemon/);
-      assert.equal(await js('document.querySelector("#managed-clients-view").hidden'), true);
-      await visit("selector");
+      assert.equal(await js('document.querySelector("#overview-device-picker-trigger")'), null);
       assert.equal(await js(`(() => {
         const row = document.querySelector("#selectors .selector-row");
         const control = row.querySelector(".selector-control").getBoundingClientRect();
@@ -3038,6 +5172,21 @@ try {
       assert.equal(await js('document.querySelector("#login-form, #api-key, #api-address-form, #mitm-choice")'), null);
       assert.match(await js('document.querySelector("main").textContent'), /Certificate setup/);
       assert.equal(await js('document.querySelector("main a").protocol'), "https:");
+      assert.match(await js('document.querySelector("#controls").textContent'), /Could not load the router’s CA/);
+      fixture.mode = "lan";
+      fixture.certificate = { name: "Router CA", fingerprint: "browser-ca" };
+      await js('document.querySelector("#controls button").click()');
+      await ready();
+      assert.match(await js('document.querySelector("#controls").textContent'), /SHA-256 fingerprint/);
+      fixture.certificate.fingerprint = "rotated-ca";
+      await js('document.querySelector("#test-certificate").click()');
+      await ready();
+      assert.match(await js('document.querySelector("#certificate-trust-result").textContent'), /different CA fingerprint.*verify the fingerprint on your router/);
+      await page();
+      await js('document.querySelector("#test-certificate").click()');
+      await ready();
+      assert.equal(await js('document.querySelector("#certificate-trust-result").textContent'), "CA trusted by this browser");
+      await elementShot("main", "dae-web-http-setup");
     } finally {
       origin = savedOrigin;
     }
@@ -3057,8 +5206,7 @@ try {
         return input.width > 0 && input.left >= header.left && input.right < login.left && Math.abs(login.right - header.right) < 1
           && Math.abs(center(input) - center(login)) < 1
           && (innerWidth < 768 ? input.top > rect(".device-identity").bottom
-            : refresh.right < input.left && Math.abs(center(login) - center(refresh)) < 1)
-          && (innerWidth < 1280 || Math.abs(center(login) - center(rect("#page-navigation"))) < 1);
+            : refresh.right < input.left && Math.abs(center(login) - center(refresh)) < 1);
       })()`), true, `login stays together at the toolbar edge at ${width}px`);
       await elementShot(".page-header", `dae-web-login-${width}`);
       if (width >= 768) {
@@ -3092,7 +5240,8 @@ try {
     assert.equal(await js('document.querySelector("#logout").checkVisibility()'), true);
     assert.equal(await js('document.activeElement.id'), "refresh");
     assert.equal(await js('document.cookie'), "", "HttpOnly session is not script-readable");
-    assert.equal(await js('localStorage.length + sessionStorage.length'), 0, "no credentials or target in browser storage");
+    assert.equal(await js('localStorage.length'), 0);
+    assert.equal(await js('Object.entries(sessionStorage).some(([key, value]) => !key.startsWith("dae.observe.v1/") || value.includes("session-valid") || value.includes("test-key"))'), false, "only scoped observation metadata enters the tab store");
     const cookies = await call("Network.getCookies", { urls: [origin] });
     const session = cookies.cookies.find(cookie => cookie.name === "__Host-dae-session");
     assert.ok(session?.httpOnly && session.secure && session.sameSite === "Strict" && session.path === "/");
@@ -3111,12 +5260,14 @@ try {
     assert.equal(await js('document.querySelector("#login-form").hidden'), false);
     assert.equal(await js('document.activeElement.id'), "api-key");
     assert.equal(await js('document.querySelector("#logout").checkVisibility()'), false);
+    assert.equal(await js('Object.keys(sessionStorage).some(key => key.startsWith("dae.observe."))'), false);
     await js('document.querySelector("#api-key").value = "test-key"; document.querySelector("#login-form").requestSubmit()');
     await ready();
     fixture.sessionExpired = true;
     await until('document.querySelector("#updated").textContent === "Login required"');
     assert.equal(await js('document.querySelectorAll(".selector-row").length'), 0);
-    assert.equal(await js('document.querySelector("#selectors-locked").hidden'), false);
+    assert.equal(await js('document.querySelector("#selectors-locked").checkVisibility()'), false);
+    assert.match(await js('document.querySelector("#access-description").textContent'), /saved session is no longer valid/);
     fixture.mode = "lan";
     await page();
     assert.equal(await js('document.querySelector("#logout").innerText'), "Clear session");
@@ -3135,9 +5286,8 @@ try {
       for (const method of ["PUT", "DELETE", "PUT"]) {
         const status = await other.js(`fetch("/api/session", { method: ${JSON.stringify(method)}, credentials: "include", headers: { "X-Dae-API": "1", Authorization: "Bearer test-key" } }).then(response => response.status)`);
         assert.equal(status, method === "PUT" ? 200 : 204);
-        await until(`document.querySelector("#access-title").textContent === "${method === "PUT" ? "Administrator" : "Guest"}"`);
+        await until(`document.querySelector("#access-title").textContent === "${method === "PUT" ? "Administrator" : "Guest"}" && document.querySelectorAll(".selector-row").length === ${method === "PUT" ? 4 : 0}`);
       }
-      assert.equal(await js('document.querySelectorAll(".selector-row").length'), 4);
     });
   });
 
@@ -3168,7 +5318,8 @@ try {
       await vite.listen();
       assert.ok(vite.httpServer);
       origin = `https://127.0.0.1:${serverPort(vite.httpServer)}`;
-      await page();
+      // Cold Vite pre-bundling of Kumo subpath chunks can take >10s under parallel worker CPU contention.
+      await page("", undefined, 25000);
       assert.deepEqual(await js('fetch("/dae-web.json").then(r => r.json())'), { api_origin: "" });
       assert.equal(await js('fetch("/api/status").then(r => r.status)'), 401);
       await js('document.querySelector("#api-key").value = "test-key"; document.querySelector("#login-form").requestSubmit()');
@@ -3212,7 +5363,16 @@ try {
       { id: "future", type: "not-compiled", enabled: false, state: "disabled", scopes: 0, declared_scopes: 0, destination_rules: 0, http_active: false, http_reason: "disabled" },
       { id: "live", type: "http", enabled: true, state: "active", scopes: 1, declared_scopes: 1, destination_rules: 0, http_active: true, http_reason: "" },
     ];
+    const read = { started: deferred(), release: deferred() };
+    fixture.nextSessionRead = read;
     await js('document.querySelector("#refresh").click()');
+    await read.started.promise;
+    try {
+      await js('window.dispatchEvent(new Event("dae-observe-access-denied")); void 0');
+      await until('document.querySelector("#access-title").textContent === "LAN Access"');
+    } finally {
+      read.release.resolve();
+    }
     await ready();
     await js('document.querySelector("#global-tab").click()');
     await until('document.querySelector("#global-status").checkVisibility()');
@@ -3361,7 +5521,7 @@ try {
       return getComputedStyle(groups[0]).borderTopWidth === "0px" && getComputedStyle(groups[1]).borderTopWidth === "1px";
     })()`), true, "grouped entries render top hairline separators between visible siblings");
     assert.equal(await js('(() => { const list = document.querySelector("#global-groups .status-nodes"); return list.scrollHeight > list.clientHeight && list.clientHeight <= 320; })()'), true);
-    assert.equal(await js('(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return settings.right < status.left && Math.abs(settings.top - status.top) < 1; })()'), true);
+    assert.equal(await js('(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const controls = document.querySelector("#overview-traffic-controls").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return settings.right < status.left && controls.bottom < status.top && Math.abs(settings.top - controls.top) < 1; })()'), true);
     await js('document.querySelector("#global-groups .status-nodes").scrollTop = 120');
     fixture.groups[0].nodes[0].health = "unknown";
     fixture.groups[0].nodes[1].health = "confirming";
@@ -3451,7 +5611,7 @@ try {
       // 4:3 desktop windows and displays.
       [1024, 768, "light"], [1280, 960, "dark"], [1600, 1200, "light"], [1920, 1440, "dark"],
       // 16:9 laptops and desktop displays.
-      [1280, 720, "light"], [1366, 768, "dark"], [1600, 900, "light"], [1920, 1080, "dark"], [2560, 1440, "dark"],
+      [1280, 720, "light"], [1366, 768, "dark"], [1600, 900, "light"], [1680, 1050, "light"], [1920, 1080, "dark"], [2560, 1440, "dark"],
     ];
     for (const [width, height, theme] of viewports) {
       await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 500 });
@@ -3465,7 +5625,7 @@ try {
       await until('document.querySelector("#global-traffic .recharts-surface") !== null');
       await until('document.querySelectorAll(".traffic-chart").length === 1');
       if (width === 390 && height === 844) {
-        assert.equal(await js('(() => { const cells = [...document.querySelectorAll("#global-traffic .traffic-metrics > div")].map(el => el.getBoundingClientRect()); return cells.length === 3 && cells.every(c => Math.abs(c.top - cells[0].top) < 1); })()'), true, "mobile status KPIs stay in one balanced 3-column row at 390px");
+        assert.equal(await js('(() => { const values = [...document.querySelectorAll("#global-traffic .traffic-metrics dd")].map(el => el.getBoundingClientRect()); return values.length === 3 && values.every(r => Math.abs(r.top - values[0].top) < 1); })()'), true, "mobile metric values align even when their labels wrap");
       }
       await until('[...document.querySelectorAll(".traffic-chart")].every(chart => { const svg = chart.querySelector(".recharts-surface"); return svg && Math.abs(svg.getBoundingClientRect().width - chart.clientWidth) <= 1; })');
       assert.equal(await js('[...document.querySelectorAll(".traffic-chart .recharts-line-curve")].every(line => !/NaN|Infinity/.test(line.getAttribute("d")))'), true);
@@ -3491,6 +5651,7 @@ try {
         // Disabling touch emulation also drops the emulated mouse until the next page load.
         if (width < 500) await call("Emulation.setTouchEmulationEnabled", { enabled: false });
       }
+      await js("window.scrollTo(0, 0)");
       await openPicker();
       assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `outbounds fit the content viewport at ${width}x${height}`);
       assert.equal(await js('(() => { const menu = document.querySelector(".node-popover").getBoundingClientRect(); return menu.left >= 0 && menu.top >= 0 && menu.right <= innerWidth && menu.bottom <= innerHeight; })()'), true);
@@ -3503,7 +5664,7 @@ try {
       await js('document.querySelector(".node-search input").focus()');
       await key("Escape", 27);
       await until('document.querySelectorAll(".selector-node").length === 0');
-      if (width === 1280 && height === 960) {
+      if (width === 1200 || (width === 1280 && height === 960) || width === 2560) {
         assert.equal(await js(`(() => {
           const rows = [...document.querySelectorAll("#selectors .selector-row")];
           const row = rows[1];
@@ -3513,10 +5674,13 @@ try {
           const center = rect => (rect.top + rect.bottom) / 2;
           const sameRow = Math.abs(rows[0].getBoundingClientRect().top - rows[1].getBoundingClientRect().top) < 1;
           const footerAligned = !sameRow || Math.abs(rows[0].querySelector(".selector-actions").getBoundingClientRect().bottom - rows[1].querySelector(".selector-actions").getBoundingClientRect().bottom) <= 1;
-          return Math.abs(center(name) - center(meta)) <= 1
-            && (!badge || Math.abs(center(name) - center(badge)) <= 1)
+          const headingAligned = Math.abs(center(name) - center(meta)) <= 1;
+          const headingWrapped = meta.top >= name.bottom && Math.abs(meta.left - name.left) <= 1;
+          return (headingAligned || (sameRow && headingWrapped))
+            && (!badge || Math.abs(center(meta) - center(badge)) <= 1)
+            && (${width} !== 2560 || sameRow)
             && footerAligned;
-        })()`), true, "single-line selector heading centers metadata and badge, and footers align across row");
+        })()`), true, `selector metadata aligns inline or wraps together, and paired tiles align their footers at ${width}px`);
       }
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await js('window.scrollTo(0, 0)');
@@ -3530,10 +5694,10 @@ try {
       await key("Escape", 27);
       await until('document.querySelectorAll(".selector-node").length === 0');
       const overviewBounds = await js('(() => { const rect = document.querySelector(".workspace").getBoundingClientRect(); return { left: rect.left, width: rect.width, navWidth: document.querySelector(".page-nav").getBoundingClientRect().width }; })()');
-      assert.equal(await js('(() => { const box = document.querySelector(".device-identity").getBoundingClientRect(); const refresh = document.querySelector("#refresh").getBoundingClientRect(); return refresh.width >= 44 && refresh.height >= 36 && (innerWidth <= 760 ? refresh.bottom < box.top : box.right < refresh.left || box.bottom < refresh.top); })()'), true, `identity and refresh remain separate and readable at ${width}px`);
-      assert.equal(await js('document.querySelector("#identity").checkVisibility() && document.querySelector("#device-mac").checkVisibility()'), true, `IP and MAC stay visible at ${width}px`);
+      assert.equal(await js(`(() => { const box = document.querySelector(".device-identity").getBoundingClientRect(); const refresh = document.querySelector("#refresh").getBoundingClientRect(); return refresh.width >= (${width} >= 1280 ? 32 : 44) && refresh.height >= (${width} >= 1280 ? 32 : 36) && (box.right < refresh.left || box.bottom < refresh.top); })()`), true, `identity and refresh remain separate and readable at ${width}px`);
+      assert.equal(await js(`document.querySelector("#identity").checkVisibility() && (${width} >= 1280 ? Boolean(document.querySelector("#device-mac").textContent.trim()) : document.querySelector("#device-mac").checkVisibility())`), true, `IP stays visible and MAC remains available at ${width}px`);
       assert.equal(await js('document.querySelector("#https-title").closest("section").getBoundingClientRect().top > document.querySelector("#device-title").closest("section").getBoundingClientRect().bottom'), true, "settings stack within their column");
-      assert.equal(await js(`(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return ${wideLayout} ? settings.right < status.left && Math.abs(settings.top - status.top) < 1 : settings.bottom < status.top; })()`), true, `settings and status form separate columns or stacked sections at ${width}px`);
+      assert.equal(await js(`(() => { const settings = document.querySelector(".dashboard-main").getBoundingClientRect(); const controls = document.querySelector("#overview-traffic-controls").getBoundingClientRect(); const status = document.querySelector("#status-view").getBoundingClientRect(); return ${wideLayout} ? settings.right < controls.left && Math.abs(settings.top - controls.top) < 1 : status.bottom < settings.top; })()`), true, `settings and traffic form separate columns or stacked sections at ${width}px`);
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         await js('window.scrollTo(0, 0)');
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
@@ -3559,7 +5723,6 @@ try {
       await setDisclosure(".certificate-disclosure", certificateExpanded);
       await visit("explain");
       assert.deepEqual(await js('(() => { const rect = document.querySelector(".workspace").getBoundingClientRect(); return { left: rect.left, width: rect.width, navWidth: document.querySelector(".page-nav").getBoundingClientRect().width }; })()'), overviewBounds, `Explain keeps Overview width and alignment at ${width}px`);
-      assert.equal(await js(`(() => { const nav = document.querySelector("#setting-navigation").getBoundingClientRect(); const content = document.querySelector("#setting-content").getBoundingClientRect(); const links = [...document.querySelectorAll("#setting-navigation a, #setting-navigation [role=tab]")].map(link => link.getBoundingClientRect()); return ${width} >= 768 ? nav.right < content.left && nav.top === content.top && links.every((rect, i) => !i || rect.top >= links[i - 1].bottom) : nav.bottom <= content.top && links.every(rect => rect.top === links[0].top); })()`), true, `Setting uses a left sidebar or top tabs at ${width}px`);
       const fieldSizes = await js<{ inputHeight: number; selectHeight: number; inputWidth: number }>('(() => { const input = document.querySelector("#diagnostic-target").getBoundingClientRect(); const select = document.querySelector("#diagnostic-protocol").getBoundingClientRect(); return { inputHeight: input.height, selectHeight: select.height, inputWidth: input.width }; })()');
       assert.equal(fieldSizes.inputHeight === fieldSizes.selectHeight && fieldSizes.inputWidth >= 240, true, `aligned diagnostic inputs at ${width}px: ${JSON.stringify(fieldSizes)}`);
       if (width === 1280 && height === 960) {
@@ -3571,20 +5734,11 @@ try {
         })()`), true, "Explain primary query controls share one horizontal row on desktop");
       }
       assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `testing fits at ${width}px`);
-      assert.equal(await js('(() => { const header = document.querySelector(".page-header").getBoundingClientRect(); return [...document.querySelectorAll("#setting-page, footer")].every(element => { const rect = element.getBoundingClientRect(); return Math.abs(rect.left - header.left) < 1 && Math.abs(rect.right - header.right) < 1; }); })()'), true, `testing content aligns with the page at ${width}px`);
-      assert.equal(await js('(() => { const nav = document.querySelector(".page-nav").getBoundingClientRect(); const heading = document.querySelector(".page-heading").getBoundingClientRect(); const refresh = document.querySelector("#refresh").getBoundingClientRect(); const links = [...document.querySelectorAll(".page-nav a")].map(link => link.getBoundingClientRect()); const center = rect => (rect.top + rect.bottom) / 2; return (innerWidth <= 760 ? nav.top > heading.bottom && nav.right < refresh.left && Math.abs(center(nav) - center(refresh)) < 1 : nav.left > heading.right && (innerWidth < 1024 || Math.abs(center(nav) - center(refresh)) < 1)) && links.every(link => link.top === links[0].top && link.height >= 32); })()'), true, `header forms one bar on desktop and keeps navigation beside refresh on mobile at ${width}px`);
+      assert.equal(await js('(() => { const content = document.querySelector("#explain-page").getBoundingClientRect(); const diag = document.querySelector("#diagnostics").getBoundingClientRect(); const footer = document.querySelector("footer").getBoundingClientRect(); return Math.abs(content.left - footer.left) < 1 && Math.abs(content.right - footer.right) < 1 && Math.abs(diag.left - footer.left) < 1 && Math.abs(diag.right - footer.right) < 1; })()'), true, `Explain fills the fluid workspace and aligns with footer edges at ${width}px`);
+      assert.equal(await js('(() => { const nav = document.querySelector(".page-nav").getBoundingClientRect(); const heading = document.querySelector(".page-heading").getBoundingClientRect(); const refresh = document.querySelector("#refresh").getBoundingClientRect(); const links = [...document.querySelectorAll(".page-nav a")].map(link => link.getBoundingClientRect()); const center = rect => (rect.top + rect.bottom) / 2; return (innerWidth <= 760 ? nav.top > heading.bottom && nav.bottom <= refresh.top : nav.left > heading.right && (innerWidth < 1280 || Math.abs(center(nav) - center(refresh)) < 1)) && links.every(link => link.top === links[0].top && link.height >= 32); })()'), true, `page links stay together between the heading and session actions at ${width}px`);
       if (process.env.SCREENSHOT_DIR && height >= 600) {
         const image = await call("Page.captureScreenshot", { captureBeyondViewport: false });
         await writeFile(join(process.env.SCREENSHOT_DIR, `dae-web-explain-${width}x${height}.png`), Buffer.from(image.data, "base64"));
-      }
-      await visit("devices");
-      assert.deepEqual(await js('(() => { const rect = document.querySelector(".workspace").getBoundingClientRect(); return { left: rect.left, width: rect.width, navWidth: document.querySelector(".page-nav").getBoundingClientRect().width }; })()'), overviewBounds, `Devices keeps Overview width and alignment at ${width}px`);
-      assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `devices fit at ${width}px`);
-      assert.equal(await js('(() => { const header = document.querySelector(".page-header").getBoundingClientRect(); return [...document.querySelectorAll("#setting-page, footer")].every(element => { const rect = element.getBoundingClientRect(); return Math.abs(rect.left - header.left) < 1 && Math.abs(rect.right - header.right) < 1; }); })()'), true, `device controls align with the page at ${width}px`);
-      assert.equal(await js('[...document.querySelectorAll(".managed-client-fields input, .managed-client-fields select, #managed-client-form button")].every(element => { const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth; })'), true);
-      if (process.env.SCREENSHOT_DIR && height >= 600) {
-        const image = await call("Page.captureScreenshot", { captureBeyondViewport: false });
-        await writeFile(join(process.env.SCREENSHOT_DIR, `dae-web-devices-${width}x${height}.png`), Buffer.from(image.data, "base64"));
       }
       await visit("overview");
       for (const section of ["connection-details", "outbounds-section", "tables-section", "plugins-section"]) await setDisclosure(`#global-traffic .${section}`);
@@ -3624,15 +5778,85 @@ try {
     assert.equal(await js('document.querySelector("#diagnostic-sni").checkVisibility()'), true);
   });
 
-  assert.ok(matched, `No browser tests matched TEST_FILTER=${JSON.stringify(filter)}`);
-  if (process.env.SCREENSHOT_DIR) {
-    const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
-    await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-review.png"), Buffer.from(image.data, "base64"));
+  if (isWorker) {
+    let takeReviewShot = false;
+    await new Promise<void>((resolve, reject) => {
+      const onMessage = (msg: ParentToWorker) => {
+        if (msg.type === "done") {
+          takeReviewShot = msg.takeReviewShot;
+          process.off("message", onMessage);
+          resolve();
+          return;
+        }
+        if (msg.type === "run") {
+          const entry = registeredTests[msg.index];
+          if (!entry) {
+            process.send?.({
+              type: "result",
+              index: msg.index,
+              name: `#${msg.index}`,
+              ok: false,
+              durationMs: 0,
+              errorOutput: `FAIL missing test index ${msg.index}\n`,
+            } satisfies WorkerToParent);
+            return;
+          }
+          entry.run().then(
+            res => {
+              process.send?.({
+                type: "result",
+                index: msg.index,
+                name: entry.name,
+                ok: res.ok,
+                durationMs: res.durationMs,
+                errorOutput: res.errorOutput,
+              } satisfies WorkerToParent);
+            },
+            err => {
+              failures++;
+              process.send?.({
+                type: "result",
+                index: msg.index,
+                name: entry.name,
+                ok: false,
+                durationMs: 0,
+                errorOutput: `FAIL ${entry.name}: ${err instanceof Error ? err.stack : String(err)}\n`,
+              } satisfies WorkerToParent);
+            },
+          );
+        }
+      };
+      process.on("message", onMessage);
+      process.once("disconnect", () => {
+        process.off("message", onMessage);
+        resolve();
+      });
+      if (!process.send) return reject(new Error("Worker IPC channel unavailable"));
+      process.send({ type: "ready", names: registeredTests.map(entry => entry.name) } satisfies WorkerToParent);
+    });
+    if (takeReviewShot && process.env.SCREENSHOT_DIR) {
+      const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
+      await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-review.png"), Buffer.from(image.data, "base64"));
+    }
+  } else {
+    assert.ok(registeredTests.length > 0, `No browser tests matched TEST_FILTER=${JSON.stringify(filter)}`);
+    for (const entry of registeredTests) {
+      const res = await entry.run();
+      if (res.ok) console.log(`PASS ${entry.name}`);
+      else if (res.errorOutput) process.stderr.write(res.errorOutput);
+    }
+    if (process.env.SCREENSHOT_DIR) {
+      const image = await call("Page.captureScreenshot", { captureBeyondViewport: true });
+      await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-review.png"), Buffer.from(image.data, "base64"));
+    }
   }
 } finally {
+  process.off("SIGINT", onWorkerSignal);
+  process.off("SIGTERM", onWorkerSignal);
   socket?.close();
   chromium.kill();
   await stopped;
+  for (const stream of observeMock.activeStreams) stream.end();
   for (const socket of sockets) socket.destroy();
   httpServer.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
@@ -3641,5 +5865,6 @@ try {
   }
   if (proxy) await new Promise(resolve => proxy.close(resolve));
   await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  if (isWorker && process.connected) process.disconnect?.();
 }
-if (failures) process.exitCode = 1;
+if (failures && !isWorker) process.exitCode = 1;

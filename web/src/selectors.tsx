@@ -1,6 +1,6 @@
 import { nodeHealthLabels } from "./health.ts";
 import type { KeyboardEvent } from "react";
-import type { APIRequest, RunAction, SelectorNode, SelectorState, Page, SettingSection } from "./types.ts";
+import type { APIRequest, RunAction, SelectorNode, SelectorState, Page } from "./types.ts";
 
 interface SelectorActions { run: RunAction; request: APIRequest; refresh: () => Promise<unknown> }
 interface SelectorControls extends SelectorActions { update: (selector: SelectorState) => void; layer: HTMLElement }
@@ -158,12 +158,12 @@ function Selector({ selector, actions, administrator, compact = false }: { selec
       {!selector.track_all && <Badge className="node-monitoring" variant="secondary">{monitoringLabel(selected)}</Badge>}
       <span className={`node-checked empty:hidden max-[420px]:basis-full ${meta}`}>{checkedLabel(selected)}</span>
     </div>}
-    {!compact && <div className="mt-auto pt-3 [&:not(:has(.selector-actions>:not([hidden])))]:hidden">
+    {!compact && <div className="selector-footer-actions mt-auto pt-3 [&:not(:has(.selector-actions>:not([hidden])))]:hidden">
       <div className="selector-actions flex flex-wrap items-center justify-between gap-2 border-t border-kumo-hairline pt-2.5 [&:not(:has(>:not([hidden])))]:hidden">
         <span className="tracking-status min-h-9 items-center text-sm text-kumo-subtle [&:not([hidden])]:inline-flex" title="All nodes are monitored automatically" hidden={!selector.track_all}>Monitoring all nodes</span>
         <div className="selector-buttons button-row flex flex-wrap gap-2" hidden={!administrator || (selector.track_all && !selector.default_node_id)}>
           <Button className="test-all" type="button" hidden={!administrator || selector.track_all} disabled={!selector.nodes.length || selector.nodes.every(node => node.checking)}
-            aria-label={`Test all nodes in ${selector.name}`} onClick={() => probe()}>Test All</Button>
+            aria-label={`Test all nodes in ${selector.name}`} onClick={() => probe()}>Test all</Button>
           <Button className="reset" type="button" hidden={!administrator || !selector.default_node_id} disabled={!selector.overridden}
             onClick={() => save("DELETE", undefined, `${selector.name}: reset to default.`)}>Use default</Button>
         </div>
@@ -190,19 +190,20 @@ function NodeOption({ node, selector, administrator, hidden, onProbe, onSelect }
   </div>;
 }
 
-export function createSelectors(overviewContainer: HTMLElement, settingContainer: HTMLElement, actions: SelectorActions) {
-  const renderOverview = createView(overviewContainer), renderSetting = createView(settingContainer);
+export function createSelectors(container: HTMLElement, actions: SelectorActions) {
+  let renderContainer: ReturnType<typeof createView> | undefined;
   let selectors: SelectorState[] | null = null, message: string | null = null;
   let administrator = false;
-  let view: "overview" | "selector" | null = "overview";
+  let active = true;
   const controls = { ...actions, layer: byId("popup-layer"), update: (updated: SelectorState) => show((selectors || []).map(selector => selector.name === updated.name ? updated : selector)) };
   function render() {
+    if (!active) return;
+    renderContainer ??= createView(container);
     const content = selectors ? selectors.length
-      ? selectors.map(selector => <Selector key={selector.name} selector={selector} actions={controls} administrator={administrator} compact={view === "overview"} />)
+      ? selectors.map(selector => <Selector key={selector.name} selector={selector} actions={controls} administrator={administrator} compact={false} />)
       : <Empty size="sm" title="No outbound groups" />
       : message && <StatusBanner tone="error" title={message} />;
-    renderOverview(view === "overview" ? content : null);
-    renderSetting(view === "selector" ? content : null);
+    renderContainer(content);
   }
   function show(next: SelectorState[], admin = administrator) {
     administrator = admin;
@@ -212,11 +213,12 @@ export function createSelectors(overviewContainer: HTMLElement, settingContainer
   }
   return {
     show,
-    setView: (page: Page, section?: SettingSection) => {
-      const next = page === "overview" ? "overview" : page === "setting" && section === "selector" ? "selector" : null;
-      if (view === next) return;
-      view = next;
-      render();
+    setView: (page: Page) => {
+      const next = page === "overview";
+      if (active === next) return;
+      active = next;
+      if (active) render();
+      else renderContainer?.(null);
     },
     clear: () => { selectors = null; message = null; render(); },
     error: (text: string) => { selectors = null; message = text; render(); },

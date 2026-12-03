@@ -1008,7 +1008,7 @@ export function createObserveStoreCore(options: CreateObserveStoreCoreOptions): 
       },
       onStatus: (status, error) => {
         if (revision !== streamRevision) return;
-        if (normalizedChannels.includes("topology")) {
+        if (!state.paused && normalizedChannels.includes("topology")) {
           if ((status === "reconnecting" || status === "error") && state.topologyStreamStatus !== "disconnected") {
             commit({ topologyStreamStatus: "disconnected" });
           } else if (status === "connecting" && state.topologyStreamStatus === "live") {

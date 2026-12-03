@@ -1,3 +1,4 @@
+import { decodeOverviewParams, encodeOverviewParams, formatHashLocation, parseHashLocation } from "../src/shell-url.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -5,11 +6,7 @@ import {
   DEFAULT_OBSERVE_TRAFFIC_SETTINGS,
   DEFAULT_OBSERVE_WINDOW,
   decodeObserveParams,
-  decodeOverviewParams,
   encodeObserveParams,
-  encodeOverviewParams,
-  formatHashLocation,
-  parseHashLocation,
   type ObserveURLState,
 } from "../src/url-state.ts";
 

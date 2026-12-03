@@ -35,14 +35,17 @@ export type FixtureResult = Omit<ExplainResult, "outbounds"> & {
     nodes: Omit<Schema<"ExplainNode">, "id">[];
   })[];
 };
-export type FixtureBody = Partial<ExplainRequest & { node_id: string; outbound: string; enabled: boolean; joined: boolean }>;
+export type FixtureBody = Partial<ExplainRequest & { node_id: string; outbound: string; enabled: boolean; joined: boolean; window: "1m" | "15m" | "1h" | "24h" }>;
 export interface RecordedRequest { method: string; path: string; body: FixtureBody }
 export interface Fixture {
   mode: "admin" | "lan" | "admin_key" | "user_key" | "denied";
+  observabilityEnabled: boolean;
   requests: RecordedRequest[];
   deviceStatusReads?: number;
   nextRead: DeferredRead | null;
+  nextSessionRead?: DeferredRead | null;
   nextDeviceRead: DeferredRead | null;
+  nextSeriesRead?: DeferredRead | null;
   nextGlobalRead: DeferredRead | null;
   statusSchema?: number;
   nextContextRead?: DeferredRead | null;
@@ -50,6 +53,7 @@ export interface Fixture {
   nextImpact?: DeferredRead | null;
   impactRules?: Schema<"ExplainStep">[];
   nextExplanation?: DeferredRead | null;
+  topologyUnavailable?: boolean;
   nextManagedDevice?: DeferredRead | null;
   certificate: CertificateMetadata | null;
   caTest?: Schema<"CertificateTest">;
@@ -62,6 +66,7 @@ export interface Fixture {
   device: DeviceState;
   explanation?: (Omit<ExplainResponse, "current"> & { current: FixtureResult }) | null;
   managed?: ManagedDevice;
+  knownDevices?: Schema<"KnownDevice">[];
   testData?: Omit<MITMTest, "started_at" | "expires_at">;
   l3?: boolean;
   bypass?: boolean;

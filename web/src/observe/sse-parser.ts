@@ -7,92 +7,114 @@ export interface SSEFrame {
   retry?: number;
 }
 
-/** Parse incremental SSE data and control blocks. */
+const maxSSEBytes = 16 << 20;
+
+// Capacity follows bytes received, including when a line arrives one byte at a time.
+class SSEBuffer {
+  private bytes = new Uint8Array(0);
+  length = 0;
+
+  append(part: Uint8Array, newline = false) {
+    const end = this.length + Number(newline) + part.length;
+    if (end > maxSSEBytes) throw new StreamEventError("Observe stream protocol error: SSE line or event exceeds 16 MiB.");
+    if (end > this.bytes.length) {
+      const grown = new Uint8Array(Math.min(maxSSEBytes, Math.max(end, this.bytes.length * 2, 256)));
+      grown.set(this.bytes.subarray(0, this.length));
+      this.bytes = grown;
+    }
+    if (newline) this.bytes[this.length++] = 10;
+    this.bytes.set(part, this.length);
+    this.length = end;
+  }
+
+  take() {
+    const result = this.bytes.subarray(0, this.length);
+    this.length = 0;
+    if (this.bytes.length > 64 * 1024) this.bytes = new Uint8Array(0);
+    return result;
+  }
+}
+
+/** Only a blank line commits a frame; an unfinished frame dies with its connection. */
 export function createSSEParser(
   onFrame: (frame: SSEFrame) => void,
   onControl?: (control: Pick<SSEFrame, "id" | "retry">) => void,
 ) {
-  const lineParts: string[] = [];
-  const lineEnd = /\r\n|[\r\n]/g;
-  let skipLF = false;
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const partialLine = new SSEBuffer();
+  const data = new SSEBuffer();
+  let firstLine = true, skipLF = false, hasData = false;
   let eventName = "";
-  let dataLines: string[] = [];
   let frameId: string | undefined;
   let retry: number | undefined;
 
-  function dispatch() {
-    if (!dataLines.length) {
-      if (frameId !== undefined || retry !== undefined) onControl?.({ id: frameId, retry });
+  function processLine(line: Uint8Array) {
+    if (firstLine) {
+      firstLine = false;
+      if (line[0] === 0xef && line[1] === 0xbb && line[2] === 0xbf) line = line.subarray(3);
+    }
+    if (!line.length) {
+      if (hasData) {
+        onFrame({
+          data: decoder.decode(data.take()),
+          ...(frameId !== undefined ? { id: frameId } : {}),
+          ...(eventName ? { event: eventName } : {}),
+          ...(retry !== undefined ? { retry } : {}),
+        });
+      } else if (frameId !== undefined || retry !== undefined) {
+        onControl?.({ id: frameId, retry });
+      }
+      hasData = false;
       eventName = "";
-      frameId = undefined;
-      retry = undefined;
+      frameId = retry = undefined;
       return;
     }
-    const frame: SSEFrame = {
-      data: dataLines.join("\n"),
-      ...(frameId !== undefined ? { id: frameId } : {}),
-      ...(eventName ? { event: eventName } : {}),
-      ...(retry !== undefined ? { retry } : {}),
-    };
-    eventName = "";
-    dataLines = [];
-    frameId = undefined;
-    retry = undefined;
-    onFrame(frame);
-  }
-
-  function processLine(line: string) {
-    if (line === "") {
-      dispatch();
-      return;
-    }
-    if (line.startsWith(":")) return; // Keepalive comment.
-    const colon = line.indexOf(":");
-    const field = colon === -1 ? line : line.slice(0, colon);
-    let value = colon === -1 ? "" : line.slice(colon + 1);
-    if (value.startsWith(" ")) value = value.slice(1);
+    if (line[0] === 58) return; // Keepalive comment.
+    const colon = line.indexOf(58);
+    const field = decoder.decode(colon < 0 ? line : line.subarray(0, colon));
+    const value = line.subarray(colon < 0 ? line.length : colon + (line[colon + 1] === 32 ? 2 : 1));
     switch (field) {
       case "data":
-        dataLines.push(value);
+        data.append(value, hasData);
+        hasData = true;
         break;
       case "event":
-        eventName = value;
+        eventName = decoder.decode(value);
         break;
       case "id":
-        if (!value.includes("\0")) frameId = value;
+        if (!value.includes(0)) frameId = decoder.decode(value);
         break;
-      case "retry":
-        if (/^\d+$/.test(value)) retry = Number(value);
+      case "retry": {
+        const millis = decoder.decode(value);
+        if (/^\d+$/.test(millis)) retry = Number(millis);
         break;
+      }
     }
   }
 
   return {
-    feed(chunk: string) {
-      if (!chunk) return;
-      let start = skipLF && chunk[0] === "\n" ? 1 : 0;
-      lineEnd.lastIndex = start;
-      for (let match = lineEnd.exec(chunk); match; match = lineEnd.exec(chunk)) {
-        const part = chunk.slice(start, match.index);
-        if (lineParts.length) {
-          lineParts.push(part);
-          processLine(lineParts.join(""));
-          lineParts.length = 0;
+    feed(chunk: Uint8Array) {
+      if (!chunk.length) return;
+      let start = skipLF && chunk[0] === 10 ? 1 : 0;
+      // Advance each delimiter search once across the chunk, including mixed line endings.
+      let cr = chunk.indexOf(13, start);
+      let lf = chunk.indexOf(10, start);
+      while (cr >= 0 || lf >= 0) {
+        const i = lf < 0 || (cr >= 0 && cr < lf) ? cr : lf;
+        const part = chunk.subarray(start, i);
+        if (partialLine.length) {
+          partialLine.append(part);
+          processLine(partialLine.take());
         } else {
+          if (part.length > maxSSEBytes) throw new StreamEventError("Observe stream protocol error: SSE line exceeds 16 MiB.");
           processLine(part);
         }
-        start = lineEnd.lastIndex;
+        start = i + (i === cr && lf === i + 1 ? 2 : 1);
+        if (cr >= 0 && cr < start) cr = chunk.indexOf(13, start);
+        if (lf >= 0 && lf < start) lf = chunk.indexOf(10, start);
       }
-      if (start < chunk.length) lineParts.push(chunk.slice(start));
-      skipLF = chunk.endsWith("\r");
-    },
-    flush() {
-      if (lineParts.length) {
-        processLine(lineParts.join(""));
-        lineParts.length = 0;
-      }
-      skipLF = false;
-      dispatch();
+      if (start < chunk.length) partialLine.append(chunk.subarray(start));
+      skipLF = chunk[chunk.length - 1] === 13;
     },
   };
 }
@@ -114,7 +136,9 @@ export interface ObserveStreamOptions {
 }
 
 // A Moon reload can briefly return 404 between session capability polls.
-const FATAL_STATUSES = new Set([400, 401, 403, 405, 413, 415]);
+const FATAL_STATUSES = new Set([400, 405, 413, 415]);
+
+class StreamEventError extends Error {}
 
 function streamURL(origin: string): URL {
   const url = new URL("/api/moon/stream", origin);
@@ -137,7 +161,6 @@ export class ObserveStreamClient {
   private paused = false;
   private lastEventId = "";
   private attempt = 0;
-  private retryDelayOverride: number | null = null;
   private unsubscribeVisibility: (() => void) | null = null;
 
   constructor(options: ObserveStreamOptions) {
@@ -212,12 +235,11 @@ export class ObserveStreamClient {
     }
   }
 
-  private scheduleReconnect(reason?: string) {
+  private scheduleReconnect(reason: string, retryDelay?: number) {
     if (this.stopped || this.paused || this.isHidden()) return;
     const minMs = this.options.minBackoffMs ?? 500;
     const maxMs = this.options.maxBackoffMs ?? 15_000;
-    const base = this.retryDelayOverride ?? Math.min(maxMs, minMs * Math.pow(2, Math.min(this.attempt, 6)));
-    this.retryDelayOverride = null;
+    const base = retryDelay ?? Math.min(maxMs, minMs * Math.pow(2, Math.min(this.attempt, 6)));
     this.attempt++;
     const jitter = Math.round(base * (0.85 + Math.random() * 0.3));
     this.options.onStatus?.("reconnecting", reason ?? null);
@@ -235,6 +257,7 @@ export class ObserveStreamClient {
     this.clearTimer();
     this.abortCurrent();
 
+    let retryDelay: number | undefined;
     const controller = new AbortController();
     this.controller = controller;
     if (this.attempt === 0) this.options.onStatus?.("connecting", null);
@@ -298,10 +321,9 @@ export class ObserveStreamClient {
       let live = this.attempt === 0;
       if (live) this.options.onStatus?.("live", null);
 
-      const decoder = new TextDecoder();
       const applyControl = ({ id, retry }: Pick<SSEFrame, "id" | "retry">) => {
         if (id !== undefined) this.lastEventId = id;
-        if (retry !== undefined) this.retryDelayOverride = Math.max(250, Math.min(30_000, retry));
+        if (retry !== undefined) retryDelay = Math.max(250, Math.min(30_000, retry));
       };
       const parser = createSSEParser(frame => {
         if (controller.signal.aborted || this.stopped || this.paused) return;
@@ -309,16 +331,16 @@ export class ObserveStreamClient {
         try {
           parsed = JSON.parse(frame.data);
         } catch (cause) {
-          throw new Error("Observe stream protocol error: invalid event JSON.", { cause });
+          throw new StreamEventError("Observe stream protocol error: invalid event JSON.", { cause });
         }
         if (!parsed || typeof parsed.type !== "string" || !parsed.type ||
           !Number.isInteger(parsed.seq) || parsed.seq < 0 || typeof parsed.timestamp !== "string") {
-          throw new Error("Observe stream protocol error: invalid event envelope.");
+          throw new StreamEventError("Observe stream protocol error: invalid event envelope.");
         }
         try {
           this.options.onEvent(parsed);
         } catch (cause) {
-          throw new Error("Observe stream consumer could not apply an event.", { cause });
+          throw new StreamEventError("Observe stream consumer could not apply an event.", { cause });
         }
         applyControl(frame);
         this.attempt = 0;
@@ -335,10 +357,8 @@ export class ObserveStreamClient {
         while (!controller.signal.aborted && !this.stopped && !this.paused) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value) parser.feed(decoder.decode(value, { stream: true }));
+          if (value) parser.feed(value);
         }
-        parser.feed(decoder.decode());
-        parser.flush();
       } catch (error) {
         void reader.cancel().catch(() => {});
         throw error;
@@ -350,12 +370,12 @@ export class ObserveStreamClient {
         if (Date.now() - connectedAt >= 5000) {
           this.attempt = 0;
         }
-        this.scheduleReconnect("Stream ended; reconnecting…");
+        this.scheduleReconnect("Stream ended; reconnecting…", retryDelay);
       }
     } catch (error) {
       if (controller.signal.aborted || this.stopped || this.paused) return;
       const message = error instanceof Error ? error.message : String(error);
-      this.scheduleReconnect(message);
+      this.scheduleReconnect(message, error instanceof StreamEventError ? undefined : retryDelay);
     } finally {
       if (this.controller === controller) {
         this.controller = null;
