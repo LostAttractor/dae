@@ -3,11 +3,8 @@
 package control
 
 import (
-	"encoding/binary"
-	"net/netip"
 	"time"
 
-	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/plugin"
@@ -15,35 +12,31 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	// Matches route_debug.h. Addresses and ports remain in network byte order.
-	kernelRouteEventSize = 64
-	kernelRouteWAN       = 1
-	kernelRouteIPv6      = 2
-)
+const kernelRouteLogRatePerSec = 16
 
 var kernelRouteReasons = [...]string{"policy", "no_connectivity", "skipped_no_connectivity"}
 
-type kernelRouteEvent struct {
-	Src, Dst                           [16]byte
-	Sport, Dport                       [2]byte
-	Generation, Profile, Mark, Ifindex uint32
-	MAC                                [6]byte
-	L4Proto, DSCP, Flags               uint8
-	Outbound, OriginalOutbound, Reason uint8
+// kernelRouteLogThrottle enforces the independent 16/sec text log budget on the
+// single ringbuf reader goroutine so higher-rate flow telemetry never floods logs.
+type kernelRouteLogThrottle struct {
+	second int64
+	count  int
 }
 
-func decodeKernelRouteEvent(raw []byte) (kernelRouteEvent, bool) {
-	var event kernelRouteEvent
-	if len(raw) != kernelRouteEventSize {
-		return event, false
+func (t *kernelRouteLogThrottle) allow(now time.Time) bool {
+	sec := now.Unix()
+	if t.second != sec {
+		t.second = sec
+		t.count = 0
 	}
-	_, err := binary.Decode(raw, binary.NativeEndian, &event)
-	return event, err == nil && event.Outbound <= uint8(consts.OutboundBlock) &&
-		int(event.Reason) < len(kernelRouteReasons) && event.Flags&^(kernelRouteWAN|kernelRouteIPv6) == 0
+	if t.count >= kernelRouteLogRatePerSec {
+		return false
+	}
+	t.count++
+	return true
 }
 
-func (e kernelRouteEvent) fields(c *ControlPlane, iface, profile string, outbounds []string) log.Fields {
+func (e KernelFlowEvent) fields(c *ControlPlane, iface, profile string, outbounds []string, sni string) log.Fields {
 	var network common.NetworkType
 	switch consts.L4ProtoType(e.L4Proto) {
 	case consts.L4ProtoType_TCP:
@@ -53,30 +46,45 @@ func (e kernelRouteEvent) fields(c *ControlPlane, iface, profile string, outboun
 	default:
 		return nil
 	}
-	src, dst := netip.AddrFrom16(e.Src), netip.AddrFrom16(e.Dst)
-	if e.Flags&kernelRouteIPv6 != 0 {
+	if e.IsIPv6() {
 		network.IpVersion = consts.IpVersionStr_6
 	} else {
 		network.IpVersion = consts.IpVersionStr_4
-		src, dst = src.Unmap(), dst.Unmap()
 	}
-	result := &routingResult{Mac: e.MAC, Dscp: e.DSCP}
+	src, dst := e.SourceAddrPort(), e.DestAddrPort()
+	result := &routingResult{
+		bpfRoutingResult: bpfRoutingResult{
+			Mac:      e.MAC,
+			Dscp:     e.DSCP,
+			Physinif: e.Physinif,
+			RuleId:   e.RuleID,
+		},
+		Pid:   e.PID,
+		Pname: e.Pname,
+	}
 	direction := "wan_egress"
-	if e.Flags&kernelRouteWAN == 0 {
+	if !e.IsWAN() {
 		direction = "lan_ingress"
 		result.SourceOrigin = uint8(plugin.SourceLAN)
 	}
 	// Reserve the common route fields and kernel decision metadata together.
-	fields := make(log.Fields, 16)
-	c.addRouteLogFields(fields, result, iface, network.String(),
-		netip.AddrPortFrom(src, binary.BigEndian.Uint16(e.Sport[:])),
-		netip.AddrPortFrom(dst, binary.BigEndian.Uint16(e.Dport[:])),
-		routeLogTarget{dnsHint: c.core.domainRegistry.dnsHint(dst)})
+	fields := make(log.Fields, 18)
+	target := routeLogTarget{sniffed: sni}
+	if sni == "" {
+		target.dnsHint = c.core.domainRegistry.dnsHint(dst.Addr())
+	}
+	c.addRouteLogFields(fields, result, iface, network.String(), src, dst, target)
+	if sni != "" {
+		fields["destination_name_source"] = "sni"
+	}
 	fields["datapath"] = "kernel"
 	fields["generation"] = e.Generation
 	fields["profile_id"] = e.Profile
 	if profile != "" {
 		fields["profile"] = profile
+	}
+	if e.RuleID != RouteRuleNone {
+		fields["rule_id"] = e.RuleID
 	}
 	fields["direction"] = direction
 	fields["outbound"] = consts.OutboundIndex(e.Outbound).String()
@@ -103,84 +111,6 @@ func KernelRouteLogEnabled(logLevel string) bool {
 	return logger.EffectiveLevel(logLevel) >= routeLogLevel
 }
 
-func kernelRouteLogValue(enabled bool) uint8 {
-	if enabled {
-		return 1
-	}
-	return 0
-}
-
 func (c *ControlPlane) startKernelRouteLog() {
-	b := c.core.bpf
-	if !c.kernelRouteLog || b.routeLog != nil {
-		return
-	}
-	budgetMap, losses := b.RouteDebugBudget, b.RouteDebugLosses
-	if budgetMap == nil || budgetMap.Type() != ebpf.PerCPUArray || budgetMap.KeySize() != 4 ||
-		budgetMap.ValueSize() != 24 || budgetMap.MaxEntries() != 1 || !validKernelEventLosses(losses) {
-		log.Warn("Kernel route log maps unavailable or incompatible")
-		return
-	}
-	cpuCount, err := ebpf.PossibleCPU()
-	if err != nil {
-		log.WithError(err).Warn("Prepare kernel route log budgets")
-		return
-	}
-	budgets := make([]bpfRouteDebugWindow, cpuCount)
-	profiles := make(map[uint32]string, len(c.routingMatcher.profileInfo))
-	for _, p := range c.routingMatcher.profileInfo {
-		profiles[p.ID] = p.Name
-	}
-	outbounds := make([]string, len(c.outbounds))
-	for i, group := range c.outbounds {
-		if group != nil {
-			outbounds[i] = group.Name
-		}
-	}
-	var lastLimited, lastDropped uint64
-	var lastWarning time.Time
-	reportLosses := func(now time.Time) {
-		dropped, err := readKernelEventLosses(losses)
-		if err == nil {
-			err = budgetMap.Lookup(uint32(0), budgets)
-		}
-		if err != nil {
-			if lastWarning.IsZero() || now.Sub(lastWarning) >= time.Minute {
-				log.WithError(err).Warn("Read kernel route log losses")
-				lastWarning = now
-			}
-			return
-		}
-		var limited uint64
-		for _, cpu := range budgets {
-			limited += cpu.Limited
-		}
-		if limited != lastLimited || dropped != lastDropped {
-			log.WithFields(log.Fields{"generation": b.routingGeneration,
-				"rate_limited": limited - lastLimited, "ring_full": dropped - lastDropped}).Log(routeLogLevel, "kernel route log losses")
-			lastLimited, lastDropped = limited, dropped
-		}
-	}
-	b.routeLog, err = startKernelEvents(b.RouteDebugEvents, 5*time.Second, kernelEventSink{
-		sample: func(raw []byte) {
-			if !log.IsLevelEnabled(routeLogLevel) {
-				return
-			}
-			if event, ok := decodeKernelRouteEvent(raw); ok && event.Generation == b.routingGeneration {
-				if fields := event.fields(c, c.interfaceName(event.Ifindex), profiles[event.Profile], outbounds); fields != nil {
-					log.WithFields(fields).Log(routeLogLevel, routeLogMessage)
-				}
-			}
-		},
-		poll: reportLosses,
-		exit: func(err error) {
-			reportLosses(time.Now())
-			if err != nil {
-				log.WithError(err).Warn("Read kernel route event ring; forwarding is unchanged")
-			}
-		},
-	})
-	if err != nil {
-		log.WithError(err).Warn("Open kernel route event ring; forwarding is unchanged")
-	}
+	c.startKernelFlowEvents()
 }

@@ -121,7 +121,7 @@ func TestUserspaceRoutingCapturePreservesMust(t *testing.T) {
 			src: netip.MustParseAddrPort("192.0.2.1:12345"), dst: netip.MustParseAddrPort("198.51.100.1:443"), kernel: true,
 		})
 		want := routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: true, captureFlags: capture}
-		if err != nil || got != want {
+		if err != nil || !got.sameDecision(want) {
 			t.Fatalf("capture=%d: got %+v, %v; want %+v", capture, got, err, want)
 		}
 	}

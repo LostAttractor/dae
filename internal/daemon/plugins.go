@@ -56,7 +56,7 @@ func configurePlugins(conf *config.Config, definitions map[string]plugin.Definit
 
 func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Authority, client *http.Client, background *http.Client, plugins *pluginhost.Configuration, previous *mitm.Host, geoDirs []string, runtime *control.Runtime, metrics *mitm.Metrics, geoIP plugin.GeoIPService) (control.PreparedMITM, error) {
 	m := conf.MITM
-	if len(conf.Plugins) == 0 && !(m.Enabled && conf.API.Port() != 0) {
+	if len(conf.Plugins) == 0 && !m.Enabled {
 		return control.PreparedMITM{}, nil
 	}
 	base := common.CacheDirectory()
@@ -73,8 +73,26 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 		Logger:            logger,
 		Metrics:           metrics,
 	}
+	if m.Enabled {
+		cfg := conf.EffectiveMITMInspect()
+		scope, err := cfg.Scope()
+		if err != nil {
+			return control.PreparedMITM{}, fmt.Errorf("mitm.inspect: %w", err)
+		}
+		inspectCfg := mitm.InspectConfig{
+			Enabled:       cfg.Enabled,
+			Scope:         scope,
+			CaptureBody:   cfg.CaptureBody,
+			MaxBodyBytes:  cfg.MaxBodyBytes,
+			RedactHeaders: cfg.RedactHeaders,
+		}
+		options.Inspect = &inspectCfg
+	}
 	if runtime != nil {
 		options.BodyMemory = runtime.BodyMemory()
+		options.KeyLog = runtime.KeyLog()
+		// Preparation uses the active observer until the Moon update commits.
+		options.Observer = runtime.ObserveHub().MITMObserver()
 	}
 	var diagnosticPlan plugin.Plan
 	var targets [2]netip.Addr
@@ -108,6 +126,7 @@ func loadMITM(ctx context.Context, conf *config.Config, authority *localca.Autho
 	if runtime != nil {
 		rtServices.Devices = runtime
 		rtServices.SharedStates = runtime.SharedStates()
+		rtServices.TLSKeyLog = runtime.KeyLog().PluginKeyLogFunc()
 		rtServices.Interfaces, err = runtime.PluginInterfaces()
 		if err != nil {
 			return control.PreparedMITM{}, err

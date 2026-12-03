@@ -25,6 +25,7 @@ func TestRoutePredicateLowering(t *testing.T) {
 		{kind: consts.MatchType_L4Proto}, {kind: consts.MatchType_IpVersion}, {kind: consts.MatchType_Dscp}, {kind: consts.MatchType_ProcessName},
 		{kind: consts.MatchType_IfIndex, lookup: "routing_map"},
 		{kind: consts.MatchType_APIIngress, call: "route_api_ingress"}, {kind: consts.MatchType_HTTPClient, call: "route_http_client"},
+		{kind: consts.MatchType_HTTPInspect, call: "route_http_inspect_gate"},
 		{kind: consts.MatchType_IpSet, call: "route_match_lpm"}, {kind: consts.MatchType_SourceIpSet, call: "route_match_lpm"}, {kind: consts.MatchType_Mac, call: "route_match_lpm"},
 	} {
 		e := routeAsmEmitter{aliases: make(map[string]string)}

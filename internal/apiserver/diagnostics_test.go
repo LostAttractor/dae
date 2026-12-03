@@ -4,12 +4,14 @@ package apiserver
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daeuniverse/dae/api"
 )
@@ -19,6 +21,7 @@ type accessDiagnostics struct {
 	calls     int
 	context   api.DiagnosticContext
 	inherited bool
+	devices   api.KnownDevices
 }
 
 func (d *accessDiagnostics) Explain(_ context.Context, request api.ExplainRequest, inherited bool) (*api.ExplainResponse, error) {
@@ -35,6 +38,24 @@ func (d *accessDiagnostics) ClientImpact(_ context.Context, _ string, request ap
 
 func (d *accessDiagnostics) DiagnosticDeviceContext(input api.DiagnosticContext) api.DeviceContext {
 	return api.DeviceContext{Context: input}
+}
+
+func (d *accessDiagnostics) KnownDevices(_ context.Context) api.KnownDevices {
+	d.calls++
+	if d.devices.Devices != nil {
+		return d.devices
+	}
+	return api.KnownDevices{Devices: []api.KnownDevice{{
+		MAC:             "bc:24:11:92:65:fe",
+		Hostname:        "administrator-only",
+		IPs:             []string{"10.0.18.202"},
+		Active:          true,
+		ActiveFlows:     42,
+		UploadRateBPS:   1024,
+		DownloadRateBPS: 8192,
+		ClientSets:      []string{"proxy_all"},
+		MITMOverride:    new(true),
+	}}}
 }
 
 func TestDiagnosticAuthorizationMatrix(t *testing.T) {
@@ -84,6 +105,7 @@ func TestDiagnosticAuthorizationMatrix(t *testing.T) {
 			}{
 				{"POST", "/api/diagnostics/explain", `{}`, test.admin, false},
 				{"POST", "/api/clients/known/impact", `{"joined":true}`, test.admin, false},
+				{"GET", "/api/devices", "", test.admin, false},
 				{"POST", "/api/device/diagnostics/explain", `{}`, test.self, true},
 				{"POST", "/api/device/sets/known/impact", `{"joined":true}`, test.device, true},
 				{"GET", "/api/device/context", "", test.context, true},
@@ -97,7 +119,9 @@ func TestDiagnosticAuthorizationMatrix(t *testing.T) {
 				}
 				r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, local))
 				r.Header.Set("X-Dae-API", "1")
-				r.Header.Set("Content-Type", "application/json")
+				if route.body != "" {
+					r.Header.Set("Content-Type", "application/json")
+				}
 				r.Header.Set("Cookie", test.cookie)
 				r.Header.Set("Sec-Fetch-Site", "same-origin")
 				if test.bearer != "" {
@@ -112,19 +136,112 @@ func TestDiagnosticAuthorizationMatrix(t *testing.T) {
 					if store.calls != before || strings.Contains(w.Body.String(), "administrator-only") {
 						t.Fatalf("%s reached diagnostics without authorization", route.path)
 					}
-				} else if route.method == "POST" {
+				} else if route.method == "POST" || route.path == "/api/devices" {
 					if store.calls != before+1 || !strings.Contains(w.Body.String(), "administrator-only") {
 						t.Fatalf("%s lost full administrator diagnostics", route.path)
 					}
-					if store.inherited != route.self {
-						t.Fatalf("%s changed the identity scope", route.path)
-					}
-					if route.self && (store.context.SourceIP != "192.0.2.10" || store.context.IfIndex == nil || *store.context.IfIndex != 5) {
-						t.Fatalf("%s lost verified identity: %+v", route.path, store.context)
+					if route.method == "POST" {
+						if store.inherited != route.self {
+							t.Fatalf("%s changed the identity scope", route.path)
+						}
+						if route.self && (store.context.SourceIP != "192.0.2.10" || store.context.IfIndex == nil || *store.context.IfIndex != 5) {
+							t.Fatalf("%s lost verified identity: %+v", route.path, store.context)
+						}
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestKnownDevicesEndpoint(t *testing.T) {
+	seenAt := time.Date(2026, 11, 25, 3, 0, 0, 0, time.UTC)
+	store := &accessDiagnostics{
+		devices: api.KnownDevices{
+			Devices: []api.KnownDevice{
+				{
+					MAC:             "bc:24:11:92:65:fe",
+					Hostname:        "NAS",
+					IPs:             []string{"10.0.18.202"},
+					Active:          true,
+					ActiveFlows:     42,
+					UploadRateBPS:   1024,
+					DownloadRateBPS: 8192,
+					ClientSets:      []string{"proxy_all"},
+					MITMOverride:    new(true),
+					LastSeen:        seenAt,
+				},
+				{
+					MAC:          "02:00:00:00:00:10",
+					IPs:          []string{},
+					ClientSets:   []string{},
+					MITMOverride: nil,
+				},
+			},
+		},
+	}
+	h := NewHandler(Options{
+		UserKey:           "user",
+		AdminKey:          "admin",
+		AllowLANAnonymous: true,
+		ResolveClient:     verifiedTestLAN,
+		Diagnostics:       store,
+	})
+
+	// Access control: Guest/LAN anonymous (401), User key (403), HTTP admin (403), Admin HTTPS (200), Unix (200).
+	for _, tc := range []struct {
+		name       string
+		path, key  string
+		tls, local bool
+		want       int
+	}{
+		{name: "guest LAN anonymous rejected", path: "/api/devices", tls: true, want: 401},
+		{name: "user key rejected", path: "/api/devices", key: "Bearer user", tls: true, want: 403},
+		{name: "HTTP admin rejected", path: "/api/devices", key: "Bearer admin", tls: false, want: 403},
+		{name: "query params rejected", path: "/api/devices?q=nas", key: "Bearer admin", tls: true, want: 400},
+		{name: "admin HTTPS allowed", path: "/api/devices", key: "Bearer admin", tls: true, want: 200},
+		{name: "unix socket allowed", path: "/api/devices", local: true, want: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := accessRequest(t, h, http.MethodGet, tc.path, tc.key, "", tc.tls, tc.local)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+			if tc.want == 200 {
+				var raw struct {
+					Devices []map[string]any `json:"devices"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+					t.Fatalf("invalid JSON: %v: %s", err, w.Body.String())
+				}
+				if len(raw.Devices) != 2 {
+					t.Fatalf("got %d devices, want 2: %s", len(raw.Devices), w.Body.String())
+				}
+				first := raw.Devices[0]
+				if first["mac"] != "bc:24:11:92:65:fe" || first["hostname"] != "NAS" || first["active"] != true || first["mitm_override"] != true || first["last_seen"] != "2026-11-25T03:00:00Z" {
+					t.Fatalf("unexpected first device JSON: %+v", first)
+				}
+				second := raw.Devices[1]
+				if second["mac"] != "02:00:00:00:00:10" {
+					t.Fatalf("unexpected second device MAC: %+v", second)
+				}
+				if _, exists := second["hostname"]; exists {
+					t.Fatalf("empty hostname should be omitted: %+v", second)
+				}
+				if _, exists := second["last_seen"]; exists {
+					t.Fatalf("zero last_seen should be omitted: %+v", second)
+				}
+				if val, exists := second["mitm_override"]; !exists || val != nil {
+					t.Fatalf("nil mitm_override should serialize as null matching ManagedDevice: %+v", second)
+				}
+			}
+		})
+	}
+
+	// Diagnostics nil -> 503.
+	noDiag := NewHandler(Options{AdminKey: "admin"})
+	if w := accessRequest(t, noDiag, http.MethodGet, "/api/devices", "Bearer admin", "", true, false); w.Code != 503 {
+		t.Fatalf("nil diagnostics status = %d, want 503", w.Code)
 	}
 }
 

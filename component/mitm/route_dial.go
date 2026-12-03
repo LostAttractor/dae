@@ -118,7 +118,8 @@ func (d *routeDial) connect(parent context.Context, p *plannedTransport, current
 					return nil, err
 				}
 			}
-			poolKey := routePoolKey{key: plan.Key, insecure: d.insecure}
+			keylogTarget := current.key.keylogTarget
+			poolKey := routePoolKey{key: plan.Key, insecure: d.insecure, keylogTarget: keylogTarget}
 			p.mu.Lock()
 			cached := p.pools[poolKey]
 			if cached != nil && cached != current && !d.exclude[poolKey] {
@@ -130,7 +131,7 @@ func (d *routeDial) connect(parent context.Context, p *plannedTransport, current
 			if cached != nil {
 				return &connectedRoute{pool: cached}, nil
 			}
-			pool, err := p.acquire(plan, d.insecure)
+			pool, err := p.acquire(plan, d.insecure, keylogTarget)
 			if err != nil {
 				return nil, err
 			}

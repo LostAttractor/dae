@@ -116,7 +116,7 @@ func NewSelectorCommand() *cobra.Command {
 					id = matches[0]
 				case 0:
 				default:
-					return fmt.Errorf("node name %q is ambiguous in selector %q (matching IDs: %s); specify a node ID", args[1], args[0], strings.Join(matches, ", "))
+					return fmt.Errorf("node name %q is ambiguous in selector %q (matching IDs: %s); specify a node ID", args[1], args[0], terminaltext.Compact(strings.Join(matches, ", ")))
 				}
 			}
 			if id == "" {

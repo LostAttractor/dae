@@ -40,7 +40,10 @@ func exchangeTCP(ctx context.Context, dialer netproxy.Dialer, target netip.AddrP
 		}
 		err = exchangeIO(ctx, conn, func() error {
 			if upstream.Scheme == policy.UpstreamScheme_TLS {
-				secured := tls.Client(conn, &tls.Config{ServerName: upstream.Hostname})
+				secured := tls.Client(conn, &tls.Config{
+					ServerName:   upstream.Hostname,
+					KeyLogWriter: tlsKeyLogFromContext(ctx),
+				})
 				if err := secured.HandshakeContext(ctx); err != nil {
 					return err
 				}

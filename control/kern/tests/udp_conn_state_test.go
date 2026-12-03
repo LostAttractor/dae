@@ -51,7 +51,7 @@ func udpConnState(t *testing.T, obj *bpftestObjects, source, destination netip.A
 // first reply from source to destination.
 func pendingInbound(t *testing.T, obj *bpftestObjects, source, destination netip.AddrPort) bool {
 	t.Helper()
-	var seen uint32
+	var seen bpftestInboundPendingMeta
 	err := obj.UdpInboundPendingMap.Lookup(udpFlowKey(source, destination), &seen)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatal(err)
@@ -73,7 +73,8 @@ func testInboundAnswer(t *testing.T, obj *bpftestObjects, inbound, answer *ebpf.
 			t.Fatalf("unanswered datagram from %v: state %v", remote(port), ok)
 		}
 	}
-	if err := obj.UdpInboundPendingMap.Update(udpFlowKey(local, remote(5000)), uint32(now.Sec), ebpf.UpdateAny); err != nil {
+	pending := bpftestInboundPendingMeta{SeenSec: uint32(now.Sec)}
+	if err := obj.UdpInboundPendingMap.Update(udpFlowKey(local, remote(5000)), pending, ebpf.UpdateAny); err != nil {
 		t.Fatal(err)
 	}
 	runUDP(t, answer, local, remote(5000), 0, tcxNext)
@@ -84,7 +85,8 @@ func testInboundAnswer(t *testing.T, obj *bpftestObjects, inbound, answer *ebpf.
 	runUDP(t, inbound, remote(5000), local, 0, tcxNext)
 	runUDP(t, answer, local, remote(5000), 0, tcxNext)
 
-	if err := obj.UdpInboundPendingMap.Update(udpFlowKey(local, remote(5001)), uint32(now.Sec)-udpConnStateTimeout-1, ebpf.UpdateAny); err != nil {
+	pending.SeenSec -= udpConnStateTimeout + 1
+	if err := obj.UdpInboundPendingMap.Update(udpFlowKey(local, remote(5001)), pending, ebpf.UpdateAny); err != nil {
 		t.Fatal(err)
 	}
 	runUDP(t, answer, local, remote(5001), 0, routed)

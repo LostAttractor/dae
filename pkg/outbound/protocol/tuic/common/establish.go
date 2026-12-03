@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/quic-go"
 )
@@ -49,6 +50,10 @@ func EstablishQUIC(ctx context.Context, dialer netproxy.Dialer, dial DialFunc, r
 			_ = transport.Conn.Close()
 		}
 	}()
+	if hooks.TLSConfig != nil && hooks.TLSConfig.KeyLogWriter != nil && outboundcommon.HandshakeKeyLogWriter(hooks.TLSConfig.KeyLogWriter) == nil {
+		hooks.TLSConfig = hooks.TLSConfig.Clone()
+		hooks.TLSConfig.KeyLogWriter = nil
+	}
 	if hooks.Early {
 		conn, err = transport.DialEarly(ctx, addr, hooks.TLSConfig, hooks.QUICConfig)
 	} else {

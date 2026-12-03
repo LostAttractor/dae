@@ -10,6 +10,7 @@ import (
 
 	"github.com/cilium/ebpf/asm"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/internal/routingabi"
 )
 
 type portDecision struct {
@@ -17,9 +18,26 @@ type portDecision struct {
 	arm  int // -1 continues at the next rule
 }
 
+type portArm struct {
+	match  bpfMatchSet
+	ruleID uint32
+}
+
 // Partition the port space by rule endpoints. Select the first matching rule
 // in each interval at compile time, including when input ranges overlap.
 func portDecisions(rules []bpfMatchSet) ([]portDecision, []bpfMatchSet, error) {
+	spans, arms, err := portDecisionsWithIDs(rules, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	actions := make([]bpfMatchSet, len(arms))
+	for i, arm := range arms {
+		actions[i] = arm.match
+	}
+	return spans, actions, nil
+}
+
+func portDecisionsWithIDs(rules []bpfMatchSet, ruleIDs []uint32) ([]portDecision, []portArm, error) {
 	type interval struct{ lo, hi int }
 	intervals := make([]interval, len(rules))
 	bounds := []int{0, 65536}
@@ -47,8 +65,8 @@ func portDecisions(rules []bpfMatchSet) ([]portDecision, []bpfMatchSet, error) {
 		}
 		return i
 	}
-	var actions []bpfMatchSet
-	arms := make(map[bpfMatchSet]int)
+	var actions []portArm
+	arms := make(map[portArm]int)
 	for i, r := range intervals {
 		pos, _ := slices.BinarySearch(bounds, r.lo)
 		pos = unclaimed(pos)
@@ -57,11 +75,16 @@ func portDecisions(rules []bpfMatchSet) ([]portDecision, []bpfMatchSet, error) {
 		}
 		action := rules[i]
 		action.Value = [16]byte{}
-		arm, ok := arms[action]
+		ruleID := uint32(routingabi.ROUTE_RULE_NONE)
+		if i < len(ruleIDs) {
+			ruleID = ruleIDs[i]
+		}
+		key := portArm{match: action, ruleID: ruleID}
+		arm, ok := arms[key]
 		if !ok {
 			arm = len(actions)
-			arms[action] = arm
-			actions = append(actions, action)
+			arms[key] = arm
+			actions = append(actions, key)
 		}
 		for bounds[pos] <= r.hi {
 			selected[pos] = arm + 1
@@ -87,6 +110,7 @@ func (e *routeAsmEmitter) portRoutes(matches []bpfMatchSet, steps []uint32, star
 		return 0, nil
 	}
 	var rules []bpfMatchSet
+	var ruleIDs []uint32
 	for i, physical := range steps[start:] {
 		if i != 0 && blockEnds[start+i] {
 			break // A conditional can enter here without executing the preceding ports.
@@ -96,12 +120,15 @@ func (e *routeAsmEmitter) portRoutes(matches []bpfMatchSet, steps []uint32, star
 			break
 		}
 		rules = append(rules, r)
+		if e.hasRuleMetadata {
+			ruleIDs = append(ruleIDs, physical)
+		}
 	}
 	// Loading once and splitting into a tree pays for itself on longer runs.
 	if len(rules) < 4 {
 		return 0, nil
 	}
-	spans, actions, err := portDecisions(rules)
+	spans, actions, err := portDecisionsWithIDs(rules, ruleIDs)
 	if err != nil {
 		return 0, err
 	}
@@ -145,9 +172,9 @@ func (e *routeAsmEmitter) portRoutes(matches []bpfMatchSet, steps []uint32, star
 		dispatch(spans[mid:], end)
 	}
 	dispatch(spans, 65536)
-	for i, action := range actions {
+	for i, arm := range actions {
 		e.bind(armLabel(i))
-		if err := e.action(action, start, false, false, resetUncertainty); err != nil {
+		if err := e.action(arm.match, start, arm.ruleID, false, false, resetUncertainty); err != nil {
 			return 0, err
 		}
 	}

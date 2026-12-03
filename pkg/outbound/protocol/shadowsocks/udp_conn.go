@@ -10,6 +10,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/outbound/ciphers"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
+	"github.com/daeuniverse/dae/pkg/outbound/protocol/infra/socks"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/socks5"
 )
 
@@ -51,28 +52,26 @@ func (c *UdpConn) writeTo(b []byte, addr net.Addr, send func([]byte) (int, error
 	if addr == nil {
 		return 0, fmt.Errorf("nil packet destination")
 	}
-	buf := pool.GetBytesBuffer()
-	payload := pool.GetBytesBuffer()
-	defer pool.PutBytesBuffer(buf)
-	defer pool.PutBytesBuffer(payload)
-
-	// Combine address and data
-	err := socks5.WriteNetAddr(addr, payload)
-	if err != nil {
-		return 0, err
-	}
-	payload.Write(b)
-
-	// Encrypt and send
 	salt := c.sg.Get()
 	defer pool.PutBuffer(salt)
-	buf.Write(salt)
 	cipher, err := CreateCipher(c.masterKey, salt, c.cipherConf)
 	if err != nil {
 		return 0, err
 	}
-	buf.Grow(payload.Len() + cipher.Overhead())
-	buf.Write(cipher.Seal(buf.AvailableBuffer(), ciphers.ZeroNonce[:c.cipherConf.NonceLen], payload.Bytes(), nil))
+
+	buf := pool.GetBytesBuffer()
+	defer pool.PutBytesBuffer(buf)
+	// Reserve the complete datagram so Seal overwrites every byte of plaintext in place.
+	buf.Grow(len(salt) + socks.MaxAddrLen + len(b) + cipher.Overhead())
+	buf.Write(salt)
+	if err := socks5.WriteNetAddr(addr, buf); err != nil {
+		clear(buf.Bytes()[len(salt):])
+		return 0, err
+	}
+	buf.Write(b)
+	payload := buf.Bytes()[len(salt):]
+	buf.Truncate(len(salt))
+	buf.Write(cipher.Seal(payload[:0], ciphers.ZeroNonce[:c.cipherConf.NonceLen], payload, nil))
 
 	written, err := send(buf.Bytes())
 	if written == buf.Len() {
@@ -84,23 +83,28 @@ func (c *UdpConn) writeTo(b []byte, addr net.Addr, send func([]byte) (int, error
 	return 0, err
 }
 
-func (c *UdpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
+func (c *UdpConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	buf := pool.GetBuffer(65535)
 	defer pool.PutBuffer(buf)
-	n, err = c.Conn.Read(buf)
+	n, err := c.Conn.Read(buf)
 	if err != nil {
 		return 0, nil, err
 	}
-	if n < c.cipherConf.SaltLen {
+	return c.decryptPacket(b, buf[:n])
+}
+
+func (c *UdpConn) decryptPacket(b, packet []byte) (int, net.Addr, error) {
+	if len(packet) < c.cipherConf.SaltLen {
 		return 0, nil, fmt.Errorf("short length to decrypt")
 	}
-	salt := buf[:c.cipherConf.SaltLen]
-
-	payload := buf[c.cipherConf.SaltLen:n]
+	salt := packet[:c.cipherConf.SaltLen]
 	ciph, err := CreateCipher(c.masterKey, salt, c.cipherConf)
 	if err != nil {
 		return 0, nil, err
 	}
+	// Open may overwrite its destination even when authentication fails.
+	payload := packet[c.cipherConf.SaltLen:len(packet):len(packet)]
+	defer clear(payload)
 	payload, err = ciph.Open(payload[:0], ciphers.ZeroNonce[:c.cipherConf.NonceLen], payload, nil)
 	if err != nil {
 		return 0, nil, err
@@ -109,12 +113,12 @@ func (c *UdpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	reader := bytes.NewReader(payload)
 
 	// Parse address from decrypted data
-	addr, err = socks5.ReadAddr(reader)
+	addr, err := socks5.ReadAddr(reader)
 	if err != nil {
 		return 0, nil, err
 	}
 
-	n = copy(b, payload[len(payload)-reader.Len():])
+	n := copy(b, payload[len(payload)-reader.Len():])
 	if n < reader.Len() {
 		return n, addr, io.ErrShortBuffer
 	}

@@ -305,23 +305,47 @@ func (d *Dialer) WatchState(ctx context.Context) <-chan netproxy.StateEvent {
 // parent/TLS error that determines whether the daemon should retry.
 type recordingCredentials struct {
 	credentials.TransportCredentials
-	record func(error)
+	record   func(error)
+	disabled credentials.TransportCredentials
+	gate     common.KeyLogGate
 }
 
 func (c recordingCredentials) ClientHandshake(ctx context.Context, authority string, conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	secured, info, err := c.TransportCredentials.ClientHandshake(ctx, authority, conn)
+	creds := c.TransportCredentials
+	if c.gate != nil && !c.gate.KeyLogEnabled() {
+		creds = c.disabled
+	}
+	secured, info, err := creds.ClientHandshake(ctx, authority, conn)
 	c.record(netproxy.WrapFailure(err, netproxy.Failure{Phase: netproxy.OpHandshake, Origin: netproxy.OriginPeer}))
 	return secured, info, err
 }
 
 func (c recordingCredentials) Clone() credentials.TransportCredentials {
-	return recordingCredentials{TransportCredentials: c.TransportCredentials.Clone(), record: c.record}
+	c.TransportCredentials = c.TransportCredentials.Clone()
+	if c.disabled != nil {
+		c.disabled = c.disabled.Clone()
+	}
+	return c
+}
+
+func (c recordingCredentials) OverrideServerName(name string) error {
+	if c.disabled != nil {
+		if err := c.disabled.OverrideServerName(name); err != nil {
+			return err
+		}
+	}
+	return c.TransportCredentials.OverrideServerName(name)
 }
 
 func (d *Dialer) dialOptions(record func(error)) ([]grpc.DialOption, error) {
-	var transportCredentials credentials.TransportCredentials = insecure.NewCredentials()
+	creds := recordingCredentials{TransportCredentials: insecure.NewCredentials(), record: record}
 	if d.TLSConfig != nil {
 		config := d.TLSConfig.Clone()
+		host := config.ServerName
+		if host == "" {
+			host, _, _ = net.SplitHostPort(d.Address)
+		}
+		config.KeyLogWriter = common.KeyLogWriterForHost(config.KeyLogWriter, host)
 		if config.RootCAs == nil && !config.InsecureSkipVerify {
 			roots, err := x509.SystemCertPool()
 			if err != nil {
@@ -329,10 +353,15 @@ func (d *Dialer) dialOptions(record func(error)) ([]grpc.DialOption, error) {
 			}
 			config.RootCAs = roots
 		}
-		transportCredentials = credentials.NewTLS(config)
+		creds.TransportCredentials = credentials.NewTLS(config)
+		if gate, ok := config.KeyLogWriter.(common.KeyLogGate); ok {
+			creds.gate = gate
+			config.KeyLogWriter = nil
+			creds.disabled = credentials.NewTLS(config)
+		}
 	}
 	return []grpc.DialOption{
-		grpc.WithTransportCredentials(recordingCredentials{TransportCredentials: transportCredentials, record: record}),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
 			conn, err := d.ParentDialer.DialContext(ctx, "tcp", address)
 			record(err)

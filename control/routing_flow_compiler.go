@@ -40,8 +40,8 @@ func (b *resolvedFlowBlock) append(other resolvedFlowBlock, sources []api.Diagno
 // Only system bypass and plugin declarations are implicitly shared. Handwritten
 // rules enter through resolveFlowStatements for the selected policy.
 type sharedRoutingPrograms struct {
-	bypass, request, http, early, late routingSpan
-	destinations                       resolvedFlowBlock
+	bypass, request, http, inspect, early, late routingSpan
+	destinations                                resolvedFlowBlock
 }
 
 func (c *routingCompiler) compileShared(p *preparedRules) error {
@@ -63,6 +63,9 @@ func (c *routingCompiler) compileShared(p *preparedRules) error {
 		if err != nil {
 			return err
 		}
+		if p.capture.inspect {
+			c.shared.inspect = c.compileInspectCapture()
+		}
 	}
 	c.shared.early, err = c.compileRuleBatch(p.earlyRoutes, "plugin_early")
 	if err != nil {
@@ -72,6 +75,21 @@ func (c *routingCompiler) compileShared(p *preparedRules) error {
 	c.shared.late, err = c.compileRuleBatch(p.lateRoutes, "plugin_late")
 	c.shared.late.Global = true
 	return err
+}
+
+// Inspect admits only candidates in its own destination/port table before checking client policy.
+func (c *routingCompiler) compileInspectCapture() routingSpan {
+	c.builder.inspectCapture = true
+	start := uint32(len(c.builder.rules))
+	c.builder.rules = append(c.builder.rules,
+		bpfMatchSet{Type: uint8(consts.MatchType_HTTPInspect), Action: uint8(consts.MatchActionAnd)},
+		bpfMatchSet{Type: uint8(consts.MatchType_HTTPClient), Action: uint8(consts.MatchActionCapture), Flags: captureHTTP << matchCaptureShift},
+	)
+	rule := &config_parser.RoutingRule{
+		Outbound: config_parser.Function{Name: "capture", Params: []*config_parser.Param{{Val: "http_inspect"}}},
+	}
+	c.builder.rememberRule(start, rule, "flow_control", "")
+	return routingSpan{Start: start, End: uint32(len(c.builder.rules)), Phase: routingPhaseFlow, Global: true}
 }
 
 func (c *routingCompiler) compileHTTPCapture(scopes []plugin.Scope, flags uint8, phase routingPhase) (routingSpan, error) {

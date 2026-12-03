@@ -54,7 +54,11 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 	defer stopRoute()
 
 	// Cancellation owns the accepted connection until setup hands it to the relay.
-	sniffer := sniffing.NewConnSniffer(lConn, c.sniffingTimeout)
+	sniffingTimeout := c.sniffingTimeout
+	if sniffingTimeout <= 0 && routingResult.CaptureFlags&captureHTTP != 0 {
+		sniffingTimeout = time.Second
+	}
+	sniffer := sniffing.NewConnSniffer(lConn, sniffingTimeout)
 	stopClose := context.AfterFunc(setupCtx, func() { _ = lConn.Close() })
 	defer func() {
 		if relay == nil {
@@ -64,6 +68,9 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 			_ = sniffer.Close()
 			closeInBackground(relay.rConn)
 			relay.mitm.Release()
+			if relay.observeHub != nil && relay.observeFlowID != 0 {
+				relay.observeHub.CloseUserspaceFlow(relay.observeFlowID, relay.prefix, 0, "error")
+			}
 			relay = nil
 			err = setupCtx.Err()
 		}
@@ -100,6 +107,11 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 	c.domainActivity().observe(dst.Addr(), domain, observedAt)
 	if blocked, ok := errors.AsType[*routeBlocked](err); ok {
 		c.logBlocked(src, dst, domain, networkType.String(), routingResult, blocked)
+		hub := c.observeHub()
+		if session := hub.currentFlowSession(); session != nil {
+			flow := c.buildUserspaceFlowRecord("tcp", src, dst, domain, routingResult, nil, false, true)
+			hub.openUserspaceFlow(flow, session)
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -110,14 +122,35 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 		if dialOption != nil {
 			policyLease = dialOption.PolicyLease
 		}
+		hub := c.observeHub()
+		var flowID uint64
+		session := hub.currentFlowSession()
+		if session != nil {
+			flow := c.buildUserspaceFlowRecord("tcp", src, dst, host, routingResult, dialOption, true, false)
+			if sniffer.IsTLS() && domain != "" {
+				flow.SNI = domain
+			}
+			flowID = hub.openUserspaceFlow(flow, session)
+			if dialOption != nil && dialOption.DialTarget != "" {
+				hub.SetFlowDialTarget(flowID, dialOption.DialTarget)
+			}
+		}
+		ingressID := flowID
+		if ingressID == 0 {
+			ingressID = hub.diagnosticFlowID()
+		}
 		return &tcpRelay{
 			lConn: sniffer, src: src, dst: dst, domain: host,
-			activity:     observe,
-			mitm:         intercepted,
-			deviceMAC:    routingResult.Mac,
-			sourceOrigin: routingResult.sourceOrigin(),
-			routeLease:   routeLease,
-			policyLease:  policyLease,
+			activity:       observe,
+			mitm:           intercepted,
+			deviceMAC:      routingResult.Mac,
+			sourceOrigin:   routingResult.sourceOrigin(),
+			routeLease:     routeLease,
+			policyLease:    policyLease,
+			observeHub:     hub,
+			observeSession: session,
+			observeFlowID:  flowID,
+			ingressMeta:    c.buildIngressMeta(ingressID, routingResult),
 		}, nil
 	}
 
@@ -131,6 +164,7 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 	}
 	c.logDial(src, dst, domain, dialOption, dialOption.NetworkType.String(), routingResult)
 	var prefix uint64
+	dialStarted := time.Now()
 	rConn, err := upstream.establishUpstream(setupCtx, func(ctx context.Context) (net.Conn, error) {
 		conn, err := dialOption.dialerForConnection().DialContext(ctx, "tcp", dialOption.DialTarget)
 		if err != nil || dialOption.Direct {
@@ -149,6 +183,7 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 		}
 		return conn, nil
 	})
+	dialMS := float64(time.Since(dialStarted)) / float64(time.Millisecond)
 	if err != nil {
 		if cause := connectionAbortCause(dialOption.PolicyLease, routeLease); cause != nil {
 			return nil, cause
@@ -159,22 +194,52 @@ func (c *ControlPlane) prepareTCPRelay(setupCtx context.Context, lConn net.Conn,
 			}
 			return nil, nil
 		}
+		hub := c.observeHub()
+		if session := hub.currentFlowSession(); session != nil {
+			flow := c.buildUserspaceFlowRecord("tcp", src, dst, domain, routingResult, dialOption, false, false)
+			if sniffer.IsTLS() && domain != "" {
+				flow.SNI = domain
+			}
+			flow.DialMS = dialMS
+			flow.DurationMS = int64(dialMS)
+			flow.CloseReason = "error"
+			flow.Error = redactObserveError(err)
+			hub.recordFailedUserspaceFlow(flow, session)
+		}
 		return nil, fmt.Errorf("connect TCP outbound %q via %q for %q: %w", dialOption.Outbound.Name, dialOption.Dialer.Name, domain, err)
 	}
 
+	hub := c.observeHub()
+	var flowID uint64
+	session := hub.currentFlowSession()
+	if session != nil {
+		flow := c.buildUserspaceFlowRecord("tcp", src, dst, domain, routingResult, dialOption, false, false)
+		if sniffer.IsTLS() && domain != "" {
+			flow.SNI = domain
+		}
+		flow.DialMS = dialMS
+		flow.UploadBytes = prefix
+		flowID = hub.openUserspaceFlow(flow, session)
+		if dialOption != nil && dialOption.DialTarget != "" {
+			hub.SetFlowDialTarget(flowID, dialOption.DialTarget)
+		}
+	}
 	relay = &tcpRelay{
-		activity:    observe,
-		lConn:       sniffer,
-		rConn:       rConn,
-		dialer:      dialOption.Dialer,
-		statsPath:   statsPath,
-		deviceMAC:   routingResult.Mac,
-		fallback:    noConnectivityFallback,
-		policyLease: dialOption.PolicyLease,
-		routeLease:  routeLease,
-		dst:         dst,
-		domain:      domain,
-		prefix:      prefix,
+		activity:       observe,
+		lConn:          sniffer,
+		rConn:          rConn,
+		dialer:         dialOption.Dialer,
+		statsPath:      statsPath,
+		deviceMAC:      routingResult.Mac,
+		fallback:       noConnectivityFallback,
+		policyLease:    dialOption.PolicyLease,
+		routeLease:     routeLease,
+		dst:            dst,
+		domain:         domain,
+		prefix:         prefix,
+		observeHub:     hub,
+		observeSession: session,
+		observeFlowID:  flowID,
 	}
 	if prefix > 0 {
 		observe()

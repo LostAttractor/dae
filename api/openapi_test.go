@@ -16,11 +16,16 @@ func TestOpenAPIMatchesWireTypes(t *testing.T) {
 	if version == nil || *version != StatusSchemaVersion {
 		t.Fatal("documented status schema version does not match the wire contract")
 	}
+	trafficVersion := schemas["TrafficSeriesResponse"].Properties["schema"].Const
+	if trafficVersion == nil || *trafficVersion != TrafficSeriesSchemaVersion {
+		t.Fatal("documented traffic series schema version does not match the wire contract")
+	}
 
-	for _, typ := range []reflect.Type{reflect.TypeFor[StatusSnapshot](), reflect.TypeFor[ResourceRefreshStatus](), reflect.TypeFor[Operation](), reflect.TypeFor[OperationRequest](), reflect.TypeFor[SelectorsResponse](), reflect.TypeFor[DeviceState](), reflect.TypeFor[DeviceStatus](), reflect.TypeFor[MITMTest](), reflect.TypeFor[MITMTestProof](), reflect.TypeFor[Session](), reflect.TypeFor[Certificate](), reflect.TypeFor[CertificateTest](), reflect.TypeFor[SelectNodeRequest](), reflect.TypeFor[ProbeRequest](), reflect.TypeFor[ProbeResponse](), reflect.TypeFor[SetMITMRequest]()} {
+	for _, typ := range []reflect.Type{reflect.TypeFor[StatusSnapshot](), reflect.TypeFor[TrafficSeriesRequest](), reflect.TypeFor[TrafficSeriesPoint](), reflect.TypeFor[TrafficSeriesResponse](), reflect.TypeFor[ResourceRefreshStatus](), reflect.TypeFor[Operation](), reflect.TypeFor[OperationRequest](), reflect.TypeFor[SelectorsResponse](), reflect.TypeFor[DeviceState](), reflect.TypeFor[DeviceStatus](), reflect.TypeFor[MITMTest](), reflect.TypeFor[MITMTestProof](), reflect.TypeFor[Session](), reflect.TypeFor[Certificate](), reflect.TypeFor[CertificateTest](), reflect.TypeFor[SelectNodeRequest](), reflect.TypeFor[ProbeRequest](), reflect.TypeFor[ProbeResponse](), reflect.TypeFor[SetMITMRequest]()} {
 		schemas.Check(t, typ)
 	}
-	for _, typ := range []reflect.Type{reflect.TypeFor[ExplainRequest](), reflect.TypeFor[ExplainResponse](), reflect.TypeFor[DeviceContext](), reflect.TypeFor[ClientGroups](), reflect.TypeFor[ManagedDevice](), reflect.TypeFor[ClientImpactRequest](), reflect.TypeFor[ClientImpact]()} {
+	for _, typ := range []reflect.Type{reflect.TypeFor[ExplainRequest](), reflect.TypeFor[ExplainResponse](), reflect.TypeFor[DeviceContext](), reflect.TypeFor[ClientGroups](), reflect.TypeFor[KnownDevice](), reflect.TypeFor[KnownDevices](), reflect.TypeFor[ManagedDevice](), reflect.TypeFor[ClientImpactRequest](), reflect.TypeFor[ClientImpact]()} {
 		schemas.Check(t, typ)
 	}
+	schemas.Check(t, reflect.TypeFor[SessionContext]())
 }

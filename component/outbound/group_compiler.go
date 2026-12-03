@@ -296,7 +296,11 @@ func (c *GroupCompiler) expandStage(stage *compiledStage) ([]*PathSpec, error) {
 		}
 		paths := make([]*PathSpec, 0, len(fragments))
 		for _, fragment := range fragments {
-			if !pathFilterHit(fragment, stage.filters) {
+			hit, err := pathFilterHit(fragment, stage.filters)
+			if err != nil {
+				return nil, err
+			}
+			if !hit {
 				continue
 			}
 			merged, err := dialer.MergeAnnotations(fragment.Annotation, stage.annotation)

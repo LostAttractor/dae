@@ -32,7 +32,10 @@ scrape_configs:
 | `dae_group_unavailable_total` | `outbound` | Cumulative transitions of an outbound group from available to unavailable (mirrors `dae_node_unavailable_total` for nodes). |
 | `dae_node_alive_seconds_total` | `id`, `subtag`, `dialer` | Cumulative seconds the node has been considered alive (`rate(dae_node_alive_seconds_total[24h])` gives exact time-weighted node availability over any window). |
 | `dae_group_timestamp_seconds` | `outbound`, `event` | Unix timestamp of group availability and selection events (`available_since`, `failure_started`, `last_switch`, `last_failover`). |
+| `dae_geo_traffic_bytes_total` | `country`, `direction` | Cumulative observed payload bytes by two-letter uppercase ISO-3166 alpha-2 country code (bounded cardinality; never exports MAC, IP, domain, or ASN). |
+| `dae_inbound_probes_total` | `type` | WAN ingress packets without a matching local socket before NAT (`tcp_syn_no_local_listener`, `udp_no_local_listener`) and inbound flow observation budget drops (`budget_dropped`). Counters reset when the kernel programs are reloaded. |
 
+- Multi-window observability statistics (`POST /api/moon/stats`, see [Runtime Observability](observability.md)) reuse the same `stats.Store` traffic samples without duplicating counters.
 - Retiring detailed path counters or replacing nodes never reduces process or group totals.
 - Removing a group hides its series; re-adding it resumes its previous totals, including connections that drained while the group was absent.
 - Path-level connection, traffic, dial-duration, and error series track nodes in the current configuration. Removed paths retire once their connections end and their last minute of history expires; returning paths start fresh counters (use `rate` or `increase` for trends).

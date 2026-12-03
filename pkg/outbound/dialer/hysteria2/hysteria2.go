@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/common/bandwidth"
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
@@ -56,6 +57,7 @@ func (s *Hysteria2) Build(option *dialer.ExtraOption, upstream dialer.Upstream) 
 		TlsConfig: &tls.Config{
 			ServerName:         s.Sni,
 			InsecureSkipVerify: s.Insecure || option.AllowInsecure,
+			KeyLogWriter:       common.KeyLogWriterForHost(option.KeyLogWriter, s.Sni),
 		},
 		SNI:      s.Sni,
 		User:     s.User,

@@ -18,6 +18,7 @@ type DiagnosticStore interface {
 	Explain(context.Context, api.ExplainRequest, bool) (*api.ExplainResponse, error)
 	DiagnosticDeviceContext(api.DiagnosticContext) api.DeviceContext
 	ClientGroups() api.ClientGroups
+	KnownDevices(context.Context) api.KnownDevices
 	ManagedDevice([6]byte) api.ManagedDevice
 	UpdateManagedMembership(string, [6]byte, bool) (api.ClientGroup, error)
 	UpdateManagedMITM([6]byte, *bool) (api.ManagedDevice, error)
@@ -105,6 +106,13 @@ func (s *Handler) serveClients(w http.ResponseWriter, r *http.Request, who calle
 		return
 	}
 	writeAPI(w, groups)
+}
+
+func (s *Handler) serveKnownDevices(w http.ResponseWriter, r *http.Request, who caller) {
+	if !s.diagnosticsAvailable(w) || !apiBody(w, r, nil) {
+		return
+	}
+	writeAPI(w, s.options.Diagnostics.KnownDevices(r.Context()))
 }
 
 func (s *Handler) serveManagedDevice(w http.ResponseWriter, r *http.Request, who caller) {

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
@@ -31,20 +32,31 @@ type DialPacketContext func(context.Context, string) (net.PacketConn, net.Addr, 
 // associations by closing conn. Intercepted requests use HTTP/3 upstream;
 // auxiliary plugin HTTP requests use their TCP planner, with no implicit UDP-to-TCP fallback.
 func (h *Host) ServePacketConn(conn net.PacketConn, flow plugin.Flow, plan UpstreamPlanner, packetPlan UpstreamPlanner) error {
+	return h.ServePacketConnContext(context.Background(), conn, flow, plan, packetPlan)
+}
+
+func (h *Host) ServePacketConnContext(ctx context.Context, conn net.PacketConn, flow plugin.Flow, plan UpstreamPlanner, packetPlan UpstreamPlanner) error {
 	admission, err := h.Admit()
 	if err != nil {
 		_ = conn.Close()
 		return err
 	}
 	defer admission.Release()
-	return admission.ServePacketConn(conn, flow, plan, packetPlan)
+	return admission.ServePacketConnContext(ctx, conn, flow, plan, packetPlan)
 }
 
 func (a *Admission) ServePacketConn(conn net.PacketConn, flow plugin.Flow, plan UpstreamPlanner, packetPlan UpstreamPlanner) error {
+	return a.ServePacketConnContext(context.Background(), conn, flow, plan, packetPlan)
+}
+
+func (a *Admission) ServePacketConnContext(parentCtx context.Context, conn net.PacketConn, flow plugin.Flow, plan UpstreamPlanner, packetPlan UpstreamPlanner) error {
 	h := a.host
 	if h == nil {
 		_ = conn.Close()
 		return net.ErrClosed
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 	if err := h.track(conn); err != nil {
 		_ = conn.Close()
@@ -60,7 +72,12 @@ func (a *Admission) ServePacketConn(conn net.PacketConn, flow plugin.Flow, plan 
 	if !flow.Source.IsValid() || !flow.Destination.IsValid() {
 		return errors.New("mitm: HTTP/3 requires the original source and destination")
 	}
-	cfg := h.interceptionTLSConfig(flow)
+	ingress, hasIngress := IngressMetaFromContext(parentCtx)
+	cfg := h.interceptionTLSConfigForMeta(flow, keylog.ConnMeta{
+		FlowID: ingress.FlowID,
+		Host:   flow.Host,
+		Peer:   flow.Source.String(),
+	})
 	cfg.MinVersion = tls.VersionTLS13
 	cfg.NextProtos = []string{http3.NextProtoH3}
 	transport := &quic.Transport{
@@ -69,6 +86,9 @@ func (a *Admission) ServePacketConn(conn net.PacketConn, flow plugin.Flow, plan 
 			peer, err := netip.ParseAddrPort(info.RemoteAddr.String())
 			if err != nil || peer.Addr().Unmap() != flow.Source.Addr().Unmap() || peer.Port() != flow.Source.Port() {
 				return nil, errors.New("mitm: QUIC peer differs from intercepted source")
+			}
+			if hasIngress {
+				ctx = WithIngressMeta(ctx, ingress)
 			}
 			return plugin.WithIDs(ctx, strconv.FormatUint(serial.Add(1), 10), ""), nil
 		},
@@ -99,7 +119,13 @@ func (a *Admission) ServePacketConn(conn net.PacketConn, flow plugin.Flow, plan 
 		IdleTimeout:    90 * time.Second,
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 			ctx = context.WithValue(ctx, http3ConnectionKey{}, conn)
-			upstream := h.connectionTransport("https", flow, packetPlan, true)
+			connID, _ := plugin.IDs(ctx)
+			upstream := h.connectionTransportWithKeyLog("https", flow, packetPlan, true, keylog.ConnMeta{
+				FlowID: ingress.FlowID,
+				ConnID: connID,
+				Host:   flow.Host,
+				Peer:   flow.Destination.String(),
+			})
 			auxiliary := h.plannedTransport(plan, false)
 			handler := h.handlerForFlow("https", flow, upstream, &http.Client{Transport: auxiliary})
 			connections.Go(func() {

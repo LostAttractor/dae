@@ -20,6 +20,8 @@ Each `node` entry takes one share link. To chain multiple proxies, compose paths
 
 > **Shadowsocks SIP003 plugins**: Specifying an unsupported SIP003 plugin rejects node construction. Plain Shadowsocks transport is used only when no plugin is specified.
 
+Classic Shadowsocks and ShadowsocksR use fast MD5-based key derivation. Weak passwords are easy to guess offline. Generate a unique random password for each node. For a new connection where both ends support Shadowsocks 2022, generate a random pre-shared key of the length required by the cipher and encode it in Base64.
+
 ## VLESS Encryption and REALITY
 
 ### VLESS Encryption

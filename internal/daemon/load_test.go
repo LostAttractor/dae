@@ -29,3 +29,14 @@ func TestSameControlConfigKernelLogging(t *testing.T) {
 		}
 	}
 }
+
+func TestSameControlConfigIgnoresObservability(t *testing.T) {
+	a := &config.Config{}
+	b := &config.Config{Observability: config.DefaultObservability()}
+	b.Observability.KernelFlowEvents = true
+	b.Observability.GeoIP.MMDB = "geo.mmdb"
+	b.Observability.Keylog.Enabled = true
+	if !sameControlConfig(a, b) {
+		t.Fatal("observability-only changes require a new routing plane")
+	}
+}

@@ -25,6 +25,8 @@ type routingState struct {
 	clientSetSlots    map[string]int
 	apiIngressSlot    *uint32
 	apiSetSlot        *uint32
+	inspectCapture    bool
+	inspectRegistry   *DomainRegistry
 	kernelLpmLen      int
 	routing           RoutingProgram
 }
@@ -32,7 +34,7 @@ type routingState struct {
 // Reuse only immutable predicates at matching slots. Client membership can
 // change while a successor is being prepared, and belongs to each generation.
 func (s *routingState) reuseStaticTries(dst []*trie.Trie, prefixes [][]netip.Prefix, clients map[string]int, apiSlot, ingressSlot *uint32) {
-	dynamic := make(map[int]bool, len(clients)+len(s.clientSetSlots)+2)
+	dynamic := make(map[int]bool, len(clients)+len(s.clientSetSlots)+6)
 	for _, slot := range []*uint32{apiSlot, s.apiSetSlot, ingressSlot, s.apiIngressSlot} {
 		if slot != nil {
 			dynamic[int(*slot)] = true
@@ -127,5 +129,9 @@ func (s *routingState) updateIfindex(index int, ifindex uint32, active bool) err
 func (s *routingState) snapshot() *routingState {
 	s.rulesMu.RLock()
 	defer s.rulesMu.RUnlock()
-	return &routingState{matches: slices.Clone(s.matches), lpmMatcher: slices.Clone(s.lpmMatcher)}
+	return &routingState{
+		matches:        slices.Clone(s.matches),
+		lpmMatcher:     slices.Clone(s.lpmMatcher),
+		inspectCapture: s.inspectCapture,
+	}
 }

@@ -10,12 +10,124 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/dae/common/keylog"
+	"github.com/daeuniverse/dae/component/plugin"
 )
+
+func TestPlannedTransportKeylogUsesTLSUpstreamTarget(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := keylog.Config{Legs: keylog.LegMITMUpstream, RingCapacity: 8}
+	manager, err := keylog.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	host := testHost(t, Options{KeyLog: manager, UpstreamTLSConfig: &tls.Config{InsecureSkipVerify: true}})
+	plan := testUpstream(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+	})
+	forward := host.connectionTransportWithKeyLog("https", plugin.Flow{Host: "original.test", Port: 443}, plan, false, keylog.ConnMeta{
+		FlowID: 42, ConnID: "intercepted", Host: "original.test", Peer: "192.0.2.1:443",
+	})
+	defer forward.close()
+	auxiliary, closeAuxiliary := host.RoutedHTTPClient(plan)
+	defer closeAuxiliary()
+	send := func(t *testing.T, ctx context.Context, name string, request func(*http.Request) (*http.Response, error)) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+name+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Host = "business.test"
+		resp, err := request(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	configure := func(enabled bool) {
+		t.Helper()
+		cfg.Enabled = enabled
+		if err := manager.Configure(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"original.test", "rewritten.test"} {
+		send(t, t.Context(), name, forward.RoundTrip)
+		send(t, t.Context(), name, auxiliary.Do)
+	}
+	for _, transport := range []*plannedTransport{forward, auxiliary.Transport.(*plannedTransport)} {
+		if len(transport.pools) != 1 {
+			t.Fatal("disabled keylog split the upstream route pool by target")
+		}
+		for _, pool := range transport.pools {
+			if pool.transport.(*http.Transport).TLSClientConfig.KeyLogWriter != nil {
+				t.Fatal("disabled upstream pool installed a keylog writer")
+			}
+		}
+	}
+	configure(true)
+
+	for _, tc := range []struct {
+		name string
+		send func(*http.Request) (*http.Response, error)
+		meta keylog.ConnMeta
+	}{
+		{"original.test", forward.RoundTrip, keylog.ConnMeta{Host: "original.test", Peer: "192.0.2.1:443", FlowID: 42, ConnID: "intercepted"}},
+		{"rewritten.test", forward.RoundTrip, keylog.ConnMeta{Host: "rewritten.test", FlowID: 42, ConnID: "intercepted"}},
+		{"auxiliary.test", auxiliary.Do, keylog.ConnMeta{Host: "auxiliary.test"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			send(t, ctx, tc.name, tc.send)
+			sub, err := manager.Subscribe(ctx, keylog.StreamFilter{Hosts: []string{tc.name}, Backfill: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Close()
+			for {
+				select {
+				case event, ok := <-sub.Events():
+					if !ok {
+						t.Fatal("keylog stream closed before a matching entry")
+					}
+					if event.Type == keylog.StreamEventLine {
+						if event.Meta != tc.meta {
+							t.Fatalf("upstream entry metadata = %+v, want %+v", event.Meta, tc.meta)
+						}
+						return
+					}
+				case <-ctx.Done():
+					t.Fatal("no keylog entry matched the upstream TLS host")
+				}
+			}
+		})
+	}
+	configure(false)
+	send(t, t.Context(), "rewritten.test", forward.RoundTrip)
+	if got := manager.Status().Handshakes; got != 3 {
+		t.Fatalf("disabled request changed the handshake count to %d", got)
+	}
+	for _, pool := range forward.pools {
+		pool.transport.(*http.Transport).CloseIdleConnections()
+	}
+	configure(true)
+	send(t, t.Context(), "rewritten.test", forward.RoundTrip)
+	if got := manager.Status().Handshakes; got != 4 {
+		t.Fatalf("re-enabled pool did not record its next handshake: count %d", got)
+	}
+}
 
 func TestPlannedTransportClosesUnsentBody(t *testing.T) {
 	for _, tc := range []struct {

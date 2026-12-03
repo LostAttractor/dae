@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/daeuniverse/dae/api"
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/common/selector"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -243,7 +244,13 @@ func (s *DialerSet) BuildPath(spec *PathSpec, option *dialer.GlobalOption, stats
 		if err != nil {
 			return nil, err
 		}
-		return D.BuildRuntime(netproxy.Layer{Data: base}, &option.ExtraOption, builders...)
+		extra := option.ExtraOption
+		if extra.KeyLogWriter == nil && option.KeyLog != nil {
+			extra.KeyLogWriter = option.KeyLog.ConnWriter(keylog.LegProxyOutbound, keylog.ConnMeta{
+				Outbound: property.Name,
+			})
+		}
+		return D.BuildRuntime(netproxy.Layer{Data: base}, &extra, builders...)
 	}, option, property, statsScope)
 	if err != nil {
 		return nil, err

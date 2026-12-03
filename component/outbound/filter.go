@@ -7,9 +7,11 @@ package outbound
 
 import (
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/dlclark/regexp2"
-	"strings"
 )
 
 const (
@@ -63,6 +65,7 @@ func compileFilters(filters []*config_parser.Function, cache map[*config_parser.
 				if err != nil {
 					return nil, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
 				}
+				p.regex.MatchTimeout = 50 * time.Millisecond
 			default:
 				return nil, fmt.Errorf(`unsupported filter key %q in "filter: %v()"`, param.Key, filter.Name)
 			}
@@ -91,31 +94,36 @@ func (node *NodeInfo) filterValue(name string) string {
 	}
 }
 
-func (filter *compiledFilter) matches(value string) bool {
+func (filter *compiledFilter) matches(value string) (bool, error) {
 	for _, param := range filter.params {
 		var hit bool
 		switch param.key {
 		case FilterKey_Name_Regex:
-			hit, _ = param.regex.MatchString(value)
+			var err error
+			hit, err = param.regex.MatchString(value)
+			if err != nil {
+				// regexp2 includes the matched input, which can be a link with credentials.
+				return false, fmt.Errorf("%s filter regexp timed out", filter.name)
+			}
 		case FilterKey_Name_Keyword:
 			hit = strings.Contains(value, param.value)
 		default:
 			hit = value == param.value
 		}
 		if hit {
-			return !filter.not
+			return !filter.not, nil
 		}
 	}
-	return filter.not
+	return filter.not, nil
 }
 
-func filterHit(nodeInfo *NodeInfo, filters []*compiledFilter) bool {
+func filterHit(nodeInfo *NodeInfo, filters []*compiledFilter) (bool, error) {
 	for _, filter := range filters {
-		if !filter.matches(nodeInfo.filterValue(filter.name)) {
-			return false
+		if hit, err := filter.matches(nodeInfo.filterValue(filter.name)); err != nil || !hit {
+			return false, err
 		}
 	}
-	return true
+	return true, nil
 }
 
 func (s *DialerSet) Filter(filters []*config_parser.Function) ([]*NodeInfo, error) {
@@ -125,7 +133,11 @@ func (s *DialerSet) Filter(filters []*config_parser.Function) ([]*NodeInfo, erro
 	}
 	filtered := make([]*NodeInfo, 0, len(s.nodeInfos))
 	for _, node := range s.nodeInfos {
-		if filterHit(node, compiled) {
+		hit, err := filterHit(node, compiled)
+		if err != nil {
+			return nil, err
+		}
+		if hit {
 			filtered = append(filtered, node)
 		}
 	}

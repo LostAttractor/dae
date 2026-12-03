@@ -18,7 +18,9 @@ func (c *ControlPlane) apiHandlerWithPolicy(policy config.API, version string, r
 	}
 	options := apiserver.Options{Selectors: c, Probes: c, Devices: c, ResolveClient: resolve, UserKey: policy.UserKey, AdminKey: policy.AdminKey, AllowLANAnonymous: policy.AllowLANAnonymous, WebOrigins: policy.WebOrigins, Operations: operations, Diagnostics: c}
 	options.Status = func() *contract.StatusSnapshot { return c.StatusSnapshot(version) }
+	options.TrafficSeries = c.TrafficSeries
 	options.DeviceStatus = c.DeviceStatus
+	options.DeviceTrafficSeries = c.DeviceTrafficSeries
 	if host := c.MITMHost(); host != nil {
 		options.PluginActions = host
 	}

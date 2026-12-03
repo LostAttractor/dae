@@ -53,6 +53,7 @@ func assignCommandGroups(root *cobra.Command) {
 		"check-kernel": groupDaemon,
 		"ca":           groupDaemon,
 		"status":       groupControl,
+		"observe":      groupControl,
 		"selector":     groupControl,
 		"client":       groupControl,
 		"plugins":      groupControl,

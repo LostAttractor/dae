@@ -128,6 +128,9 @@ func (e *routeAsmEmitter) predicate(match bpfMatchSet, physical uint32, label, t
 	case consts.MatchType_HTTPClient:
 		e.emit(asm.Mov.Reg(asm.R1, asm.R6), asm.Mov.Reg(asm.R2, asm.R7), asm.Call.Label("route_http_client"))
 		e.emit(equal.Imm32(asm.R0, routingabi.MATCH_HIT, target))
+	case consts.MatchType_HTTPInspect:
+		e.emit(asm.Mov.Reg(asm.R1, asm.R6), asm.Call.Label("route_http_inspect_gate"))
+		e.emit(equal.Imm32(asm.R0, routingabi.MATCH_HIT, target))
 	case consts.MatchType_Mac, consts.MatchType_IpSet, consts.MatchType_SourceIpSet:
 		e.emit(
 			asm.Mov.Reg(asm.R1, asm.R6),

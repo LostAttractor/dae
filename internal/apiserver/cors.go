@@ -130,7 +130,7 @@ func (s *Handler) preflight(w http.ResponseWriter, r *http.Request) {
 				apiError(w, 403, "API credentials require HTTPS")
 				return
 			}
-		case "", "content-type", "x-dae-api", "x-dae-mitm":
+		case "", "content-type", "last-event-id", "x-dae-api", "x-dae-mitm":
 		default:
 			apiError(w, 403, "unsupported request header")
 			return
@@ -144,7 +144,7 @@ func (s *Handler) preflight(w http.ResponseWriter, r *http.Request) {
 	}
 	// Preflight never authenticates; the actual request independently checks its key, cookie or LAN identity.
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Dae-API, X-Dae-MITM")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Dae-API, X-Dae-MITM")
 	w.Header().Add("Vary", "Access-Control-Request-Headers")
 	w.Header().Add("Vary", "Access-Control-Request-Method")
 	w.WriteHeader(http.StatusNoContent)

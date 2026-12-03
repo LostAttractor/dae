@@ -689,6 +689,34 @@ func TestGroupFilterSupportsDescriptorFields(t *testing.T) {
 	}
 }
 
+func TestFilterTimeoutStopsNodeAndPathMatching(t *testing.T) {
+	rules := descriptorFilter(FilterInput_Link, &config_parser.Param{Key: "regex", Val: "."})
+	filters, err := compileFilters(rules, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := filters[0].params[0].regex
+	if re.MatchTimeout <= 0 || re.MatchTimeout > time.Second {
+		t.Fatalf("unexpected regexp budget %s", re.MatchTimeout)
+	}
+	// Expire the deadline before matching an ordinary value.
+	re.MatchTimeout = -time.Hour
+	node := &NodeInfo{Link: "private-test-value"}
+	path := &PathSpec{Nodes: []*NodeInfo{node}}
+	for _, negated := range []bool{false, true} {
+		filters[0].not = negated
+		for _, match := range []func() (bool, error){
+			func() (bool, error) { return filterHit(node, filters) },
+			func() (bool, error) { return pathFilterHit(path, filters) },
+		} {
+			hit, err := match()
+			if hit || err == nil || !strings.Contains(err.Error(), "timed out") || strings.Contains(err.Error(), node.Link) {
+				t.Fatalf("negated=%t: got (%t, %v)", negated, hit, err)
+			}
+		}
+	}
+}
+
 func TestGroupFilterRejectsNodeReferenceFunction(t *testing.T) {
 	set := new(DialerSet)
 	_, err := set.Filter([]*config_parser.Function{{

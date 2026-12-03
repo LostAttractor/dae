@@ -229,7 +229,11 @@ func exchangeQUIC(ctx context.Context, dialer netproxy.Dialer, target netip.Addr
 	if err != nil {
 		return err
 	}
-	conn, err := dialQUIC(ctx, dialer, target, &tls.Config{ServerName: upstream.Hostname, NextProtos: []string{"doq"}}, &quic.Config{
+	conn, err := dialQUIC(ctx, dialer, target, &tls.Config{
+		ServerName:   upstream.Hostname,
+		NextProtos:   []string{"doq"},
+		KeyLogWriter: tlsKeyLogFromContext(ctx),
+	}, &quic.Config{
 		MaxIncomingStreams: -1, MaxIncomingUniStreams: -1,
 	})
 	if err != nil {

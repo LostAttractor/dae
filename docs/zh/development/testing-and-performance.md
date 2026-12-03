@@ -58,14 +58,14 @@ nix build -L --no-link --keep-going .#checks.x86_64-linux.{kernel-control-lts,ke
 
 | Map | 类型 | 键 / 值大小 | 用途 |
 | --- | --- | --- | --- |
-| `tcp_flow_map` | LRU hash | 40 B / 32 B | Native TCP 连接属性 |
+| `tcp_flow_map` | LRU hash | 40 B / 64 B | Native TCP 连接属性 |
 | 原子门数组 | Array | 4 B / 8 B | 配合 `tcp_flow_map` 的原子门 |
 | `socket_owner_map` | Socket-local storage | 4 B / 20 B | Socket 归属 `pid`（偏移 0）与 16 B `pname`（偏移 4） |
 | `daemon_identity_map` | Array / hash | 4 B / 8 B | 显式登记的 daemon 身份 |
 | `fallback_sequence_map` | Array | 4 B / 8 B | 单调递增的 fallback 令牌发行器 |
 | 设备策略 maps | Outer / inner | — | 设备连接策略 epoch |
 
-`tcp_flow_state`（32 B）固定偏移契约：`route_epoch`（0）、`mark`（8）、`fallback`（12）、`syn_seq`（16）、`u32 explicit_direct`（20）、流量观察来源字节（24）；`routing_result`（40 B）偏移 31 字节记录明确直连证据。
+`tcp_flow_state`（64 B）固定偏移契约：`route_epoch`（0）、`mark`（8）、`fallback`（12）、`syn_seq`（16）、`u32 explicit_direct`（20）、流量观察来源字节（24）；`routing_result`（48 B）偏移 31 字节记录明确直连证据。
 
 - **语义约束**：`explicit_direct` 为 0 时不能在 `STOPPING` 中证明 direct；`fallback` 为 0 仅表示不受代次撤销约束（不等于 explicit direct），1 始终无效，其余为唯一不回卷、不复用的组代次令牌（无 `PERMANENT` 特殊 token）。
 - **兼容性与校验**：运行时元数据比对无法发现同大小语义变更，`TestPinnedMapABI` 与固定字节夹具独立校验布局。容量不匹配只替换对应表；替换不兼容的 flow map 会丢失 mark 与代次约束，但不中断连接。保留内核状态不保留用户态 relay socket，冷重启仍可结束进程级 fallback 代次。

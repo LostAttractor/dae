@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/btf"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/internal/routingabi"
 	"github.com/daeuniverse/dae/pkg/dnscache"
@@ -34,41 +33,21 @@ dport(18445) -> proxy(mark:17)`))
 				if err := matcher.specializeRouting(t.Context(), spec); err != nil {
 					t.Fatal(err)
 				}
-				spec.Maps["route_debug_events"].MaxEntries = uint32(os.Getpagesize())
-				if err := spec.Variables["route_debug_enabled"].Set(kernelRouteLogValue(tc.enabled)); err != nil {
-					t.Fatal(err)
-				}
+				spec.Maps["flow_events"].MaxEntries = uint32(os.Getpagesize())
 			})
 			matcher.bpf = bpf
 			bpf.compiledRouting = true
 			if err := matcher.BuildKernspace(); err != nil {
 				t.Fatal(err)
 			}
-			wan, lan := collection.Programs["tproxy_wan_egress_l2"], collection.Programs["lan_ingress_l2"]
-			for _, program := range []*ebpf.Program{lan, wan} {
-				info, err := program.Info()
-				if err != nil {
-					t.Fatal(err)
-				}
-				insns, err := info.Instructions()
-				if err != nil {
-					t.Logf("cannot inspect translated BPF: %v", err)
-					continue
-				}
-				var hasDebug, hasMetadata bool
-				for _, insn := range insns {
-					if fn := btf.FuncMetadata(&insn); fn != nil {
-						hasMetadata = true
-						hasDebug = hasDebug || fn.Name == "record_route_debug"
-					}
-				}
-				if hasMetadata {
-					t.Logf("%s: translated BPF has route logger: %v", info.Name, hasDebug)
-					if hasDebug != tc.enabled {
-						t.Errorf("%s: translated logger reachable=%v (enabled=%v)", info.Name, hasDebug, tc.enabled)
-					}
-				}
+			var initFlags uint32
+			if tc.enabled {
+				initFlags = ObserveFlagRouteLog
 			}
+			if err := collection.Variables["observe_flags"].Set(initFlags); err != nil {
+				t.Fatal(err)
+			}
+			wan, lan := collection.Programs["tproxy_wan_egress_l2"], collection.Programs["lan_ingress_l2"]
 			key := bpfOutboundConnectivityQuery{Outbound: uint8(consts.OutboundUserDefinedMin), L4proto: 6, Ipversion: 4}
 			if err := collection.Maps["outbound_connectivity_map"].Update(key, bpfOutboundConnectivity{
 				State: routingabi.OUTBOUND_CONNECTIVITY_NOALIVE_DIRECT,
@@ -93,14 +72,14 @@ dport(18445) -> proxy(mark:17)`))
 						got, binary.NativeEndian.Uint32(out[8:12]), verdict, mark, err)
 				}
 			}
-			drain := func() []kernelRouteEvent {
+			drain := func() []KernelFlowEvent {
 				t.Helper()
-				var events []kernelRouteEvent
+				var events []KernelFlowEvent
 				var badRecord bool
 				var readErr error
-				stream, err := startKernelEvents(collection.Maps["route_debug_events"], time.Second, kernelEventSink{
+				stream, err := startKernelEvents(collection.Maps["flow_events"], time.Second, kernelEventSink{
 					sample: func(raw []byte) {
-						if event, ok := decodeKernelRouteEvent(raw); ok {
+						if event, ok := decodeKernelFlowEvent(raw); ok {
 							events = append(events, event)
 						} else {
 							badRecord = true
@@ -137,19 +116,20 @@ dport(18445) -> proxy(mark:17)`))
 			ports := []uint16{18443, 18444, 18445, 18443}
 			for i, e := range events {
 				if e.Generation != generation || e.Profile != matcher.defaultProfileID ||
-					binary.BigEndian.Uint16(e.Dport[:]) != ports[i] {
+					binary.BigEndian.Uint16(e.Dport[:]) != ports[i] || e.RuleID == RouteRuleNone {
 					t.Errorf("unexpected event provenance: %+v", e)
 				}
 			}
-			if events[0].Mark != 91 || events[0].Outbound != uint8(consts.OutboundDirect) ||
-				events[1].Outbound != uint8(consts.OutboundBlock) || events[1].Flags != kernelRouteWAN|kernelRouteIPv6 ||
+			if events[0].Mark != 91 || events[0].Outbound != uint8(consts.OutboundDirect) || events[0].EventType != FlowEventOpen ||
+				events[1].Outbound != uint8(consts.OutboundBlock) || events[1].EventType != FlowEventBlock ||
+				events[1].Flags != FlowEventFlagWAN|FlowEventFlagIPv6 ||
 				events[2].Reason != 1 || events[2].Mark != 17 || events[2].OriginalOutbound != key.Outbound ||
 				events[3].L4Proto != uint8(consts.L4ProtoType_UDP) || events[3].Mark != 91 ||
 				events[3].Outbound != uint8(consts.OutboundDirect) {
 				t.Fatalf("unexpected verdict details: %+v", events)
 			}
-			budgetMap := collection.Maps["route_debug_budget"]
-			var budgets []bpfRouteDebugWindow
+			budgetMap := collection.Maps["flow_event_budget"]
+			var budgets []bpfFlowEventWindow
 			run(wan, block, 256, 2, 0)
 			if err := budgetMap.Lookup(uint32(0), &budgets); err != nil {
 				t.Fatal(err)
@@ -164,13 +144,13 @@ dport(18445) -> proxy(mark:17)`))
 			drain()
 			// Reset the limiter to exercise the full-ring path independently.
 			clear(budgets)
-			for range os.Getpagesize()/kernelRouteEventSize + 1 {
+			for range os.Getpagesize()/kernelFlowEventSize + 1 {
 				if err := budgetMap.Update(uint32(0), budgets, ebpf.UpdateAny); err != nil {
 					t.Fatal(err)
 				}
 				run(wan, block, 1, 2, 0)
 			}
-			lost, err := readKernelEventLosses(collection.Maps["route_debug_losses"])
+			lost, err := readKernelEventLosses(collection.Maps["flow_event_losses"])
 			if err != nil || lost == 0 || len(drain()) == 0 {
 				t.Fatalf("expected queued events and overflow losses, got %d losses (%v)", lost, err)
 			}
@@ -182,9 +162,9 @@ dport(18445) -> proxy(mark:17)`))
 			run(wan, block, 1, 2, 0)
 			bpf.routingGeneration = generation
 			run(lan, block, 1, 2, 0)
-			bpf.RouteDebugEvents = collection.Maps["route_debug_events"]
-			bpf.RouteDebugBudget = budgetMap
-			bpf.RouteDebugLosses = collection.Maps["route_debug_losses"]
+			bpf.FlowEvents = collection.Maps["flow_events"]
+			bpf.FlowEventBudget = budgetMap
+			bpf.FlowEventLosses = collection.Maps["flow_event_losses"]
 			registry := newRoutingDomainRegistry()
 			registry.Upsert("blocked.example.", netip.MustParseAddr("2001:db8::2"), nil, 60, time.Now())
 			plane := &ControlPlane{

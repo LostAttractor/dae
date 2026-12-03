@@ -48,6 +48,7 @@ type diagnosticState struct {
 	routeEpoch        uint64
 	membershipAssumed bool
 	samples           *plugin.DiagnosticSamples
+	inspect           *inspectProjection
 }
 
 func diagnosticNetwork(request api.ExplainRequest, destination netip.Addr) (common.NetworkType, error) {
@@ -149,6 +150,7 @@ func (c *ControlPlane) diagnosticState(request api.ExplainRequest, input routing
 		}
 		host := strings.TrimSuffix(strings.ToLower(cmp.Or(request.Flow.Destination.Domain, diagnosticHostname(request))), ".") + "."
 		snapshot := c.core.domainRegistry.Snapshot(slices.Collect(maps.Keys(wanted)), host)
+		s.inspect = snapshot.inspect
 		for name, record := range snapshot.names {
 			s.registeredCount[name] = record.families[domainFamily(input.dst.Addr())]
 			s.registered[name] = s.registeredCount[name] > 0
@@ -554,6 +556,7 @@ func (c *ControlPlane) explainFlow(ctx context.Context, request api.ExplainReque
 	result.Notes = append(result.Notes, "Fresh unfragmented flow at a configured dae hook; existing connection and UDP-source lifetimes may retain a prior decision.")
 	missing = cloneMissing(missing)
 	missing["mitm_client_identity"] = !s.mitmKnown
+	input.diagnosticInspect = s.inspect
 	input.domain = "" // A supplied SNI is never kernel DNS evidence.
 	if domain := s.domains[input.dst.Addr()]; domain.resident {
 		input.domainBitmap, input.domainBumpBitmap = domain.routing, domain.bump

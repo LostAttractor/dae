@@ -32,10 +32,11 @@ var (
 // and must not be copied. Set Budget and Limit before writing, and leave them
 // unchanged until View or Close.
 type Buffer struct {
-	Budget *Budget
-	Limit  int64
-	data   []byte
-	memory Reservation
+	Budget        *Budget
+	Limit         int64
+	WipeOnRelease bool // Erase owned bytes before freeing capture or replay storage.
+	data          []byte
+	memory        Reservation
 }
 
 func (b *Buffer) Len() int { return len(b.data) }
@@ -63,6 +64,9 @@ func (b *Buffer) Grow(n int) error {
 	}
 	data := make([]byte, len(b.data), int(size))
 	copy(data, b.data)
+	if b.WipeOnRelease {
+		clear(b.data)
+	}
 	b.data = data
 	b.memory.Close()
 	b.memory = memory
@@ -80,11 +84,15 @@ func (b *Buffer) Write(p []byte) (int, error) {
 // View transfers storage without copying. The buffer can then be reused.
 func (b *Buffer) View() *View {
 	v := newView(b.data, b.memory, b.Budget)
+	v.data.wipeOnRelease = b.WipeOnRelease
 	b.data, b.memory = nil, Reservation{}
 	return v
 }
 
 func (b *Buffer) Close() {
+	if b.WipeOnRelease {
+		clear(b.data)
+	}
 	b.memory.Close()
 	b.data, b.memory = nil, Reservation{}
 }

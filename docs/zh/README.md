@@ -5,6 +5,7 @@
 本手册涵盖内核要求、安装方式和最小可用配置。完整功能可从 [example.dae](../../example.dae) 起步，按需查阅：
 
 - [页面 / API](configuration/api.md)：设备集合、手动选节点与 MITM 开关。
+- [运行时可观测性、L7 检视与 TLS 密钥日志](configuration/observability.md)：实时流、拓扑、GeoIP 统计、按需 `mitm.inspect` 与 Wireshark 密钥导出（[架构设计](design/observability.md)）。
 - [MITM 插件配置](configuration/mitm-plugins.md)与 [Surge Module](configuration/surge-module.md)：宿主与具名实例，以及内置 Surge 的[支持范围](configuration/surge-module-support.md)。
 - [CA 与客户端安装](configuration/certificate.md)、[缓存和持久化目录](configuration/cache-directory.md)、[DNS 中继与插件](configuration/dns.md)、[rules / DNAT](configuration/destination-rules.md)（按连接过滤覆盖拨号 IP，无需修改 DNS 应答）。
 - 设计与开发：[项目结构](design/project-structure.md)、[出站连通性与故障转移](design/outbound-connectivity.md)、[MITM HTTP 转发与证书身份](design/mitm-http.md)、[API 鉴权与访问控制](design/api-access-control.md)、[测试与性能测量](development/testing-and-performance.md)和[外部插件契约](../../component/plugin/README.md)。
@@ -41,7 +42,7 @@ source=laptop:53000 destination=www.example.org:443 source_ip=10.0.0.10:53000 de
 
 LAN 源设备名称默认开启。首次记录时，dae 在后台通过自身解析器反查源地址，默认使用系统 hosts 和 DNS，也可以用 `global.dns_resolver` 指定 DNS 服务器。查询中或查不到名称时显示数字端点，结果缓存一分钟。设置 `global.log_lan_hostnames: false` 并 reload 即可关闭反查。域名后缀裁剪可选，仅影响选路日志的名称显示。匹配忽略大小写，按完整 DNS 标签取最长的配置后缀。名称恰好等于后缀时保留全名。
 
-内核日志中的 `destination_name_source=dns` 表示共享 DNS 登记表里只有一个仍在保留期内的关联域名。一个 IP 关联多个域名（含 CNAME 别名）、记录不完整或登记表正忙时，日志显示 IP。用户态用嗅探到的名称标注原始目的端点时，会附上 `destination_name_source=sniffed`。拨号目标被改写时，日志显示改写后的主机和端口，嗅探到的主机若不同则另列在 `sniffed`。
+内核直连 TCP/443 的日志中，`destination_name_source=sni` 表示域名来自该连接的 TLS 握手。没有握手域名时，如果 DNS 登记表里只有一个仍在保留期内的关联域名，日志会显示它并标记 `destination_name_source=dns`。DNS 提示有歧义或不可用时显示 IP。用户态用嗅探到的名称标注原始目的端点时，会附上 `destination_name_source=sniffed`。拨号目标被改写时，日志显示改写后的主机和端口，嗅探到的主机若不同则另列在 `sniffed`。
 
 ## 内核配置选项
 

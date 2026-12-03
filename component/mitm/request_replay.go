@@ -35,7 +35,7 @@ func prepareRequestReplay(r *http.Request, budget *membuffer.Budget) func() {
 		r.GetBody = func() (io.ReadCloser, error) { return nil, errReplayLimit }
 		return func() {}
 	}
-	replay := &requestReplay{buffer: membuffer.Buffer{Budget: budget, Limit: requestReplayLimit}, source: r.Body, readers: 1}
+	replay := &requestReplay{buffer: membuffer.Buffer{Budget: budget, Limit: requestReplayLimit, WipeOnRelease: true}, source: r.Body, readers: 1}
 	r.Body = &recordingRequestBody{replay: replay}
 	r.GetBody = replay.open
 	return replay.release

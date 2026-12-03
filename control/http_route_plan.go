@@ -101,7 +101,7 @@ func (p *httpRoutePlanner) upstreamPlan(scheme string, target httpTarget, option
 	source := p.source
 	plan := mitm.UpstreamPlan{Key: key, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, err := dialHTTPUpstream(ctx, option)
-		logHTTPDial(source, target.host, option, err)
+		logHTTPDial(ctx, source, target.host, option, err)
 		return conn, err
 	}}
 	if target == p.original {
@@ -113,7 +113,7 @@ func (p *httpRoutePlanner) upstreamPlan(scheme string, target httpTarget, option
 		plan.Dial = nil
 		plan.DialPacket = func(ctx context.Context, _ string) (net.PacketConn, net.Addr, error) {
 			conn, peer, err := dialHTTPPacketUpstream(ctx, option)
-			logHTTPDial(source, target.host, option, err)
+			logHTTPDial(ctx, source, target.host, option, err)
 			return conn, peer, err
 		}
 	}

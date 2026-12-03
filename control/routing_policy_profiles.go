@@ -16,6 +16,7 @@ func routeRulePC(profileID uint32, pc int) string {
 type routeFallbackChoice struct {
 	profile uint32
 	match   bpfMatchSet
+	ruleID  uint32
 }
 
 type routeProfileBody struct {
@@ -50,7 +51,7 @@ func planRouteProfiles(matches []bpfMatchSet, profiles []routingProfile) ([]rout
 		}
 		body := &bodies[i]
 		if sharesFallback {
-			body.fallbacks = append(body.fallbacks, routeFallbackChoice{profile.ID, fallback})
+			body.fallbacks = append(body.fallbacks, routeFallbackChoice{profile.ID, fallback, steps[len(steps)-1]})
 		}
 		targets = append(targets, routeProfileTarget{profile.ID, routeRulePC(body.profile.ID, 0) + "_entry"})
 	}

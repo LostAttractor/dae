@@ -39,14 +39,12 @@ func NewVM(memoryLimit, stackBytes uint64) (*VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Avoid mid-request GC cycles on short-lived single-invocation VMs while
-	// staying proportional to smaller configured memory limits.
-	gcThreshold := min(int64(memoryLimit/4), 4<<20)
 	vm := &VM{memoryLimit: memoryLimit}
 	vm.runtime = qjs.NewRuntime(
 		qjs.WithMemoryLimit(memoryLimit),
 		qjs.WithLibcHandlers(false),
-		qjs.WithGCThreshold(gcThreshold),
+		// Leave room for large single allocations after short-lived cycles.
+		qjs.WithGCThreshold(min(int64(memoryLimit/4), 256<<10)),
 		qjs.WithMaxStackSize(stackLimit),
 		qjs.WithCanBlock(false),
 		qjs.WithModuleImport(false),

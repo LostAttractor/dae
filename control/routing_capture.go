@@ -10,9 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/daeuniverse/dae/component/plugin"
-
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
@@ -24,6 +23,14 @@ import (
 type routingCapture struct {
 	http           []plugin.Scope
 	requestRouting []plugin.Scope
+	inspect        bool
+}
+
+// InspectCaptureConfig configures the dynamic eBPF mitm.inspect capture gate
+// without recompiling route_rules(). Unmatched traffic stays in kernel eBPF.
+type InspectCaptureConfig struct {
+	Enabled bool
+	Scope   plugin.Scope
 }
 
 // Group positive hosts by their port set, preserving each host/port pairing.

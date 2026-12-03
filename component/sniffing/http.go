@@ -66,7 +66,7 @@ func (s *Sniffer) SniffHttp() (d string, err error) {
 			continue
 		}
 		if bytes.EqualFold(key, httpHostField) {
-			value = bytes.TrimSpace(value)
+			value = bytes.Trim(value, " \t")
 			if len(value) == 0 {
 				continue
 			}

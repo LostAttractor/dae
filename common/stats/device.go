@@ -31,6 +31,7 @@ func (s *Store) OpenDeviceConnection(path Path, fallback bool, mac [6]byte) *Con
 	device := s.devices[mac]
 	if device == nil {
 		device = newStoreAt(s.windowStartedAt)
+		device.isDeviceStore = true
 		device.completedSamples = s.completedSamples
 		device.startedAt = time.Now()
 		if s.devices == nil {

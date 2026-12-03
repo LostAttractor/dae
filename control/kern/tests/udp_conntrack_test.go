@@ -17,6 +17,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/internal/routingabi"
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
 	"github.com/vishvananda/netlink"
@@ -37,7 +38,7 @@ func TestUDPForwardConntrackReplacement(t *testing.T) {
 			for _, order := range []string{"reply-first", "client-first"} {
 				t.Run(network+"/outbound/"+nat+"/"+order, func(t *testing.T) {
 					withUDPForwardNetwork(t, network, nat, func(f *udpForwardNetwork) {
-						old, current, replace := f.attachGenerations(t)
+						old, current, replace := f.attachGenerations(t, false)
 						client := f.listen(t, f.lanNS, f.lanIP, 0)
 						server := f.listen(t, f.wanNS, f.wanIP, udpCTServicePort)
 						clientAddr, serverAddr := udpSocketAddr(client), udpSocketAddr(server)
@@ -67,7 +68,7 @@ func TestUDPForwardConntrackReplacement(t *testing.T) {
 		for _, nat := range []string{"none", "dnat"} {
 			t.Run(network+"/inbound/"+nat, func(t *testing.T) {
 				withUDPForwardNetwork(t, network, nat, func(f *udpForwardNetwork) {
-					old, current, replace := f.attachGenerations(t)
+					old, current, replace := f.attachGenerations(t, false)
 					server := f.listen(t, f.lanNS, f.lanIP, udpCTServicePort)
 					client := f.listen(t, f.wanNS, f.wanIP, 0)
 					serverAddr, clientAddr := udpSocketAddr(server), udpSocketAddr(client)
@@ -79,6 +80,32 @@ func TestUDPForwardConntrackReplacement(t *testing.T) {
 					from := receiveUDPConntrack(t, server, "inbound-A")
 					if from != clientAddr {
 						t.Fatalf("inbound source = %v, want %v", from, clientAddr)
+					}
+					if nat == "dnat" {
+						// Reuse the same tuple after a previous WAN/DNAT association expired.
+						wan := uint32(f.wan.Attrs().Index)
+						if err := old.WanIfindexMap.Update(wan, uint8(1), ebpf.UpdateAny); err != nil {
+							t.Fatal(err)
+						}
+						key := udpFlowKey(serverAddr, clientAddr)
+						var pending bpftestInboundPendingMeta
+						if err := old.UdpInboundPendingMap.Lookup(key, &pending); err != nil {
+							t.Fatal(err)
+						}
+						pending.SeenSec -= udpConnStateTimeout + 1
+						pending.WanIfindex = wan + 1
+						pending.NatDport = nativeUint16(8443)
+						if err := old.UdpInboundPendingMap.Update(key, pending, ebpf.UpdateExist); err != nil {
+							t.Fatal(err)
+						}
+						sendUDPConntrack(t, client, exposed, "same-tuple")
+						receiveUDPConntrack(t, server, "same-tuple")
+						if err := old.UdpInboundPendingMap.Lookup(key, &pending); err != nil {
+							t.Fatal(err)
+						}
+						if pending.WanIfindex != wan || pending.NatDaddr != exposed.Addr().As16() || pending.NatDport != nativeUint16(exposed.Port()) {
+							t.Fatalf("new association retained stale WAN or DNAT metadata: %+v, want WAN %d and VIP %s", pending, wan, exposed)
+						}
 					}
 					runUDP(t, old.ConntrackProbe, clientAddr, exposed, 0, 1)
 					replace()
@@ -119,6 +146,77 @@ func TestUDPForwardConntrackReplacement(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// WAN ingress sees a local service's first datagram before conntrack.
+func TestInboundUDPRequestAccounting(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root is required for isolated conntrack tests")
+	}
+	for _, target := range []string{"local", "local-dnat", "forward", "dnat"} {
+		t.Run(target, func(t *testing.T) {
+			nat := "none"
+			if target == "dnat" || target == "local-dnat" {
+				nat = target
+			}
+			withUDPForwardNetwork(t, "udp4", nat, func(f *udpForwardNetwork) {
+				obj, next, replace := f.attachGenerations(t, true)
+				for _, generation := range []*bpftestObjects{obj, next} {
+					if err := generation.ObserveFlags.Set(uint32(routingabi.OBSERVE_FLOW_EVENTS)); err != nil {
+						t.Fatal(err)
+					}
+					if err := generation.WanIfindexMap.Put(uint32(f.wan.Attrs().Index), uint8(1)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				ns, ip := f.lanNS, f.lanIP
+				if target == "local" || target == "local-dnat" {
+					ns, ip = f.router, f.gatewayWAN
+				}
+				server := f.listen(t, ns, ip, udpCTServicePort)
+				dst := udpSocketAddr(server)
+				if nat != "none" {
+					dst = netip.AddrPortFrom(f.gatewayWAN, 443)
+				}
+				for _, scenario := range []string{"first-reply", "new-session", "reload"} {
+					client := f.listen(t, f.wanNS, f.wanIP, 0)
+					if scenario == "new-session" {
+						sendUDPConntrack(t, client, dst, "before-session")
+						receiveUDPConntrack(t, server, "before-session")
+						var mono unix.Timespec
+						if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+							t.Fatal(err)
+						}
+						if err := obj.ObserveFlowSinceNs.Set(uint64(mono.Nano())); err != nil {
+							t.Fatal(err)
+						}
+						if err := next.ObserveFlowSinceNs.Set(uint64(mono.Nano())); err != nil {
+							t.Fatal(err)
+						}
+					}
+					sendUDPConntrack(t, client, dst, "first")
+					from := receiveUDPConntrack(t, server, "first")
+					sendUDPConntrack(t, client, dst, "second")
+					receiveUDPConntrack(t, server, "second")
+					if scenario == "reload" {
+						replace()
+						obj = next
+					}
+					sendUDPConntrack(t, server, from, "reply")
+					receiveUDPConntrack(t, client, "reply")
+					reply := udpSocketAddr(server)
+					if target == "local-dnat" {
+						// WAN egress sees the original service port after reverse NAT.
+						reply = dst
+					}
+					flow, ok := udpConnState(t, obj, reply, from)
+					if !ok || flow.FlowId == 0 || flow.DownloadBytes != 11 || flow.UploadBytes != 5 {
+						t.Fatalf("%s: inbound UDP state = %+v, present=%v", scenario, flow, ok)
+					}
+				}
+			})
+		})
 	}
 }
 
@@ -232,8 +330,12 @@ func (f *udpForwardNetwork) installConntrack(t *testing.T, nat string) {
 	if nat != "none" {
 		hook, priority, kind, address := nftables.ChainHookPostrouting, nftables.ChainPriorityNATSource, expr.NATTypeSourceNAT, f.gatewayWAN
 		metaKey := expr.MetaKeyOIF
-		if nat == "dnat" {
+		dnat := nat == "dnat" || nat == "local-dnat"
+		if dnat {
 			hook, priority, kind, address = nftables.ChainHookPrerouting, nftables.ChainPriorityNATDest, expr.NATTypeDestNAT, f.lanIP
+			if nat == "local-dnat" {
+				address = f.gatewayWAN
+			}
 			metaKey = expr.MetaKeyIIF
 		}
 		chain = conn.AddChain(&nftables.Chain{Name: nat, Table: table, Type: nftables.ChainTypeNAT, Hooknum: hook, Priority: priority})
@@ -243,14 +345,14 @@ func (f *udpForwardNetwork) installConntrack(t *testing.T, nat string) {
 			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
 		}
-		if nat == "dnat" {
+		if dnat {
 			expressions = append(expressions,
 				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
 				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, 443)})
 		}
 		expressions = append(expressions, &expr.Immediate{Register: 1, Data: address.AsSlice()})
 		translation := &expr.NAT{Type: kind, Family: af, RegAddrMin: 1}
-		if nat == "dnat" {
+		if dnat {
 			expressions = append(expressions, &expr.Immediate{Register: 2, Data: binary.BigEndian.AppendUint16(nil, udpCTServicePort)})
 			translation.RegProtoMin = 2
 		}
@@ -262,7 +364,7 @@ func (f *udpForwardNetwork) installConntrack(t *testing.T, nat string) {
 	}
 }
 
-func (f *udpForwardNetwork) attachGenerations(t *testing.T) (old, current *bpftestObjects, replace func()) {
+func (f *udpForwardNetwork) attachGenerations(t *testing.T, retainPending bool) (old, current *bpftestObjects, replace func()) {
 	t.Helper()
 	programs := []string{"LanIngressL2", "LanEgressL2", "TproxyWanIngressL2", "TproxyWanEgressL2", "ConntrackProbe"}
 	var err error
@@ -270,7 +372,15 @@ func (f *udpForwardNetwork) attachGenerations(t *testing.T) (old, current *bpfte
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = loadTestObjects(t, programs...)
+	var replacements map[string]*ebpf.Map
+	if retainPending {
+		replacements = map[string]*ebpf.Map{
+			"udp_pending_bytes_map":   old.UdpPendingBytesMap,
+			"udp_pending_guards":      old.UdpPendingGuards,
+			"udp_inbound_pending_map": old.UdpInboundPendingMap,
+		}
+	}
+	current, err = loadTestObjectsWithMaps(t, replacements, programs...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +492,7 @@ func TestUDPNotrackDoesNotExemptReplyAfterReplacement(t *testing.T) {
 				if err := conn.Flush(); err != nil {
 					t.Fatal(err)
 				}
-				old, current, replace := f.attachGenerations(t)
+				old, current, replace := f.attachGenerations(t, false)
 				server := f.listen(t, f.lanNS, f.lanIP, udpCTServicePort)
 				client := f.listen(t, f.wanNS, f.wanIP, 0)
 				serverAddr, clientAddr := udpSocketAddr(server), udpSocketAddr(client)

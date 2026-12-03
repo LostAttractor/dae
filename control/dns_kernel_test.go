@@ -275,7 +275,7 @@ func TestDNSMetadataLRUEviction(t *testing.T) {
 	if err := collection.Maps["dns_reply_map"].Lookup(first, &reply); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("reply did not evict old cookie: %v", err)
 	}
-	var counter bpfDnsCookie
+	var counter bpfCookieSequence
 	if err := collection.Maps["dns_cookie_map"].Lookup(uint32(0), &counter); err != nil || counter.Value != last {
 		t.Fatalf("LRU changed the cookie counter: %+v err=%v", counter, err)
 	}

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/quic-go"
@@ -60,19 +61,22 @@ func planUpstream(planner UpstreamPlanner, request *http.Request, packet bool) (
 }
 
 type routePoolKey struct {
-	key      string
-	insecure bool
+	key          string
+	insecure     bool
+	keylogTarget httpAuthority
 }
 
 type plannedTransport struct {
-	host   *Host
-	packet bool
-	plan   UpstreamPlanner // Returns structurally valid plans; may cache selection.
-	mu     sync.Mutex
-	closed bool
-	serial uint64
-	pools  map[routePoolKey]*routePool
-	owned  map[*routePool]func()
+	host           *Host
+	packet         bool
+	plan           UpstreamPlanner // Returns structurally valid plans; may cache selection.
+	keylogMeta     keylog.ConnMeta
+	keylogFlowPort uint16
+	mu             sync.Mutex
+	closed         bool
+	serial         uint64
+	pools          map[routePoolKey]*routePool
+	owned          map[*routePool]func()
 }
 
 var (
@@ -83,7 +87,7 @@ var (
 type routePool struct {
 	transport   http.RoundTripper
 	plan        UpstreamPlan
-	insecure    bool
+	key         routePoolKey
 	prepared    []*connectedRoute // Guarded by plannedTransport.mu.
 	connectQUIC func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error)
 	used        uint64
@@ -92,12 +96,16 @@ type routePool struct {
 }
 
 func (p *routePool) poolKey() routePoolKey {
-	return routePoolKey{key: p.plan.Key, insecure: p.insecure}
+	return p.key
 }
 
 func (h *Host) plannedTransport(plan UpstreamPlanner, packet bool) *plannedTransport {
+	return h.plannedTransportWithKeyLog(plan, packet, keylog.ConnMeta{})
+}
+
+func (h *Host) plannedTransportWithKeyLog(plan UpstreamPlanner, packet bool, meta keylog.ConnMeta) *plannedTransport {
 	return &plannedTransport{
-		host: h, packet: packet,
+		host: h, packet: packet, keylogMeta: meta,
 		plan:  func(r *http.Request) (UpstreamPlan, error) { return planUpstream(plan, r, packet) },
 		pools: make(map[routePoolKey]*routePool), owned: make(map[*routePool]func()),
 	}
@@ -171,7 +179,11 @@ func (p *plannedTransport) roundTrip(request *http.Request, insecure bool, exclu
 		defer selection.close(p)
 		request = request.WithContext(context.WithValue(request.Context(), routeDialKey{}, selection))
 	}
-	pool, err = p.acquire(plan, insecure)
+	var keylogTarget httpAuthority
+	if request.URL.Scheme == "https" && p.host.options.KeyLog.LegEnabled(keylog.LegMITMUpstream) {
+		keylogTarget, _ = parseAuthority(request.URL.Host, "https")
+	}
+	pool, err = p.acquire(plan, insecure, keylogTarget)
 	if err != nil {
 		if request.Body != nil {
 			_ = request.Body.Close()
@@ -299,13 +311,13 @@ func (b *routeAttemptBody) Close() error {
 // acquire owns planning and cache lookup. A successful acquisition transfers
 // request-body closure to the underlying transport and leases its pool until
 // the response finishes (or RoundTrip fails).
-func (p *plannedTransport) acquire(plan UpstreamPlan, insecure bool) (*routePool, error) {
+func (p *plannedTransport) acquire(plan UpstreamPlan, insecure bool, keylogTarget httpAuthority) (*routePool, error) {
 	if plan.Check != nil {
 		if err := plan.Check(); err != nil {
 			return nil, err
 		}
 	}
-	poolKey := routePoolKey{key: plan.Key, insecure: insecure}
+	poolKey := routePoolKey{key: plan.Key, insecure: insecure, keylogTarget: keylogTarget}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -330,17 +342,28 @@ func (p *plannedTransport) acquire(plan UpstreamPlan, insecure bool) (*routePool
 			closeEvicted = p.releaseLocked(entry)
 		}
 		plan.Next, plan.Close = nil, nil
-		pool = &routePool{refs: 1, plan: plan, insecure: insecure} // Cache reference.
+		pool = &routePool{refs: 1, plan: plan, key: poolKey} // Cache reference.
+		var keyWriter io.Writer
+		if keylogTarget.host != "" {
+			// Use the capture decision in the pool key even if the setting changed
+			// while selecting a route. The writer also checks the active leg.
+			meta := p.keylogMeta
+			if !keylogTarget.matches(meta.Host, p.keylogFlowPort) {
+				meta.Peer = ""
+			}
+			meta.Host = keylogTarget.host
+			keyWriter = p.host.options.KeyLog.ConnWriter(keylog.LegMITMUpstream, meta)
+		}
 		var closePool func()
 		if p.packet {
 			dial := plan.DialPacket
-			transport := p.host.http3Transport(func(ctx context.Context, address string) (net.PacketConn, net.Addr, error) {
+			transport := p.host.http3TransportWithKeyLog(func(ctx context.Context, address string) (net.PacketConn, net.Addr, error) {
 				conn, peer, err := dial(ctx, address)
 				if err != nil {
 					err = &upstreamDialError{err}
 				}
 				return conn, peer, err
-			}, insecure)
+			}, insecure, keyWriter)
 			pool.connectQUIC = transport.Dial
 			transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
 				conn, err := p.dialQUIC(ctx, pool, address, tlsConfig, config)
@@ -351,13 +374,13 @@ func (p *plannedTransport) acquire(plan UpstreamPlan, insecure bool) (*routePool
 			}
 			pool.transport, closePool = transport, func() { _ = transport.Close() }
 		} else {
-			transport := p.host.httpTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
+			transport := p.host.httpTransportWithKeyLog(func(ctx context.Context, network, address string) (net.Conn, error) {
 				conn, err := p.dialStream(ctx, pool, network, address)
 				if err != nil {
 					err = &upstreamDialError{err}
 				}
 				return conn, err
-			}, insecure)
+			}, insecure, keyWriter)
 			pool.transport, closePool = transport, transport.CloseIdleConnections
 		}
 		p.pools[poolKey] = pool

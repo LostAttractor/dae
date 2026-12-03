@@ -327,12 +327,10 @@ func writeFallbackReport(w io.Writer, inst api.PluginInstanceStatus, theme clita
 	}
 	trimmed := bytes.TrimSpace(inst.Details)
 	var pretty bytes.Buffer
-	if err := jsonv1.Indent(&pretty, trimmed, "", "  "); err != nil {
-		_, err := fmt.Fprintln(w, terminaltext.Plain(string(trimmed)))
-		return err
+	if err := jsonv1.Indent(&pretty, trimmed, "", "  "); err == nil {
+		trimmed = pretty.Bytes()
 	}
-	pretty.WriteByte('\n')
-	_, err := pretty.WriteTo(w)
+	_, err := fmt.Fprintln(w, terminaltext.Plain(string(trimmed)))
 	return err
 }
 

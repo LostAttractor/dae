@@ -20,6 +20,8 @@
 
 > **Shadowsocks SIP003 插件**：链接声明不支持的 SIP003 插件时会直接拒绝节点构建；仅在未指定插件时使用基础 Shadowsocks 传输。
 
+经典 Shadowsocks 和 ShadowsocksR 使用基于 MD5 的快速密钥派生算法。弱密码很容易被离线猜中。请为每个节点随机生成独立密码。新建连接时，如果两端都支持 Shadowsocks 2022，请按所选算法要求的长度生成随机预共享密钥，并使用 Base64 编码。
+
 ## VLESS 加密与 REALITY
 
 ### VLESS 加密

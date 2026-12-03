@@ -11,10 +11,12 @@ import (
 	"hash/maphash"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/stats"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -112,11 +114,177 @@ type UdpEndpoint struct {
 	unbind  func()
 
 	// The source key lock serializes initialization and packet delivery.
-	pending   *udpSetup
-	firstDst  netip.AddrPort
-	binding   bpfUdpBinding  // Immutable after publication; queued packets cannot inherit another source's association.
-	writeDst  netip.AddrPort // source key lock
-	writeAddr *net.UDPAddr
+	pending          *udpSetup
+	firstDst         netip.AddrPort
+	binding          bpfUdpBinding  // Immutable after publication; queued packets cannot inherit another source's association.
+	writeDst         netip.AddrPort // source key lock
+	writeAddr        *net.UDPAddr
+	originalOutbound string
+	routeMark        uint32
+	dialTarget       string
+	observe          atomic.Pointer[udpObserveState]
+}
+
+// The hub detaches this state from still-open sockets when a collection session ends.
+type udpObserveState struct {
+	endpoint *UdpEndpoint
+	hub      *ObserveHub
+	session  *time.Time
+	mu       sync.Mutex
+	template api.FlowRecord
+	direct   bool
+	flows    map[netip.AddrPort]*udpObservedFlow
+}
+
+type udpObservedFlow struct {
+	id       uint64
+	mu       sync.Mutex // Serializes packet accounting with hub sampling and eviction.
+	retired  bool
+	upload   uint64
+	download uint64
+	lastUsed time.Time
+}
+
+func (ue *UdpEndpoint) startObserveFlow(hub *ObserveHub, session *time.Time, first api.FlowRecord, option *DialOption) uint64 {
+	state := ue.joinObserveSession(hub, session, first, option != nil && option.Direct)
+	return state.record(ue.firstDst, 0, 0)
+}
+
+func (ue *UdpEndpoint) joinObserveSession(hub *ObserveHub, session *time.Time, first api.FlowRecord, direct bool) *udpObserveState {
+	if session == nil {
+		return nil
+	}
+	hub.flowsMu.Lock()
+	defer hub.flowsMu.Unlock()
+	if hub.flowSession.Load() != session || ue.closed.Load() {
+		return nil
+	}
+	if state := ue.observe.Load(); state != nil && state.session == session {
+		return state
+	}
+	if hub.udpEndpoints == nil {
+		hub.udpEndpoints = make(map[*UdpEndpoint]struct{})
+	}
+	state := &udpObserveState{endpoint: ue, hub: hub, session: session, template: first, direct: direct, flows: make(map[netip.AddrPort]*udpObservedFlow)}
+	hub.udpEndpoints[ue] = struct{}{}
+	ue.observe.Store(state)
+	return state
+}
+
+// Bind this datagram to the session at delivery start, even if the socket predates it.
+func (ue *UdpEndpoint) observeDatagram(p *UdpEndpointPool, src netip.AddrPort) *udpObserveState {
+	if state := ue.observe.Load(); state != nil {
+		return state
+	}
+	if p == nil {
+		return nil
+	}
+	hub := p.runtime.ObserveHub()
+	session := hub.currentFlowSession()
+	if session == nil {
+		return nil
+	}
+	r := p.runtime
+	r.mu.Lock()
+	plane := r.planes[ue.generation]
+	if plane == nil {
+		plane = r.current
+	}
+	r.mu.Unlock()
+	if plane == nil {
+		return nil
+	}
+	rr := ue.destinationParam.routingResult
+	direct := ue.origin == netproxy.OriginTarget
+	option := DialOption{Direct: direct, Mark: ue.routeMark}
+	first := plane.buildUserspaceFlowRecord("udp", src, ue.firstDst, ue.domain, rr, &option, ue.mitm, false)
+	if rr != nil && plane.routingGeneration != ue.generation {
+		// The table that made the decision has retired. Its index must not name a newer rule.
+		first.Rule = &api.FlowRuleAttribution{Generation: ue.generation}
+		if rr.RuleId != RouteRuleNone {
+			first.Rule.RuleID = strconv.FormatUint(uint64(rr.RuleId), 10)
+		}
+	}
+	first.Outbound, first.OriginalOutbound = ue.statsPath.Outbound, ue.originalOutbound
+	if !direct {
+		first.NodeID, first.NodeName = ue.statsPath.NodeID, ue.statsPath.Dialer
+	}
+	if ue.isQUIC {
+		first.SNI = ue.domain
+	}
+	if ue.mitm {
+		first.L7Protocol = "h3"
+	}
+	return ue.joinObserveSession(hub, session, first, direct)
+}
+
+func (state *udpObserveState) record(dst netip.AddrPort, upDelta, downDelta uint64) uint64 {
+	if state == nil {
+		return 0
+	}
+	dst = common.ConvergeAddrPort(dst)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.flows == nil || state.hub.currentFlowSession() != state.session {
+		return 0
+	}
+	now := time.Now()
+	if observed := state.flows[dst]; observed != nil {
+		observed.mu.Lock()
+		if !observed.retired {
+			observed.lastUsed = now
+			observed.upload += upDelta
+			observed.download += downDelta
+			observed.mu.Unlock()
+			return observed.id
+		}
+		observed.mu.Unlock()
+		// The hub's active limit can evict a flow while the socket stays open.
+		delete(state.flows, dst)
+	}
+
+	ue := state.endpoint
+	first := common.ConvergeAddrPort(ue.firstDst)
+	if len(state.flows) >= maxUDPDestinationsPerSource {
+		var oldestDst netip.AddrPort
+		var oldest *udpObservedFlow
+		for key, flow := range state.flows {
+			if ue.mitm && key == first {
+				continue // Live L7 exchanges retain this flow ID.
+			}
+			if oldest == nil || flow.lastUsed.Before(oldest.lastUsed) {
+				oldestDst, oldest = key, flow
+			}
+		}
+		state.hub.CloseUserspaceFlow(oldest.id, oldest.upload, oldest.download, "evicted")
+		delete(state.flows, oldestDst)
+	}
+	flow := state.template
+	if dst != first {
+		flow.Domain, flow.SNI, flow.L7Protocol = "", "", ""
+		flow.MITM = false
+		flow.Datapath, flow.Verdict = "userspace", "proxy"
+		if state.direct {
+			flow.Verdict = "direct"
+		}
+	}
+	flow.DestIP, flow.DestPort = dst.Addr().Unmap().String(), int(dst.Port())
+	if dst.Addr().Unmap().Is4() {
+		flow.IPVersion = 4
+	} else {
+		flow.IPVersion = 6
+	}
+	flow.UploadBytes, flow.DownloadBytes = upDelta, downDelta
+	observed := &udpObservedFlow{upload: upDelta, download: downDelta, lastUsed: now}
+	observed.id = state.hub.openTrackedUserspaceFlow(flow, state.session, observed)
+	if observed.id == 0 {
+		return 0
+	}
+	if dst == first && ue.dialTarget != "" {
+		state.hub.SetFlowDialTarget(observed.id, ue.dialTarget)
+	}
+	state.flows[dst] = observed
+	return observed.id
 }
 
 // udpSetup exists only while collecting the first destination's packets.
@@ -213,6 +381,15 @@ func (ue *UdpEndpoint) deliver(p *UdpEndpointPool, src netip.AddrPort, conn net.
 	if !ue.observeTarget(from, wait) {
 		return false, errReplyWouldBlock
 	}
+	var observation *udpObserveState
+	if len(payload) > 0 {
+		if wait {
+			observation = ue.observeDatagram(p, src)
+		} else if p.runtime.ObserveHub().FlowCollectionActive() {
+			// Observation can wait for the hub. Let the push receiver queue this reply.
+			return false, errReplyWouldBlock
+		}
+	}
 	if !wait {
 		err = ue.replies.trySend(payload, from)
 		if errors.Is(err, errReplyWouldBlock) {
@@ -228,8 +405,11 @@ func (ue *UdpEndpoint) deliver(p *UdpEndpointPool, src netip.AddrPort, conn net.
 		}
 		return false, nil
 	}
-	if !(ue.mitm && conn == ue.conn) && len(payload) > 0 && ue.traffic != nil {
-		ue.traffic.RecordDownload(uint64(len(payload)))
+	if len(payload) > 0 {
+		if !(ue.mitm && conn == ue.conn) && ue.traffic != nil {
+			ue.traffic.RecordDownload(uint64(len(payload)))
+		}
+		observation.record(from, 0, uint64(len(payload)))
 	}
 	return false, nil
 }
@@ -337,10 +517,22 @@ func (ue *UdpEndpoint) closeTrafficAccounting() {
 	if ue.traffic != nil {
 		ue.traffic.Close()
 	}
+	if state := ue.observe.Swap(nil); state != nil {
+		state.hub.flowsMu.Lock()
+		delete(state.hub.udpEndpoints, ue)
+		state.hub.flowsMu.Unlock()
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		for _, flow := range state.flows {
+			state.hub.CloseUserspaceFlow(flow.id, flow.upload, flow.download, "udp_timeout")
+		}
+		state.flows = nil
+	}
 }
 
 // UdpEndpointPool is a full-cone udp conn pool
 type UdpEndpointPool struct {
+	runtime              *Runtime
 	pool                 sync.Map
 	UdpEndpointKeyLocker common.KeyLocker[netip.AddrPort]
 	sources              atomic.Int64
@@ -385,7 +577,10 @@ func (p *UdpEndpointPool) deliverMITM(src, dst netip.AddrPort, ue *UdpEndpoint, 
 	if ue.writeAddr == nil || ue.writeDst != dst {
 		ue.writeDst, ue.writeAddr = dst, net.UDPAddrFromAddrPort(dst)
 	}
-	_, _ = bridge.WriteTo(data, ue.writeAddr)
+	observation := ue.observeDatagram(p, src)
+	if n, err := bridge.WriteTo(data, ue.writeAddr); err == nil && n > 0 {
+		observation.record(dst, uint64(n), 0)
+	}
 	ue.observeTarget(dst, false)
 }
 

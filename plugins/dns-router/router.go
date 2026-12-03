@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/dnswire"
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/happyeyeballs"
 	"github.com/daeuniverse/dae/pkg/proxylink"
 	policy "github.com/daeuniverse/dae/plugins/dns-router/policy"
@@ -39,6 +41,7 @@ type Router struct {
 	interfaces    plugin.InterfaceScope
 	metrics       *routerMetrics
 	upstreamNames []string
+	tlsKeyLog     func(leg string) io.Writer
 }
 
 func parseSettings(spec plugin.Spec) (policy.Config, uint16, error) {
@@ -157,7 +160,7 @@ func buildRouter(conf policy.Config, prefer uint16, services plugin.RuntimeServi
 	if services.Interfaces != nil {
 		interfaces = services.Interfaces.NewScope()
 	}
-	r := &Router{prefer: prefer, interfaces: interfaces, metrics: newRouterMetrics()}
+	r := &Router{prefer: prefer, interfaces: interfaces, metrics: newRouterMetrics(), tlsKeyLog: services.TLSKeyLog}
 	p, err := policy.New(&conf, conf.Routing.Request.Rules, conf.Routing.Response.Rules, &policy.NewOption{InterfaceManager: r.interfaces})
 	if err != nil {
 		return nil, errors.Join(err, r.Close())
@@ -188,6 +191,17 @@ func (r *Router) Close() error {
 
 func dnsPlan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 
+func (r *Router) keyLogWriter(upstream *policy.Upstream) io.Writer {
+	if r.tlsKeyLog == nil {
+		return nil
+	}
+	switch upstream.Scheme {
+	case policy.UpstreamScheme_TLS, policy.UpstreamScheme_HTTPS, policy.UpstreamScheme_H3, policy.UpstreamScheme_QUIC:
+		return outboundcommon.KeyLogWriterForHost(r.tlsKeyLog("dns_upstream"), upstream.Hostname)
+	}
+	return nil
+}
+
 func (r *Router) ResolveDNS(ctx context.Context, request *plugin.DNSExchange, servers []string) (_ *plugin.DNSResponse, err error) {
 	defer func(parent context.Context, started time.Time) {
 		r.metrics.request(parent, "resolver", false, err, started)
@@ -204,7 +218,7 @@ func (r *Router) ResolveDNS(ctx context.Context, request *plugin.DNSExchange, se
 		if err != nil {
 			return nil, err
 		}
-		return exchange(ctx, query, upstream, r.metrics, "explicit", "explicit")
+		return r.exchange(ctx, query, upstream, "explicit", "explicit")
 	})
 }
 
@@ -312,7 +326,7 @@ func (r *Router) resolve(ctx context.Context, request *plugin.DNSExchange, next 
 			var upstream *policy.Upstream
 			upstream, err = r.policy.GetUpstream(ctx, index)
 			if err == nil {
-				response, err = exchange(ctx, request, upstream, r.metrics, r.upstreamNames[int(index)], purpose)
+				response, err = r.exchange(ctx, request, upstream, r.upstreamNames[int(index)], purpose)
 			}
 		}
 		if err != nil || response == nil {
@@ -353,7 +367,7 @@ func (d requestDialer) ListenPacket(ctx context.Context, target string) (net.Pac
 	return d.request.ListenPacket(ctx, target, d.hostname)
 }
 
-func exchange(ctx context.Context, request *plugin.DNSExchange, upstream *policy.Upstream, metrics *routerMetrics, name, purpose string) (*plugin.DNSResponse, error) {
+func (r *Router) exchange(ctx context.Context, request *plugin.DNSExchange, upstream *policy.Upstream, name, purpose string) (*plugin.DNSResponse, error) {
 	query := request.UpstreamQuery()
 	protocols := upstream.Protocols()
 	// Answer cache hits without resolving a hostname upstream again: the race
@@ -383,12 +397,16 @@ func exchange(ctx context.Context, request *plugin.DNSExchange, upstream *policy
 			if err == nil {
 				response, err = prepared.Exchange(operation, func(ctx context.Context, prepared *plugin.DNSExchange) (*plugin.DNSResponse, error) {
 					started := time.Now()
+					ctx = transport.WithTLSKeyLog(ctx, r.keyLogWriter(upstream))
 					message, err := transport.Exchange(ctx, upstream, requestDialer{prepared, upstream.Hostname}, target, string(protocol), message)
-					metrics.attempt(ctx, name, upstream.TransportName(protocol), purpose, err, message != nil && message.Truncated, started)
+					r.metrics.attempt(ctx, name, upstream.TransportName(protocol), purpose, err, message != nil && message.Truncated, started)
 					if err != nil {
 						return nil, err
 					}
-					return &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(message), ReceivedAt: time.Now(), Origin: upstream.String()}, nil
+					return &plugin.DNSResponse{
+						DNSPacket: plugin.DNSMessage(message), ReceivedAt: time.Now(), Origin: upstream.String(),
+						Protocol: prepared.UpstreamProtocol, Outbound: prepared.Outbound,
+					}, nil
 				})
 			}
 			cancel()

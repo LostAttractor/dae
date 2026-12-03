@@ -59,6 +59,19 @@ func TestStringBridge(t *testing.T) {
 	}
 }
 
+func TestCycleCollectionBeforeLargeAllocation(t *testing.T) {
+	vm := testVM(t, 16<<20)
+	if err := vm.Eval(`
+		for (let i = 0; i < 32; ++i) {
+			const cycle = {buffer: new ArrayBuffer(64 << 10)};
+			cycle.self = cycle;
+		}
+		new ArrayBuffer(15 << 20);
+	`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInputJSON(t *testing.T) {
 	vm := testVM(t, 1<<20)
 	if err := vm.SetInputJSON([]byte(`{"body":"你好\u0000🚀", "__proto__":{"inherited":true}}`)); err != nil {

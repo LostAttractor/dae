@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/daeuniverse/dae/api"
 )
@@ -30,6 +31,7 @@ const (
 )
 
 type caller struct {
+	expires  time.Time
 	role     accessRole
 	self     bool
 	mode     string
@@ -90,7 +92,7 @@ func (s *Handler) authorize(w http.ResponseWriter, r *http.Request, policy acces
 	} else if len(cookies) != 0 {
 		var ok bool
 		if len(cookies) == 1 {
-			who.role, ok = s.sessionRole(cookies[0].Value, r.Host)
+			who.role, who.expires, ok = s.sessionRole(cookies[0].Value, r.Host)
 		}
 		if !ok {
 			w.Header().Set("X-Dae-Session-Invalid", "1")

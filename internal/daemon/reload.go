@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/common/stats"
@@ -77,7 +78,7 @@ func (a *application) publishAPI() {
 	a.managementAPI.Configure(daemonAPIHandler(handler, a.conf.API.Web, targets...), a.certificates.Authority(), filepath.Join(common.CacheDirectory(), "api-tls"))
 }
 
-func (a *application) accept(conf *config.Config, inputs *controlInputs, server netip.AddrPort, routingChanged bool) {
+func (a *application) accept(conf *config.Config, inputs *controlInputs, server netip.AddrPort, routingChanged bool, observe *control.PreparedMoon) {
 	a.datapath.RefreshTCPIdleTimeouts()
 	if routingChanged || a.conf.Global.DNSResolver != conf.Global.DNSResolver {
 		a.resolver.Configure(server, a.plane.DNSResolverDialer())
@@ -89,6 +90,8 @@ func (a *application) accept(conf *config.Config, inputs *controlInputs, server 
 		a.plane.SetRouteLogNames(conf.Global.LogLANHostnames, conf.Global.LogTrimDomainSuffixes)
 	}
 	a.plane.SetPluginConfiguration(conf.Plugins, slices.Sorted(maps.Keys(a.definitions)))
+	observe.Commit()
+	a.plane.RefreshRouterOrigin()
 	a.conf, a.inputs = conf, inputs
 	pruneSubscriptions(conf, filepath.Dir(a.options.ConfigFile))
 	stats.DefaultStore.RecordReload()
@@ -151,9 +154,17 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 		}
 	}
 	previous := a.plane.MITMHost()
+	effective := next
+	preserveInspect := previous != nil && next.MITM.Enabled && a.conf.MITM.Enabled &&
+		next.Observability.Enabled && a.conf.Observability.Enabled && reflect.DeepEqual(a.conf.MITM.Inspect, next.MITM.Inspect)
+	if preserveInspect {
+		active := a.plane.RuntimeInspectConfig()
+		effective = new(*next)
+		effective.MITM.Inspect = active
+	}
 	var prepared control.PreparedMITM
 	load := func(client *http.Client) (control.PreparedMITM, error) {
-		return loadMITM(loadCtx, next, certificates.Authority(), client, a.workerClient, plugins, previous, a.geoDirs, a.datapath, &a.pluginMetrics, a.geoIP)
+		return loadMITM(loadCtx, effective, certificates.Authority(), client, a.workerClient, plugins, previous, a.geoDirs, a.datapath, &a.pluginMetrics, a.geoIP)
 	}
 	takePrepared := func(*http.Client) (control.PreparedMITM, error) {
 		host := prepared
@@ -187,11 +198,6 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 	}
 	routingUnchanged := !suspend && !abort && sameControlConfig(a.conf, next) && a.inputs.equal(inputs)
 	if routingUnchanged {
-		if err := a.refreshAPIRouting(ctx); err != nil {
-			return "", fmt.Errorf("refresh API routing: %w", err)
-		}
-	}
-	if routingUnchanged {
 		client, closeClient := a.plane.NewPreparationClient()
 		prepared, err = load(client)
 		closeClient()
@@ -201,7 +207,7 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if result, err := a.replaceServices(ctx, next, inputs, server, certificates, &prepared, pauseAPI); result != "" || err != nil {
+		if result, err := a.replaceServices(ctx, next, inputs, server, certificates, &prepared, pauseAPI, preserveInspect); result != "" || err != nil {
 			if err == nil {
 				refresh.Commit()
 			}
@@ -222,6 +228,16 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 	if !paused {
 		pauseAPI()
 	}
+	if preserveInspect {
+		if err := candidate.plane.SetPreparedMITMInspect(a.plane.RuntimeInspectConfig()); err != nil {
+			return "", errors.Join(err, candidate.discard())
+		}
+	}
+	observe, err := a.prepareObservability(next)
+	if err != nil {
+		return "", errors.Join(err, candidate.discard())
+	}
+	defer observe.Discard()
 	if err := a.publishPlane(candidate, abort); err != nil {
 		return "", err
 	}
@@ -229,7 +245,7 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 	if !suspend {
 		_ = a.geoIP.Reload(a.geoDirs)
 	}
-	a.accept(next, inputs, server, true)
+	a.accept(next, inputs, server, true, observe)
 	if !suspend {
 		refresh.Commit()
 	}
@@ -240,18 +256,39 @@ func (a *application) apply(ctx context.Context, next *config.Config, suspend, a
 	return "Updated routing and affected services", nil
 }
 
+func (a *application) prepareObservability(next *config.Config) (*control.PreparedMoon, error) {
+	return a.datapath.PrepareMoon(a.conf.Observability, next.Observability, assets.NewLocationFinder(a.geoDirs))
+}
+
 // replaceServices returns an empty result when changed plugin capture rules
 // require a new control plane. Otherwise it commits the in-place service update.
-func (a *application) replaceServices(ctx context.Context, next *config.Config, inputs *controlInputs, server netip.AddrPort, certificates *certificates, prepared *control.PreparedMITM, pauseAPI func()) (string, error) {
+func (a *application) replaceServices(ctx context.Context, next *config.Config, inputs *controlInputs, server netip.AddrPort, certificates *certificates, prepared *control.PreparedMITM, pauseAPI func(), preserveInspect bool) (string, error) {
 	if !a.plane.CanReplaceMITM(*prepared) {
 		return "", nil
 	}
 	if err := prepared.Build(ctx); err != nil {
 		return "", err
 	}
-	unchanged := a.plane.MITMHost().SameRuntime(prepared.Host)
-	if !unchanged || a.certificates != certificates || !reflect.DeepEqual(a.conf.API, next.API) {
+	previous := a.plane.MITMHost()
+	unchanged := previous.SameRuntime(prepared.Host)
+	moonChanged := a.conf.Observability.Enabled != next.Observability.Enabled
+	inspect := next.EffectiveMITMInspect()
+	syncInspect := next.MITM.Enabled && (moonChanged || !unchanged || !reflect.DeepEqual(a.conf.EffectiveMITMInspect(), inspect))
+	if !unchanged || moonChanged || syncInspect || a.certificates != certificates || !reflect.DeepEqual(a.conf.API, next.API) ||
+		!reflect.DeepEqual(a.conf.Observability.Keylog, next.Observability.Keylog) {
 		pauseAPI()
+	}
+	observe, err := a.prepareObservability(next)
+	if err != nil {
+		return "", err
+	}
+	defer observe.Discard()
+	if err := a.refreshAPIRouting(ctx); err != nil {
+		return "", fmt.Errorf("refresh API routing: %w", err)
+	}
+	if !unchanged && preserveInspect && prepared.Host != nil {
+		inspect = a.plane.RuntimeInspectConfig()
+		prepared.Host.SetInspect(previous.Inspect())
 	}
 	if !unchanged {
 		if err := a.plane.ReplaceMITM(*prepared, next.Plugins); err != nil {
@@ -262,13 +299,20 @@ func (a *application) replaceServices(ctx context.Context, next *config.Config, 
 		}
 		*prepared = control.PreparedMITM{} // The plane now owns this host.
 	}
+	// An Inspect write admitted before the drain can change the old host and map
+	// even when the two hosts compared equal.
+	if syncInspect {
+		if err := a.plane.SyncMITMInspect(inspect); err != nil {
+			return "", &activationError{err}
+		}
+	}
 	result := "Updated runtime services"
 	if unchanged && a.certificates == certificates && reflect.DeepEqual(a.conf, next) {
 		result = "No changes"
 	}
 	a.setCertificates(certificates)
 	_ = a.geoIP.Reload(a.geoDirs)
-	a.accept(next, inputs, server, false)
+	a.accept(next, inputs, server, false, observe)
 	if unchanged {
 		prepared.Host.CommitResources()
 	}

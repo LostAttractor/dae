@@ -82,6 +82,10 @@ func (g *DomainRegistry) Close() error {
 	// must not drain activity destined for its successor.
 	reconsider := g.applyActivity()
 	g.syncProjection(g.gc(g.evaluatedAt), reconsider, g.evaluatedAt)
+	if g.inspect != nil && g.inspect.kernel != nil {
+		_ = g.inspect.kernel.Close()
+	}
+	g.inspect = nil
 	g.mu.Unlock()
 	defer close(g.closeDone)
 	g.stopWorker()

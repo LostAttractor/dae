@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/daeuniverse/dae/internal/routingabi"
 	"golang.org/x/sys/unix"
 )
 
@@ -217,6 +218,9 @@ func TestDeviceRouteEpochs(t *testing.T) {
 			t.Fatal(err)
 		}
 		run(ack, redirect) // removing the exemption restores epoch enforcement
+		if err := obj.ObserveFlags.Set(uint32(routingabi.OBSERVE_FLOW_EVENTS)); err != nil {
+			t.Fatal(err)
+		}
 		binary.BigEndian.PutUint32(syn[transportOffset+4:transportOffset+8], 1)
 		run(syn, next)
 		run(ack, next)
@@ -224,8 +228,18 @@ func TestDeviceRouteEpochs(t *testing.T) {
 		if err := obj.TcpFlowMap.Lookup(key, &saved); err != nil || saved.RouteEpoch != 1 || saved.Fallback != 0 {
 			t.Fatalf("new direct flow %+v: %v", saved, err)
 		}
+		if saved.FlowId == 0 || saved.StartNs == 0 || saved.UploadBytes == 0 {
+			t.Fatalf("direct flow did not start accounting: %+v", saved)
+		}
+		observed := saved
 		epoch(2, 0)
 		run(ack, redirect)
+		if err := obj.TcpFlowMap.Lookup(key, &saved); err != nil || saved.StartNs != observed.StartNs|(uint64(1)<<63) || saved.UploadBytes != observed.UploadBytes {
+			t.Fatalf("revoked flow must retire observation and preserve admission: %+v, %v", saved, err)
+		}
+		if err := obj.ObserveFlags.Set(uint32(0)); err != nil {
+			t.Fatal(err)
+		}
 		route(2)
 		binary.BigEndian.PutUint32(syn[transportOffset+4:transportOffset+8], 2)
 		run(syn, redirect)

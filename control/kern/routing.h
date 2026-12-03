@@ -23,7 +23,7 @@ __noinline int route_api_ingress(const struct route_params *params, __u32 index)
 {
 	if (!params || params->wan_egress)
 		return MATCH_MISS;
-	return api_ingress_matches(index, params->ifindex) ? MATCH_HIT : MATCH_MISS;
+	return api_ingress_matches_inline(index, params->ifindex) ? MATCH_HIT : MATCH_MISS;
 }
 
 __noinline int route_http_client(const struct route_params *params, struct route_state *state)
@@ -34,6 +34,45 @@ __noinline int route_http_client(const struct route_params *params, struct route
 		state->http_client_admission = http_client_allowed(params) ?
 			HTTP_CLIENT_ALLOWED : HTTP_CLIENT_DENIED;
 	return state->http_client_admission == HTTP_CLIENT_ALLOWED ? MATCH_HIT : MATCH_MISS;
+}
+
+__noinline int route_http_inspect_gate(const struct route_params *params)
+{
+	if (!params)
+		return -EFAULT;
+	if (!(params->l4proto_type & (L4ProtoType_TCP | L4ProtoType_UDP)))
+		return MATCH_MISS;
+	/* HTTP/3 runs exclusively over QUIC; keep non-QUIC UDP in the eBPF fast path. */
+	if ((params->l4proto_type & L4ProtoType_UDP) && !params->is_quic)
+		return MATCH_MISS;
+	__u32 zero = 0;
+	struct inspect_targets *targets = bpf_map_lookup_elem(&inspect_targets_map, &zero);
+
+	if (!targets)
+		return MATCH_MISS;
+	struct inspect_key key = { .config = 1 };
+	const struct inspect_config *cfg = bpf_map_lookup_elem(targets, &key);
+
+	if (!cfg)
+		return MATCH_MISS;
+	__u16 dport = bpf_ntohs(params->dport);
+	__u32 port_mask = 0;
+
+	for (__u32 i = 0; i < INSPECT_MAX_PORTS; i++) {
+		if (!cfg->ports[i])
+			break;
+		if (cfg->ports[i] == dport) {
+			port_mask = 1U << i;
+			break;
+		}
+	}
+	if (!port_mask)
+		return MATCH_MISS;
+	key.config = 0;
+	__builtin_memcpy(key.address, params->daddr, sizeof(key.address));
+	const struct inspect_config *target = bpf_map_lookup_elem(targets, &key);
+
+	return ((target ? target->mask : cfg->mask) & port_mask) ? MATCH_HIT : MATCH_MISS;
 }
 
 /* Keep lookup keys in a separate frame so the inline rule walker leaves
@@ -97,6 +136,8 @@ static __always_inline int route_predicate(struct route_ctx *ctx,
 		return route_api_ingress(ctx->params, match_set->index);
 	case MatchType_HTTPClient:
 		return route_http_client(ctx->params, ctx->state);
+	case MatchType_HTTPInspect:
+		return route_http_inspect_gate(ctx->params);
 	case MatchType_Mac:
 	case MatchType_IpSet:
 	case MatchType_SourceIpSet:
@@ -202,7 +243,8 @@ static __always_inline __s64 route_result_encode(__u8 outbound, __u32 mark, bool
  */
 __noinline enum route_step_result route_apply(struct route_state *state,
 					      const struct route_params *params,
-					      __u32 action_word, __u32 mark)
+					      __u32 action_word, __u32 mark,
+					      __u32 rule_id)
 {
 	if (!state || !params)
 		return ROUTE_STOP;
@@ -257,6 +299,7 @@ __noinline enum route_step_result route_apply(struct route_state *state,
 
 	if (!must && params->isdns && !(flags & MATCH_FLAG_BYPASS))
 		state->capture_flags |= CAPTURE_DNS;
+	state->matched_rule = (__u16)rule_id;
 	state->result = route_result_encode(outbound, mark, must);
 	return ROUTE_STOP;
 
@@ -298,6 +341,8 @@ static __always_inline enum route_step_result route_step(struct route_ctx *ctx)
 
 	if (unlikely(!match))
 		return ROUTE_STOP;
+	if (state->rule_start == ROUTE_RULE_NONE)
+		state->rule_start = (__u16)k;
 
 	int predicate_result = MATCH_HIT;
 
@@ -347,10 +392,12 @@ static __always_inline enum route_step_result route_step(struct route_ctx *ctx)
 	__u32 action_word = match->action | ((__u32)match->flags << ROUTE_ACTION_FLAGS_SHIFT) |
 			    ((__u32)match->outbound << ROUTE_ACTION_OUTBOUND_SHIFT);
 
-	if (route_apply(state, ctx->params, action_word, match->mark) == ROUTE_STOP)
+	if (route_apply(state, ctx->params, action_word, match->mark,
+			state->rule_start) == ROUTE_STOP)
 		return ROUTE_STOP;
 finish_rule:
 	state->rule_uncertain = false;
+	state->rule_start = ROUTE_RULE_NONE;
 advance:
 	/* The compiler checks rule structure; the kernel checks jump bounds. */
 	if (unlikely(!distance || distance > length - position))
@@ -391,6 +438,8 @@ __noinline __s64 route(struct route_params *params, struct route_state *state)
 		return -EFAULT;
 	__builtin_memset(state, 0, sizeof(*state));
 	state->result = -EFAULT;
+	state->matched_rule = ROUTE_RULE_NONE;
+	state->rule_start = ROUTE_RULE_NONE;
 	int ret = route_rules(params, state);
 
 	if (ret < 0)

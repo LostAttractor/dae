@@ -83,11 +83,19 @@ type tcpRelayProgress struct {
 	firstUpload atomic.Int64 // tick of the first payload sent upstream
 	answered    atomic.Bool
 
-	mu         sync.Mutex
-	directions [2]tcpProgressDirection // native only: upload, download
-	activity   func()                  // native only; buffered copies report through the sniffer
-	stopped    bool
-	reported   bool
+	uploadBytes    atomic.Uint64
+	downloadBytes  atomic.Uint64
+	observeHub     *ObserveHub
+	observeSession *time.Time
+	observeFlowID  uint64
+
+	mu               sync.Mutex
+	directions       [2]tcpProgressDirection // native only: upload, download
+	activity         func()                  // native only; buffered copies report through the sniffer
+	lastObservedUp   uint64
+	lastObservedDown uint64
+	stopped          bool
+	reported         bool
 }
 
 func newTCPRelayProgress(traffic *stats.Connection) *tcpRelayProgress {
@@ -108,11 +116,13 @@ func (p *tcpRelayProgress) touch(now time.Time) {
 // Established writes are sampled. Once either side reaches EOF, time the remaining writes exactly.
 func (p *tcpRelayProgress) record(index int, n uint64) {
 	if index == 0 {
+		p.uploadBytes.Add(n)
 		p.traffic.RecordUpload(n)
 		if p.unanswered != nil && p.firstUpload.Load() == 0 {
 			p.firstUpload.CompareAndSwap(0, tcpProgressTick(time.Now()))
 		}
 	} else {
+		p.downloadBytes.Add(n)
 		p.traffic.RecordDownload(n)
 		if p.unanswered != nil && !p.answered.Load() {
 			p.answered.Store(true)
@@ -154,6 +164,8 @@ func (p *tcpRelayProgress) publishLocked(now time.Time, changed bool, err error)
 			p.activity()
 		}
 	}
+	p.uploadBytes.Store(p.directions[0].total)
+	p.downloadBytes.Store(p.directions[1].total)
 	_ = p.traffic.UpdateCounters(api.TrafficCounters{
 		UploadBytes: p.directions[0].total, DownloadBytes: p.directions[1].total,
 	}, err)
@@ -283,10 +295,27 @@ func (m *tcpRelayMonitor) sample() {
 	m.mu.Unlock()
 	for _, p := range connections {
 		now := time.Now()
+		var (
+			obsUp, obsDown uint64
+			needObserve    bool
+		)
 		p.mu.Lock()
 		idle := p.idleLocked(now, timeouts)
 		unanswered := p.unansweredLocked(now)
+		if !p.stopped && p.observeFlowID != 0 && p.observeHub.currentFlowSession() == p.observeSession {
+			up := p.uploadBytes.Load()
+			down := p.downloadBytes.Load()
+			if up > p.lastObservedUp || down > p.lastObservedDown {
+				p.lastObservedUp = up
+				p.lastObservedDown = down
+				obsUp, obsDown = up, down
+				needObserve = true
+			}
+		}
 		p.mu.Unlock()
+		if needObserve {
+			p.observeHub.UpdateUserspaceFlow(p.observeFlowID, obsUp, obsDown, nil)
+		}
 		if unanswered {
 			p.unanswered()
 		}

@@ -64,16 +64,95 @@ func loginCookie(t *testing.T, h http.Handler, key string) *http.Cookie {
 	return cookie
 }
 
+func TestObserveCacheScopeFollowsAdminLogin(t *testing.T) {
+	h := NewHandler(Options{UserKey: "user-secret", AdminKey: "admin-secret", MoonEnabled: true, Observe: &stubObserveStore{}})
+	scope := func(cookie *http.Cookie) string {
+		t.Helper()
+		w := sessionRequest(t, h, http.MethodGet, "/api/session", "", map[string]string{"Cookie": cookie.String(), "Sec-Fetch-Site": "same-origin"})
+		var ctx api.SessionContext
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ctx) != nil {
+			t.Fatalf("session context: %d", w.Code)
+		}
+		return ctx.ObserveCacheScope
+	}
+	a, b := loginCookie(t, h, "admin-secret"), loginCookie(t, h, "admin-secret")
+	if first := scope(a); first == "" || first == a.Value || scope(a) != first || scope(b) == first {
+		t.Fatal("cache scope must be opaque and unique to one login")
+	}
+	if scope(loginCookie(t, h, "user-secret")) != "" {
+		t.Fatal("user session received an observation cache scope")
+	}
+}
+
+func TestSessionFeaturesFollowAccessAndEnabledRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		moon   bool
+		store  ObserveStore
+		status int
+	}{
+		{name: "disabled", status: http.StatusNotFound},
+		{name: "enabled", moon: true, store: &stubObserveStore{}, status: http.StatusOK},
+		{name: "unavailable", moon: true, status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{UserKey: "user-secret", AdminKey: "admin-secret", MoonEnabled: tc.moon, Observe: tc.store}
+			h := NewHandler(opts)
+			for _, auth := range []struct {
+				mode  string
+				key   string
+				admin bool
+			}{
+				{mode: "user_key", key: opts.UserKey},
+				{mode: "admin_key", key: opts.AdminKey, admin: true},
+			} {
+				w := sessionRequest(t, h, http.MethodGet, "/api/session", "", map[string]string{"Authorization": "Bearer " + auth.key})
+				var session api.SessionContext
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &session) != nil {
+					t.Fatalf("session status = %d: %s", w.Code, w.Body.String())
+				}
+				want := api.SessionContext{
+					AuthMode: auth.mode, AdminEnabled: auth.admin,
+					Features: api.SessionFeatures{Moon: auth.admin && tc.moon && tc.store != nil},
+				}
+				if want.Features.Moon {
+					if session.ObserveCacheScope == "" || session.ObserveCacheScope == auth.key {
+						t.Fatal("missing opaque administrator scope")
+					}
+					want.ObserveCacheScope = session.ObserveCacheScope
+				}
+				if session != want {
+					t.Fatalf("session = %+v, want %+v", session, want)
+				}
+			}
+			for _, route := range []struct {
+				method, path, body string
+				status             int
+			}{
+				{http.MethodGet, "/api/moon/capabilities", "", tc.status},
+				{http.MethodPost, "/api/moon/stream", `{}`, tc.status},
+				{http.MethodGet, "/api/pancake/capture", "", http.StatusNotFound},
+			} {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, observeHTTPSRequest(route.method, route.path, route.body, opts.AdminKey))
+				if w.Code != route.status {
+					t.Fatalf("%s %s = %d, want %d: %s", route.method, route.path, w.Code, route.status, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestScopedSessionsAndRotation(t *testing.T) {
 	options := Options{UserKey: "user-secret", AdminKey: "admin-secret", Selectors: &sessionSelectors{}}
 	for _, key := range []string{options.UserKey, options.AdminKey} {
 		cookie := loginCookie(t, NewHandler(options), key)
-		role, ok := NewHandler(options).sessionRole(cookie.Value, "192.0.2.1:9080")
+		role, _, ok := NewHandler(options).sessionRole(cookie.Value, "192.0.2.1:9080")
 		if !ok || (role == roleAdmin) != (key == options.AdminKey) {
 			t.Fatal("session role lost")
 		}
 		for _, host := range []string{"192.0.2.2:9080", "192.0.2.1:9081"} {
-			if _, ok := NewHandler(options).sessionRole(cookie.Value, host); ok {
+			if _, _, ok := NewHandler(options).sessionRole(cookie.Value, host); ok {
 				t.Fatal("session transferred between API origins")
 			}
 		}
@@ -83,7 +162,7 @@ func TestScopedSessionsAndRotation(t *testing.T) {
 		} else {
 			updated.UserKey = "rotated"
 		}
-		if _, ok := NewHandler(updated).sessionRole(cookie.Value, "192.0.2.1:9080"); ok {
+		if _, _, ok := NewHandler(updated).sessionRole(cookie.Value, "192.0.2.1:9080"); ok {
 			t.Fatal("rotation retained old session")
 		}
 		updated = options
@@ -92,7 +171,7 @@ func TestScopedSessionsAndRotation(t *testing.T) {
 		} else {
 			updated.AdminKey = "rotated"
 		}
-		if _, ok := NewHandler(updated).sessionRole(cookie.Value, "192.0.2.1:9080"); !ok {
+		if _, _, ok := NewHandler(updated).sessionRole(cookie.Value, "192.0.2.1:9080"); !ok {
 			t.Fatal("unrelated role rotation invalidated session")
 		}
 		w := sessionRequest(t, NewHandler(options), "DELETE", "/api/selectors/proxy", "", map[string]string{"Cookie": cookie.Name + "=" + cookie.Value, "Sec-Fetch-Site": "same-origin", "X-Dae-API": "1"})
@@ -178,7 +257,7 @@ func TestSessionRejectsExpiredAndTamperedCookies(t *testing.T) {
 		if expires > time.Now().Unix() {
 			token += "tampered"
 		}
-		if _, ok := h.sessionRole(token, "192.0.2.1:9080"); ok {
+		if _, _, ok := h.sessionRole(token, "192.0.2.1:9080"); ok {
 			t.Fatal("accepted expired or tampered cookie")
 		}
 	}

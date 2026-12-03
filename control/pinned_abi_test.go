@@ -22,7 +22,7 @@ func TestPinnedMapABI(t *testing.T) {
 		kind              ebpf.MapType
 		key, value, flags uint32
 	}{
-		"tcp_flow_map":           {ebpf.LRUHash, 40, 32, 0},
+		"tcp_flow_map":           {ebpf.LRUHash, 40, 64, 0},
 		"tcp_handshake_gate_map": {ebpf.Array, 4, 8, 0},
 		"daemon_identity_map":    {ebpf.Array, 4, 8, 0},
 		"fallback_sequence_map":  {ebpf.Array, 4, 8, 0},
@@ -59,7 +59,12 @@ func TestPinnedMapABI(t *testing.T) {
 		fields []field
 	}{
 		"tcp_flow_map/key":       {spec.Maps["tcp_flow_map"].Key, 40, []field{{"sip", 0, 16}, {"dip", 16, 16}, {"sport", 32, 2}, {"dport", 34, 2}, {"l4proto", 36, 1}}},
-		"tcp_flow_map/value":     {spec.Maps["tcp_flow_map"].Value, 32, []field{{"route_epoch", 0, 8}, {"mark", 8, 4}, {"fallback", 12, 4}, {"syn_seq", 16, 4}, {"explicit_direct", 20, 4}, {"traffic_origin", 24, 1}, {"padding", 25, 7}}},
+		"tcp_flow_map/value": {spec.Maps["tcp_flow_map"].Value, 64, []field{
+			{"route_epoch", 0, 8}, {"mark", 8, 4}, {"fallback", 12, 4}, {"syn_seq", 16, 4},
+			{"explicit_direct", 20, 4}, {"traffic_origin", 24, 1}, {"flags", 25, 1},
+			{"rule_id", 26, 2}, {"sni_pending", 28, 4}, {"flow_id", 32, 8}, {"start_ns", 40, 8},
+			{"upload_bytes", 48, 8}, {"download_bytes", 56, 8},
+		}},
 		"socket_owner_map/value": {spec.Maps["socket_owner_map"].Value, 20, []field{{"pid", 0, 4}, {"pname", 4, 16}}},
 	} {
 		t.Run(name, func(t *testing.T) {

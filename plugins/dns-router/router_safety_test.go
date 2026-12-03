@@ -76,9 +76,12 @@ func TestTCPFallbackReservesCallerBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = exchangeForTest(ctx, q, upstream)
+	response, err := exchangeForTest(ctx, q, upstream)
 	if err != nil || !tcp.Load() {
 		t.Fatalf("TCP fallback not reached: %v %v", tcp.Load(), err)
+	}
+	if response.Protocol != "tcp" {
+		t.Fatalf("fallback attributed to %q, want the successful TCP attempt", response.Protocol)
 	}
 }
 

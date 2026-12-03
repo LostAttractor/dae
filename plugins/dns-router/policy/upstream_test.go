@@ -13,8 +13,28 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/miekg/dns"
 )
+
+func TestUpstreamDiagnosticsOmitHTTPParameters(t *testing.T) {
+	const endpoint = "h3://resolver.example:443/opaque-path?token=opaque-query"
+	raw, err := url.Parse(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := NewUpstream(t.Context(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := upstream.String(); got != "h3://resolver.example:443" {
+		t.Errorf("diagnostic address = %q", got)
+	}
+	target := upstream.Target(netip.MustParseAddr("192.0.2.53"), consts.L4ProtoStr_UDP)
+	if target.Endpoint != endpoint {
+		t.Errorf("endpoint = %q, want %q", target.Endpoint, endpoint)
+	}
+}
 
 func TestUpstreamResolverHonorsCancellation(t *testing.T) {
 	raw, _ := url.Parse("https://dns.example/dns-query")

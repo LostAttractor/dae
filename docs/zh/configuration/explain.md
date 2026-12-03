@@ -1,6 +1,6 @@
 # 规则解释与设备管理
 
-`dae explain`、`dae-client explain` 和 Web 的 **Explain Decisions** 基于当前配置与运行时证据，对一条假设的新连接做只读推演。它们不会连接目标、执行脚本、刷新路由缓存、触发节点探测或改动设置。检查连接时可以用 DNS 查询补全未提供的目标 IP。已建立的连接和 UDP 源关联可能仍保留先前的路由决定。
+`dae explain`、`dae-client explain` 和 Web 的 **Explain Decisions** 基于当前配置与运行时证据，对一条假设的新连接做只读推演。它们不会连接目标、执行脚本、刷新路由缓存、触发节点探测或改动设置。检查连接时可以用 DNS 查询补全未提供的目标 IP。已建立的连接和 UDP 源关联可能仍保留先前的路由决定。如需对已捕获的实时流重放当前规则并对比其原始命中规则及配置漂移状态，请使用 `dae observe explain <flow-id>` 或 `POST /api/moon/flows/{id}/explain`（详见[运行时观测](observability.md#命令行参考)）。
 
 **权限要求**：所有规则解释和路由影响预览都需要管理员权限——包括 `--self` 和 `/api/device/...` 诊断接口。TCP 使用 HTTPS 配合 `api.admin_key`；Unix socket 使用文件系统权限。普通/匿名 LAN 访问只具备普通用户权限（读取全局状态和指标，以及已识别设备的自身状态、上下文与设置）。
 

@@ -57,6 +57,9 @@ func (core *controlPlaneCore) buildOutbounds(ctx context.Context, nodes []outbou
 		log.Warn("TLS certificate verification disabled for outbound connections")
 	}
 	option := dialer.NewGlobalOption(global)
+	if core.outboundResources != nil {
+		option.KeyLog = core.outboundResources.KeyLog
+	}
 
 	_direct := direct.NewDirectDialer(direct.Option{Mptcp: option.Mptcp, Mark: int(option.SoMarkFromDae)})
 	direct := dialer.NewDialer(netproxy.NewRuntime(netproxy.Layer{Data: _direct}), option, &dialer.Property{Name: "direct"}, false, "")

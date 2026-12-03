@@ -145,7 +145,7 @@ func mitmClientDialContext(c *ControlPlane) mitm.DialContext {
 			return c.httpRouteCandidates(ctx, network, target, netip.AddrPort{}, process)
 		}, func(ctx context.Context, option *DialOption) (net.Conn, error) {
 			conn, err := dialHTTPUpstream(ctx, option)
-			logHTTPDial(netip.AddrPort{}, target.host, option, err)
+			logHTTPDial(ctx, netip.AddrPort{}, target.host, option, err)
 			return conn, err
 		}, func(conn net.Conn) { _ = conn.Close() })
 	}

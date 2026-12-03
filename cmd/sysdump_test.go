@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -52,6 +53,16 @@ func TestArchiveDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("archive permissions = %o, want 600", mode)
+	}
+	if err := archiveDirectory(source, destination); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("archive overwrite: %v, want file exists", err)
+	}
 	gzipReader, err := gzip.NewReader(file)
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +87,33 @@ func TestArchiveDirectory(t *testing.T) {
 	}
 	if string(got) != string(content) {
 		t.Fatalf("archive content = %q, want %q", got, content)
+	}
+}
+
+func TestSysctlSkipsNetworkKeys(t *testing.T) {
+	root, output := t.TempDir(), t.TempDir()
+	for _, name := range []string{"core/netdev_rss_key", "ipv4/tcp_fastopen_key", "ipv6/conf/eth0/stable_secret"} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// A dangling symlink makes any attempt to read the key fail.
+		if err := os.Symlink("missing", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "ipv4", "tcp_fastopen"), []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := dumpSysctl(root, output); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(output, "sysctl.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(strings.Fields(string(data)), " "); got != "ipv4/tcp_fastopen = 1" {
+		t.Fatalf("unexpected sysctl output %q", got)
 	}
 }
 

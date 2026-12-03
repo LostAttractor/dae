@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
@@ -25,6 +26,7 @@ type ExtraOption struct {
 	BandwidthMaxTx      string
 	BandwidthMaxRx      string
 	UDPHopInterval      time.Duration
+	KeyLogWriter        io.Writer
 }
 
 type Property struct {

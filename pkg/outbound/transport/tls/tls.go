@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	utls "github.com/refraction-networking/utls"
@@ -21,7 +22,7 @@ type Tls struct {
 	passthroughUdp  bool
 	fragment        *FragmentConfig
 
-	tlsConfig  *tls.Config
+	tlsConfig  func() *tls.Config
 	utlsConfig *utls.Config
 }
 
@@ -50,16 +51,18 @@ func (s *TLSConfig) Build(option *dialer.ExtraOption, upstream dialer.Upstream) 
 		}
 		s.Sni = host
 	}
-	t.tlsConfig = &tls.Config{
+	config := &tls.Config{
 		ServerName:         s.Sni,
 		InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
 		ClientSessionCache: tls.NewLRUClientSessionCache(8),
+		KeyLogWriter:       outboundcommon.KeyLogWriterForHost(option.KeyLogWriter, s.Sni),
 	}
 	if len(s.Alpn) > 0 {
-		t.tlsConfig.NextProtos = strings.Split(s.Alpn, ",")
+		config.NextProtos = strings.Split(s.Alpn, ",")
 	}
+	t.tlsConfig = outboundcommon.HandshakeTLSConfig(config)
 	if t.tlsImplentation == "utls" {
-		t.utlsConfig = uTLSConfigFromTLSConfig(t.tlsConfig)
+		t.utlsConfig = uTLSConfigFromTLSConfig(config)
 		t.utlsConfig.ClientSessionCache = utls.NewLRUClientSessionCache(8)
 	}
 
@@ -100,7 +103,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 
 		switch s.tlsImplentation {
 		case "tls":
-			tlsConn = &leasedTLSConn{Conn: tls.Client(rc, s.tlsConfig), lease: netproxy.DependencyOf(rc)}
+			tlsConn = &leasedTLSConn{Conn: tls.Client(rc, s.tlsConfig()), lease: netproxy.DependencyOf(rc)}
 
 		case "utls":
 			clientHelloID, err := nameToUtlsClientHelloID(s.utlsImitate)
@@ -110,7 +113,9 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 
 			// uTLS extensions modify their config while applying the fingerprint.
 			// Clone per handshake, retaining the node's shared session cache.
-			tlsConn = &leasedUTLSConn{UConn: utls.UClient(rc, s.utlsConfig.Clone(), *clientHelloID), lease: netproxy.DependencyOf(rc)}
+			config := s.utlsConfig.Clone()
+			config.KeyLogWriter = outboundcommon.HandshakeKeyLogWriter(config.KeyLogWriter)
+			tlsConn = &leasedUTLSConn{UConn: utls.UClient(rc, config, *clientHelloID), lease: netproxy.DependencyOf(rc)}
 
 		default:
 			return nil, fmt.Errorf("unknown tls implementation: %v", s.tlsImplentation)

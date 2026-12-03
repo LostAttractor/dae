@@ -149,10 +149,12 @@ func (g *DomainRegistry) syncProjection(changed map[netip.Addr]struct{}, reconsi
 		return
 	}
 	for ip := range changed {
+		g.syncInspectIP(ip)
 		if s := g.byIP[ip]; s != nil {
 			s.rebuild()
 		}
 	}
+	g.fillInspectSlots()
 	k := &g.kernel
 	if !reconsider && len(k.desired)+len(changed) <= k.max {
 		// Every possible new candidate fits. An incompletely filled projection

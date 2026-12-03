@@ -7,21 +7,89 @@ package geoip
 
 import "github.com/daeuniverse/dae/common/assets"
 
-// GeoInfo contains resolved country and ASN metadata for an IP address.
+// GeoInfo contains resolved country and ASN metadata and optional location details.
 type GeoInfo struct {
+	CountryCode   string
+	ASOrg         string
+	ASN           uint32
+	CountryName   string
+	ContinentCode string
+	City          string
+	Latitude      float64
+	Longitude     float64
+	HasCoords     bool
+}
+
+// Empty reports whether neither attribution nor location was found.
+func (g GeoInfo) Empty() bool {
+	return g.CountryCode == "" && g.ASN == 0 && g.ASOrg == "" && g.City == "" && !g.HasCoords
+}
+
+// Found reports whether attribution or a location was found.
+func (g GeoInfo) Found() bool {
+	return !g.Empty()
+}
+
+// DBStatus identifies an active IP database.
+type DBStatus struct {
+	Loaded       bool
+	DatabaseType string
+	BuildEpoch   uint
+}
+
+// Capabilities describes the features of the active IP databases.
+type Capabilities struct {
+	Available      bool
+	HasCity        bool
+	HasCoordinates bool
+	HasASN         bool
+	Primary        DBStatus
+	ASN            DBStatus
+	GeoIPDat       DBStatus
+}
+
+// Keep the offset cache compact for country and ASN queries.
+type geoAttribution struct {
 	CountryCode string
 	ASOrg       string
 	ASN         uint32
 }
 
-// Empty reports whether no country or ASN fields are populated.
-func (g GeoInfo) Empty() bool {
-	return g.CountryCode == "" && g.ASN == 0 && g.ASOrg == ""
+func (a geoAttribution) found() bool {
+	return a.CountryCode != "" || a.ASN != 0 || a.ASOrg != ""
 }
 
-// Found reports whether at least one country or ASN field is populated.
-func (g GeoInfo) Found() bool {
-	return !g.Empty()
+type geoRecord struct {
+	geoAttribution
+	location *geoLocation
+}
+
+type geoLocation struct {
+	countryName string
+	continent   string
+	city        string
+	latitude    float64
+	longitude   float64
+	hasCoords   bool
+}
+
+func (r geoRecord) found() bool {
+	return r.geoAttribution.found() ||
+		r.location != nil && (r.location.city != "" || r.location.hasCoords)
+}
+
+func (r geoRecord) info() GeoInfo {
+	info := GeoInfo{CountryCode: r.CountryCode, ASOrg: r.ASOrg, ASN: r.ASN}
+	if loc := r.location; loc != nil {
+		info.CountryName = loc.countryName
+		info.ContinentCode = loc.continent
+		info.City = loc.city
+		info.Latitude = loc.latitude
+		info.Longitude = loc.longitude
+		info.HasCoords = loc.hasCoords
+	}
+	enrichWithCentroid(&info)
+	return info
 }
 
 // Config configures which GeoIP/ASN databases an Engine opens or discovers.
@@ -32,6 +100,10 @@ type Config struct {
 	// If empty and discovery is enabled (with a non-nil LocationFinder), common
 	// filenames are searched via LocationFinder.
 	PrimaryMMDB string
+
+	// IncludeLocation decodes city, name, and coordinate details and prefers
+	// City databases during auto-discovery.
+	IncludeLocation bool
 
 	// ASNMMDB is an explicit path to an optional secondary ASN MMDB.
 	ASNMMDB string

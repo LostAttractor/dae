@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	"github.com/daeuniverse/dae/pkg/outbound/pool"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol"
@@ -35,7 +36,7 @@ type Dialer struct {
 	proxyAddress string
 	key          []byte
 	padding      atomic.Pointer[paddingFactory]
-	tlsConfig    *tls.Config
+	tlsConfig    func() *tls.Config
 
 	idleSessionLock sync.Mutex
 	idleSessions    map[*session]struct{}
@@ -61,7 +62,7 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (*Dialer, e
 		ParentDialer: ParentDialer,
 		proxyAddress: header.ProxyAddress,
 		key:          sum[:],
-		tlsConfig:    header.TlsConfig,
+		tlsConfig:    outboundcommon.HandshakeTLSConfig(header.TlsConfig),
 		idleSessions: make(map[*session]struct{}),
 		sessions:     make(map[*session]struct{}),
 		connectToken: make(chan struct{}, 1),
@@ -314,7 +315,7 @@ func (d *Dialer) createSession(ctx context.Context) (*session, error) {
 	}
 
 	netproxy.CaptureDependency(ctx, conn)
-	tlsConn := tls.Client(conn, d.tlsConfig)
+	tlsConn := tls.Client(conn, d.tlsConfig())
 
 	buf := pool.GetBytesBuffer()
 	defer pool.PutBytesBuffer(buf)

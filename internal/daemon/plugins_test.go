@@ -74,7 +74,7 @@ func TestDisabledPluginStatusAcceptsWithoutHost(t *testing.T) {
 		}
 		result, err := app.replaceServices(t.Context(), &next, nil, netip.AddrPort{}, nil, &prepared, func() {
 			t.Fatal("disabled-only change replaced the API handler")
-		})
+		}, false)
 		if err != nil || result == "" || app.plane.MITMHost() != nil {
 			t.Fatalf("disabled-only accept failed: %s, %v", result, err)
 		}

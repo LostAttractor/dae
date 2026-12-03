@@ -218,6 +218,26 @@ type ManagedDevice struct {
 	MITMOverride  *bool            `json:"mitm_override"`
 }
 
+// KnownDevice summarizes a LAN device known from configured client sets,
+// saved MITM overrides, kernel LAN neighbors, or live Observe telemetry.
+type KnownDevice struct {
+	MAC             string    `json:"mac"`
+	Hostname        string    `json:"hostname,omitempty"`
+	IPs             []string  `json:"ips"`
+	Active          bool      `json:"active"`
+	ActiveFlows     int64     `json:"active_flows"`
+	UploadRateBPS   uint64    `json:"upload_rate_bps"`
+	DownloadRateBPS uint64    `json:"download_rate_bps"`
+	ClientSets      []string  `json:"client_sets"`
+	MITMOverride    *bool     `json:"mitm_override"`
+	LastSeen        time.Time `json:"last_seen,omitzero"`
+}
+
+// KnownDevices lists known LAN devices for administrator management.
+type KnownDevices struct {
+	Devices []KnownDevice `json:"devices"`
+}
+
 type ClientImpactRequest struct {
 	Joined  *bool             `json:"joined"`
 	Context DiagnosticContext `json:"context"`

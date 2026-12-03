@@ -1,0 +1,2045 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "dae Moon observability API",
+    "description": "Administrator access required. These routes are available when Moon is enabled; otherwise they return 404.",
+    "version": "1"
+  },
+  "paths": {
+    "/api/moon/capabilities": {
+      "get": {
+        "operationId": "getObserveCapabilities",
+        "summary": "Read active observability capabilities and runtime telemetry toggles",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "description": "Administrator access required. Reports GeoIP metadata, kernel telemetry support, permission and current activation, configured flow history capacity, Inspect state and TLS keylog state. Reading capabilities does not start collection.",
+        "responses": {
+          "200": {
+            "description": "Observability capabilities",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ObserveCapabilities"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/settings": {
+      "put": {
+        "operationId": "updateObserveSettings",
+        "summary": "Update runtime observability toggles such as kernel flow telemetry",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Changes permission for eBPF flow telemetry without reloading the control plane. With zero history, kernel telemetry runs only while an eligible flow, topology or stats subscriber is connected.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ObserveSettingsRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated observability capabilities",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ObserveCapabilities"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/stream": {
+      "post": {
+        "operationId": "streamObserve",
+        "summary": "Stream live flows, topology, stats, DNS and L7 metadata over Server-Sent Events",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Accepts a JSON filter and channel subscription body (zero URL query parameters) and responds with text/event-stream frames whose data payload is an ObserveStreamEvent JSON object. Survives configuration reloads. Reconnecting starts a new live subscription. With zero history, flows, stats and topology subscribers share collection until the last disconnects. DNS and L7 metadata subscriptions are independent. Ordinary frames carry summaries. Captured bodies and TLS secrets use separate administrator endpoints. Retained records can be queried when explicit retention or scoped Inspect provides them.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ObserveStreamRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream of ObserveStreamEvent JSON frames",
+            "headers": {
+              "X-Dae-Stream-Started-At": {
+                "description": "Daemon timestamp at the start of this subscription, used to filter pre-subscription flow history.",
+                "schema": {"type": "string", "format": "date-time"}
+              }
+            },
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "UTF-8 Server-Sent Events stream; each event data field contains a JSON-encoded ObserveStreamEvent."
+                }
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/flows": {
+      "delete": {
+        "operationId": "clearObserveFlows",
+        "summary": "Clear completed flow history and observed DNS records",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access, X-Dae-API: 1, and an empty request body required. Clears completed flows in the history ring and retained DNS records without disturbing active connections.",
+        "responses": {
+          "200": {
+            "description": "Count of cleared records",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/FlowClearResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/flows/query": {
+      "post": {
+        "operationId": "queryObserveFlows",
+        "summary": "Query active and recently completed flows",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Filters active flows and the bounded completed-flow ring buffer using structured fields and/or an optional routing-style predicate expression.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/FlowQueryRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matching flows",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/FlowQueryResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/flows/export": {
+      "post": {
+        "operationId": "exportObserveFlows",
+        "summary": "Export filtered flows as JSONL or CSV",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Exports matching active and retained completed flows in NDJSON (default) or CSV format.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/FlowExportRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exported flow records",
+            "content": {
+              "application/x-ndjson": {"schema": {"type": "string"}},
+              "text/csv": {"schema": {"type": "string"}}
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/flows/{id}": {
+      "parameters": [
+        {"$ref": "#/components/parameters/FlowID"}
+      ],
+      "get": {
+        "operationId": "getObserveFlow",
+        "summary": "Read a single flow with rule attribution, GeoIP metadata, and linked L7 summaries",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "description": "Administrator access required. Returns 404 if the flow ID has been evicted or does not exist.",
+        "responses": {
+          "200": {
+            "description": "Flow detail",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/FlowDetailResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/flows/{id}/explain": {
+      "parameters": [
+        {"$ref": "#/components/parameters/FlowID"}
+      ],
+      "post": {
+        "operationId": "explainObserveFlow",
+        "summary": "Replay an observed flow against the current routing policy alongside its original matched rule",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Replays the flow's captured tuple, identity, SNI/HTTP, and DNS evidence into the current Explain engine, returning the historical rule, drift status, full ExplainResponse, and any recorded L7 plugin steps.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/FlowExplainRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Historical rule attribution and live policy explanation",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/FlowExplainResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/stats": {
+      "post": {
+        "operationId": "getObserveStats",
+        "summary": "Read multi-window traffic time-series, GeoIP breakdown, node locations, and top-K tables",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Supports 1m, 15m, 1h, 24h, and all windows with optional FlowFilter scoping.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ObserveStatsRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Multi-window observability statistics",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ObserveStatsResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/topology": {
+      "post": {
+        "operationId": "getObserveTopology",
+        "summary": "Read the live traffic topology graph snapshot",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Returns a topology DAG (source -> policy -> [mitm] -> outbound -> destination) computed from active and recent flows.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/TopologyRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Topology graph snapshot",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/TopologyResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/l7": {
+      "delete": {
+        "operationId": "clearObserveL7",
+        "summary": "Clear captured L7 HTTP, WebSocket, and gRPC exchanges",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access, X-Dae-API: 1, and an empty request body required. Releases all retained L7 exchanges and body buffers.",
+        "responses": {
+          "200": {
+            "description": "Updated MITM L7 inspect status",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/InspectStatus"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/l7/query": {
+      "post": {
+        "operationId": "queryObserveL7",
+        "summary": "Query captured L7 HTTP, WebSocket, and gRPC exchanges",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Queries the bounded in-memory L7 exchange ring.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/L7QueryRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matching L7 exchanges",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/L7QueryResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/l7/export": {
+      "post": {
+        "operationId": "exportObserveL7",
+        "summary": "Export captured L7 exchanges as HAR 1.2 or JSONL",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Exports matching captured L7 exchanges as HAR 1.2 (default) or NDJSON, optionally including lazily decompressed bodies while preserving header redaction.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/L7ExportRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exported L7 exchanges",
+            "content": {
+              "application/json": {"schema": {"type": "string"}},
+              "application/x-ndjson": {"schema": {"type": "string"}}
+            }
+          },
+          "409": {"$ref": "./openapi.json#/components/responses/Error"},
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/l7/{id}": {
+      "parameters": [
+        {"$ref": "#/components/parameters/ExchangeID"}
+      ],
+      "get": {
+        "operationId": "getObserveL7Exchange",
+        "summary": "Read detailed headers, timings, plugin mutations, and WS/gRPC metadata for an L7 exchange",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "description": "Administrator access required.",
+        "responses": {
+          "200": {
+            "description": "L7 exchange detail",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/L7ExchangeDetail"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/l7/{id}/body": {
+      "parameters": [
+        {"$ref": "#/components/parameters/ExchangeID"}
+      ],
+      "get": {
+        "operationId": "getObserveL7Body",
+        "summary": "Read lazily decoded request and response bodies captured for an L7 exchange",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "description": "Administrator access required. Decompresses captured wire bytes on demand with bounded output limits.",
+        "responses": {
+          "200": {
+            "description": "Captured request and response body payloads",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/L7BodyResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/dns/query": {
+      "post": {
+        "operationId": "queryObserveDNS",
+        "summary": "Query recently observed DNS queries and answers",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Queries the bounded in-memory DNS query ring buffer with structured filters and cursor pagination (zero URL query parameters).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/DNSQueryRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matching DNS query records",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/DNSQueryResponse"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/inspect": {
+      "get": {
+        "operationId": "getObserveInspect",
+        "summary": "Read current MITM L7 inspection scope and buffer budget status",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "description": "Administrator access required.",
+        "responses": {
+          "200": {
+            "description": "MITM L7 inspect status",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/InspectStatus"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      },
+      "put": {
+        "operationId": "updateObserveInspect",
+        "summary": "Dynamically update MITM L7 inspection scope and body capture settings",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Updates the supplied fields atomically without reloading the control plane. An enabled scope needs an allow rule.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/InspectUpdateRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated MITM L7 inspect status",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/InspectStatus"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/keylog": {
+      "get": {
+        "operationId": "getObserveKeylog",
+        "summary": "Read TLS keylog capture state, enabled legs, and ring buffer usage",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "description": "Administrator access required. Never exposes secret key material.",
+        "responses": {
+          "200": {
+            "description": "TLS keylog status",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/KeylogStatus"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      },
+      "put": {
+        "operationId": "updateObserveKeylog",
+        "summary": "Enable, disable, or update captured TLS legs for the keylog manager",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Takes effect immediately on subsequent TLS handshakes without rebuilding proxy dialers.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/KeylogUpdateRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated TLS keylog status",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/KeylogStatus"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      },
+      "delete": {
+        "operationId": "clearObserveKeylog",
+        "summary": "Zero and clear all buffered TLS secrets in the in-memory keylog ring",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access, X-Dae-API: 1, and an empty request body required.",
+        "responses": {
+          "200": {
+            "description": "Cleared TLS keylog status",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/KeylogStatus"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/keylog/export": {
+      "post": {
+        "operationId": "exportObserveKeylog",
+        "summary": "Export buffered TLS handshakes in NSS Key Log format",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Accepts optional JSON filters (flow_id, conn_id, client_random, legs, since) with zero URL query parameters. Responds with Cache-Control: no-store and Content-Disposition: attachment; filename=\"dae-sslkeylog.txt\".",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/KeylogExportRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "NSS Key Log formatted secrets",
+            "headers": {
+              "Cache-Control": {
+                "schema": {"type": "string", "const": "no-store"}
+              },
+              "Content-Disposition": {
+                "schema": {"type": "string"}
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {"type": "string"}
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/moon/keylog/stream": {
+      "post": {
+        "operationId": "streamObserveKeylog",
+        "summary": "Stream live NSS TLS keylog lines for real-time Wireshark decryption",
+        "x-dae-access": "admin",
+        "security": [
+          {"bearerAuth": []},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "X-Dae-API", "in": "header", "required": true, "schema": {"type": "string", "const": "1"}}
+        ],
+        "description": "Administrator access and X-Dae-API: 1 required. Streams buffered and live NSS TLS keylog lines over Server-Sent Events (default, with epoch-scoped Last-Event-ID '<epoch>:<seq>' resume) or raw text/plain NSS lines when Accept: text/plain is sent. Read-only by default; when auto_enable is true, acquires a daemon-managed capture lease that keeps requested legs enabled while active and restores base configuration cleanly on disconnect without clobbering concurrent admin edits. Survives configuration reloads.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/KeylogStreamRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Live NSS TLS keylog stream",
+            "headers": {
+              "Cache-Control": {
+                "schema": {"type": "string", "const": "no-store"}
+              }
+            },
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "UTF-8 Server-Sent Events stream of KeylogStreamEvent JSON payloads."
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "description": "Line-flushed NSS Key Log stream suitable for direct Wireshark tailing."
+                }
+              }
+            }
+          },
+          "default": {"$ref": "./openapi.json#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {"$ref": "./openapi.json#/components/securitySchemes/bearerAuth"},
+      "browserSession": {"$ref": "./openapi.json#/components/securitySchemes/browserSession"}
+    },
+    "parameters": {
+      "DaeAPIHeader": {
+        "name": "X-Dae-API",
+        "in": "header",
+        "required": true,
+        "schema": {"type": "string", "const": "1"}
+      },
+      "FlowID": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {"type": "string"},
+        "description": "Opaque observed flow identifier."
+      },
+      "ExchangeID": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {"type": "string"},
+        "description": "Opaque observed L7 exchange identifier."
+      }
+    },
+    "schemas": {
+      "GeoLocation": {
+        "type": "object",
+        "properties": {
+          "country_code": {"type": "string"},
+          "country_name": {"type": "string"},
+          "continent_code": {"type": "string"},
+          "city": {"type": "string"},
+          "latitude": {"type": "number", "format": "double"},
+          "longitude": {"type": "number", "format": "double"},
+          "asn": {"type": "integer", "minimum": 0},
+          "as_org": {"type": "string"}
+        }
+      },
+      "NodeGeo": {
+        "type": "object",
+        "required": ["node_id", "node_name", "location"],
+        "properties": {
+          "node_id": {"type": "string"},
+          "node_name": {"type": "string"},
+          "outbound": {"type": "string"},
+          "address": {"type": "string"},
+          "resolved_ip": {"type": "string"},
+          "location": {"$ref": "#/components/schemas/GeoLocation"}
+        }
+      },
+      "FlowRuleAttribution": {
+        "type": "object",
+        "required": ["generation"],
+        "properties": {
+          "generation": {"type": "integer", "minimum": 0},
+          "policy": {"type": "string"},
+          "rule_id": {"type": "string"},
+          "expression": {"type": "string"},
+          "sources": {
+            "type": "array",
+            "items": {"$ref": "./diagnostics.json#/components/schemas/DiagnosticSource"}
+          }
+        }
+      },
+      "FlowRecord": {
+        "type": "object",
+        "required": [
+          "id", "flow_id", "state", "datapath", "verdict", "protocol",
+          "ip_version", "started_at", "updated_at", "duration_ms",
+          "source_ip", "source_port", "dest_ip", "dest_port",
+          "upload_bytes", "download_bytes"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "flow_id": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "state": {"type": "string", "enum": ["active", "closed", "blocked"]},
+          "direction": {"type": "string", "enum": ["outbound", "inbound"]},
+          "datapath": {"type": "string", "enum": ["kernel", "userspace", "mitm"]},
+          "verdict": {"type": "string", "enum": ["direct", "proxy", "block", "mitm"]},
+          "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+          "ip_version": {"type": "integer", "enum": [4, 6]},
+          "started_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"},
+          "closed_at": {"type": "string", "format": "date-time"},
+          "completion_seq": {"type": "integer", "minimum": 1, "description": "Process-wide sequence when this terminal flow was committed to the flow table."},
+          "duration_ms": {"type": "integer", "format": "int64"},
+          "close_reason": {"type": "string", "enum": ["fin", "rst", "udp_timeout", "error", "evicted", "state_lost"]},
+          "dial_ms": {"type": "number", "format": "double"},
+          "ttfb_ms": {"type": "number", "format": "double"},
+          "dns_ms": {"type": "number", "format": "double"},
+          "error": {"type": "string"},
+          "tls_version": {"type": "string"},
+          "tls_cipher": {"type": "string"},
+          "source_ip": {"type": "string"},
+          "source_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "dest_ip": {"type": "string"},
+          "dest_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "domain": {"type": "string"},
+          "sni": {"type": "string"},
+          "alpn": {"type": "string"},
+          "origin": {"type": "string", "enum": ["lan", "local", "daemon", "wan"]},
+          "mac": {"type": "string"},
+          "hostname": {"type": "string"},
+          "client_sets": {"type": "array", "items": {"type": "string"}},
+          "interface": {"type": "string"},
+          "ifindex": {"type": "integer", "minimum": 0},
+          "physical_ifindex": {"type": "integer", "minimum": 0},
+          "ingress_interface": {"type": "string"},
+          "ingress_ifindex": {"type": "integer", "minimum": 0},
+          "bridge_port": {"type": "string"},
+          "bridge_port_ifindex": {"type": "integer", "minimum": 0},
+          "bridge_vlan": {"type": "integer", "minimum": 0, "maximum": 4095},
+          "egress_interface": {"type": "string"},
+          "egress_ifindex": {"type": "integer", "minimum": 0},
+          "nat_dest_ip": {"type": "string"},
+          "nat_dest_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "pid": {"type": "integer", "minimum": 0},
+          "process_name": {"type": "string"},
+          "dscp": {"type": "integer", "minimum": 0, "maximum": 63},
+          "mark": {"type": "integer", "minimum": 0},
+          "outbound": {"type": "string"},
+          "original_outbound": {"type": "string"},
+          "node_id": {"type": "string"},
+          "node_name": {"type": "string"},
+          "reason": {"type": "string"},
+          "rule": {"$ref": "#/components/schemas/FlowRuleAttribution"},
+          "dest_geo": {"$ref": "#/components/schemas/GeoLocation"},
+          "node_geo": {"$ref": "#/components/schemas/GeoLocation"},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "upload_rate_bps": {"type": "integer", "minimum": 0},
+          "download_rate_bps": {"type": "integer", "minimum": 0},
+          "mitm": {"type": "boolean"},
+          "l7_count": {"type": "integer", "minimum": 0},
+          "l7_protocol": {"type": "string", "enum": ["http", "h2", "h3", "ws", "grpc"]},
+          "has_keylog": {"type": "boolean"},
+          "dns_count": {"type": "integer", "minimum": 0},
+          "dns_upstream": {"type": "string"},
+          "dns_rcode": {"type": "string"}
+        }
+      },
+      "FlowRuleSelector": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["generation", "policy"],
+        "properties": {
+          "generation": {"type": "integer", "minimum": 0},
+          "policy": {"type": "string"},
+          "id": {"type": "string"},
+          "expression": {"type": "string"}
+        }
+      },
+      "FlowFilterExclude": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "verdicts": {"type": "array", "items": {"type": "string", "enum": ["direct", "proxy", "block", "mitm"]}},
+          "datapaths": {"type": "array", "items": {"type": "string", "enum": ["kernel", "userspace", "mitm"]}},
+          "protocols": {"type": "array", "items": {"type": "string", "enum": ["tcp", "udp"]}},
+          "outbounds": {"type": "array", "items": {"type": "string"}},
+          "nodes": {"type": "array", "items": {"type": "string"}},
+          "macs": {"type": "array", "items": {"type": "string"}},
+          "device_ids": {"type": "array", "items": {"type": "string"}, "description": "Matches the source MAC or IP of outbound flows, or the LAN destination MAC or IP of forwarded inbound flows."},
+          "source_ips": {"type": "array", "items": {"type": "string"}},
+          "dest_ips": {"type": "array", "items": {"type": "string"}},
+          "ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "dest_ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "domains": {"type": "array", "items": {"type": "string"}},
+          "processes": {"type": "array", "items": {"type": "string"}},
+          "countries": {"type": "array", "items": {"type": "string"}},
+          "asns": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "l7_protocols": {"type": "array", "items": {"type": "string", "enum": ["http", "h2", "h3", "ws", "grpc"]}},
+          "has_domain": {"type": "boolean"},
+          "has_mac": {"type": "boolean", "description": "Whether the flow has a source MAC address."},
+          "search": {"type": "string"},
+          "search_terms": {"type": "array", "items": {"type": "string"}, "description": "Additional search terms. Any matching term excludes a flow in exclude. In exclude_paths all terms in the same path must match."},
+          "effective_outbounds": {"type": "array", "items": {"type": "string"}},
+          "mitm_only": {"type": "boolean"},
+          "rule": {"$ref": "#/components/schemas/FlowRuleSelector"},
+          "close_reasons": {"type": "array", "items": {"type": "string"}},
+          "has_error": {"type": "boolean"},
+          "has_keylog": {"type": "boolean"},
+          "directions": {"type": "array", "items": {"type": "string", "enum": ["outbound", "inbound"]}},
+          "ingress_interfaces": {"type": "array", "items": {"type": "string"}},
+          "bridge_ports": {"type": "array", "items": {"type": "string"}},
+          "egress_interfaces": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "FlowFilter": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "verdicts": {"type": "array", "items": {"type": "string", "enum": ["direct", "proxy", "block", "mitm"]}},
+          "datapaths": {"type": "array", "items": {"type": "string", "enum": ["kernel", "userspace", "mitm"]}},
+          "protocols": {"type": "array", "items": {"type": "string", "enum": ["tcp", "udp"]}},
+          "outbounds": {"type": "array", "items": {"type": "string"}},
+          "nodes": {"type": "array", "items": {"type": "string"}},
+          "macs": {"type": "array", "items": {"type": "string"}},
+          "device_ids": {"type": "array", "items": {"type": "string"}, "description": "Matches the source MAC or IP of outbound flows, or the LAN destination MAC or IP of forwarded inbound flows."},
+          "source_ips": {"type": "array", "items": {"type": "string"}},
+          "dest_ips": {"type": "array", "items": {"type": "string"}},
+          "ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "dest_ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "domains": {"type": "array", "items": {"type": "string"}},
+          "processes": {"type": "array", "items": {"type": "string"}},
+          "countries": {"type": "array", "items": {"type": "string"}},
+          "asns": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "l7_protocols": {"type": "array", "items": {"type": "string", "enum": ["http", "h2", "h3", "ws", "grpc"]}},
+          "has_domain": {"type": "boolean"},
+          "has_mac": {"type": "boolean", "description": "Whether the flow has a source MAC address."},
+          "active_only": {"type": "boolean"},
+          "mitm_only": {"type": "boolean"},
+          "search": {"type": "string"},
+          "search_terms": {"type": "array", "items": {"type": "string"}, "description": "Additional search terms, each of which must match the flow."},
+          "expr": {"type": "string"},
+          "expressions": {"type": "array", "items": {"type": "string"}, "description": "Additional predicate expressions combined with expr using AND. L7 predicates are evaluated against the same exchange."},
+          "exclude": {"$ref": "#/components/schemas/FlowFilterExclude"},
+          "exclude_paths": {
+            "type": "array",
+            "description": "Exclude a flow when it matches all dimensions of any path.",
+            "items": {"$ref": "#/components/schemas/FlowFilterExclude"}
+          },
+          "effective_outbounds": {"type": "array", "items": {"type": "string"}},
+          "rule": {"$ref": "#/components/schemas/FlowRuleSelector"},
+          "close_reasons": {"type": "array", "items": {"type": "string"}},
+          "has_error": {"type": "boolean"},
+          "has_keylog": {"type": "boolean"},
+          "directions": {"type": "array", "items": {"type": "string", "enum": ["outbound", "inbound"]}},
+          "ingress_interfaces": {"type": "array", "items": {"type": "string"}},
+          "bridge_ports": {"type": "array", "items": {"type": "string"}},
+          "egress_interfaces": {"type": "array", "items": {"type": "string"}},
+          "min_bytes": {"type": "integer", "minimum": 0},
+          "min_duration_ms": {"type": "integer", "format": "int64"},
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "since": {"type": "string", "format": "date-time"},
+          "until": {"type": "string", "format": "date-time"}
+        }
+      },
+      "FlowQueryRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "filter": {"$ref": "#/components/schemas/FlowFilter"},
+          "sort_by": {"type": "string", "enum": ["updated_at", "started_at", "bytes", "upload_bytes", "download_bytes", "duration_ms"]},
+          "order": {"type": "string", "enum": ["desc", "asc"]},
+          "cursor": {"type": "string"},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+        }
+      },
+      "FlowQueryResponse": {
+        "type": "object",
+        "required": ["schema", "generation", "observed_at", "flows", "total", "active"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "generation": {"type": "integer", "minimum": 0},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "flows": {"type": "array", "items": {"$ref": "#/components/schemas/FlowRecord"}},
+          "total": {"type": "integer", "minimum": 0},
+          "active": {"type": "integer", "minimum": 0},
+          "next_cursor": {"type": "string"}
+        }
+      },
+      "DNSAnswerRecord": {
+        "type": "object",
+        "required": ["type", "value", "ttl"],
+        "properties": {
+          "type": {"type": "string"},
+          "value": {"type": "string"},
+          "ttl": {"type": "integer", "minimum": 0}
+        }
+      },
+      "DNSQueryRecord": {
+        "type": "object",
+        "required": ["id", "timestamp", "duration_ms", "protocol", "qname", "qtype", "rcode"],
+        "properties": {
+          "id": {"type": "string"},
+          "timestamp": {"type": "string", "format": "date-time"},
+          "duration_ms": {"type": "number", "format": "double"},
+          "protocol": {"type": "string", "enum": ["udp", "tcp", "doh", "dot", "doq", "plugin"]},
+          "qname": {"type": "string"},
+          "qtype": {"type": "string"},
+          "rcode": {"type": "string"},
+          "cnames": {"type": "array", "items": {"type": "string"}},
+          "answers": {"type": "array", "items": {"$ref": "#/components/schemas/DNSAnswerRecord"}},
+          "answer_ips": {"type": "array", "items": {"type": "string"}},
+          "answers_truncated": {"type": "boolean", "description": "Observation omitted answers that exceeded its per-query count or size limit."},
+          "correlation_ttls": {"type": "object", "maxProperties": 64, "additionalProperties": {"type": "integer", "minimum": 1}, "description": "Up to 64 validated destination IPs in answer order and their effective TTLs in seconds from response completion, including CNAME limits. An absent address provides no client-side correlation evidence."},
+          "upstream": {"type": "string"},
+          "outbound": {"type": "string"},
+          "cache_hit": {"type": "boolean"},
+          "client_ip": {"type": "string"},
+          "client_mac": {"type": "string"},
+          "hostname": {"type": "string"},
+          "rule_summary": {"type": "string"},
+          "error": {"type": "string"}
+        }
+      },
+      "DomainEvidenceRecord": {
+        "type": "object",
+        "required": ["domain", "ip", "last_seen", "ttl_seconds", "stale"],
+        "properties": {
+          "domain": {"type": "string"},
+          "ip": {"type": "string"},
+          "last_seen": {"type": "string", "format": "date-time"},
+          "ttl_seconds": {"type": "integer", "format": "int64"},
+          "stale": {"type": "boolean"},
+          "sources": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "FlowNetworkContext": {
+        "type": "object",
+        "properties": {
+          "direction": {"type": "string", "enum": ["outbound", "inbound"]},
+          "in_interface": {"type": "string"},
+          "phys_in_interface": {"type": "string"},
+          "ifindex": {"type": "integer", "minimum": 0},
+          "physinif": {"type": "integer", "minimum": 0},
+          "bridge_port": {"type": "string"},
+          "bridge_port_ifindex": {"type": "integer", "minimum": 0},
+          "bridge_vlan": {"type": "integer", "minimum": 0, "maximum": 4095},
+          "egress_interface": {"type": "string"},
+          "egress_ifindex": {"type": "integer", "minimum": 0},
+          "nat_dest_ip": {"type": "string"},
+          "nat_dest_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "mark": {"type": "integer", "minimum": 0},
+          "dscp": {"type": "integer", "minimum": 0, "maximum": 63},
+          "ip_version": {"type": "integer", "enum": [4, 6]},
+          "origin": {"type": "string", "enum": ["lan", "local", "daemon", "wan"]},
+          "original_outbound": {"type": "string"},
+          "dial_target": {"type": "string"},
+          "failover": {"type": "boolean"}
+        }
+      },
+      "FlowKeylogSummary": {
+        "type": "object",
+        "required": ["available", "handshake_count"],
+        "properties": {
+          "available": {"type": "boolean"},
+          "handshake_count": {"type": "integer", "minimum": 0},
+          "legs": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["mitm_downstream", "mitm_upstream", "proxy_outbound", "dns_upstream"]}
+          },
+          "client_randoms": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "DNSFilter": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "qname": {"type": "string"},
+          "ip": {"type": "string"},
+          "mac": {"type": "string"},
+          "rcode": {"type": "string"},
+          "qtype": {"type": "string"},
+          "upstream": {"type": "string"},
+          "protocol": {"type": "string", "enum": ["udp", "tcp", "doh", "dot", "doq", "plugin"]},
+          "outbound": {"type": "string"},
+          "search": {"type": "string"},
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "since": {"type": "string", "format": "date-time"},
+          "until": {"type": "string", "format": "date-time"}
+        }
+      },
+      "DNSQueryRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "filter": {"$ref": "#/components/schemas/DNSFilter"},
+          "cursor": {"type": "string"},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+        }
+      },
+      "DNSQueryResponse": {
+        "type": "object",
+        "required": ["schema", "observed_at", "queries", "total"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "queries": {"type": "array", "items": {"$ref": "#/components/schemas/DNSQueryRecord"}},
+          "total": {"type": "integer", "minimum": 0},
+          "next_cursor": {"type": "string"}
+        }
+      },
+      "FlowDetailResponse": {
+        "type": "object",
+        "required": ["schema", "generation", "observed_at", "flow"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "generation": {"type": "integer", "minimum": 0},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "flow": {"$ref": "#/components/schemas/FlowRecord"},
+          "l7_exchanges": {"type": "array", "items": {"$ref": "#/components/schemas/L7Exchange"}},
+          "dns_queries": {"type": "array", "items": {"$ref": "#/components/schemas/DNSQueryRecord"}},
+          "domain_evidence": {"type": "array", "items": {"$ref": "#/components/schemas/DomainEvidenceRecord"}},
+          "network": {"$ref": "#/components/schemas/FlowNetworkContext"},
+          "keylog": {"$ref": "#/components/schemas/FlowKeylogSummary"},
+          "related_flows": {"type": "array", "items": {"$ref": "#/components/schemas/FlowRecord"}}
+        }
+      },
+      "ObserveStreamRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "channels": {"type": "array", "items": {"type": "string", "enum": ["flows", "topology", "stats", "l7", "dns", "keylog_status"]}},
+          "filter": {"$ref": "#/components/schemas/FlowFilter"},
+          "l7_filter": {"$ref": "#/components/schemas/L7Filter"},
+          "dns_filter": {"$ref": "#/components/schemas/DNSFilter"},
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"], "description": "Statistics and topology window, and default for flow, DNS, and L7 filters when their windows are omitted."},
+          "throttle_ms": {"type": "integer", "minimum": 50, "maximum": 10000},
+          "batch_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "Optional server-side coalescing window in milliseconds for flow events. Zero sends immediate per-event frames."},
+          "snapshot": {"type": "boolean"},
+          "top_k": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum entries per stats breakdown (default 10)."},
+          "topology_max_nodes": {"type": "integer", "minimum": 1, "maximum": 500},
+          "topology_column_limits": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 4, "maximum": 200}
+          }
+        }
+      },
+      "ObserveStreamEvent": {
+        "type": "object",
+        "required": ["seq", "type", "timestamp"],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 0},
+          "type": {
+            "type": "string",
+            "enum": ["flow_open", "flow_update", "flow_close", "flow_remove", "flow_batch", "flow_snapshot", "topology", "stats", "l7", "dns", "keylog_status", "reload", "heartbeat", "dropped"]
+          },
+          "timestamp": {"type": "string", "format": "date-time"},
+          "generation": {"type": "integer", "minimum": 0},
+          "flow": {"$ref": "#/components/schemas/FlowRecord"},
+          "flow_id": {"type": "string", "description": "For flow_remove, the retained flow whose corrected metadata no longer matches this subscription."},
+          "removed_flow_ids": {"type": "array", "items": {"type": "string"}, "description": "For flow_batch, retained flow IDs whose corrected metadata no longer matches this subscription."},
+          "flows": {"type": "array", "items": {"$ref": "#/components/schemas/FlowRecord"}},
+          "flow_snapshot_active_complete": {
+            "type": "boolean",
+            "description": "When true the snapshot includes every matching active flow."
+          },
+          "topology": {"$ref": "#/components/schemas/TopologyResponse"},
+          "stats": {"$ref": "#/components/schemas/ObserveStatsResponse"},
+          "l7": {"$ref": "#/components/schemas/L7Exchange"},
+          "dns": {"$ref": "#/components/schemas/DNSQueryRecord"},
+          "keylog_status": {"$ref": "#/components/schemas/KeylogStatus", "description": "Recording state and counters for the Capture panel."},
+          "dropped": {"type": "integer", "minimum": 0}
+        }
+      },
+      "FlowExplainRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "compare": {"$ref": "./diagnostics.json#/components/schemas/DiagnosticAssumptions"},
+          "detail": {"type": "string", "enum": ["rules", "predicates"]}
+        }
+      },
+      "FlowExplainResponse": {
+        "type": "object",
+        "required": ["schema", "flow_id", "original_generation", "current_generation", "drifted", "flow"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "flow_id": {"type": "string"},
+          "original_generation": {"type": "integer", "minimum": 0},
+          "current_generation": {"type": "integer", "minimum": 0},
+          "drifted": {"type": "boolean"},
+          "original_rule": {"$ref": "#/components/schemas/FlowRuleAttribution"},
+          "flow": {"$ref": "#/components/schemas/FlowRecord"},
+          "explain": {"$ref": "./diagnostics.json#/components/schemas/ExplainResponse"},
+          "l7_plugin_steps": {"type": "array", "items": {"$ref": "#/components/schemas/L7PluginStep"}}
+        }
+      },
+      "ObserveStatsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "top_k": {"type": "integer", "minimum": 1, "maximum": 100},
+          "filter": {"$ref": "#/components/schemas/FlowFilter"}
+        }
+      },
+      "ObserveSeriesPoint": {
+        "type": "object",
+        "required": [
+          "timestamp", "upload_bps", "download_bps",
+          "direct_upload_bps", "direct_download_bps",
+          "proxy_upload_bps", "proxy_download_bps",
+          "active_connections", "new_flows", "blocked_flows"
+        ],
+        "properties": {
+          "timestamp": {"type": "string", "format": "date-time"},
+          "upload_bps": {"type": "integer", "minimum": 0},
+          "download_bps": {"type": "integer", "minimum": 0},
+          "direct_upload_bps": {"type": "integer", "minimum": 0},
+          "direct_download_bps": {"type": "integer", "minimum": 0},
+          "proxy_upload_bps": {"type": "integer", "minimum": 0},
+          "proxy_download_bps": {"type": "integer", "minimum": 0},
+          "active_connections": {"type": "integer", "format": "int64"},
+          "new_flows": {"type": "integer", "minimum": 0},
+          "blocked_flows": {"type": "integer", "minimum": 0},
+          "error_flows": {"type": "integer", "minimum": 0},
+          "mitm_upload_bps": {"type": "integer", "minimum": 0},
+          "mitm_download_bps": {"type": "integer", "minimum": 0},
+          "incomplete": {"type": "boolean"}
+        }
+      },
+      "ObserveStatsSummary": {
+        "type": "object",
+        "description": "Flow byte totals and breakdowns describe retained observations. See global_bytes for unfiltered Store totals.",
+        "required": [
+          "active_connections", "total_flows", "direct_flows", "proxy_flows",
+          "blocked_flows", "mitm_flows", "upload_bytes", "download_bytes",
+          "direct_upload_bytes", "direct_download_bytes",
+          "proxy_upload_bytes", "proxy_download_bytes",
+          "upload_rate_bps", "download_rate_bps", "active_devices", "countries"
+        ],
+        "properties": {
+          "active_connections": {"type": "integer", "format": "int64"},
+          "total_flows": {"type": "integer", "minimum": 0},
+          "direct_flows": {"type": "integer", "minimum": 0},
+          "proxy_flows": {"type": "integer", "minimum": 0},
+          "blocked_flows": {"type": "integer", "minimum": 0},
+          "mitm_flows": {"type": "integer", "minimum": 0},
+          "error_flows": {"type": "integer", "minimum": 0},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "direct_upload_bytes": {"type": "integer", "minimum": 0},
+          "direct_download_bytes": {"type": "integer", "minimum": 0},
+          "proxy_upload_bytes": {"type": "integer", "minimum": 0},
+          "proxy_download_bytes": {"type": "integer", "minimum": 0},
+          "mitm_upload_bytes": {"type": "integer", "minimum": 0},
+          "mitm_download_bytes": {"type": "integer", "minimum": 0},
+          "upload_rate_bps": {"type": "integer", "minimum": 0},
+          "download_rate_bps": {"type": "integer", "minimum": 0},
+          "active_devices": {"type": "integer", "minimum": 0},
+          "countries": {"type": "integer", "minimum": 0},
+          "dns_queries": {"type": "integer", "minimum": 0},
+          "dns_errors": {"type": "integer", "minimum": 0},
+          "dns_cache_hits": {"type": "integer", "minimum": 0},
+          "avg_dns_ms": {"type": "number", "format": "double"},
+          "avg_dial_ms": {"type": "number", "format": "double"},
+          "inbound_flows": {"type": "integer", "minimum": 0},
+          "inbound_active_flows": {"type": "integer", "format": "int64"},
+          "inbound_upload_bytes": {"type": "integer", "minimum": 0},
+          "inbound_download_bytes": {"type": "integer", "minimum": 0},
+          "inbound_upload_rate_bps": {"type": "integer", "minimum": 0},
+          "inbound_download_rate_bps": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ObserveDNSSummary": {
+        "type": "object",
+        "required": ["queries", "errors", "cache_hits"],
+        "properties": {
+          "queries": {"type": "integer", "minimum": 0},
+          "errors": {"type": "integer", "minimum": 0},
+          "cache_hits": {"type": "integer", "minimum": 0},
+          "avg_ms": {"type": "number", "format": "double"},
+          "p95_ms": {"type": "number", "format": "double"},
+          "by_rcode": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "by_upstream": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+        }
+      },
+      "ObserveGeoTarget": {
+        "type": "object",
+        "required": ["label", "flows", "active_flows", "bytes"],
+        "properties": {
+          "label": {"type": "string"},
+          "flows": {"type": "integer", "minimum": 0},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "bytes": {"type": "integer", "minimum": 0},
+          "verdict": {"type": "string", "enum": ["direct", "proxy", "block"]}
+        }
+      },
+      "ObserveGeoCityStat": {
+        "type": "object",
+        "required": [
+          "latitude", "longitude",
+          "flows", "active_flows", "upload_bytes", "download_bytes"
+        ],
+        "properties": {
+          "city": {"type": "string"},
+          "latitude": {"type": "number", "format": "double"},
+          "longitude": {"type": "number", "format": "double"},
+          "flows": {"type": "integer", "minimum": 0},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "target_count": {"type": "integer", "minimum": 0},
+          "top_targets": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveGeoTarget"}}
+        }
+      },
+      "ObserveGeoStat": {
+        "type": "object",
+        "required": [
+          "country_code", "country_name", "latitude", "longitude",
+          "flows", "active_flows", "direct_flows", "proxy_flows",
+          "blocked_flows", "upload_bytes", "download_bytes"
+        ],
+        "properties": {
+          "country_code": {"type": "string"},
+          "country_name": {"type": "string"},
+          "continent_code": {"type": "string"},
+          "latitude": {"type": "number", "format": "double"},
+          "longitude": {"type": "number", "format": "double"},
+          "flows": {"type": "integer", "minimum": 0},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "direct_flows": {"type": "integer", "minimum": 0},
+          "proxy_flows": {"type": "integer", "minimum": 0},
+          "blocked_flows": {"type": "integer", "minimum": 0},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "target_count": {"type": "integer", "minimum": 0},
+          "top_targets": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveGeoTarget"}},
+          "cities": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveGeoCityStat"}}
+        }
+      },
+      "ObserveTrafficArc": {
+        "type": "object",
+        "description": "Endpoints are in connection order. Upload and download byte counts are relative to the router.",
+        "required": [
+          "direction", "source_lat", "source_lon", "dest_country", "dest_lat", "dest_lon",
+          "verdict", "flows", "active_flows", "upload_bytes", "download_bytes"
+        ],
+        "properties": {
+          "direction": {"type": "string", "enum": ["outbound", "inbound"]},
+          "source_country": {"type": "string"},
+          "source_city": {"type": "string"},
+          "source_lat": {"type": "number", "format": "double"},
+          "source_lon": {"type": "number", "format": "double"},
+          "via_node_id": {"type": "string"},
+          "via_node_name": {"type": "string"},
+          "via_country": {"type": "string"},
+          "via_city": {"type": "string"},
+          "via_lat": {"type": "number", "format": "double"},
+          "via_lon": {"type": "number", "format": "double"},
+          "dest_country": {"type": "string"},
+          "dest_city": {"type": "string"},
+          "dest_lat": {"type": "number", "format": "double"},
+          "dest_lon": {"type": "number", "format": "double"},
+          "verdict": {"type": "string", "enum": ["direct", "proxy", "block"]},
+          "flows": {"type": "integer", "minimum": 0},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "target_count": {"type": "integer", "minimum": 0},
+          "top_targets": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveGeoTarget"}}
+        }
+      },
+      "ObserveTopEntry": {
+        "type": "object",
+        "required": ["key", "label", "flows", "active_flows", "upload_bytes", "download_bytes"],
+        "properties": {
+          "key": {"type": "string"},
+          "label": {"type": "string"},
+          "sublabel": {"type": "string"},
+          "country_code": {"type": "string"},
+          "client_sets": {"type": "array", "items": {"type": "string"}},
+          "rule": {"$ref": "#/components/schemas/FlowRuleSelector"},
+          "flows": {"type": "integer", "minimum": 0},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "blocked_flows": {"type": "integer", "minimum": 0},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "upload_rate_bps": {"type": "integer", "minimum": 0},
+          "download_rate_bps": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ObserveGlobalBytes": {
+        "type": "object",
+        "description": "Unfiltered traffic counters from the Store. Finite windows include only whole sampled intervals within the window. Without until the bytes are process totals.",
+        "required": ["upload_bytes", "download_bytes"],
+        "properties": {
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "since": {"type": "string", "format": "date-time"},
+          "until": {"type": "string", "format": "date-time"},
+          "incomplete": {"type": "boolean", "description": "Some counters are unavailable within the returned interval."}
+        }
+      },
+      "ObserveStatsResponse": {
+        "type": "object",
+        "required": [
+          "schema", "generation", "window", "step_seconds", "observed_at",
+          "summary", "series", "geo", "node_locations",
+          "top_outbounds", "top_nodes", "top_devices", "top_domains", "top_processes"
+        ],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "generation": {"type": "integer", "minimum": 0},
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "step_seconds": {"type": "integer", "minimum": 1},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "completed_through": {"type": "integer", "minimum": 0, "description": "Last flow completion at the snapshot boundary. Present only when the snapshot excludes completed flows."},
+          "summary": {"$ref": "#/components/schemas/ObserveStatsSummary"},
+          "global_bytes": {"$ref": "#/components/schemas/ObserveGlobalBytes"},
+          "series": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveSeriesPoint"}},
+          "series_scoped": {"type": "boolean"},
+          "kernel_flow_events_since": {"type": "string", "format": "date-time", "description": "Start of continuous kernel flow event collection. Omitted while collection is off."},
+          "window_bytes_incomplete": {
+            "type": "boolean",
+            "description": "Some flow records or byte increments covering the requested window are no longer retained."
+          },
+          "geo": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveGeoStat"}},
+          "local_origin": {"$ref": "#/components/schemas/GeoLocation"},
+          "node_locations": {"type": "array", "items": {"$ref": "#/components/schemas/NodeGeo"}},
+          "arcs": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTrafficArc"}},
+          "top_outbounds": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTopEntry"}},
+          "top_nodes": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTopEntry"}},
+          "top_devices": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTopEntry"}},
+          "top_domains": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTopEntry"}},
+          "top_processes": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTopEntry"}},
+          "top_rules": {"type": "array", "items": {"$ref": "#/components/schemas/ObserveTopEntry"}},
+          "dns": {"$ref": "#/components/schemas/ObserveDNSSummary"},
+          "inbound_probes": {"$ref": "#/components/schemas/InboundProbeSummary"}
+        }
+      },
+      "TopologyRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "filter": {"$ref": "#/components/schemas/FlowFilter"},
+          "max_nodes": {"type": "integer", "minimum": 1, "maximum": 500},
+          "column_limits": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 4, "maximum": 200}
+          }
+        }
+      },
+      "TopologyPort": {
+        "type": "object",
+        "required": ["port", "protocol", "flows"],
+        "properties": {
+          "port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+          "l7": {"type": "string"},
+          "flows": {"type": "integer", "minimum": 0},
+          "active_flows": {"type": "integer", "format": "int64"}
+        }
+      },
+      "TopologyInterface": {
+        "type": "object",
+        "required": ["ifindex", "name", "kind"],
+        "properties": {
+          "ifindex": {"type": "integer", "minimum": 0},
+          "name": {"type": "string"},
+          "kind": {"type": "string", "enum": ["bridge", "ethernet", "wifi", "veth", "vlan", "wireguard", "ppp", "tun", "bond", "loopback", "macvlan", "ipvlan", "vxlan", "gre", "gretap", "ip6gre", "ip6tnl", "sit", "xfrm", "dummy", "other"]},
+          "role": {"type": "string", "enum": ["lan", "wan", "local"]},
+          "master_ifindex": {"type": "integer", "minimum": 0},
+          "master_name": {"type": "string"},
+          "bridge_ports": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "up": {"type": "boolean"},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "total_flows": {"type": "integer", "minimum": 0},
+          "inbound_flows": {"type": "integer", "minimum": 0},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "upload_rate_bps": {"type": "integer", "minimum": 0},
+          "download_rate_bps": {"type": "integer", "minimum": 0}
+        }
+      },
+      "InboundProbeSummary": {
+        "type": "object",
+        "properties": {
+          "tcp_syn_no_local_listener": {"type": "integer", "minimum": 0},
+          "udp_no_local_listener": {"type": "integer", "minimum": 0},
+          "budget_dropped": {"type": "integer", "minimum": 0},
+          "by_interface": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+        }
+      },
+      "TopologyNode": {
+        "type": "object",
+        "description": "Byte counts sum the lifetime counters of the flows selected by the window.",
+        "required": [
+          "id", "column", "kind", "label",
+          "active_flows", "total_flows", "upload_bytes", "download_bytes",
+          "upload_rate_bps", "download_rate_bps"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "column": {"type": "string", "enum": ["source", "policy", "mitm", "outbound", "destination"]},
+          "kind": {"type": "string", "enum": ["device", "process", "policy", "rule", "mitm", "outbound", "node", "direct", "block", "inbound", "local", "domain", "country", "ip", "collapsed"]},
+          "label": {"type": "string"},
+          "sublabel": {"type": "string"},
+          "origin": {"type": "string", "enum": ["lan", "local", "daemon", "wan"]},
+          "direction": {"type": "string", "enum": ["outbound", "inbound", "mixed"]},
+          "interface": {"type": "string"},
+          "bridge_port": {"type": "string"},
+          "bridge_vlan": {"type": "integer", "minimum": 0, "maximum": 4095},
+          "egress_interface": {"type": "string"},
+          "health": {"type": "string", "enum": ["healthy", "warning", "degraded", "unknown"]},
+          "rule": {"$ref": "#/components/schemas/FlowRuleSelector"},
+          "geo": {"$ref": "#/components/schemas/GeoLocation"},
+          "ports": {"type": "array", "items": {"$ref": "#/components/schemas/TopologyPort"}},
+          "tags": {"type": "array", "items": {"type": "string"}},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "total_flows": {"type": "integer", "minimum": 0},
+          "blocked_flows": {"type": "integer", "minimum": 0},
+          "mitm_flows": {"type": "integer", "minimum": 0},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "upload_rate_bps": {"type": "integer", "minimum": 0},
+          "download_rate_bps": {"type": "integer", "minimum": 0},
+          "collapsed_count": {"type": "integer", "minimum": 0}
+        }
+      },
+      "TopologyEdge": {
+        "type": "object",
+        "description": "Byte counts sum the lifetime counters of the flows selected by the window.",
+        "required": [
+          "id", "source", "target", "active_flows", "total_flows",
+          "upload_bytes", "download_bytes", "upload_rate_bps", "download_rate_bps"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "source": {"type": "string"},
+          "target": {"type": "string"},
+          "verdict": {"type": "string", "enum": ["direct", "proxy", "block", "mitm", "mixed"]},
+          "datapath": {"type": "string", "enum": ["kernel", "userspace", "mitm", "mixed"]},
+          "direction": {"type": "string", "enum": ["outbound", "inbound", "mixed"]},
+          "interface": {"type": "string"},
+          "bridge_port": {"type": "string"},
+          "egress_interface": {"type": "string"},
+          "rules": {"type": "array", "items": {"type": "string"}},
+          "ports": {"type": "array", "items": {"$ref": "#/components/schemas/TopologyPort"}},
+          "active_flows": {"type": "integer", "format": "int64"},
+          "total_flows": {"type": "integer", "minimum": 0},
+          "blocked_flows": {"type": "integer", "minimum": 0},
+          "mitm_flows": {"type": "integer", "minimum": 0},
+          "upload_bytes": {"type": "integer", "minimum": 0},
+          "download_bytes": {"type": "integer", "minimum": 0},
+          "upload_rate_bps": {"type": "integer", "minimum": 0},
+          "download_rate_bps": {"type": "integer", "minimum": 0},
+          "latency_ms": {"type": "number", "format": "double"}
+        }
+      },
+      "TopologyResponse": {
+        "type": "object",
+        "required": ["schema", "generation", "window", "observed_at", "nodes", "edges"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "generation": {"type": "integer", "minimum": 0},
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "nodes": {"type": "array", "items": {"$ref": "#/components/schemas/TopologyNode"}},
+          "edges": {"type": "array", "items": {"$ref": "#/components/schemas/TopologyEdge"}},
+          "contracted_edges": {
+            "type": "array",
+            "description": "Source edges aggregated from the same flows without the policy hop. Use these in place of edges incident to a policy node.",
+            "items": {"$ref": "#/components/schemas/TopologyEdge"}
+          },
+          "interfaces": {
+            "type": "array",
+            "description": "Linux network interfaces and bridge member ports with observed traffic totals.",
+            "items": {"$ref": "#/components/schemas/TopologyInterface"}
+          },
+          "inbound_probes": {"$ref": "#/components/schemas/InboundProbeSummary"}
+        }
+      },
+      "L7Timings": {
+        "type": "object",
+        "properties": {
+          "tls_ms": {"type": "number", "format": "double"},
+          "plugin_req_ms": {"type": "number", "format": "double"},
+          "dial_ms": {"type": "number", "format": "double"},
+          "ttfb_ms": {"type": "number", "format": "double"},
+          "plugin_resp_ms": {"type": "number", "format": "double"},
+          "transfer_ms": {"type": "number", "format": "double"}
+        }
+      },
+      "L7Header": {
+        "type": "object",
+        "required": ["name", "value"],
+        "properties": {
+          "name": {"type": "string"},
+          "value": {"type": "string"},
+          "redacted": {"type": "boolean"},
+          "length": {"type": "integer", "minimum": 0}
+        }
+      },
+      "L7HeaderDiff": {
+        "type": "object",
+        "required": ["side", "action", "name"],
+        "properties": {
+          "side": {"type": "string", "enum": ["request", "response"]},
+          "action": {"type": "string", "enum": ["add", "modify", "remove"]},
+          "name": {"type": "string"}
+        }
+      },
+      "L7PluginStep": {
+        "type": "object",
+        "required": ["instance_id", "type", "duration_ms", "action"],
+        "properties": {
+          "instance_id": {"type": "string"},
+          "type": {"type": "string"},
+          "matched_scope": {"type": "string"},
+          "duration_ms": {"type": "number", "format": "double"},
+          "action": {"type": "string", "enum": ["pass", "rewrite", "local_response", "abort", "error"]},
+          "rewritten_url": {"type": "string"},
+          "local_status": {"type": "integer"},
+          "header_changes": {"type": "array", "items": {"$ref": "#/components/schemas/L7HeaderDiff"}},
+          "body_action": {"type": "string", "enum": ["none", "replaced", "transformed"]},
+          "error": {"type": "string"}
+        }
+      },
+      "L7WSFrame": {
+        "type": "object",
+        "required": ["seq", "direction", "timestamp", "opcode", "fin", "payload_len"],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 0},
+          "direction": {"type": "string", "enum": ["tx", "rx"]},
+          "timestamp": {"type": "string", "format": "date-time"},
+          "opcode": {"type": "string", "enum": ["continuation", "text", "binary", "close", "ping", "pong"]},
+          "fin": {"type": "boolean"},
+          "payload_len": {"type": "integer", "format": "int64"},
+          "preview": {"type": "string"},
+          "encoding": {"type": "string", "enum": ["utf8", "base64"]},
+          "truncated": {"type": "boolean"}
+        }
+      },
+      "L7GRPCInfo": {
+        "type": "object",
+        "required": ["request_frames", "response_frames"],
+        "properties": {
+          "service": {"type": "string"},
+          "method": {"type": "string"},
+          "encoding": {"type": "string"},
+          "status": {"type": "string"},
+          "message": {"type": "string"},
+          "request_frames": {"type": "integer", "minimum": 0},
+          "response_frames": {"type": "integer", "minimum": 0},
+          "request_lengths": {"type": "array", "items": {"type": "integer", "format": "int64"}},
+          "response_lengths": {"type": "array", "items": {"type": "integer", "format": "int64"}}
+        }
+      },
+      "L7Upstream": {
+        "type": "object",
+        "properties": {
+          "outbound": {"type": "string"},
+          "original_outbound": {"type": "string"},
+          "dialer": {"type": "string"},
+          "target": {"type": "string"},
+          "mark": {"type": "integer", "minimum": 0},
+          "direct": {"type": "boolean"},
+          "reused": {"type": "boolean"},
+          "policy": {"type": "string"}
+        }
+      },
+      "L7ClientInfo": {
+        "type": "object",
+        "properties": {
+          "source_ip": {"type": "string"},
+          "source_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "mac": {"type": "string"},
+          "hostname": {"type": "string"},
+          "pid": {"type": "integer", "minimum": 0},
+          "process_name": {"type": "string"},
+          "ifindex": {"type": "integer", "minimum": 0}
+        }
+      },
+      "L7Exchange": {
+        "type": "object",
+        "required": [
+          "id", "flow_id", "started_at", "duration_ms", "scheme", "protocol",
+          "kind", "method", "url", "host", "path", "status", "outcome",
+          "request_bytes", "response_bytes"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "flow_id": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "connection_id": {"type": "string"},
+          "request_id": {"type": "string"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "duration_ms": {"type": "number", "format": "double"},
+          "scheme": {"type": "string"},
+          "protocol": {"type": "string"},
+          "kind": {"type": "string", "enum": ["http", "websocket", "grpc"]},
+          "alpn": {"type": "string"},
+          "sni": {"type": "string"},
+          "connection_host": {"type": "string"},
+          "request_authority": {"type": "string"},
+          "coalesced": {"type": "boolean"},
+          "method": {"type": "string"},
+          "url": {"type": "string"},
+          "host": {"type": "string"},
+          "path": {"type": "string"},
+          "status": {"type": "integer"},
+          "outcome": {"type": "string", "enum": ["ok", "error", "aborted", "local_response", "upgraded"]},
+          "content_type": {"type": "string"},
+          "request_bytes": {"type": "integer", "format": "int64"},
+          "response_bytes": {"type": "integer", "format": "int64"},
+          "has_request_body": {"type": "boolean"},
+          "has_response_body": {"type": "boolean"},
+          "plugin_mutated": {"type": "boolean"},
+          "local_response": {"type": "boolean"},
+          "tls_client_random": {"type": "string"},
+          "upstream": {"$ref": "#/components/schemas/L7Upstream"},
+          "client": {"$ref": "#/components/schemas/L7ClientInfo"},
+          "error": {"type": "string"}
+        }
+      },
+      "L7ExchangeDetail": {
+        "type": "object",
+        "required": ["schema", "exchange", "timings", "request_headers", "response_headers"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "exchange": {"$ref": "#/components/schemas/L7Exchange"},
+          "timings": {"$ref": "#/components/schemas/L7Timings"},
+          "request_headers": {"type": "array", "items": {"$ref": "#/components/schemas/L7Header"}},
+          "response_headers": {"type": "array", "items": {"$ref": "#/components/schemas/L7Header"}},
+          "response_trailers": {"type": "array", "items": {"$ref": "#/components/schemas/L7Header"}},
+          "plugin_steps": {"type": "array", "items": {"$ref": "#/components/schemas/L7PluginStep"}},
+          "request_head_incomplete": {"type": "boolean", "description": "The captured request target, method, or headers are incomplete."},
+          "request_body_truncated": {"type": "boolean"},
+          "request_body_omitted": {"type": "string"},
+          "response_body_truncated": {"type": "boolean"},
+          "response_body_omitted": {"type": "string"},
+          "ws_rx_bytes": {"type": "integer", "minimum": 0},
+          "ws_tx_bytes": {"type": "integer", "minimum": 0},
+          "ws_rx_frames": {"type": "integer", "minimum": 0},
+          "ws_tx_frames": {"type": "integer", "minimum": 0},
+          "ws_frames": {"type": "array", "items": {"$ref": "#/components/schemas/L7WSFrame"}},
+          "grpc": {"$ref": "#/components/schemas/L7GRPCInfo"}
+        }
+      },
+      "L7Filter": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "flow_id": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "hosts": {"type": "array", "items": {"type": "string"}},
+          "methods": {"type": "array", "items": {"type": "string"}},
+          "statuses": {"type": "array", "items": {"type": "integer"}},
+          "status_min": {"type": "integer", "minimum": 100, "maximum": 599},
+          "status_max": {"type": "integer", "minimum": 100, "maximum": 599},
+          "protocols": {"type": "array", "items": {"type": "string", "enum": ["http", "h2", "h3", "websocket", "grpc"]}},
+          "outbounds": {"type": "array", "items": {"type": "string"}},
+          "plugins": {"type": "array", "items": {"type": "string"}},
+          "mutated_only": {"type": "boolean"},
+          "search": {"type": "string"},
+          "window": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]},
+          "since": {"type": "string", "format": "date-time"},
+          "until": {"type": "string", "format": "date-time"}
+        }
+      },
+      "L7QueryRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "filter": {"$ref": "#/components/schemas/L7Filter"},
+          "cursor": {"type": "string"},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+        }
+      },
+      "L7QueryResponse": {
+        "type": "object",
+        "required": ["schema", "observed_at", "exchanges", "total"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "exchanges": {"type": "array", "items": {"$ref": "#/components/schemas/L7Exchange"}},
+          "total": {"type": "integer", "minimum": 0},
+          "next_cursor": {"type": "string"}
+        }
+      },
+      "L7BodyPayload": {
+        "type": "object",
+        "required": ["encoding", "data", "raw_bytes", "captured_bytes"],
+        "properties": {
+          "content_type": {"type": "string"},
+          "content_encoding": {"type": "string"},
+          "encoding": {"type": "string", "enum": ["utf8", "base64"]},
+          "data": {"type": "string"},
+          "decoded": {"type": "boolean"},
+          "raw_bytes": {"type": "integer", "format": "int64"},
+          "captured_bytes": {"type": "integer", "format": "int64"},
+          "truncated": {"type": "boolean"},
+          "omitted_reason": {"type": "string"}
+        }
+      },
+      "L7BodyResponse": {
+        "type": "object",
+        "required": ["schema", "id"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "id": {"type": "string"},
+          "request": {"$ref": "#/components/schemas/L7BodyPayload"},
+          "response": {"$ref": "#/components/schemas/L7BodyPayload"}
+        }
+      },
+      "InspectConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["enabled", "capture_body"],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "hosts": {"type": "array", "items": {"type": "string"}},
+          "ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "capture_body": {"type": "boolean"},
+          "max_body_bytes": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 4194304},
+          "redact_headers": {"type": "boolean"}
+        }
+      },
+      "InspectUpdateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "hosts": {"type": "array", "items": {"type": "string"}},
+          "add_hosts": {"type": "array", "items": {"type": "string"}},
+          "remove_hosts": {"type": "array", "items": {"type": "string"}},
+          "ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "capture_body": {"type": "boolean"},
+          "max_body_bytes": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 4194304},
+          "redact_headers": {"type": "boolean"}
+        }
+      },
+      "InspectStatus": {
+        "type": "object",
+        "required": ["schema", "mitm_enabled", "active", "config", "captured_count", "dropped_count", "budget_used", "budget_limit"],
+        "properties": {
+          "omitted_candidates": {"type": "integer", "minimum": 0, "description": "Destination IP candidates waiting for a slot in the kernel inspection table."},
+          "schema": {"type": "integer", "const": 1},
+          "mitm_enabled": {"type": "boolean"},
+          "active": {"type": "boolean"},
+          "config": {"$ref": "#/components/schemas/InspectConfig"},
+          "captured_count": {"type": "integer", "format": "int64"},
+          "dropped_count": {"type": "integer", "minimum": 0},
+          "budget_used": {"type": "integer", "format": "int64"},
+          "budget_limit": {"type": "integer", "format": "int64"}
+        }
+      },
+      "KeylogStatus": {
+        "type": "object",
+        "required": [
+          "schema", "enabled", "legs", "file_configured",
+          "ring_capacity", "ring_used", "ring_bytes", "ring_max_bytes",
+          "handshakes_total", "lines_total", "dropped_total"
+        ],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "enabled": {"type": "boolean"},
+          "legs": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["mitm_downstream", "mitm_upstream", "proxy_outbound", "dns_upstream"]}
+          },
+          "file_configured": {"type": "boolean"},
+          "file_active": {"type": "boolean"},
+          "file_path": {"type": "string"},
+          "ring_capacity": {"type": "integer", "minimum": 0},
+          "ring_used": {"type": "integer", "minimum": 0},
+          "ring_bytes": {"type": "integer", "format": "int64"},
+          "ring_max_bytes": {"type": "integer", "format": "int64"},
+          "handshakes_total": {"type": "integer", "minimum": 0},
+          "lines_total": {"type": "integer", "minimum": 0},
+          "dropped_total": {"type": "integer", "minimum": 0},
+          "file_dropped_total": {"type": "integer", "minimum": 0, "description": "Keylog lines dropped from the file queue because it was full. The in-memory ring and live stream are unaffected."},
+          "file_errors_total": {"type": "integer", "minimum": 0, "description": "Keylog file write, rotation, or close failures."},
+          "active_streams": {"type": "integer", "minimum": 0},
+          "active_leases": {"type": "integer", "minimum": 0},
+          "last_error": {"type": "string"}
+        }
+      },
+      "KeylogUpdateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "legs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "enum": ["mitm_downstream", "mitm_upstream", "proxy_outbound", "dns_upstream"]}
+          },
+          "purge": {"type": "boolean"}
+        }
+      },
+      "KeylogExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "flow_id": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "conn_id": {"type": "string"},
+          "client_random": {"type": "string"},
+          "legs": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["mitm_downstream", "mitm_upstream", "proxy_outbound", "dns_upstream"]}
+          },
+          "since": {"type": "string", "format": "date-time"}
+        }
+      },
+      "KeylogStreamRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "flow_id": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "conn_id": {"type": "string"},
+          "client_random": {"type": "string"},
+          "legs": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["mitm_downstream", "mitm_upstream", "proxy_outbound", "dns_upstream"]}
+          },
+          "hosts": {"type": "array", "items": {"type": "string"}},
+          "backfill": {"type": "boolean"},
+          "since": {"type": "string", "format": "date-time"},
+          "auto_enable": {"type": "boolean"},
+          "purge_on_exit": {"type": "boolean"}
+        }
+      },
+      "KeylogStreamEvent": {
+        "type": "object",
+        "required": ["seq", "type", "timestamp"],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 0},
+          "epoch": {"type": "string"},
+          "type": {"type": "string", "enum": ["keylog", "keylog_status", "dropped", "reload"]},
+          "timestamp": {"type": "string", "format": "date-time"},
+          "leg": {"type": "string", "enum": ["mitm_downstream", "mitm_upstream", "proxy_outbound", "dns_upstream"]},
+          "flow_id": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "conn_id": {"type": "string"},
+          "host": {"type": "string"},
+          "client_random": {"type": "string"},
+          "line": {"type": "string"},
+          "keylog_status": {"$ref": "#/components/schemas/KeylogStatus"},
+          "dropped": {"type": "integer", "minimum": 0},
+          "reason": {"type": "string", "enum": ["epoch_mismatch", "evicted", "overflow"]}
+        }
+      },
+      "FlowClearResponse": {
+        "type": "object",
+        "required": ["schema", "cleared_flows", "cleared_dns"],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "cleared_flows": {"type": "integer", "minimum": 0},
+          "cleared_dns": {"type": "integer", "minimum": 0}
+        }
+      },
+      "FlowExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "filter": {"$ref": "#/components/schemas/FlowFilter"},
+          "sort_by": {"type": "string", "enum": ["updated_at", "started_at", "bytes", "upload_bytes", "download_bytes", "duration_ms"]},
+          "order": {"type": "string", "enum": ["desc", "asc"]},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
+          "format": {"type": "string", "enum": ["jsonl", "csv"]}
+        }
+      },
+      "L7ExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "filter": {"$ref": "#/components/schemas/L7Filter"},
+          "exchange_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 2048, "description": "Exports retained exchanges in the supplied order. An empty array exports no entries. An unavailable selected exchange returns HTTP 409."},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 2048},
+          "include_bodies": {"type": "boolean"},
+          "format": {"type": "string", "enum": ["har", "jsonl"]}
+        }
+      },
+      "ObserveGeoIPCapability": {
+        "type": "object",
+        "required": ["available", "source", "has_city", "has_coords", "has_asn"],
+        "properties": {
+          "available": {"type": "boolean"},
+          "source": {"type": "string", "enum": ["mmdb", "geoip_dat", "none"]},
+          "database_type": {"type": "string"},
+          "has_city": {"type": "boolean"},
+          "has_coords": {"type": "boolean"},
+          "has_asn": {"type": "boolean"},
+          "build_epoch": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ObserveCapabilities": {
+        "type": "object",
+        "required": [
+          "schema", "generation", "geoip",
+          "kernel_flow_events_supported", "kernel_flow_events_configured", "kernel_flow_events_enabled",
+          "flow_history_size", "mitm_enabled", "inspect_enabled",
+          "keylog_enabled", "windows"
+        ],
+        "properties": {
+          "schema": {"type": "integer", "const": 1},
+          "generation": {"type": "integer", "minimum": 0},
+          "geoip": {"$ref": "#/components/schemas/ObserveGeoIPCapability"},
+          "kernel_flow_events_supported": {"type": "boolean", "description": "The active control plane supports kernel flow telemetry."},
+          "kernel_flow_events_configured": {"type": "boolean", "description": "Configuration or a runtime administrator setting permits kernel telemetry when flow collection is active."},
+          "kernel_flow_events_enabled": {"type": "boolean", "description": "Kernel flow telemetry is currently enabled on the active control plane."},
+          "kernel_flow_events_error": {"type": "string", "description": "Current failure applying kernel flow capture or running its event reader."},
+          "flow_history_size": {"type": "integer", "minimum": 0, "maximum": 131072, "description": "Configured completed-flow capacity. The default of zero uses on-demand collection and streams completed flows without retaining them. A positive capacity keeps bounded observation history between subscribers."},
+          "mitm_enabled": {"type": "boolean"},
+          "inspect_enabled": {"type": "boolean"},
+          "keylog_enabled": {"type": "boolean"},
+          "windows": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["1m", "15m", "1h", "24h", "all"]}
+          }
+        }
+      },
+      "ObserveSettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kernel_flow_events": {"type": "boolean", "description": "Allow kernel flow telemetry during demand-driven or explicitly retained collection. False disables kernel telemetry even with eligible subscribers."}
+        }
+      }
+    }
+  }
+}

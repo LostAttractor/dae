@@ -106,6 +106,90 @@ func (r *Runtime) Identify(ctx context.Context, source netip.Addr, mac [6]byte) 
 	return mac
 }
 
+// LookupLANClientMAC resolves the unicast Ethernet MAC for a directly
+// connected LAN IP using the kernel neighbor table on attached LAN links.
+func (r *Runtime) LookupLANClientMAC(ctx context.Context, source netip.Addr) ([6]byte, bool) {
+	if r == nil || ctx.Err() != nil {
+		return [6]byte{}, false
+	}
+	source = source.Unmap()
+	if !source.IsValid() || source.IsLoopback() || (!source.IsGlobalUnicast() && !source.IsLinkLocalUnicast()) {
+		return [6]byte{}, false
+	}
+	n, cleanup, err := r.deviceNetlink(ctx)
+	if err != nil {
+		return [6]byte{}, false
+	}
+	defer cleanup()
+	links, topology, err := r.lanClientLinks(n)
+	if err != nil || len(topology) == 0 || ctx.Err() != nil {
+		return [6]byte{}, false
+	}
+	scope := 0
+	if source.Zone() != "" {
+		scope = clientScopeIndex(source.Zone(), links)
+		if !topology[scope] {
+			return [6]byte{}, false
+		}
+	}
+	routes, err := n.routes(source.AsSlice(), &netlink.RouteGetOptions{OifIndex: scope})
+	if err != nil {
+		return [6]byte{}, false
+	}
+	linkIndex, err := directClientLink(routes, scope)
+	if err != nil || !topology[linkIndex] {
+		return [6]byte{}, false
+	}
+	neighbor, err := n.neighbor(ctx, linkIndex, source)
+	if err != nil || neighbor == nil || !neighbor.IP.Equal(source.AsSlice()) || len(neighbor.HardwareAddr) != 6 {
+		return [6]byte{}, false
+	}
+	mac := [6]byte(neighbor.HardwareAddr)
+	if !macaddr.ValidClient(mac) || validateClientNeighbor(source, mac, neighbor) != nil {
+		return [6]byte{}, false
+	}
+	return mac, true
+}
+
+// LANNeighbors returns directly connected valid unicast LAN neighbors grouped
+// by Ethernet MAC across attached LAN ingress links and their upper topology.
+func (r *Runtime) LANNeighbors(ctx context.Context) map[[6]byte][]netip.Addr {
+	if r == nil || ctx.Err() != nil {
+		return nil
+	}
+	n, cleanup, err := r.deviceNetlink(ctx)
+	if err != nil {
+		return nil
+	}
+	defer cleanup()
+	_, topology, err := r.lanClientLinks(n)
+	if err != nil || len(topology) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	result := make(map[[6]byte][]netip.Addr)
+	for index := range topology {
+		if ctx.Err() != nil {
+			break
+		}
+		neighbors, err := n.neighbors(index, netlink.FAMILY_ALL)
+		if err != nil {
+			continue
+		}
+		for _, neighbor := range neighbors {
+			ip, ok := netip.AddrFromSlice(neighbor.IP)
+			if !ok || ip.IsLoopback() || (!ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast()) || len(neighbor.HardwareAddr) != 6 {
+				continue
+			}
+			mac := [6]byte(neighbor.HardwareAddr)
+			if !macaddr.ValidClient(mac) || validateClientNeighbor(ip, mac, &neighbor) != nil {
+				continue
+			}
+			result[mac] = append(result[mac], ip.Unmap().WithZone(""))
+		}
+	}
+	return result
+}
+
 // MITMEnabled reads the current generation and published policy.
 // Netlink queries hold a retirement lease, not Runtime.mu.
 func (r *Runtime) MITMEnabled(ctx context.Context) (enabled [][6]byte, err error) {

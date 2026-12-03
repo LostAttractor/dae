@@ -216,8 +216,11 @@ func NewPprofCommand() *cobra.Command {
 
 // Replace the destination only after the complete download has been written.
 func downloadOutput(path string, mode os.FileMode, stdout io.Writer, download func(io.Writer) error) error {
-	if path == "" {
+	if path == "" || path == "-" {
 		return download(stdout)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".dae-download-*")
 	if err != nil {
@@ -232,6 +235,9 @@ func downloadOutput(path string, mode os.FileMode, stdout io.Writer, download fu
 		if err := file.Chmod(mode); err != nil {
 			return err
 		}
+	}
+	if err := file.Sync(); err != nil {
+		return err
 	}
 	if err := file.Close(); err != nil {
 		return err

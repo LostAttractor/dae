@@ -315,7 +315,7 @@ func printExplanation(w io.Writer, response *api.ExplainResponse, theme clitable
 		fmt.Fprintf(&output, "\n%s\n", theme.Section(label))
 		fmt.Fprintln(&output, formatExplainDecision(d, theme))
 		if len(d.Missing) != 0 {
-			fmt.Fprintf(&output, "  %s %s\n", theme.Warn("Required context:"), strings.Join(d.Missing, ", "))
+			fmt.Fprintf(&output, "  %s %s\n", theme.Warn("Required context:"), terminaltext.Compact(strings.Join(d.Missing, ", ")))
 		}
 		for _, step := range result.Steps {
 			matchStyled := styleExplainMatch(step.Match, theme)
@@ -323,13 +323,13 @@ func printExplanation(w io.Writer, response *api.ExplainResponse, theme clitable
 			if reason := terminaltext.Compact(step.Reason); reason != "" {
 				detail += "; " + reason
 			}
-			fmt.Fprintf(&output, "  [%s] %s: %s (%s)\n", step.Status, step.Stage, terminaltext.Compact(step.Expression), detail)
+			fmt.Fprintf(&output, "  [%s] %s: %s (%s)\n", terminaltext.Compact(step.Status), terminaltext.Compact(step.Stage), terminaltext.Compact(step.Expression), detail)
 			for _, source := range step.Sources {
 				fmt.Fprintf(&output, "    %s\n", theme.Dim(formatDiagnosticSource(source)))
 			}
 			for _, condition := range step.Conditions {
 				var line strings.Builder
-				fmt.Fprintf(&line, "    [%s/%s] %s", styleExplainMatch(condition.Match, theme), condition.Status, terminaltext.Compact(condition.Expression))
+				fmt.Fprintf(&line, "    [%s/%s] %s", styleExplainMatch(condition.Match, theme), terminaltext.Compact(condition.Status), terminaltext.Compact(condition.Expression))
 				if reason := terminaltext.Compact(condition.Reason); reason != "" {
 					fmt.Fprintf(&line, ": %s", reason)
 				}
@@ -344,7 +344,7 @@ func printExplanation(w io.Writer, response *api.ExplainResponse, theme clitable
 			if evidence.Resident {
 				resident = " " + theme.Dim("resident")
 			}
-			fmt.Fprintf(&output, "  DNS %s → %s%s %s\n", terminaltext.Compact(evidence.Domain), evidence.IP, resident, theme.Dim("["+evidence.Source+"]"))
+			fmt.Fprintf(&output, "  DNS %s → %s%s %s\n", terminaltext.Compact(evidence.Domain), terminaltext.Compact(evidence.IP), resident, theme.Dim("["+terminaltext.Compact(evidence.Source)+"]"))
 		}
 		for _, outbound := range result.Outbounds {
 			avail := theme.OK("available")
@@ -355,7 +355,7 @@ func printExplanation(w io.Writer, response *api.ExplainResponse, theme clitable
 			if outbound.Random {
 				extra = ", random"
 			}
-			fmt.Fprintf(&output, "  Outbound %s (%s, %s) %s%s\n", terminaltext.Compact(outbound.Name), outbound.Policy, outbound.Network, avail, extra)
+			fmt.Fprintf(&output, "  Outbound %s (%s, %s) %s%s\n", terminaltext.Compact(outbound.Name), terminaltext.Compact(outbound.Policy), terminaltext.Compact(outbound.Network), avail, extra)
 			for _, node := range outbound.Nodes {
 				marker := "  "
 				name := terminaltext.Compact(node.Name)
@@ -481,7 +481,7 @@ func styleExplainVerdict(verdict string, theme clitable.Theme) string {
 	case "unknown":
 		return theme.Warn(verdict)
 	default:
-		return theme.Bold(verdict)
+		return theme.Bold(terminaltext.Compact(verdict))
 	}
 }
 
@@ -494,6 +494,6 @@ func styleExplainMatch(match string, theme clitable.Theme) string {
 	case "ambiguous", "unknown":
 		return theme.Warn(match)
 	default:
-		return match
+		return terminaltext.Compact(match)
 	}
 }

@@ -261,7 +261,7 @@ func printClient(w io.Writer, value any, raw bool, theme clitable.Theme) error {
 		if len(g.Members) == 0 {
 			meta = append(meta, [2]string{"Members", theme.Dim("none")})
 		} else {
-			meta = append(meta, [2]string{"Members", strings.Join(g.Members, ", ")})
+			meta = append(meta, [2]string{"Members", terminaltext.Compact(strings.Join(g.Members, ", "))})
 		}
 		if g.IPSet != "" {
 			meta = append(meta, [2]string{"IPSet", terminaltext.Compact(g.IPSet)})
@@ -354,7 +354,7 @@ func printClient(w io.Writer, value any, raw bool, theme clitable.Theme) error {
 		for _, rule := range result.Rules {
 			fmt.Fprintf(&output, "  [%s] %s\n", terminaltext.Compact(rule.Parent), terminaltext.Compact(rule.Expression))
 			for _, condition := range rule.Conditions {
-				fmt.Fprintf(&output, "    %s: %s → %s\n", terminaltext.Compact(condition.Expression), condition.Actual, condition.Expected)
+				fmt.Fprintf(&output, "    %s: %s → %s\n", terminaltext.Compact(condition.Expression), terminaltext.Compact(condition.Actual), terminaltext.Compact(condition.Expected))
 			}
 		}
 		for _, export := range result.Exports {

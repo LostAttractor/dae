@@ -15,6 +15,25 @@ import (
 	dns "github.com/miekg/dns"
 )
 
+type tlsKeyLogContextKey struct{}
+
+// WithTLSKeyLog attaches an optional NSS TLS keylog writer to ctx for
+// encrypted DNS upstream exchanges (DoT, DoH, DoH3, DoQ).
+func WithTLSKeyLog(ctx context.Context, w io.Writer) context.Context {
+	if w == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, tlsKeyLogContextKey{}, w)
+}
+
+func tlsKeyLogFromContext(ctx context.Context) io.Writer {
+	if ctx == nil {
+		return nil
+	}
+	w, _ := ctx.Value(tlsKeyLogContextKey{}).(io.Writer)
+	return w
+}
+
 // Exchange owns one query's transport. The caller supplies the selected address
 // and a request-bound dialer; nothing is pooled across exchanges or clients.
 // A failed/canceled exchange never modifies query or publishes a partial reply.

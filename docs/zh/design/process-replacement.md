@@ -33,7 +33,7 @@
 
 退出 tracepoint 注销已退出的 daemon 身份，但不覆盖 `STOPPING`。普通停止设 `OFFLINE` 后卸入口；进程替换设 `STOPPING` 直至新运行时就绪。Block 拒绝 proxy、DNS/MITM 捕获、fallback、无法确认报文和非首分片，只放行可证明的 `explicit_direct`、ARP/ICMP 等非捕获控制协议，以及正式 daemon 与临时预检 PID 的受限豁免。普通异常退出与 panic 仍遵循 `unexpected_exit_behavior`，不全局改 fail-closed。
 
-明确直连证据存在 `routing_result`（40 字节）偏移 31 的单字节和 `tcp_flow_state`（32 字节）偏移 20 的 u32 `explicit_direct`（偏移 24 单独记流量观察来源）。`explicit_direct == 0` 不能在 `STOPPING` 中证明直连；fallback `0` 仅表示不受代次撤销、不等同于明确直连，`1` 恒无效，其余为唯一递增令牌（无 `PERMANENT` 特殊值，持久序号不复用）。
+明确直连证据存在 `routing_result`（48 字节）偏移 31 的单字节和 `tcp_flow_state`（64 字节）偏移 20 的 u32 `explicit_direct`（偏移 24 单独记流量观察来源）。`explicit_direct == 0` 不能在 `STOPPING` 中证明直连；fallback `0` 仅表示不受代次撤销、不等同于明确直连，`1` 恒无效，其余为唯一递增令牌（无 `PERMANENT` 特殊值，持久序号不复用）。
 
 ## 交接状态
 
@@ -59,7 +59,7 @@
 
 - **部分发布与清理告警**：客户端集合部分发布或激活失败时保留已应用部分、清临时备份，不回滚共享导出。接管成功后的备份、冗余 guard bundle 与无引用旧 UDP timer pins 清理失败只记警告；状态/拓扑校验失败或提交前撤旧 guard 失败仍为 fatal。普通配置 reload 保留原事务回滚语义。
 - **防护覆盖约束**：guard 仅 pin 实际捕获流量的 LAN ingress 与 WAN egress（同 hook 回程程序不算替代入口）。恢复须覆盖全部旧受管 hook 才可撤旧（撤旧前失败回撤本轮新增 pin；开始撤旧后新防护必须保留；新接口集合覆盖不全则拒绝解除，绝不静默降级）。冷启动恢复期已登记 daemon 可借受限豁免取资源。
-- **流量与连接语义**：阻断期捕获流量直接丢弃；新旧 guard 用私有 maps，重叠期新 guard 可能因缺本代证据阻断旧直连，不承诺零中断。替换成功进 `ONLINE` 后回到普通 restart 的 TCP 语义（无 handoff、proxy socket 或已保存属性的非 SYN 归 native，无永久 unknown-ACK 拒绝；非首分片仅在 `STOPPING` 统一阻断，RST 不保证端到端送达）。`tcp_proxy_socket_map` 满或失败回退 netns lookup；32 字节 `tcp_flow_map` LRU 淘汰仅丢属性。旧进程的用户态连接、内存缓存与私有 map 状态不迁移，指标归零重计；持久化配置、选择器与客户端成员恢复。
+- **流量与连接语义**：阻断期捕获流量直接丢弃；新旧 guard 用私有 maps，重叠期新 guard 可能因缺本代证据阻断旧直连，不承诺零中断。替换成功进 `ONLINE` 后回到普通 restart 的 TCP 语义（无 handoff、proxy socket 或已保存属性的非 SYN 归 native，无永久 unknown-ACK 拒绝；非首分片仅在 `STOPPING` 统一阻断，RST 不保证端到端送达）。`tcp_proxy_socket_map` 满或失败回退 netns lookup；64 字节 `tcp_flow_map` LRU 淘汰仅丢属性。旧进程的用户态连接、内存缓存与私有 map 状态不迁移，指标归零重计；持久化配置、选择器与客户端成员恢复。
 
 ## 冻结输入的边界
 

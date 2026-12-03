@@ -5,9 +5,10 @@
 /* An immutable inner trie is replaced as one unit. Every lookup for a packet
  * uses this one snapshot, preserving override and ordered-rule precedence.
  * Kind and prefix lengths come from routing_abi.h.
- * Keep lookup temporaries in a separate frame to bound route()'s stack usage.
+ * Inline into its sole global __noinline caller route_http_client() so the
+ * call graph avoids an extra 32-byte frame hop.
  */
-static __noinline bool http_client_allowed(const struct route_params *params)
+static __always_inline bool http_client_allowed(const struct route_params *params)
 {
 	__u32 zero = 0;
 	struct http_client_map *clients = bpf_map_lookup_elem(&http_clients_map, &zero);

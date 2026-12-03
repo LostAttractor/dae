@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/dae/component/network"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/component/routing/domain_matcher"
+	"github.com/daeuniverse/dae/internal/routingabi"
 	"github.com/daeuniverse/dae/pkg/trie"
 )
 
@@ -45,6 +46,11 @@ func (m *RoutingMatcher) hasInterfacePredicates() bool {
 
 // match executes the same bytecode as kern/routing.h. Captures preserve userspace routing decisions.
 func (m *RoutingMatcher) match(p routingInput) (consts.OutboundIndex, uint32, bool, error) {
+	result, err := m.matchDetail(p)
+	return result.outbound, result.mark, result.must, err
+}
+
+func (m *RoutingMatcher) matchDetail(p routingInput) (routingEvaluation, error) {
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
 	if p.profileID == 0 {
@@ -52,10 +58,9 @@ func (m *RoutingMatcher) match(p routingInput) (consts.OutboundIndex, uint32, bo
 	}
 	spans, ok := m.profiles[p.profileID]
 	if !ok {
-		return 0, 0, false, fmt.Errorf("unknown routing profile %d", p.profileID)
+		return routingEvaluation{ruleID: routingabi.ROUTE_RULE_NONE}, fmt.Errorf("unknown routing profile %d", p.profileID)
 	}
-	result, err := m.evaluateSpans(spans, p)
-	return result.outbound, result.mark, result.must, err
+	return m.evaluateSpans(spans, p)
 }
 
 type routingEvaluation struct {
@@ -64,6 +69,19 @@ type routingEvaluation struct {
 	must         bool
 	captureFlags uint8
 	matched      bool // DestinationProgram predicate result.
+	ruleID       uint16
+}
+
+func (e routingEvaluation) sameDecision(other routingEvaluation) bool {
+	return e.outbound == other.outbound && e.mark == other.mark && e.must == other.must &&
+		e.captureFlags == other.captureFlags && e.matched == other.matched
+}
+
+func (m *RoutingMatcher) matchDomainBitmap(domain string) []uint32 {
+	if m.domainMatcher == nil {
+		return nil
+	}
+	return m.domainMatcher.MatchDomainBitmap(domain)
 }
 
 func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err error) {
@@ -152,7 +170,8 @@ func (b *RoutingMatcherBuilder) buildUserspace(previous *RoutingMatcher) (matche
 
 	return &RoutingMatcher{
 		routingState: &routingState{bpf: b.bpf, matches: slices.Clone(b.rules), lpmMatcher: lpmMatcher,
-			simulatedLpmTries: prefixes, clientSetSlots: maps.Clone(b.clientSetSlots), apiSetSlot: b.apiSetSlot, apiIngressSlot: b.apiIngressSlot, kernelLpmLen: b.kernelLpmLen, routing: b.routing},
+			simulatedLpmTries: prefixes, clientSetSlots: maps.Clone(b.clientSetSlots), apiSetSlot: b.apiSetSlot, apiIngressSlot: b.apiIngressSlot,
+			inspectCapture: b.inspectCapture, kernelLpmLen: b.kernelLpmLen, routing: b.routing},
 		ifmgr: b.ifmgr, interfaceRulePatches: slices.Clone(b.interfaceRulePatches),
 		defaultProfileID: b.defaultProfileID,
 		destinations:     destinations,
@@ -178,6 +197,7 @@ func (m *RoutingMatcher) evaluateSpans(spans []routingSpan, p routingInput) (rou
 	var ruleUnknown, flowBump bool
 	var uncertainUntil uint32
 	var captureFlags uint8
+	ruleStart := uint32(routingabi.ROUTE_RULE_NONE)
 	cursor := newRoutingCursor(spans)
 	if p.trace != nil {
 		p.trace.steps = make([]routingTraceStep, cursor.length)
@@ -187,6 +207,9 @@ func (m *RoutingMatcher) evaluateSpans(spans []routingSpan, p routingInput) (rou
 		if p.stage == routeAfterTarget && spans[spanIndex].Phase == routingPhaseIngress {
 			cursor.advance(spans[spanIndex].End - i)
 			continue
+		}
+		if ruleStart == uint32(routingabi.ROUTE_RULE_NONE) {
+			ruleStart = i
 		}
 		evaluate := subrule != predicateMatch
 		if p.trace != nil {
@@ -248,16 +271,16 @@ func (m *RoutingMatcher) evaluateSpans(spans []routingSpan, p routingInput) (rou
 			flags := (match.Flags >> matchCaptureShift) & 7
 			captureFlags |= flags
 			if simulateKernel && captureFlags&(captureDestination|captureHTTPRequest) != 0 {
-				return routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: must == predicateMatch, captureFlags: captureFlags}, nil
+				return routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: must == predicateMatch, captureFlags: captureFlags, ruleID: routingabi.ROUTE_RULE_NONE}, nil
 			}
 		case consts.MatchActionFlowEnd:
 			if (simulateKernel && flowBump) || must == predicateUnknown {
-				return routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: must == predicateMatch, captureFlags: captureFlags}, nil
+				return routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: must == predicateMatch, captureFlags: captureFlags, ruleID: routingabi.ROUTE_RULE_NONE}, nil
 			}
 		case consts.MatchActionMatch:
-			return routingEvaluation{matched: true}, nil
+			return routingEvaluation{matched: true, ruleID: uint16(ruleStart)}, nil
 		case consts.MatchActionMiss:
-			return routingEvaluation{}, nil
+			return routingEvaluation{ruleID: routingabi.ROUTE_RULE_NONE}, nil
 		case consts.MatchActionRoute:
 			if match.Flags&matchFlagSkipNoalive != 0 && m.outboundUsable != nil && !m.outboundUsable(match.Outbound, p.l4proto, predicates.ipVersion) {
 				if p.trace != nil {
@@ -266,18 +289,19 @@ func (m *RoutingMatcher) evaluateSpans(spans []routingSpan, p routingInput) (rou
 				goto nextRule
 			}
 			if ruleUnknown {
-				return routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: must == predicateMatch, captureFlags: captureFlags}, nil
+				return routingEvaluation{outbound: consts.OutboundControlPlaneRouting, must: must == predicateMatch, captureFlags: captureFlags, ruleID: routingabi.ROUTE_RULE_NONE}, nil
 			}
 			forced := must == predicateMatch
 			if simulateKernel && !forced && p.dst.Port() == 53 && match.Flags&matchFlagBypass == 0 {
 				captureFlags |= captureDNS
 			}
-			return routingEvaluation{outbound: consts.OutboundIndex(match.Outbound), mark: match.Mark, must: forced, captureFlags: captureFlags}, nil
+			return routingEvaluation{outbound: consts.OutboundIndex(match.Outbound), mark: match.Mark, must: forced, captureFlags: captureFlags, ruleID: uint16(ruleStart)}, nil
 		default:
 			return routingEvaluation{}, fmt.Errorf("unknown match action: %d", action)
 		}
 	nextRule:
 		ruleUnknown = false
+		ruleStart = uint32(routingabi.ROUTE_RULE_NONE)
 	advance:
 		if distance == 0 || !cursor.advance(distance) {
 			return routingEvaluation{}, fmt.Errorf("invalid routing jump at %d: %d", i, distance)

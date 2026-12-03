@@ -9,13 +9,17 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/netutils"
+	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/plugin"
@@ -136,6 +140,9 @@ func (c *ControlPlane) dnsRequest(wire []byte, network string, src, dst netip.Ad
 				return nil, err
 			}
 			query.Egress = c.dnsEgress(option.Outbound, option.Dialer, option.Direct, option.Mark)
+			if option.Outbound != nil {
+				query.Outbound = option.Outbound.Name
+			}
 			query.DialContext, query.ListenPacket = c.dnsDialers(identity, func(_ context.Context, network, address, hostname string) (*DialOption, error) {
 				if network != upstream.Network || address != upstream.Address.String() || hostname != upstream.Hostname {
 					return nil, errors.New("DNS transport changed its prepared upstream")
@@ -252,9 +259,35 @@ func (matcher *RoutingMatcher) dnsRoute(ctx context.Context, network, address, h
 	return param, decision, err
 }
 
-func (c *ControlPlane) processDNS(ctx context.Context, request *plugin.DNSExchange, identity routingResult, bypass bool, terminal plugin.DNSHandler, deliver func([]byte) error) error {
+func (c *ControlPlane) processDNS(ctx context.Context, request *plugin.DNSExchange, identity routingResult, bypass bool, terminal plugin.DNSHandler, deliver func([]byte) error) (err error) {
+	hub := c.observeHub()
+	var observedResp *plugin.DNSResponse
+	var session *time.Time
+	if hub != nil {
+		session = hub.dnsSession.Load()
+	}
+	if session != nil {
+		startedAt := time.Now()
+		var finishedAt time.Time
+		write := deliver
+		deliver = func(wire []byte) error {
+			err := write(wire)
+			finishedAt = time.Now()
+			return err
+		}
+		defer func() {
+			if bypass && observedResp == nil && err == nil {
+				return
+			}
+			if finishedAt.IsZero() {
+				finishedAt = time.Now()
+			}
+			c.recordObservedDNS(hub, session, request, observedResp, identity, startedAt, finishedAt, err)
+		}()
+	}
 	if bypass {
 		response, err := terminal(ctx, request)
+		observedResp = response
 		if err != nil {
 			return err
 		}
@@ -321,6 +354,7 @@ func (c *ControlPlane) processDNS(ctx context.Context, request *plugin.DNSExchan
 		if !response.IsWire() {
 			response.DNSPacket = plugin.DNSWire(wire)
 		}
+		observedResp = response
 		matches := dnsResponseMatches(query, response.MessageCopy())
 		var journal func()
 		if matches {
@@ -350,6 +384,266 @@ func (c *ControlPlane) processDNS(ctx context.Context, request *plugin.DNSExchan
 		return nil
 	})
 	return err
+}
+
+func (c *ControlPlane) recordObservedDNS(
+	hub *ObserveHub,
+	session *time.Time,
+	request *plugin.DNSExchange,
+	response *plugin.DNSResponse,
+	identity routingResult,
+	startedAt, finishedAt time.Time,
+	err error,
+) {
+	if session == nil || request == nil || hub.dnsSession.Load() != session {
+		return
+	}
+	query := request.MessageCopy()
+	var reply *dns.Msg
+	if response != nil {
+		reply = response.MessageCopy()
+	}
+
+	var qname, qtype string
+	if query != nil && len(query.Question) > 0 {
+		qname = strings.TrimSuffix(query.Question[0].Name, ".")
+		qtype = dnsTypeName(query.Question[0].Qtype)
+	} else if reply != nil && len(reply.Question) > 0 {
+		qname = strings.TrimSuffix(reply.Question[0].Name, ".")
+		qtype = dnsTypeName(reply.Question[0].Qtype)
+	}
+	if qname == "" && reply == nil && err == nil {
+		return
+	}
+	if qtype == "" {
+		qtype = "UNKNOWN"
+	}
+
+	rcode := "NOERROR"
+	if reply != nil {
+		rcode = dnsRCodeName(reply.Rcode)
+	} else if err != nil {
+		rcode = "ERROR"
+	}
+
+	var (
+		cnames    []string
+		answers   []api.DNSAnswerRecord
+		answerIPs []string
+	)
+	if reply != nil && len(reply.Answer) > 0 {
+		seenCNAME := make(map[string]struct{})
+		seenIP := make(map[string]struct{})
+		observed := reply.Answer[:min(len(reply.Answer), maxDNSAnswers)]
+		answers = make([]api.DNSAnswerRecord, 0, len(observed))
+		for _, rr := range observed {
+			if rr == nil {
+				continue
+			}
+			hdr := rr.Header()
+			rrType := dnsTypeName(hdr.Rrtype)
+			ttl := observedDNSTTL(hdr.Ttl)
+			val := formatDNSAnswerValue(rr)
+			answers = append(answers, api.DNSAnswerRecord{
+				Type:  rrType,
+				Value: val,
+				TTL:   ttl,
+			})
+			switch r := rr.(type) {
+			case *dns.A:
+				if ip, ok := netip.AddrFromSlice(r.A); ok {
+					ipStr := ip.Unmap().String()
+					if _, dup := seenIP[ipStr]; !dup {
+						seenIP[ipStr] = struct{}{}
+						answerIPs = append(answerIPs, ipStr)
+					}
+				}
+			case *dns.AAAA:
+				if ip, ok := netip.AddrFromSlice(r.AAAA); ok {
+					ipStr := ip.Unmap().String()
+					if _, dup := seenIP[ipStr]; !dup {
+						seenIP[ipStr] = struct{}{}
+						answerIPs = append(answerIPs, ipStr)
+					}
+				}
+			case *dns.CNAME:
+				target := strings.TrimSuffix(r.Target, ".")
+				if target != "" {
+					if _, dup := seenCNAME[target]; !dup {
+						seenCNAME[target] = struct{}{}
+						cnames = append(cnames, target)
+					}
+				}
+			}
+		}
+	}
+
+	var origin string
+	var cacheHit bool
+	if response != nil {
+		origin = response.Origin
+		cacheHit = response.Cached
+	}
+	upstream := ""
+	switch {
+	case origin != "" && origin != "relay":
+		upstream = origin
+	case request.Upstream != "":
+		upstream = request.Upstream
+	case request.Destination.IsValid():
+		netName := request.Network
+		if netName == "" {
+			netName = "udp"
+		}
+		upstream = netName + "://" + request.Destination.String()
+	}
+
+	outboundName := ""
+	proto := ""
+	if response != nil {
+		outboundName, proto = response.Outbound, response.Protocol
+	}
+	if outboundName == "" && !cacheHit {
+		if strings.HasPrefix(request.Egress, "direct/") {
+			outboundName = consts.OutboundDirect.String()
+		} else if origin == "relay" || origin == "" {
+			if idx := int(identity.Outbound); idx >= 0 && idx < len(c.outbounds) && c.outbounds[idx] != nil {
+				outboundName = c.outbounds[idx].Name
+			} else if consts.OutboundIndex(identity.Outbound) == consts.OutboundDirect {
+				outboundName = consts.OutboundDirect.String()
+			}
+		}
+	}
+
+	if proto == "" {
+		proto = classifyDNSProtocol(origin, upstream, request.Network)
+	}
+
+	var clientIP, clientMAC, hostname string
+	if request.Source.IsValid() {
+		clientIP = request.Source.Addr().Unmap().String()
+		if request.SourceOrigin == plugin.SourceLAN {
+			hostname = c.resolveLANHostname(request.Source.Addr())
+		}
+	}
+	if request.SourceMAC != [6]byte{} {
+		clientMAC = net.HardwareAddr(request.SourceMAC[:]).String()
+	}
+
+	var ruleSummary string
+	if identity.RuleId != RouteRuleNone {
+		if expr, _, _, _, ok := c.RuleMetadata(identity.RuleId); ok {
+			ruleSummary = expr
+		}
+	}
+
+	var errStr string
+	if err != nil {
+		errStr = resource.RedactError(err).Error()
+	}
+
+	durMS := float64(finishedAt.Sub(startedAt)) / float64(time.Millisecond)
+	var answerTTLs map[netip.Addr]uint32
+	if err == nil && len(answerIPs) > 0 {
+		answerTTLs = make(map[netip.Addr]uint32, len(answerIPs))
+		dnsMessageEvidence(query, reply, finishedAt, answerTTLs)
+	}
+	hub.recordDNSQuery(api.DNSQueryRecord{
+		Timestamp:        startedAt,
+		DurationMS:       durMS,
+		Protocol:         proto,
+		QName:            qname,
+		QType:            qtype,
+		RCode:            rcode,
+		CNAMEs:           cnames,
+		Answers:          answers,
+		AnswerIPs:        answerIPs,
+		AnswersTruncated: reply != nil && len(reply.Answer) > maxDNSAnswers,
+		Upstream:         observedDNSUpstream(upstream),
+		Outbound:         outboundName,
+		CacheHit:         cacheHit,
+		ClientIP:         clientIP,
+		ClientMAC:        clientMAC,
+		Hostname:         hostname,
+		RuleSummary:      ruleSummary,
+		Error:            errStr,
+	}, answerTTLs, session)
+}
+
+func dnsTypeName(qtype uint16) string {
+	if s, ok := dns.TypeToString[qtype]; ok {
+		return s
+	}
+	return fmt.Sprintf("TYPE%d", qtype)
+}
+
+func dnsRCodeName(rcode int) string {
+	if s, ok := dns.RcodeToString[rcode]; ok {
+		return s
+	}
+	return fmt.Sprintf("RCODE%d", rcode)
+}
+
+func observedDNSUpstream(raw string) string {
+	scheme, _, _ := strings.Cut(raw, "://")
+	switch strings.ToLower(scheme) {
+	case "http", "https", "doh", "h3", "http3":
+		if endpoint, err := url.Parse(raw); err == nil && endpoint.Host != "" {
+			return endpoint.Scheme + "://" + endpoint.Host
+		}
+		return "<invalid>"
+	default:
+		return raw
+	}
+}
+
+func classifyDNSProtocol(origin, upstream, reqNet string) string {
+	check := strings.ToLower(strings.TrimSpace(origin))
+	if check == "" || check == "relay" {
+		check = strings.ToLower(strings.TrimSpace(upstream))
+	}
+	switch {
+	case strings.HasPrefix(check, "https://"), strings.HasPrefix(check, "http://"), strings.HasPrefix(check, "doh://"), strings.HasPrefix(check, "h3://"):
+		return "doh"
+	case strings.HasPrefix(check, "tls://"), strings.HasPrefix(check, "dot://"):
+		return "dot"
+	case strings.HasPrefix(check, "quic://"), strings.HasPrefix(check, "doq://"):
+		return "doq"
+	case strings.HasPrefix(check, "tcp://"), strings.HasPrefix(check, "tcp+"):
+		return "tcp"
+	case strings.HasPrefix(check, "udp://"):
+		return "udp"
+	case strings.HasPrefix(check, "dns://"), check == "", check == "relay":
+		if strings.EqualFold(reqNet, "tcp") {
+			return "tcp"
+		}
+		return "udp"
+	default:
+		return "plugin"
+	}
+}
+
+func formatDNSAnswerValue(rr dns.RR) string {
+	switch r := rr.(type) {
+	case *dns.A:
+		return r.A.String()
+	case *dns.AAAA:
+		return r.AAAA.String()
+	case *dns.CNAME:
+		return strings.TrimSuffix(r.Target, ".")
+	case *dns.PTR:
+		return strings.TrimSuffix(r.Ptr, ".")
+	case *dns.NS:
+		return strings.TrimSuffix(r.Ns, ".")
+	case *dns.MX:
+		return fmt.Sprintf("%d %s", r.Preference, strings.TrimSuffix(r.Mx, "."))
+	case *dns.TXT:
+		return strings.Join(r.Txt, " ")
+	case *dns.SRV:
+		return fmt.Sprintf("%d %d %d %s", r.Priority, r.Weight, r.Port, strings.TrimSuffix(r.Target, "."))
+	default:
+		return strings.TrimSpace(strings.TrimPrefix(rr.String(), rr.Header().String()))
+	}
 }
 
 func (c *ControlPlane) handleDNSUDP(wire []byte, src, dst netip.AddrPort, identity routingResult) {
@@ -390,7 +684,7 @@ func (c *ControlPlane) handleDNSUDP(wire []byte, src, dst netip.AddrPort, identi
 			return c.sendDNSReply(wire, dst, src, identity.dns)
 		})
 		if err != nil && ctx.Err() == nil {
-			log.WithError(err).WithFields(log.Fields{"source": src, "destination": dst}).Debug("DNS relay failed")
+			log.WithError(resource.RedactError(err)).WithFields(log.Fields{"source": src, "destination": dst}).Debug("DNS relay failed")
 		}
 	}()
 }
@@ -417,7 +711,7 @@ func relayDNSUDP(ctx context.Context, request *plugin.DNSExchange) (*plugin.DNSR
 		return nil, err
 	}
 	// The response owns only its received bytes, not the pooled receive buffer.
-	return &plugin.DNSResponse{DNSPacket: plugin.DNSWire(wire[:n]), ReceivedAt: time.Now(), Origin: "relay"}, nil
+	return &plugin.DNSResponse{DNSPacket: plugin.DNSWire(wire[:n]), ReceivedAt: time.Now(), Origin: "relay", Protocol: "udp", Outbound: dnsConnOutbound(conn)}, nil
 }
 
 const dnsTCPIdle = 2 * consts.DefaultDNSTimeout

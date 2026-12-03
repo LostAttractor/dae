@@ -154,7 +154,7 @@ fallback: direct(mark:15)`, a, b, a, b, a, c),
 						}
 						results = append(results, result)
 					}
-					if results[0] != results[1] {
+					if !results[0].sameDecision(results[1]) {
 						t.Fatalf("not=%d values=%d port=%d alive=%v: conditioned=%+v expanded=%+v", not, values, port, alive, results[0], results[1])
 					}
 				}

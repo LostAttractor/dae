@@ -282,6 +282,9 @@ type RuntimeServices struct {
 	Devices      DeviceService
 	GeoIP        GeoIPService
 	Metrics      prometheus.Registerer
+	// TLSKeyLog optionally returns an NSS TLS keylog writer for the named
+	// leg (for example, "dns_upstream"). Returns nil when unavailable.
+	TLSKeyLog func(leg string) io.Writer
 }
 
 // Reporter returns a JSON-serializable status snapshot, excluding configuration

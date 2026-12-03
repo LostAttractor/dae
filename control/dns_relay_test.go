@@ -12,8 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/mitm"
@@ -44,7 +46,10 @@ func dnsTestWire(t testing.TB, packet interface{ Wire() ([]byte, error) }) []byt
 	return wire
 }
 
-type relayTestPlugin struct{ calls, observations int }
+type relayTestPlugin struct {
+	calls, observations int
+	afterDelivery       func()
+}
 
 func (*relayTestPlugin) Plan() plugin.Plan { return plugin.Plan{DNS: []plugin.DNSScope{{}}} }
 func (p *relayTestPlugin) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
@@ -55,6 +60,39 @@ func (p *relayTestPlugin) WrapDNS(next plugin.DNSHandler) plugin.DNSHandler {
 }
 func (p *relayTestPlugin) ObserveDNS(context.Context, *plugin.DNSExchange, *plugin.DNSResponse) {
 	p.observations++
+	if p.afterDelivery != nil {
+		p.afterDelivery()
+	}
+}
+
+func TestDNSObservationDurationEndsAtDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &relayTestPlugin{afterDelivery: func() { time.Sleep(time.Second) }}
+		host, err := mitm.New(mitm.Options{DisableHTTP: true}, mitm.Instance{ID: "observe", Plugin: p, Plan: p.Plan()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer host.Close()
+		hub := NewObserveHub(ObserveHubOptions{FlowHistorySize: 32})
+		defer hub.Close()
+		plane := &ControlPlane{mitmHost: host, observeHubOverride: hub}
+		request := dnsTestRequest(t, "test.example.", 1)
+		response := &plugin.DNSResponse{DNSPacket: plugin.DNSMessage(new(dns.Msg).SetReply(request.MessageCopy()))}
+		err = plane.processDNS(t.Context(), request, routingResult{RuleId: RouteRuleNone}, false, func(context.Context, *plugin.DNSExchange) (*plugin.DNSResponse, error) {
+			time.Sleep(10 * time.Millisecond)
+			return response, nil
+		}, func([]byte) error {
+			time.Sleep(5 * time.Millisecond)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := hub.QueryDNS(t.Context(), api.DNSQueryRequest{})
+		if err != nil || len(got.Queries) != 1 || got.Queries[0].DurationMS != 15 || p.observations != 1 {
+			t.Fatalf("expected DNS duration at delivery, before observation hook: %+v, %v", got, err)
+		}
+	})
 }
 
 func TestDNSRequestPreservesSourceIdentity(t *testing.T) {

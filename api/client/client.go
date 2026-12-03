@@ -215,6 +215,32 @@ func (c *Client) DeviceStatus(ctx context.Context) (*api.DeviceStatus, error) {
 	return c.request[api.DeviceStatus](ctx, "GET", "/api/device/status", nil, "")
 }
 
+// TrafficSeries fetches the process-wide multi-window traffic rate series
+// (1m, 15m, 1h, or 24h) from POST /api/traffic/series.
+func (c *Client) TrafficSeries(ctx context.Context, window string) (*api.TrafficSeriesResponse, error) {
+	resp, err := c.request[api.TrafficSeriesResponse](ctx, http.MethodPost, "/api/traffic/series", api.TrafficSeriesRequest{Window: window}, "")
+	if err != nil {
+		return nil, err
+	}
+	if resp.Schema != api.TrafficSeriesSchemaVersion {
+		return nil, fmt.Errorf("unsupported traffic series schema %d", resp.Schema)
+	}
+	return resp, nil
+}
+
+// DeviceTrafficSeries fetches the calling LAN device's multi-window traffic
+// rate series (1m, 15m, 1h, or 24h) from POST /api/device/traffic/series.
+func (c *Client) DeviceTrafficSeries(ctx context.Context, window string) (*api.TrafficSeriesResponse, error) {
+	resp, err := c.request[api.TrafficSeriesResponse](ctx, http.MethodPost, "/api/device/traffic/series", api.TrafficSeriesRequest{Window: window}, "")
+	if err != nil {
+		return nil, err
+	}
+	if resp.Schema != api.TrafficSeriesSchemaVersion {
+		return nil, fmt.Errorf("unsupported traffic series schema %d", resp.Schema)
+	}
+	return resp, nil
+}
+
 // StartMITMTest creates a browser MITM challenge URL; it does not perform the
 // test on behalf of the client device or alter its MITM setting.
 func (c *Client) StartMITMTest(ctx context.Context) (*api.MITMTest, error) {

@@ -16,12 +16,26 @@ type kernelEventSink struct {
 	sample func([]byte) // borrowed until the callback returns
 	poll   func(time.Time)
 	exit   func(error)
+	// Flush due work and return its next deadline, independently of periodic map polling.
+	flushDue func(time.Time) time.Time
 }
 
 type kernelEventStream struct {
 	reader   *ringbuf.Reader
 	done     chan struct{}
 	stopOnce sync.Once
+}
+
+func (r *kernelEventStream) running() bool {
+	if r == nil {
+		return false
+	}
+	select {
+	case <-r.done:
+		return false
+	default:
+		return true
+	}
 }
 
 func startKernelEvents(events *ebpf.Map, interval time.Duration, sink kernelEventSink) (*kernelEventStream, error) {
@@ -46,7 +60,8 @@ func startKernelEvents(events *ebpf.Map, interval time.Duration, sink kernelEven
 
 func pumpKernelEvents(reader *ringbuf.Reader, interval time.Duration, sink kernelEventSink) error {
 	next := time.Now().Add(interval)
-	reader.SetDeadline(next)
+	deadline := next
+	reader.SetDeadline(deadline)
 	var record ringbuf.Record
 	for {
 		err := reader.ReadInto(&record)
@@ -59,12 +74,22 @@ func pumpKernelEvents(reader *ringbuf.Reader, interval time.Duration, sink kerne
 			return err
 		}
 		// Poll even if continuous events keep the reader from blocking.
-		if now := time.Now(); !now.Before(next) {
+		now := time.Now()
+		if !now.Before(next) {
 			if sink.poll != nil {
 				sink.poll(now)
 			}
-			next = time.Now().Add(interval)
-			reader.SetDeadline(next)
+			next = now.Add(interval)
+		}
+		wake := next
+		if sink.flushDue != nil {
+			if early := sink.flushDue(now); !early.IsZero() && early.Before(wake) {
+				wake = early
+			}
+		}
+		if wake != deadline {
+			deadline = wake
+			reader.SetDeadline(wake)
 		}
 	}
 }

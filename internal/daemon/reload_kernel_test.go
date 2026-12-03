@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/netip"
 	"os"
@@ -13,11 +14,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/daeuniverse/dae/api"
+	apiclient "github.com/daeuniverse/dae/api/client"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/component/settings"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
+	"github.com/daeuniverse/dae/internal/apiserver"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/geodata"
 	"google.golang.org/protobuf/proto"
@@ -127,7 +131,8 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 		}
 		return conf
 	}
-	text := "global { disable_waiting_network:true }\nplugins { fixture {} }\nrouting { fallback:direct }"
+	base := "global { disable_waiting_network:true }\nplugins { fixture {} }\nmitm { enabled:true inspect { host:'198.51.100.10' } }\nrouting { fallback:direct }"
+	text := base + "\nobservability { enabled:false }"
 	conf := write(text)
 	resourcePath := filepath.Join(dir, "resource")
 	if err := os.WriteFile(resourcePath, []byte("first"), 0600); err != nil {
@@ -197,6 +202,72 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	if app.plane != original || app.plane.MITMHost() != host || built.Load() != 1 {
 		t.Fatal("unchanged reload reconstructed running resources")
 	}
+	socket := filepath.Join(dir, "dae.sock")
+	app.localAPI, err = apiserver.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(app.localAPI.Close)
+	remote, err := apiclient.New(apiclient.Options{Endpoint: "unix://" + socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(remote.Close)
+	for _, enabled := range []bool{true, false} {
+		if enabled {
+			write(base + "\nobservability { flow_history_size:32 kernel_flow_events:true geoip { auto_discover:false } }")
+			if _, err := app.reload(t.Context(), false, false); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			next := write(text)
+			prepared, err := loadMITM(t.Context(), next, app.certificates.Authority(), http.DefaultClient, client, plugins, host, nil, datapath, nil, app.geoIP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discard := func() {
+				if prepared.Host != nil {
+					_ = prepared.Host.Close()
+					prepared.Host = nil
+				}
+			}
+			defer discard()
+			_, err = app.replaceServices(t.Context(), next, app.inputs, netip.AddrPort{}, app.certificates, &prepared, func() {
+				// The old API can finish an Inspect request before the drain
+				// completes, after the candidate was compared with the old host.
+				status, err := remote.UpdateInspect(t.Context(), api.InspectUpdateRequest{Enabled: new(true)})
+				if err != nil || !status.Active || !app.plane.InspectCaptureEnabled() {
+					t.Fatalf("could not enable Inspect before drain: %+v, %v", status, err)
+				}
+				app.localAPI.SetHandler(nil)
+			}, false)
+			discard()
+			if err != nil {
+				t.Fatal(err)
+			}
+			app.publishAPI()
+			if app.plane.InspectCaptureEnabled() || host.Inspect().Enabled {
+				t.Fatal("Moon disable left Inspect enabled after an update completed during the drain")
+			}
+		}
+		if (datapath.ObserveHub() != nil) != enabled || (app.plane.MITMHost().Observer() != nil) != enabled {
+			t.Fatalf("Moon hub and MITM observer did not follow enabled=%v", enabled)
+		}
+		if app.plane != original || app.plane.MITMHost() != host || built.Load() != 1 {
+			t.Fatal("toggling Moon rebuilt routing or the running plugin host")
+		}
+		if _, err := remote.Status(t.Context()); err != nil {
+			t.Fatalf("base status with Moon enabled=%v: %v", enabled, err)
+		}
+		caps, err := remote.ObserveCapabilities(t.Context())
+		if enabled {
+			if err != nil || caps.FlowHistorySize != 32 || !caps.KernelFlowEventsConfigured || !caps.KernelFlowEventsEnabled {
+				t.Fatalf("Moon capabilities after enabling: %+v, %v", caps, err)
+			}
+		} else if apiErr, ok := errors.AsType[*apiclient.Error](err); !ok || apiErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("Moon capabilities after disabling: %v, want 404", err)
+		}
+	}
 	write(strings.Replace(text, "fixture {}", "fixture {} uncompiled:false", 1))
 	if _, err := app.reload(t.Context(), false, false); err != nil {
 		t.Fatal(err)
@@ -212,7 +283,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 	if after := app.plane.PluginStatus(); !reflect.DeepEqual(after.Plugins, status.Plugins) || !reflect.DeepEqual(after.CompiledPlugins, status.CompiledPlugins) {
 		t.Fatalf("failed reload changed plugin status: %+v", after)
 	}
-	management := "global { disable_waiting_network:true log_level:debug }\napi { admin_key:'new-key' }\nplugins { fixture {} }\nrouting { fallback:direct }"
+	management := "api { admin_key:'new-key' }\n" + strings.Replace(text, "disable_waiting_network:true", "disable_waiting_network:true log_level:debug", 1)
 	write(management)
 	if _, err := app.reload(t.Context(), false, false); err != nil {
 		t.Fatal(err)
@@ -351,7 +422,7 @@ func TestDaemonDifferentialReloadKernel(t *testing.T) {
 		t.Fatalf("full replacement did not restore final state: built=%d state=%d", built.Load(), worker.state.Load())
 	}
 	worker.state.Store(4)
-	write("global { disable_waiting_network:true }\nplugins { fixture {} }\nrouting { domain(suffix:handoff.test) -> direct\nfallback:direct }")
+	write(strings.Replace(text, "routing {", "routing { domain(suffix:handoff.test) -> direct\n", 1))
 	if _, err := app.reload(t.Context(), false, false); err != nil {
 		t.Fatal(err)
 	}

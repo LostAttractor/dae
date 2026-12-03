@@ -177,3 +177,11 @@ func TestRoutingMatcherBuilderCriticalOutbounds(t *testing.T) {
 		})
 	}
 }
+
+func TestRoutingBuilderReservesNoRuleID(t *testing.T) {
+	b := newRoutingMatcherBuilder(nil, nil, nil)
+	b.routing.end = int(RouteRuleNone) + 1
+	if err := b.validate(); err == nil {
+		t.Fatal("last physical rule was allowed to claim the missing-rule ID")
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/dae/common/keylog"
 	"github.com/daeuniverse/dae/common/resource"
 	"github.com/daeuniverse/dae/component/plugin"
 	"github.com/daeuniverse/dae/internal/http2"
@@ -24,20 +25,31 @@ import (
 )
 
 func (h *Host) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlanner) error {
+	return h.ServeConnContext(context.Background(), conn, flow, plan)
+}
+
+func (h *Host) ServeConnContext(ctx context.Context, conn net.Conn, flow plugin.Flow, plan UpstreamPlanner) error {
 	admission, err := h.Admit()
 	if err != nil {
 		_ = conn.Close()
 		return err
 	}
 	defer admission.Release()
-	return admission.ServeConn(conn, flow, plan)
+	return admission.ServeConnContext(ctx, conn, flow, plan)
 }
 
 func (a *Admission) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlanner) (err error) {
+	return a.ServeConnContext(context.Background(), conn, flow, plan)
+}
+
+func (a *Admission) ServeConnContext(parentCtx context.Context, conn net.Conn, flow plugin.Flow, plan UpstreamPlanner) (err error) {
 	h := a.host
 	if h == nil {
 		_ = conn.Close()
 		return net.ErrClosed
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 	host, port := flow.Host, flow.Port
 	original := conn
@@ -65,7 +77,9 @@ func (a *Admission) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlan
 			break
 		}
 	}
-	ctx, cancel := context.WithCancel(plugin.WithIDs(context.Background(), strconv.FormatUint(serial.Add(1), 10), ""))
+	ingress, _ := IngressMetaFromContext(parentCtx)
+	baseCtx := plugin.WithIDs(parentCtx, strconv.FormatUint(serial.Add(1), 10), "")
+	ctx, cancel := context.WithCancel(baseCtx)
 	defer cancel()
 	connection, _ := plugin.IDs(ctx)
 	logger := h.options.Logger.WithFields(logrus.Fields{
@@ -95,7 +109,12 @@ func (a *Admission) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlan
 			return errors.New("mitm: HTTPS requires a CA")
 		}
 		scheme = "https"
-		cfg := h.interceptionTLSConfig(flow)
+		cfg := h.interceptionTLSConfigForMeta(flow, keylog.ConnMeta{
+			FlowID: ingress.FlowID,
+			ConnID: connection,
+			Host:   flow.Host,
+			Peer:   flow.Source.String(),
+		})
 		cfg.NextProtos = []string{"h2", "http/1.1"}
 		// Diagnostic replies close HTTP/1 connections so each browser test
 		// exercises a fresh handshake and kernel admission after reload.
@@ -103,18 +122,25 @@ func (a *Admission) ServeConn(conn net.Conn, flow plugin.Flow, plan UpstreamPlan
 			cfg.NextProtos = []string{"http/1.1"}
 		}
 		tlsConn := tls.Server(conn, cfg)
+		tlsStarted := time.Now()
 		handshake, stop := context.WithTimeout(ctx, 10*time.Second)
 		err = tlsConn.HandshakeContext(handshake)
 		stop()
 		if err != nil {
 			return fmt.Errorf("mitm TLS: %w", err)
 		}
+		ctx = withDownstreamTLSDuration(ctx, time.Since(tlsStarted))
 		conn = tlsConn
 		s := tlsConn.ConnectionState()
 		state = &s
 		logger.WithFields(logrus.Fields{"event": "mitm_client_tls", "alpn": s.NegotiatedProtocol}).Trace("MITM client TLS handshake finished")
 	}
-	handler, closeTransport := h.HandlerForFlow(scheme, flow, plan)
+	handler, closeTransport := h.handlerForFlowWithMeta(scheme, flow, plan, keylog.ConnMeta{
+		FlowID: ingress.FlowID,
+		ConnID: connection,
+		Host:   flow.Host,
+		Peer:   flow.Destination.String(),
+	})
 	defer closeTransport()
 	base := &http.Server{
 		Handler:           handler,

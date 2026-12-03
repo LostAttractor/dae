@@ -6,11 +6,14 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/api"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/internal/routingabi"
+	"golang.org/x/sys/unix"
 )
 
 func TestKernelDirectTraffic(t *testing.T) {
@@ -89,4 +92,32 @@ func TestKernelDirectTraffic(t *testing.T) {
 	run(t, "lan_ingress_l2", query, 0, 7) // Captured DNS is not kernel direct.
 	run(t, "lan_egress_l2", reply, 0xdae0dae0, next)
 	check(t)
+
+	t.Run("observed inbound UDP", func(t *testing.T) {
+		peer := netip.MustParseAddrPort("198.51.100.3:40006")
+		service := netip.MustParseAddrPort("192.0.2.1:8443")
+		request, proto := routingKernelPacket(peer, service, consts.L4ProtoType_UDP)
+		reply, _ := routingKernelPacket(service, peer, consts.L4ProtoType_UDP)
+		key := tuplesKey(service, peer, proto)
+		var mono unix.Timespec
+		if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+			t.Fatal(err)
+		}
+		pending := bpfInboundPendingMeta{SeenSec: uint32(mono.Nano() / int64(time.Second)), WanIfindex: 99}
+		if err := collection.Maps["udp_inbound_pending_map"].Put(key, pending); err != nil {
+			t.Fatal(err)
+		}
+		for _, flags := range []uint32{routingabi.OBSERVE_FLOW_EVENTS, 0} {
+			if err := collection.Variables["observe_flags"].Set(flags); err != nil {
+				t.Fatal(err)
+			}
+			run(t, "lan_ingress_l2", reply, 0, next)
+			run(t, "lan_egress_l2", request, 0, next)
+			check(t)
+			var flow bpfUdpConnState
+			if err := collection.Maps["udp_conn_state_map"].Lookup(key, &flow); err != nil || flow.FlowId == 0 || flow.UploadBytes != 12 || flow.DownloadBytes != 12 {
+				t.Fatalf("inbound UDP accounting with observe_flags=%d: %+v, err=%v", flags, flow, err)
+			}
+		}
+	})
 }

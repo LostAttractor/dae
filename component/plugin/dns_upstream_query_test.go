@@ -3,10 +3,38 @@
 package plugin
 
 import (
+	"context"
 	"net/netip"
 	"slices"
 	"testing"
 )
+
+func TestUpstreamRequestKeepsSelectedTransport(t *testing.T) {
+	query := NewDNSExchange(DNSRequest{}, DNSExchangeOptions{
+		RouteUpstream: func(_ context.Context, r *DNSExchange, upstream DNSUpstream) (*DNSExchange, error) {
+			r.Outbound = upstream.Hostname
+			return r, nil
+		},
+	}).UpstreamQuery()
+	target := netip.MustParseAddrPort("192.0.2.53:53")
+	winner, err := query.Prepare(t.Context(), DNSUpstream{Network: "udp", Protocol: "doh", Address: target, Hostname: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := query.Prepare(t.Context(), DNSUpstream{Network: "tcp", Address: target, Hostname: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	response := &DNSResponse{}
+	got, err := winner.Exchange(t.Context(), func(_ context.Context, req *DNSExchange) (*DNSResponse, error) {
+		if req.UpstreamProtocol != "doh" || req.Outbound != "first" {
+			t.Fatalf("wrong prepared attempt: %+v", req.DNSRequest)
+		}
+		return response, nil
+	})
+	if err != nil || got != response {
+		t.Fatalf("changed network response: %+v, %v", got, err)
+	}
+}
 
 type recordingUpstreamCache struct {
 	answer   *DNSResponse

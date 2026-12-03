@@ -1,15 +1,19 @@
-import type { AuthMode, Page, SettingSection, DeviceState, DeviceStatus, DeviceContext, SelectorsResponse, CertificateMetadata, GlobalStatus } from "./types.ts";
-import { request as apiRequest, errorMessage, errorStatus, HTTPError, type HTTPMethod, loginAvailable } from "./api.ts";
+import { activeHistoryScope, savedHistoryScope, setObserveIdentity } from "./observe/history-scope.ts";
+import type { AuthMode, ObserveSection, Page, DeviceState, DeviceStatus, DeviceContext, SelectorsResponse, SelectorState, SessionContext, CertificateMetadata, GlobalStatus, FlowFilter, TimeWindowValue } from "./types.ts";
+import { apiOrigin, request as apiRequest, errorMessage, errorStatus, HTTPError, type HTTPMethod, loginAvailable } from "./api.ts";
+import { cycleColorMode } from "./color-mode.ts";
+import type { ObserveViews } from "./observe/observe-app.tsx";
+import { createCommandHost } from "./command-host.tsx";
 import { byId } from "./dom.ts";
-import { mountShell } from "./shell.tsx";
+import { mountShell, setHeaderMeta } from "./shell.tsx";
+import { bindGlobalShortcuts } from "./shortcuts.ts";
 import { createNotifications } from "./notifications.tsx";
 import { createMITM } from "./mitm.tsx";
-import { createSettingNavigation } from "./setting.tsx";
 import { createSelectors } from "./selectors.tsx";
 import { createStatus } from "./status.tsx";
 import { certificateAccessChanged, certificateDevice, certificateIdentity, testCertificate } from "./certificate.ts";
 import { createDiagnostics } from "./diagnostics.tsx";
-import { createClientSets, createManagedClients } from "./clients.tsx";
+import { createClientSets } from "./clients.tsx";
 import { createNavigation } from "./navigation.tsx";
 import { createUpdatedLabel } from "./updated.tsx";
 
@@ -21,8 +25,22 @@ const accessLabels = {
   unix: { title: "Local access", description: "Authorized by local socket permissions" },
 };
 let authMode: AuthMode | null | undefined;
+let sessionRequestVersion = 0;
+let latestSessionRead: Promise<boolean>;
+let authorizedObserveScope: string | undefined;
+// A newly opened window can inherit a copy of its opener's sessionStorage.
+const initialNavigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+let allowObserveRestore = !window.opener || initialNavigation?.type === "reload" || initialNavigation?.type === "back_forward";
+const sessionChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("dae.observe.session") : null;
+if (sessionChanges) sessionChanges.onmessage = event => {
+  if (typeof event.data !== "string" || !event.data) return;
+  if (event.data !== authorizedObserveScope && savedHistoryScope() !== JSON.stringify([apiOrigin(), "admin_key", event.data])) return;
+  ++sessionRequestVersion;
+  setAccess(null);
+  void loadSession({ allowGuest: true, background: true });
+};
 let selectorRequestVersion = 0;
-let pollingSelectors = false;
+let polling = false;
 let deviceRequestVersion = 0;
 let globalRequestVersion = 0;
 let certificateRequestVersion = 0;
@@ -32,34 +50,129 @@ mountShell(byId("app"));
 const message = createNotifications(byId("notifications"), byId("notification-layer"));
 byId<HTMLButtonElement>("test-certificate").disabled = true;
 const diagnostics = createDiagnostics(byId("diagnostic-view"));
-const status = createStatus(byId("status-view"));
+const status = createStatus(byId("status-view"), { onOpenObserve: openObserve });
 const mitm = createMITM(byId("mitm"), { run, request, update: renderDevice, retest: () => byId<HTMLButtonElement>("test-certificate").click() });
 const updatedLabel = createUpdatedLabel(byId("updated"));
-const managedClients = createManagedClients(byId("managed-clients-view"), request);
-const selectors = createSelectors(byId("quick-selectors"), byId("selectors"), { run, request: adminRequest, refresh: loadSelectors });
+const selectors = createSelectors(byId("selectors"), { run, request: adminRequest, refresh: loadSelectors });
 
 async function request<T = unknown>(path: string, method?: HTTPMethod, body?: unknown, headers?: Record<string, string>): Promise<T> {
   const value = await apiRequest<T>(path, method, body, headers);
   if (method === "PUT" || method === "DELETE") diagnostics.invalidate();
   return value;
 }
-let activePage: Page = "overview", settingSection: SettingSection = "devices";
-function updateVisibility() {
-  status.setView(activePage);
-  selectors.setView(activePage, settingSection);
+type ObserveController = ReturnType<typeof import("./observe/index.tsx").createObserve>;
+let observeController: ObserveController | null = null;
+let observeLoading: { traffic: boolean } | null = null;
+let observeViews: ObserveViews = {};
+let pendingObservePaused: boolean | null = null;
+let currentAdmin = false;
+let moonAvailable = false;
+let currentGeneration = 0;
+let latestSelectors: SelectorState[] = [];
+let commandHost: ReturnType<typeof createCommandHost> | null = null;
+
+let activePage: Page = "overview", observeSection: ObserveSection = "topology";
+let metadataScope: ReturnType<typeof activeHistoryScope>;
+let metadataStream: { stop(): void } | undefined;
+function syncPanelMetadata() {
+  const scope = moonAvailable && (activePage === "overview" || activePage === "observe") ? activeHistoryScope() : undefined;
+  if (scope === metadataScope) return;
+  metadataStream?.stop();
+  metadataStream = undefined;
+  metadataScope = scope;
+  if (scope) void import("./observe/panel-metadata.ts").then(({ startPanelMetadata }) => {
+    if (scope === metadataScope && !metadataStream) metadataStream = startPanelMetadata();
+  }).catch(() => {
+    if (scope === metadataScope) metadataScope = undefined;
+  });
 }
-const settingNavigation = createSettingNavigation(byId("setting-navigation"), section => navigation.show(`setting/${section}`, false));
-const navigation = createNavigation((page, section) => {
-  activePage = page;
-  if (section) settingSection = section;
-  settingNavigation.show(settingSection);
-  updateVisibility();
-});
+async function openObserve(section: ObserveSection, filterPatch?: Partial<FlowFilter>, window?: TimeWindowValue) {
+  if (!moonAvailable) return;
+  if (observeController) {
+    observeController.applyDrilldown(section, filterPatch, window);
+    navigation.show(`observe/${section}`, true, observeController.getHashParams(section));
+  } else {
+    const scope = activeHistoryScope(), hash = location.hash;
+    const { encodeObserveParams } = await import("./url-state.ts");
+    if (scope !== activeHistoryScope() || hash !== location.hash) return;
+    navigation.show(`observe/${section}`, true, encodeObserveParams({ window, filter: filterPatch ?? {} }, section));
+  }
+}
+function ensureObserveMounted() {
+  if (!moonAvailable) return;
+  const traffic = observeSection === "traffic";
+  const loadedView = traffic ? observeViews.TrafficMapView : observeViews.TopologyView;
+  if (observeController && loadedView) {
+    observeLoading = null;
+    return;
+  }
+  if (observeLoading?.traffic === traffic) return;
+  const loading = observeLoading = { traffic };
+  const status = byId("observe-loading");
+  status.removeAttribute("data-failed");
+  const failed = () => {
+    if (observeLoading === loading) status.setAttribute("data-failed", "");
+  };
+  if (!observeController) {
+    void import("./observe/index.tsx").then(({ createObserve }) => {
+      if (observeLoading !== loading) return;
+      observeController = createObserve(byId("observe-view"), {
+        views: observeViews,
+        generation: currentGeneration,
+        navigation: byId("observe-navigation"),
+        onNavigate: (route, params) => navigation.show(route, false, params),
+        onOpenExplain: observed => {
+          navigation.show("explain");
+          if (observed) diagnostics.openObserved(observed);
+        },
+      });
+      observeController.setSection(observeSection);
+      if (pendingObservePaused !== null) {
+        observeController.getStore().setPaused(pendingObservePaused);
+        pendingObservePaused = null;
+      }
+      observeController.setActive(true);
+      commandHost?.update();
+    }).catch(failed);
+  }
+  if (loadedView) return;
+  const view = traffic
+    ? import("./observe/traffic-map-view.tsx").then(({ default: TrafficMapView }) => ({ TrafficMapView }))
+    : import("./observe/topology-view.tsx").then(({ default: TopologyView }) => ({ TopologyView }));
+  void view.then(loaded => {
+    if (observeLoading !== loading) return;
+    observeViews = { ...observeViews, ...loaded };
+    observeController?.setViews(observeViews);
+  }).catch(failed);
+}
+function updateVisibility() {
+  syncPanelMetadata();
+  if (activePage === "overview") clientSets.mount();
+  if (activePage === "explain") diagnostics.mount();
+  status.setView(activePage);
+  selectors.setView(activePage);
+  if (activePage === "observe") {
+    ensureObserveMounted();
+  } else {
+    observeLoading = null;
+  }
+  observeController?.setSection(observeSection);
+  observeController?.setActive(activePage === "observe");
+  commandHost?.update();
+}
 const clientSets = createClientSets(byId("sets"), { run, request, update: renderDevice, onCompare: (set) => {
-  navigation.show("setting/explain");
+  navigation.show("explain");
   diagnostics.compare(set);
 } });
-
+const navigation = createNavigation((page, nextObserve, params, fromHistory) => {
+  activePage = page;
+  if (nextObserve) observeSection = nextObserve;
+  if (params) {
+    if (fromHistory && page === "overview") status.syncFromHash(params);
+    if (page === "observe" && nextObserve) observeController?.syncFromHash(params, nextObserve);
+  }
+  updateVisibility();
+}, section => observeController?.getHashParams(section));
 function updated() {
   updatedLabel.refresh();
 }
@@ -72,6 +185,7 @@ async function run(action: () => Promise<unknown>, success = "", pending = "Savi
   const focused = document.activeElement;
   controls.disabled = true;
   controls.setAttribute("aria-busy", "true");
+  sessionRequestVersion++;
   selectorRequestVersion++;
   deviceRequestVersion++;
   globalRequestVersion++;
@@ -93,51 +207,82 @@ async function run(action: () => Promise<unknown>, success = "", pending = "Savi
   }
 }
 
-function setAccess(mode: AuthMode | null, error?: unknown) {
+function setAccess(session: SessionContext | null, error?: unknown, confirming = false) {
+  const mode = session?.auth_mode ?? null;
   const authorized = mode !== null;
-  const admin = mode === "admin_key" || mode === "unix";
+  const admin = session?.admin_enabled === true;
+  moonAvailable = admin && session.features.moon;
+  const cacheScope = session?.observe_cache_scope;
+  if (!confirming) authorizedObserveScope = moonAvailable ? cacheScope : undefined;
+  const identity = moonAvailable ? JSON.stringify([apiOrigin(), mode, cacheScope ?? null]) : null;
+  const scopeChanged = setObserveIdentity(identity, Boolean(cacheScope), allowObserveRestore, confirming);
+  allowObserveRestore = true;
+  syncPanelMetadata();
   const signedIn = mode === "user_key" || mode === "admin_key";
   const { title, description } = authorized ? accessLabels[mode] : { title: "Guest", description: loginAvailable ? "Log in with your API key to manage the network." : "HTTPS is required to log in. HTTP supports anonymous setup only." };
   const denied = errorStatus(error) === 403;
-  if (authMode !== mode) certificateAccessChanged();
+  const invalidSession = error instanceof HTTPError && error.invalidSession;
+  byId("controls").toggleAttribute("data-login-required", errorStatus(error) === 401);
+  byId("controls").toggleAttribute("data-lan", mode === "lan");
+  if (authMode !== mode || currentAdmin !== admin) {
+    certificateAccessChanged();
+    selectorRequestVersion++;
+    globalRequestVersion++;
+    if (authMode && authorized) {
+      selectors.clear();
+      status.clearGlobal("Loading traffic…");
+    }
+  }
   authMode = mode;
-  diagnostics.setAccess(admin);
+  currentAdmin = admin;
+  if ((!moonAvailable || scopeChanged) && observeController) {
+    observeController.destroy();
+    observeController = null;
+  }
+  if (!moonAvailable || scopeChanged) {
+    observeLoading = null;
+    pendingObservePaused = null;
+  }
+  status.setAccess(admin, moonAvailable, identity);
   clientSets.setAccess(admin);
-  settingNavigation.setAccess(admin);
-  managedClients.setAccess(admin);
-  byId("managed-clients-view").hidden = !admin;
-  byId("devices-locked").hidden = admin;
-  byId("devices-login-hint").textContent = denied ? errorMessage(error) : mode === "user_key" ? "Log out and use an administrator key to manage other devices." : loginAvailable ? "Log in with an administrator key to manage other devices." : "Open this page over HTTPS to log in and manage other devices.";
+  navigation.setAccess(admin, confirming ? undefined : moonAvailable);
+  if (activePage === "observe") ensureObserveMounted();
+  diagnostics.setAccess(admin);
   byId("login-form").hidden = !loginAvailable || signedIn || mode === "unix";
   if (authorized) status.allowGlobal();
   byId("access-title").textContent = title;
-  byId("access-description").textContent = denied ? errorMessage(error) : description;
+  byId("access-description").textContent = denied ? errorMessage(error) : invalidSession ? "Your saved session is no longer valid. Log in again or clear it." : description;
   byId("access-description").hidden = signedIn;
   const logout = byId("logout");
-  logout.textContent = signedIn ? "Log out" : "Clear session";
-  logout.hidden = !signedIn && !(loginAvailable && error instanceof HTTPError && error.invalidSession);
-  for (const prefix of ["", "quick-"]) {
-    byId(`${prefix}selectors-locked`).hidden = authorized;
-    byId(`${prefix}selectors`).hidden = !authorized;
-    byId(`${prefix}selector-count`).hidden = !authorized;
-    byId(`${prefix}access-required`).textContent = denied ? "Access denied" : "Login required";
-    byId(`${prefix}access-required`).dataset.tone = denied ? "error" : "neutral";
-    byId(`${prefix}login-hint`).textContent = denied ? errorMessage(error) : loginAvailable ? "Enter your API key above to view outbound groups and switch nodes." : "Open this page over HTTPS to log in and view outbound groups.";
-  }
+  logout.title = signedIn ? "Log out" : "Clear session";
+  byId("logout-label").textContent = logout.title;
+  logout.hidden = !signedIn && !(loginAvailable && invalidSession);
+  byId("selectors-locked").hidden = authorized;
+  byId("selectors").hidden = !authorized;
+  byId("selector-count").hidden = !authorized;
+  byId("access-required").textContent = denied ? "Access denied" : "Login required";
+  byId("access-required").dataset.tone = denied ? "error" : "neutral";
+  byId("login-hint").textContent = denied ? errorMessage(error) : loginAvailable ? "Enter your API key above to view outbound groups and switch nodes." : "Open this page over HTTPS to log in and view outbound groups.";
   if (!authorized) {
     globalRequestVersion++;
+    latestSelectors = [];
     status.clearGlobal(denied ? "Access denied." : "Login required to view all devices.");
     byId("daemon-version").textContent = "";
     byId("daemon-version").hidden = true;
+    byId("page-title").title = "";
+    setHeaderMeta({ version: "" });
     selectors.clear();
-    for (const prefix of ["", "quick-"]) byId(`${prefix}selector-count`).textContent = denied ? "Access denied" : "Login required";
+    byId("selector-count").textContent = denied ? "Access denied" : "Login required";
   }
+  commandHost?.update();
 }
 
 function setDeviceIdentity(ip: string, mac: string, reason = "") {
   byId("identity").textContent = ip || "Unavailable";
   byId("device-mac").textContent = mac || "Unavailable";
   byId("device-identity").title = reason;
+  setHeaderMeta({ ip: ip || "Unavailable", mac: mac || "Unavailable", reason });
+  byId("jump-device-settings").hidden = !mac || Boolean(reason);
 }
 
 function renderDevice(device: DeviceState) {
@@ -168,40 +313,64 @@ async function adminRequest<T = unknown>(path: string, method?: HTTPMethod, body
   try {
     return await request<T>(path, method, body, headers);
   } catch (error) {
-    if (accessDenied(error)) setAccess(null, error);
+    if (accessDenied(error)) void loadSession({ allowGuest: true, background: true });
     throw error;
   }
 }
 
 function renderSelectors(data: SelectorsResponse) {
-  setAccess(data.auth_mode);
-  for (const prefix of ["", "quick-"]) byId(`${prefix}selector-count`).textContent = `${data.selectors.length} group${data.selectors.length === 1 ? "" : "s"}`;
-  selectors.show(data.selectors, data.admin_enabled);
+  latestSelectors = data.selectors;
+  byId("selector-count").textContent = `${data.selectors.length} group${data.selectors.length === 1 ? "" : "s"}`;
+  selectors.show(data.selectors, currentAdmin);
+  commandHost?.update();
 }
 
-async function loadSelectors({ allowGuest = false, background = false } = {}) {
+function loadSession({ allowGuest = false, background = false } = {}) {
+  return latestSessionRead = readSession(++sessionRequestVersion, allowGuest, background);
+}
+
+async function readSession(version: number, allowGuest: boolean, background: boolean, confirm = true): Promise<boolean> {
+  try {
+    const session = await request<SessionContext>("/api/session");
+    if (version !== sessionRequestVersion) return false;
+    setAccess(session);
+    return true;
+  } catch (error) {
+    if (version !== sessionRequestVersion) return false;
+    if (accessDenied(error)) {
+      if (confirm && error instanceof HTTPError && !error.invalidSession &&
+          (currentAdmin && authorizedObserveScope || authMode === undefined && allowObserveRestore && savedHistoryScope())) {
+        setAccess(null, error, true);
+        return readSession(version, allowGuest, background, false);
+      }
+      setAccess(null, error);
+      updatedLabel.message(errorStatus(error) === 401 ? "Login required" : "Access denied");
+      if (background && !allowGuest) message(errorMessage(error), "error");
+      if (allowGuest || background) return false;
+    } else if (background) {
+      updatedLabel.message("Live update failed · Retrying");
+      if (byId("controls").hasAttribute("data-login-required")) byId("access-description").textContent = "Could not check access to the router. Retrying…";
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function loadSelectors({ background = false } = {}) {
   const version = ++selectorRequestVersion;
   try {
     const data = await request<SelectorsResponse>("/api/selectors");
     if (version !== selectorRequestVersion) return;
     renderSelectors(data);
     updated();
-    return true;
   } catch (error) {
     if (version !== selectorRequestVersion) return;
-    if (accessDenied(error)) {
-      setAccess(null, error);
-      updatedLabel.message(errorStatus(error) === 401 ? "Login required" : "Access denied");
-      if (background && !allowGuest) message(errorMessage(error), "error");
-      if (allowGuest || background) return;
-    } else if (background) {
+    if (background) {
       updatedLabel.message("Live update failed · Retrying");
       return;
     } else {
-      for (const prefix of ["", "quick-"]) {
-        byId(`${prefix}selector-count`).textContent = "Unavailable";
-        byId(`${prefix}selector-count`).hidden = true;
-      }
+      byId("selector-count").textContent = "Unavailable";
+      byId("selector-count").hidden = true;
       selectors.error("Could not load selectors. Try refreshing.");
     }
     throw error;
@@ -213,8 +382,10 @@ async function loadDevice({ background = false } = {}) {
   try {
     const connection = await request<DeviceContext>("/api/device/context");
     if (version !== deviceRequestVersion) return;
+    currentGeneration = connection.generation;
     diagnostics.setGeneration(connection.generation);
     clientSets.setGeneration(connection.generation);
+    observeController?.setGeneration(connection.generation);
     if (!connection.device) {
       const reason = "This connection has no Ethernet MAC. Device traffic, client sets and HTTPS module preferences are unavailable.";
       status.deviceUnavailable(reason);
@@ -224,7 +395,7 @@ async function loadDevice({ background = false } = {}) {
         diagnostics.setDevice(key);
         certificateDevice(null);
         const ip = connection.context.source_ip;
-        setDeviceIdentity(ip || "", ip ? "Unavailable (IP-only connection)" : "");
+        setDeviceIdentity(ip || "", ip ? "Unavailable (IP-only connection)" : "", reason);
         clientSets.unavailable(reason, "warning");
         mitm.unavailable();
       }
@@ -271,22 +442,31 @@ async function loadGlobalStatus({ background = false } = {}) {
     status.setGlobal(snapshot);
     byId("daemon-version").textContent = `dae · ${snapshot.version}`;
     byId("daemon-version").hidden = !snapshot.version;
+    byId("page-title").title = snapshot.version ? `dae · ${snapshot.version}` : "";
+    setHeaderMeta({ version: snapshot.version || "" });
   } catch (error) {
     if (version !== globalRequestVersion) return;
-    if (accessDenied(error)) setAccess(null, error);
-    else status.globalError();
+    status.globalError();
     if (!background) throw error;
   }
 }
 
-async function loadAdmin(options = {}) {
-  if (await loadSelectors(options)) await loadGlobalStatus(options);
+async function loadManagement(options = {}) {
+  let check = loadSession(options);
+  // A stream denial can start a newer session check in the middle of Refresh.
+  while (!await check) {
+    if (check === latestSessionRead) return;
+    check = latestSessionRead;
+  }
+  const results = await Promise.allSettled([loadSelectors(options), loadGlobalStatus(options)]);
+  const error = results.find(result => result.status === "rejected");
+  if (error) throw error.reason;
 }
 
 async function refresh() {
   const results = await Promise.allSettled([
     loadDevice(),
-    loadAdmin({ allowGuest: authMode == null }).then(() => managedClients.refresh()),
+    loadManagement({ allowGuest: authMode == null }).then(() => clientSets.refresh()),
     loadCertificate(),
   ]);
   const errors = results.filter((result) => result.status === "rejected");
@@ -305,7 +485,7 @@ byId<HTMLFormElement>("login-form").onsubmit = async (event) => {
     byId<HTMLInputElement>("api-key").value = "";
     certificateAccessChanged();
     await request("/api/session", "PUT", undefined, { Authorization: `Bearer ${key}` });
-    await loadAdmin();
+    await loadManagement();
     await Promise.all([loadDevice(), loadCertificate()]);
   }, "Access verified. Outbound groups and traffic for all devices are now available.", "Logging in…");
   byId(signedIn ? "refresh" : "api-key").focus();
@@ -313,33 +493,185 @@ byId<HTMLFormElement>("login-form").onsubmit = async (event) => {
 byId("logout").onclick = async () => {
   const signedOut = await run(async () => {
     certificateAccessChanged();
+    const previousScope = authorizedObserveScope;
     await request("/api/session", "DELETE");
+    if (previousScope) sessionChanges?.postMessage(previousScope);
+    ++sessionRequestVersion;
     setAccess(null);
     clearDevice("Login required to view this device.");
     certificateIdentity(null);
     byId("certificate-panel").hidden = true;
-    await Promise.all([loadAdmin({ allowGuest: true }), loadDevice(), loadCertificate()]);
+    await Promise.all([loadManagement({ allowGuest: true }), loadDevice(), loadCertificate()]);
   }, "Browser login session cleared.", "Logging out…");
   if (signedOut) byId(authMode === null ? "api-key" : "refresh").focus();
 };
-byId("refresh").onclick = () => run(refresh, "Network state refreshed.", "Refreshing network state…");
+byId("refresh").addEventListener("click", () => run(refresh, "Network state refreshed.", "Refreshing network state…"));
+byId("jump-device-settings").onclick = () => {
+  const heading = byId("device-setting-title");
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: "start" });
+};
 byId<HTMLButtonElement>("test-certificate").onclick = async () => {
   let result: Awaited<ReturnType<typeof testCertificate>>;
   await run(async () => { result = await testCertificate(); }, "", "Testing this browser’s certificate and MITM connection…");
   if (result) message(result.text, result.tone);
 };
 setInterval(async () => {
-  if (document.hidden || pollingSelectors || byId<HTMLFieldSetElement>("controls").disabled) return;
-  pollingSelectors = true;
+  if (document.hidden || polling || byId<HTMLFieldSetElement>("controls").disabled) return;
+  polling = true;
   try {
     await Promise.allSettled([
       loadDevice({ background: true }), loadCertificate({ background: true }),
-      loadAdmin({ background: true, allowGuest: authMode === null }),
+      loadManagement({ background: true, allowGuest: authMode === null }),
     ]);
   } finally {
-    pollingSelectors = false;
+    polling = false;
   }
 }, 2000);
+// Reveal Overview atomically once initial session/selectors/status settle (or after a short cap on slow links)
+// so header nav, Outbound Nodes, Device Settings, and Status paint together with minimal CLS.
+const revealOverview = () => {
+  delete byId("overview-page").dataset.booting;
+};
+const revealTimer = setTimeout(revealOverview, 320);
 // Initial loading is already shown by the page's placeholders and busy state.
 // A fast cached startup can finish before a transient toast's first paint.
-run(refresh, "", "");
+void run(refresh, "", "").finally(() => {
+  clearTimeout(revealTimer);
+  revealOverview();
+});
+
+const flushObserveHistory = () => activeHistoryScope()?.history?.flush();
+window.addEventListener("pagehide", flushObserveHistory);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) flushObserveHistory();
+});
+window.addEventListener("dae-observe-access-denied", () => {
+  if (moonAvailable) void loadSession({ allowGuest: true, background: true });
+});
+window.addEventListener("pageshow", event => {
+  if (event.persisted) location.reload();
+});
+
+let cancelPendingCaptureOpen: (() => void) | null = null;
+function openCaptureSettings() {
+  cancelPendingCaptureOpen?.();
+  cancelPendingCaptureOpen = null;
+  const needsLiveSwitch = activePage !== "observe" || observeSection !== "topology";
+  if (needsLiveSwitch) navigation.show("observe/topology");
+  const dispatchOpen = () => {
+    const ev = new CustomEvent("dae-open-capture", { detail: { handled: false } });
+    window.dispatchEvent(ev);
+    return Boolean(ev.detail.handled);
+  };
+  if (!needsLiveSwitch && dispatchOpen()) return;
+  let finished = false;
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    window.removeEventListener("dae-capture-ready", onReady);
+    clearTimeout(timer);
+    if (cancelPendingCaptureOpen === cleanup) cancelPendingCaptureOpen = null;
+  };
+  const onReady = () => {
+    if (activePage === "observe" && observeSection === "topology" && dispatchOpen()) cleanup();
+  };
+  cancelPendingCaptureOpen = cleanup;
+  window.addEventListener("dae-capture-ready", onReady);
+  const timer = setTimeout(cleanup, 10_000);
+  requestAnimationFrame(() => {
+    if (!finished && activePage === "observe" && observeSection === "topology" && dispatchOpen()) {
+      cleanup();
+    }
+  });
+}
+
+function navigateFromShortcut(route: Parameters<typeof navigation.show>[0]) {
+  const params = route === "observe/inspect" ? observeController?.getHashParams("inspect") : undefined;
+  params?.delete("mode");
+  params?.delete("log");
+  navigation.show(route, true, params);
+}
+
+function buildCommandContext() {
+  const obsStore = observeController?.getStore();
+  return {
+    admin: currentAdmin,
+    moonAvailable,
+    activePage,
+    livePaused: obsStore ? obsStore.getState().paused : (pendingObservePaused ?? undefined),
+    selectors: latestSelectors,
+    onNavigate: navigateFromShortcut,
+    onRefresh: () => void run(refresh, "Network state refreshed.", "Refreshing network state…"),
+    onTogglePause: moonAvailable
+      ? () => {
+          if (activePage !== "observe" || observeSection !== "topology") navigation.show("observe/topology");
+          const st = observeController?.getStore();
+          if (st) {
+            pendingObservePaused = null;
+            st.setPaused(!st.getState().paused);
+          } else {
+            pendingObservePaused = !(pendingObservePaused ?? false);
+          }
+          commandHost?.update();
+        }
+      : undefined,
+    onOpenCapture: moonAvailable ? openCaptureSettings : undefined,
+    onClearHistory: moonAvailable
+      ? () => {
+          if (observeController) observeController.getStore().clear();
+          else {
+            const scope = activeHistoryScope();
+            void import("./observe/session-history.ts").then(({ currentObserveHistory }) => {
+              if (scope === activeHistoryScope()) currentObserveHistory()?.clearObserve();
+            });
+          }
+          message("Cleared local traffic history.");
+        }
+      : undefined,
+    onApplyLiveFilter: moonAvailable
+      ? (preset: "active" | "mitm" | "block" | "kernel" | "userspace" | "reset") => {
+          if (preset === "reset") {
+            if (observeController) observeController.getStore().resetFilter();
+            else openObserve("topology", {});
+            return;
+          }
+          const patch: Partial<FlowFilter> =
+            preset === "active"
+              ? { active_only: true }
+              : preset === "mitm"
+                ? { mitm_only: true }
+                : preset === "block"
+                  ? { verdicts: ["block"] }
+                  : preset === "kernel"
+                    ? { datapaths: ["kernel"] }
+                    : { datapaths: ["userspace"] };
+          openObserve("topology", patch);
+        }
+      : undefined,
+    onSelectNode: currentAdmin
+      ? (groupName: string, nodeId: string, nodeName: string) => {
+          void run(async () => {
+            await adminRequest(`/api/selectors/${encodeURIComponent(groupName)}`, "PUT", { node_id: nodeId });
+            await loadSelectors();
+          }, `${groupName}: switched to ${nodeName}.`, `Switching ${groupName}…`);
+        }
+      : undefined,
+    onOpenShortcuts: () => commandHost?.toggleShortcuts(),
+  };
+}
+
+commandHost = createCommandHost(byId("command-overlay-root"), buildCommandContext);
+
+bindGlobalShortcuts({
+  onTogglePalette: () => commandHost?.togglePalette(),
+  onToggleShortcutsHelp: () => commandHost?.toggleShortcuts(),
+  onNavigate: navigateFromShortcut,
+  onRefresh: () => void run(refresh, "Network state refreshed.", "Refreshing network state…"),
+  onCycleTheme: () => {
+    const next = cycleColorMode();
+    message(`Theme switched to ${next}.`);
+  },
+  isMoonAvailable: () => moonAvailable,
+  isAdmin: () => currentAdmin,
+});

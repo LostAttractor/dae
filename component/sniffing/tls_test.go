@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,5 +190,25 @@ func TestSniffHTTPRequestLineAndEmptyHost(t *testing.T) {
 	defer s2.Close()
 	if d, err := s2.SniffTcp(); d != "" || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("empty Host = (%q, %v), want ErrNotFound", d, err)
+	}
+}
+
+func TestSniffHTTPAuthority(t *testing.T) {
+	for _, tc := range []struct{ authority, domain string }{
+		{"api.EXAMPLE.:443", "api.example"},
+		{"[2001:db8::1]", "2001:db8::1"},
+		{"[2001:db8::1]:8080", "2001:db8::1"},
+		{"api.example :443", ""},
+		{"api.example:port", ""},
+		{"[api.example]", ""},
+		{"api.example/path", ""},
+		{"K.example", ""},
+	} {
+		s := NewStreamSniffer(strings.NewReader("GET / HTTP/1.1\r\nHost: "+tc.authority+"\r\n\r\n"), time.Second)
+		host, err := s.SniffTcp()
+		s.Close()
+		if host != tc.domain || tc.domain != "" && err != nil || tc.domain == "" && !errors.Is(err, ErrNotFound) {
+			t.Errorf("Host %q: got (%q, %v), want %q", tc.authority, host, err, tc.domain)
+		}
 	}
 }

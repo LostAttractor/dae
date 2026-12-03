@@ -55,7 +55,7 @@ func (b *RoutingMatcherBuilder) requiresSniffing() bool {
 		}
 		for _, span := range profile.Spans {
 			for _, rule := range b.rules[span.Start:span.End] {
-				if rule.Action == uint8(consts.MatchActionCapture) && rule.Flags&(captureHTTP<<matchCaptureShift) != 0 {
+				if rule.Action == uint8(consts.MatchActionCapture) && rule.Type != uint8(consts.MatchType_HTTPClient) && rule.Flags&(captureHTTP<<matchCaptureShift) != 0 {
 					return true
 				}
 			}

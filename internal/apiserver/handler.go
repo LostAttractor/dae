@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	contract "github.com/daeuniverse/dae/api"
 )
@@ -22,29 +24,37 @@ type ClientResolver func(source, destination netip.AddrPort) (contract.ClientIde
 // configuration changes; stores continue to provide live runtime state.
 // Status, Selectors, Probes, Devices and ResolveClient are required dependencies.
 type Options struct {
-	Status            func() *contract.StatusSnapshot
-	Selectors         SelectorStore
-	Probes            ProbeStore
-	PluginActions     PluginActionStore
-	Operations        OperationStore
-	Devices           DeviceStore
-	DeviceStatus      func(netip.Addr, [6]byte) contract.DeviceStatus
-	ResolveClient     ClientResolver
-	Certificates      *Certificates
-	MITMTests         MITMTestStore
-	Diagnostics       DiagnosticStore
-	UserKey           string
-	AdminKey          string
-	AllowLANAnonymous bool
-	WebOrigins        []string
-	Metrics           http.Handler
-	Pprof             bool
+	Status              func() *contract.StatusSnapshot
+	TrafficSeries       func(window string) (contract.TrafficSeriesResponse, error)
+	Selectors           SelectorStore
+	Probes              ProbeStore
+	PluginActions       PluginActionStore
+	Operations          OperationStore
+	Devices             DeviceStore
+	DeviceStatus        func(netip.Addr, [6]byte) contract.DeviceStatus
+	DeviceTrafficSeries func(netip.Addr, [6]byte, string) (contract.TrafficSeriesResponse, error)
+	ResolveClient       ClientResolver
+	Certificates        *Certificates
+	MITMTests           MITMTestStore
+	Diagnostics         DiagnosticStore
+	Observe             ObserveStore
+	MoonEnabled         bool
+	UserKey             string
+	AdminKey            string
+	AllowLANAnonymous   bool
+	WebOrigins          []string
+	Metrics             http.Handler
+	Pprof               bool
 }
 
 type Handler struct {
-	options  Options
-	routes   http.Handler
-	policies map[string]accessPolicy
+	observeKeepalive time.Duration
+	streamEndpoints  map[string]endpoint
+	options          Options
+	routes           http.Handler
+	policies         map[string]accessPolicy
+	observeStreams   atomic.Int32
+	keylogStreams    atomic.Int32
 }
 
 // LocalServices configures daemon-owned routes served on the local Unix socket
@@ -95,8 +105,9 @@ func (s *Handler) WithWeb(web http.Handler) http.Handler {
 // NewHandler serves one plane's management API. The owner drains requests before
 // closing that plane and publishing its replacement.
 func NewHandler(options Options) *Handler {
-	s := &Handler{options: options}
+	s := &Handler{options: options, observeKeepalive: defaultObserveKeepalive}
 	mux := http.NewServeMux()
+	s.route(mux, "GET /api/session", accessUser, s.serveSession)
 	s.route(mux, "PUT /api/session", accessLogin, s.serveLogin)
 	s.route(mux, "DELETE /api/session", accessPublic, serveLogout)
 	s.route(mux, "GET /api/status", accessUser, func(w http.ResponseWriter, r *http.Request, who caller) {
@@ -112,6 +123,7 @@ func NewHandler(options Options) *Handler {
 			writeAPI(w, &snapshot)
 		}
 	})
+	s.route(mux, "POST /api/traffic/series", accessUser, s.serveTrafficSeries)
 	if options.Certificates != nil {
 		s.route(mux, "POST /api/certificate/tests", accessUser|accessDirect|accessBootstrap, s.serveCertificateTest)
 		s.route(mux, "GET /api/certificate/tests/{id}", accessPublic|accessDirect|accessBootstrap, s.serveCertificateTest)
@@ -136,8 +148,12 @@ func NewHandler(options Options) *Handler {
 	s.route(mux, "POST /api/probes", accessAdmin, s.serveProbe)
 	s.route(mux, "POST /api/plugins/{instance}/actions/{action...}", accessAdmin, s.servePluginAction)
 	s.registerOperationRoutes(mux)
+	if options.MoonEnabled {
+		s.registerMoonRoutes(mux)
+	}
 	s.route(mux, "GET /api/device", accessDevice, s.serveDevice)
 	s.route(mux, "GET /api/device/status", accessDevice, s.serveDeviceStatus)
+	s.route(mux, "POST /api/device/traffic/series", accessDevice, s.serveDeviceTrafficSeries)
 	s.route(mux, "GET /api/device/context", accessLAN, s.serveDiagnosticContext)
 	s.route(mux, "POST /api/device/diagnostics/explain", accessAdmin|accessLAN, s.serveExplain)
 	s.route(mux, "POST /api/diagnostics/explain", accessAdmin, s.serveExplain)
@@ -145,6 +161,7 @@ func NewHandler(options Options) *Handler {
 	s.route(mux, "POST /api/clients/{name}/impact", accessAdmin, s.serveClientImpact)
 	s.route(mux, "GET /api/clients", accessAdmin, s.serveClients)
 	s.route(mux, "GET /api/clients/{name}", accessAdmin, s.serveClients)
+	s.route(mux, "GET /api/devices", accessAdmin, s.serveKnownDevices)
 	s.route(mux, "GET /api/devices/{mac}", accessAdmin, s.serveManagedDevice)
 	for _, method := range []string{http.MethodPut, http.MethodDelete} {
 		s.route(mux, method+" /api/clients/{name}/members/{mac}", accessAdmin, s.serveManagedMembership)
@@ -162,6 +179,12 @@ func NewHandler(options Options) *Handler {
 
 func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if target, matched := s.PrepareMonitoring(w, r); matched {
+		if target != nil {
+			target.ServeHTTP(w, r)
+		}
+		return
+	}
+	if target, matched := s.PrepareStream(w, r); matched {
 		if target != nil {
 			target.ServeHTTP(w, r)
 		}

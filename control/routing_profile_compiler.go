@@ -177,12 +177,13 @@ func (c *routingCompiler) addProfile(id uint32, interfaceNames []string, policy 
 		{spans: []routingSpan{c.shared.request}},
 		flow.controls,
 		{spans: []routingSpan{c.shared.http}},
+		{spans: []routingSpan{c.shared.inspect}},
 	} {
 		if err := appendBlock(next); err != nil {
 			return err
 		}
 	}
-	if len(flow.controls.spans) != 0 || c.shared.http.len() != 0 {
+	if len(flow.controls.spans) != 0 || c.shared.http.len() != 0 || c.shared.inspect.len() != 0 {
 		if c.flowEnd.len() == 0 {
 			start := uint32(len(c.builder.rules))
 			c.builder.rules = append(c.builder.rules, bpfMatchSet{Type: uint8(consts.MatchType_Fallback), Action: uint8(consts.MatchActionFlowEnd)})

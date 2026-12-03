@@ -90,6 +90,7 @@ func ReadAddr(data io.Reader) (net.Addr, error) {
 func ReadAddrInfo(data io.Reader) (*AddressInfo, error) {
 	buf := pool.GetBuffer(socks.MaxAddrLen)
 	defer pool.PutBuffer(buf)
+	defer clear(buf)
 	addr, err := socks.ReadAddrInto(data, buf)
 	if err != nil {
 		return nil, fmt.Errorf("read SOCKS address: %w", err)

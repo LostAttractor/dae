@@ -198,6 +198,19 @@ server {
     location / {
         try_files $uri $uri/ =404;
     }
+    location = /api/moon/stream {
+        proxy_pass https://192.168.1.1:9080;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_ssl_trusted_certificate /etc/nginx/dae-ca.pem;
+        proxy_ssl_verify on;
+        proxy_ssl_name 192.168.1.1;
+        proxy_set_header Host 192.168.1.1:9080;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Dae-Proxy 1;
+    }
     location /api/ {
         proxy_pass https://192.168.1.1:9080;
         proxy_ssl_trusted_certificate /etc/nginx/dae-ca.pem;
@@ -212,7 +225,7 @@ server {
 
 反向代理契约与边界：
 
-- **必需的请求头与 TLS**：保留 API 路径、Cookie 属性、`Origin` 与 Fetch Metadata；无条件覆盖 `X-Dae-Proxy: 1`。上游 `Host` 必须改写为 dae 实际 IP:port，并将前端 `Origin` 加入 `web_origins`。两段均须启用 TLS 并校验证书，禁止使用 HTTP 或 Unix 上游。
+- **必需的请求头与 TLS**：保留 API 路径、Cookie 属性、`Origin` 与 Fetch Metadata；无条件覆盖 `X-Dae-Proxy: 1`。上游 `Host` 必须改写为 dae 实际 IP:port，并将前端 `Origin` 加入 `web_origins`。两段均须启用 TLS 并校验证书，禁止使用 HTTP 或 Unix 上游。对 `/api/moon/stream` 请关闭代理缓冲（`proxy_buffering off;`）并调高 `proxy_read_timeout`，确保 Server-Sent Events 即时下发（详见[反向代理与 SSE 配置](observability.md#反向代理与-sse-配置)）。
 - **能力收敛**：代理请求只享有 key/Cookie 权限，绝不借用代理主机的 LAN/MAC 身份。key/Cookie 管理、显式 MAC 管理与 CA 下载仍可用；匿名 LAN、自身设备接口及浏览器 CA/MITM 验证不可用（页面显示 unavailable）。`X-Dae-Proxy`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 只要出现（含空值）就只减权不授信；普通 TCP 无法可靠识别未标记代理，因此正确设置 `X-Dae-Proxy: 1` 是部署契约的一部分。
 - **Cookie 作用域**：Cookie 不按端口隔离，建议使用专用管理主机名，不与不受信任的 HTTPS 服务共享主机。
 
@@ -245,12 +258,13 @@ server {
 
 ## API 参考
 
-只读规则解释与管理员 MAC 接口见 [规则解释与设备管理](explain.md)，持久化与路由语义见 [页面与运行时 API](api.md)，完整机器可读定义见 [OpenAPI 3.1 文档](../../api/openapi.json)（直接编辑，由 `make client-test` 校验）。
+只读规则解释与管理员 MAC 接口见 [规则解释与设备管理](explain.md)，管理员专用 `/api/moon/*` 实时流、统计、拓扑、L7 检视与密钥日志接口见 [运行时可观测性](observability.md)，持久化与路由语义见 [页面与运行时 API](api.md)，完整机器可读定义见 [OpenAPI 3.1 文档](../../api/openapi.json)（直接编辑，由 `make client-test` 校验）。
 
 | 方法与路径 | 响应与要求 |
 | --- | --- |
 | `GET /api/status` | `StatusSnapshot`；普通/管理员 key 或会话、显式匿名 LAN 或 Unix socket |
 | `GET /api/selectors` | `SelectorsResponse`；普通权限；`auth_mode`：`user_key`、`admin_key`、`lan`、`unix` |
+| `GET /api/session` | `SessionContext`，含 `auth_mode`、`admin_enabled` 和当前调用者的 `features.moon` 标志 |
 | `PUT` / `DELETE /api/session` | 登录（HTTPS 原始 key）：`200` `{role, expires_at}` + `__Host-dae-session` Cookie；退出：`204` 清 Cookie 不吊销复制件（需 `X-Dae-API: 1`） |
 | `PUT /api/selectors/{group}` | `SelectorState`；管理员，`{"node_id":"..."}` |
 | `DELETE /api/selectors/{group}` | `SelectorState`；管理员，空正文，恢复 `selector(n)`（无默认返回 `409`） |
@@ -351,7 +365,7 @@ func main() {
 
 - 长期复用单个 `api/client.Client`，用可取消的 context 控制请求，通过 `errors.As(err, &apiErr)`（`*client.Error` → `StatusCode`）读取 HTTP 状态码。
 - 常用方法包括 `Status`、`Selectors`、`SelectNode`、`ResetSelector`、`Probe`（`api.ProbeRequest{Outbound, NodeID}`）、`Device`、`DeviceStatus`、`SetMembership`、`SetMITM(ctx, false, fingerprint)`（显式关闭）、`ResetMITM(ctx, fingerprint)`（恢复配置）、`Certificate`、`StartMITMTest`、`MITMTest`、`VerifyMITM`、`RefreshResources`、`ResourceRefreshStatus`、`SubmitOperation`（`api.OperationRequest{Kind, Abort}`，`Abort` 仅用于 `reload`/`suspend`，见[资源刷新](api.md#资源刷新)）、`Operation` 与 `InvokePluginAction`（调用 `POST /api/plugins/{instance}/actions/{action}`，如 Surge `scripts/run` 与 `store/migrate`；后者固定 `5s` 可取消锁等待预算，遇到 `500`/超时不得自动重试）。
-- 建议按需轮询（如 2 秒一次），遇到 `503` 时保留上一快照并退避。当前无推送流或跨请求事务，SDK 也不自动重试写请求——超时后请重新查询状态。
+- 建议按需轮询（如 2 秒一次），遇到 `503` 时保留上一快照并退避。针对管理员可观测性，`api/client` 另提供 `ObserveCapabilities`、`UpdateObserveSettings`、`QueryFlows`、`Flow`、`ExplainFlow`、`ObserveStats`、`ObserveTopology`、`QueryL7`、`L7Exchange`、`L7Body`、`InspectStatus`、`UpdateInspect`、`KeylogStatus`、`UpdateKeylog`、`ClearKeylog`、`ExportKeylog` 及 `StreamObserve` / `StreamObserveWithLastID`（经 HTTPS 或 Unix 读取 `POST /api/moon/stream` SSE，不受 `Client.Timeout` 截断）。SDK 不自动重试写请求——超时后请重新查询状态。
 
 ## 证书、远程操作与性能采集
 

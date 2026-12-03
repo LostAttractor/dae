@@ -53,6 +53,10 @@ func (c *Client) SetClientMember(ctx context.Context, name, mac string, joined b
 	return c.request[api.ClientGroup](ctx, method, "/api/clients/"+url.PathEscape(name)+"/members/"+url.PathEscape(mac), nil, "")
 }
 
+func (c *Client) KnownDevices(ctx context.Context) (*api.KnownDevices, error) {
+	return c.request[api.KnownDevices](ctx, "GET", "/api/devices", nil, "")
+}
+
 func (c *Client) ManagedDevice(ctx context.Context, mac string) (*api.ManagedDevice, error) {
 	return c.request[api.ManagedDevice](ctx, "GET", "/api/devices/"+url.PathEscape(mac), nil, "")
 }

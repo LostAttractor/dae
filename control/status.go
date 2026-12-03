@@ -265,6 +265,16 @@ func (c *ControlPlane) DeviceStatus(ip netip.Addr, mac [6]byte) api.DeviceStatus
 	}
 }
 
+// TrafficSeries returns the process-wide multi-window traffic rate series.
+func (c *ControlPlane) TrafficSeries(window string) (api.TrafficSeriesResponse, error) {
+	return stats.DefaultStore.TrafficSeries(window, time.Now())
+}
+
+// DeviceTrafficSeries returns the requesting device's multi-window traffic rate series.
+func (c *ControlPlane) DeviceTrafficSeries(_ netip.Addr, mac [6]byte, window string) (api.TrafficSeriesResponse, error) {
+	return stats.DefaultStore.DeviceTrafficSeries(mac, window, time.Now())
+}
+
 // GroupsStatus reads the current paths and their last observed connectivity.
 // It does not select nodes or wait for connectivity checks.
 func (c *ControlPlane) GroupsStatus() []api.GroupStatus {

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 
+	outboundcommon "github.com/daeuniverse/dae/pkg/outbound/common"
 	"github.com/daeuniverse/dae/pkg/outbound/netproxy"
 	P "github.com/daeuniverse/dae/pkg/outbound/protocol"
 	"github.com/daeuniverse/dae/pkg/outbound/protocol/hysteria2/internal/protocol"
@@ -250,6 +251,7 @@ func (c *Client) establish(ctx context.Context) (resource *clientResource, err e
 			// Dial, not DialEarly: the auth request waits for the handshake
 			// anyway, and 0-RTT on a resumed session only risks a rejection
 			// that fails every later stream, as http3 never calls NextConnection.
+			tlsCfg.KeyLogWriter = outboundcommon.HandshakeKeyLogWriter(tlsCfg.KeyLogWriter)
 			qc, err := quic.Dial(ctx, resource.pktConn, addr, tlsCfg, cfg)
 			if err != nil {
 				return nil, err

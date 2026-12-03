@@ -55,13 +55,22 @@ func (p *routingPredicates) match(m *RoutingMatcher, match *bpfMatchSet) (predic
 			p.httpClientChecked = true
 		}
 		hit = p.httpClientAllowed
+	case consts.MatchType_HTTPInspect:
+		if p.input.l4proto&(consts.L4ProtoType_TCP|consts.L4ProtoType_UDP) == 0 || p.input.skipUDPInspect {
+			break
+		}
+		if p.input.diagnosticInspect != nil {
+			hit = p.input.diagnosticInspect.matches(p.input.dst, p.input.domain, p.input.kernel)
+		} else if m.inspectRegistry != nil {
+			hit = m.inspectRegistry.matchesInspect(p.input.dst, p.input.domain, p.input.kernel)
+		}
 	case consts.MatchType_IpSet, consts.MatchType_SourceIpSet, consts.MatchType_Mac:
 		index := binary.LittleEndian.Uint32(match.Value[:])
 		hit = m.lpmMatcher[index].HasPrefixIP(p.lpmKey(consts.MatchType(match.Type)))
 	case consts.MatchType_DomainSet:
 		if !p.domainLoaded {
 			if p.input.domainBitmap == nil && p.input.domain != "" {
-				p.input.domainBitmap = m.domainMatcher.MatchDomainBitmap(p.input.domain)
+				p.input.domainBitmap = m.matchDomainBitmap(p.input.domain)
 			}
 			p.domainLoaded = true
 		}

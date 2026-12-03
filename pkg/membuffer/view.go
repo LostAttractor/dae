@@ -14,10 +14,11 @@ import (
 type View struct{ data *storage }
 
 type storage struct {
-	bytes  []byte
-	refs   atomic.Int32
-	budget *Budget
-	memory Reservation
+	wipeOnRelease bool
+	bytes         []byte
+	refs          atomic.Int32
+	budget        *Budget
+	memory        Reservation
 }
 
 func newView(data []byte, memory Reservation, budget *Budget) *View {
@@ -28,6 +29,9 @@ func newView(data []byte, memory Reservation, budget *Budget) *View {
 
 func (d *storage) release() {
 	if d.refs.Add(-1) == 0 {
+		if d.wipeOnRelease {
+			clear(d.bytes)
+		}
 		d.bytes = nil
 		d.memory.Close()
 	}

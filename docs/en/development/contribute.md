@@ -122,7 +122,7 @@ Ordinary restarts reuse compatible canonical bpffs pins; in-process reloads shar
 
 | Map | Type | Key / Value | Role |
 | --- | --- | --- | --- |
-| `tcp_flow_map` | LRU hash | 40 B / 32 B | Native TCP flow properties |
+| `tcp_flow_map` | LRU hash | 40 B / 64 B | Native TCP flow properties |
 | Atomic gate array | Array | 4 B / 8 B | Atomic gate paired with `tcp_flow_map` |
 | `socket_owner_map` | Socket-local storage | 4 B / 20 B | Socket owner `pid` / `pname` |
 | `daemon_identity_map` | Array / hash | 4 B / 8 B | Explicitly registered daemon identities |
@@ -135,13 +135,13 @@ Metadata checks cannot detect same-size semantic changes, so `TestPinnedMapABI` 
 
 | Structure | Field | Offset | Meaning |
 | --- | --- | --- | --- |
-| `tcp_flow_state` (32 B) | `route_epoch` | 0 | Device connection-policy epoch |
-| `tcp_flow_state` (32 B) | `mark` | 8 | Saved packet mark |
-| `tcp_flow_state` (32 B) | `fallback` | 12 | Fallback token (`0`: not tied to a revocable generation, does not prove explicit direct; `1`: always invalid; others: unique non-reused group grants — no `PERMANENT` token) |
-| `tcp_flow_state` (32 B) | `syn_seq` | 16 | Initial SYN sequence number |
-| `tcp_flow_state` (32 B) | `explicit_direct` (`u32`) | 20 | Explicit-direct evidence (`0` cannot prove direct routing in `STOPPING`) |
-| `tcp_flow_state` (32 B) | observation origin (`u8`) | 24 | Independent traffic observation origin |
-| `routing_result` (40 B) | explicit-direct byte | 31 | Explicit-direct evidence |
+| `tcp_flow_state` (64 B) | `route_epoch` | 0 | Device connection-policy epoch |
+| `tcp_flow_state` (64 B) | `mark` | 8 | Saved packet mark |
+| `tcp_flow_state` (64 B) | `fallback` | 12 | Fallback token (`0`: not tied to a revocable generation, does not prove explicit direct; `1`: always invalid; others: unique non-reused group grants — no `PERMANENT` token) |
+| `tcp_flow_state` (64 B) | `syn_seq` | 16 | Initial SYN sequence number |
+| `tcp_flow_state` (64 B) | `explicit_direct` (`u32`) | 20 | Explicit-direct evidence (`0` cannot prove direct routing in `STOPPING`) |
+| `tcp_flow_state` (64 B) | observation origin (`u8`) | 24 | Independent traffic observation origin |
+| `routing_result` (48 B) | explicit-direct byte | 31 | Explicit-direct evidence |
 | `socket_owner_map` (20 B) | `pid` / `pname` | 0 / 4 | Process ID (`u32`) and 16-byte process name |
 
 ### Pinned Lifecycle Guarantees and Test Isolation

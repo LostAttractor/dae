@@ -89,3 +89,10 @@ func (p *preparedRules) enableMITMPlan(plan plugin.Plan) {
 		}
 	}
 }
+
+func (p *preparedRules) enableInspectCapture() {
+	if p.capture == nil {
+		p.capture = &routingCapture{}
+	}
+	p.capture.inspect = true
+}

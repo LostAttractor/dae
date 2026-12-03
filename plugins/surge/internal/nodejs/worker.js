@@ -374,7 +374,6 @@ function initContext(inputText, reqBody, respBody) {
   pendingReqBody = reqBody;
   pendingRespBody = respBody;
   autoReset = false;
-  hasPromises = false;
   context = vm.createContext(vm.constants.DONT_CONTEXTIFY, {microtaskMode: "afterEvaluate"});
   context.__daeCall = host;
   context.__daeCallBin = hostBin;
@@ -394,11 +393,12 @@ function initContext(inputText, reqBody, respBody) {
   }
 }
 
-// Track whether any Promise was created or scheduled inside the VM context.
-// When no promises exist, skip drainContext() and setImmediate() stalls.
-let hasPromises = false;
+// A dispatch can settle a promise created by an earlier command.
+let promiseActivity = false;
 let ranPromiseJob = false;
-promiseHooks.onInit(() => { hasPromises = true; });
+function markPromiseActivity() { promiseActivity = true; }
+promiseHooks.onInit(markPromiseActivity);
+promiseHooks.onSettled(markPromiseActivity);
 promiseHooks.onBefore(() => { ranPromiseJob = true; });
 async function drainContext() {
   do {
@@ -415,6 +415,7 @@ process.on("unhandledRejection", () => {});
 async function serve() {
   for (;;) {
     const command = read();
+    promiseActivity = false;
     let needsYield = false;
     try {
       switch (command.op) {
@@ -454,7 +455,7 @@ async function serve() {
         default:
           throw new Error("Invalid Node worker command");
       }
-      if ((command.op === "eval" || command.op === "run" || command.op === "dispatch") && hasPromises) {
+      if (context && promiseActivity) {
         await drainContext();
         needsYield = true;
       }
@@ -468,7 +469,7 @@ async function serve() {
       pendingReqBody = null;
       pendingRespBody = null;
       write({kind: "error", error: String(error)});
-      if (hasPromises) needsYield = true;
+      if (promiseActivity) needsYield = true;
     }
     if (needsYield) await new Promise(resolve => setImmediate(resolve));
   }

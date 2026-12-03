@@ -65,6 +65,7 @@ func (s *Tuic) Build(option *dialer.ExtraOption, upstream dialer.Upstream) (netp
 			MinVersion:         tls.VersionTLS13,
 			ServerName:         s.Sni,
 			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+			KeyLogWriter:       common.KeyLogWriterForHost(option.KeyLogWriter, s.Sni),
 		},
 		User:     s.User,
 		Password: s.Password,

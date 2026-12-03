@@ -22,7 +22,10 @@ import (
 )
 
 func exchangeHTTP(ctx context.Context, dialer netproxy.Dialer, target netip.AddrPort, upstream *policy.Upstream, msg *dns.Msg) error {
-	tlsConfig := &tls.Config{ServerName: upstream.Hostname}
+	tlsConfig := &tls.Config{
+		ServerName:   upstream.Hostname,
+		KeyLogWriter: tlsKeyLogFromContext(ctx),
+	}
 	var rt http.RoundTripper
 	if upstream.Scheme == policy.UpstreamScheme_H3 {
 		transport := &http3.Transport{

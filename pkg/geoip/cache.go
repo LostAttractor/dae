@@ -13,23 +13,23 @@ const DefaultOffsetCacheSize = 4096
 
 const offsetCacheWays = 4
 
-type offsetCacheEntry struct {
+type offsetCacheEntry[T any] struct {
 	offset uintptr
-	info   GeoInfo
+	info   T
 }
 
 // offsetCache is a lock-free, bounded, 4-way set-associative cache mapping
-// MMDB data-section offsets to decoded GeoInfo values.
+// MMDB data-section offsets to decoded records.
 //
 // Each 4-way set occupies 32 bytes (four atomic pointers) so all four probes
 // reside in a single CPU cache line. Reads perform zero allocations and zero
 // writes/mutex locks.
-type offsetCache struct {
+type offsetCache[T any] struct {
 	setMask uint64
-	sets    [][offsetCacheWays]atomic.Pointer[offsetCacheEntry]
+	sets    [][offsetCacheWays]atomic.Pointer[offsetCacheEntry[T]]
 }
 
-func newOffsetCache(size int) *offsetCache {
+func newOffsetCache[T any](size int) *offsetCache[T] {
 	if size <= 0 {
 		size = DefaultOffsetCacheSize
 	}
@@ -39,9 +39,9 @@ func newOffsetCache(size int) *offsetCache {
 		capSlots <<= 1
 	}
 	numSets := capSlots / offsetCacheWays
-	return &offsetCache{
+	return &offsetCache[T]{
 		setMask: uint64(numSets - 1),
-		sets:    make([][offsetCacheWays]atomic.Pointer[offsetCacheEntry], numSets),
+		sets:    make([][offsetCacheWays]atomic.Pointer[offsetCacheEntry[T]], numSets),
 	}
 }
 
@@ -55,9 +55,10 @@ func hashOffset(offset uintptr) uint64 {
 	return x ^ (x >> 31)
 }
 
-func (c *offsetCache) Get(offset uintptr) (GeoInfo, bool) {
+func (c *offsetCache[T]) Get(offset uintptr) (T, bool) {
+	var zero T
 	if c == nil {
-		return GeoInfo{}, false
+		return zero, false
 	}
 	set := &c.sets[hashOffset(offset)&c.setMask]
 	if e := set[0].Load(); e != nil && e.offset == offset {
@@ -72,14 +73,14 @@ func (c *offsetCache) Get(offset uintptr) (GeoInfo, bool) {
 	if e := set[3].Load(); e != nil && e.offset == offset {
 		return e.info, true
 	}
-	return GeoInfo{}, false
+	return zero, false
 }
 
-func (c *offsetCache) Put(offset uintptr, info GeoInfo) {
+func (c *offsetCache[T]) Put(offset uintptr, info T) {
 	if c == nil {
 		return
 	}
-	entry := &offsetCacheEntry{offset: offset, info: info}
+	entry := &offsetCacheEntry[T]{offset: offset, info: info}
 	set := &c.sets[hashOffset(offset)&c.setMask]
 	for i := range offsetCacheWays {
 		cur := set[i].Load()

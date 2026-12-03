@@ -40,7 +40,7 @@ func (c *ControlPlane) dialDNSUpstream(parent context.Context, network string, o
 	}
 	tracked := &mitmUpstreamConn{Conn: conn, httpUpstream: newHTTPUpstream(option, conn)}
 	stop := watchAbort(nil, nil, route, func() { _ = tracked.Close() })
-	return &dnsUpstreamConn{Conn: tracked, release: func() { stop(); release() }}, nil
+	return &dnsUpstreamConn{Conn: tracked, outbound: tracked.path.Outbound, release: func() { stop(); release() }}, nil
 }
 
 func (c *ControlPlane) listenDNSUpstream(parent context.Context, option *DialOption, identity routingResult) (net.PacketConn, error) {
@@ -64,8 +64,16 @@ func (c *ControlPlane) listenDNSUpstream(parent context.Context, option *DialOpt
 
 type dnsUpstreamConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	outbound string
+	once     sync.Once
+	release  func()
+}
+
+func dnsConnOutbound(conn net.Conn) string {
+	if upstream, ok := conn.(*dnsUpstreamConn); ok {
+		return upstream.outbound
+	}
+	return ""
 }
 
 func (c *dnsUpstreamConn) Close() error { err := c.Conn.Close(); c.once.Do(c.release); return err }

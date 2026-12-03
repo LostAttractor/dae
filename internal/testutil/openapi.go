@@ -151,7 +151,11 @@ func (schemas Schemas) Check(t *testing.T, types ...reflect.Type) {
 				if slices.Contains(schema.Required, name) != required {
 					t.Errorf("%s.%s: required/optional mismatch", typ, name)
 				}
-				check(field.Type, property)
+				if slices.Contains(strings.Split(field.Tag.Get("json"), ","), "string") {
+					check(reflect.TypeFor[string](), property)
+				} else {
+					check(field.Type, property)
+				}
 			}
 		case typ.Kind() == reflect.Array || typ.Kind() == reflect.Slice:
 			want = "array"

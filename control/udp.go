@@ -416,13 +416,31 @@ func (c *ControlPlane) initializeUDP(ctx context.Context, slot *udpWriteSlot, ue
 		p.removeInBackgroundLocked(src, ue)
 		// A blocked flow has no association to preserve. A later packet can
 		// try again after the group recovers.
-		if _, blocked := errors.AsType[*routeBlocked](err); blocked || expired() {
+		if _, blocked := errors.AsType[*routeBlocked](err); blocked {
+			hub := c.observeHub()
+			if session := hub.currentFlowSession(); session != nil {
+				flow := c.buildUserspaceFlowRecord("udp", src, ue.firstDst, domain, pending.routingResult, nil, false, true)
+				hub.openUserspaceFlow(flow, session)
+			}
+			return nil
+		}
+		if expired() {
 			return nil
 		}
 		return failed(err)
 	}
 	var conn net.PacketConn
 	ue.mitm = intercepted != nil
+	// Retain the socket's routing decision so a later subscriber can attribute new datagrams.
+	ue.destinationParam.routingResult = pending.routingResult
+	if option != nil {
+		ue.routeMark = option.Mark
+		ue.dialTarget = option.DialTarget
+		if option.OriginalOutbound != nil {
+			ue.originalOutbound = option.OriginalOutbound.Name
+		}
+	}
+	hub := c.observeHub()
 	if ue.mitm {
 		if option != nil {
 			ue.dialer = option.Dialer
@@ -432,7 +450,19 @@ func (c *ControlPlane) initializeUDP(ctx context.Context, slot *udpWriteSlot, ue
 				ue.origin = netproxy.OriginTarget
 			}
 		}
-		conn, err = c.newMITMQUIC(ctx, p.packetBudget(), param, intercepted, ue.routeLease)
+		var flowID uint64
+		if session := hub.currentFlowSession(); session != nil {
+			flow := c.buildUserspaceFlowRecord("udp", src, ue.firstDst, param.Domain, pending.routingResult, option, true, false)
+			flow.L7Protocol = "h3"
+			if param.Domain != "" {
+				flow.SNI = param.Domain
+			}
+			flowID = ue.startObserveFlow(hub, session, flow, option)
+		}
+		if flowID == 0 {
+			flowID = hub.diagnosticFlowID()
+		}
+		conn, err = c.newMITMQUICForEndpoint(ctx, p.packetBudget(), param, intercepted, ue.routeLease, ue, flowID)
 		if err != nil {
 			p.removeInBackgroundLocked(src, ue)
 			if errors.Is(err, netproxy.ErrPacketCapacity) {
@@ -476,6 +506,13 @@ func (c *ControlPlane) initializeUDP(ctx context.Context, slot *udpWriteSlot, ue
 				return nil
 			}
 			return failed(fmt.Errorf("open UDP association via outbound %q node %q: %w", path.Outbound, ue.dialer.Name, err))
+		}
+		if session := hub.currentFlowSession(); session != nil {
+			flow := c.buildUserspaceFlowRecord("udp", src, ue.firstDst, domain, pending.routingResult, option, false, false)
+			if ue.isQUIC && domain != "" {
+				flow.SNI = domain
+			}
+			ue.startObserveFlow(hub, session, flow, option)
 		}
 	}
 	var socketKey netip.AddrPort
@@ -579,6 +616,7 @@ func (c *ControlPlane) writeUDPPacket(ctx context.Context, slot *udpWriteSlot, u
 		return cause
 	}
 	// The deadline includes the packet's queue time and bounds any new socket.
+	observation := ue.observeDatagram(c.udpEndpoints, src)
 	conn, err := ue.socket(ctx, deadline, c.udpEndpoints, src, dst, slot)
 	var n int
 	if err == nil {
@@ -603,8 +641,11 @@ func (c *ControlPlane) writeUDPPacket(ctx context.Context, slot *udpWriteSlot, u
 		// Counted by the rejecting owner; not uploaded, not a failure.
 		return nil
 	}
-	if !(ue.mitm && conn == ue.conn) && n > 0 && ue.traffic != nil {
-		ue.traffic.RecordUpload(uint64(n))
+	if n > 0 {
+		if !(ue.mitm && conn == ue.conn) && ue.traffic != nil {
+			ue.traffic.RecordUpload(uint64(n))
+		}
+		observation.record(dst, uint64(n), 0)
 	}
 	if err == nil {
 		return nil
