@@ -2845,6 +2845,11 @@ int tproxy_wan_cg_sock_create(struct bpf_sock *sk)
 	return 1;
 }
 
+/* Kernels without MPTCP expose an empty mptcp_sock in BTF. */
+struct mptcp_sock___dae {
+	struct inet_connection_sock sk;
+};
+
 /* Own sockets that skipped sock_create: those opened before the hooks were
  * attached, and kernel sockets. An MPTCP subflow belongs to its connection,
  * also when a kworker connects an MP_JOIN subflow. */
@@ -2856,7 +2861,7 @@ static __always_inline void own_socket(struct bpf_sock_addr *ctx)
 
 	if (bpf_sk_storage_get(&socket_owner_map, sk, 0, 0))
 		return;
-	if (bpf_core_type_exists(struct mptcp_sock)) {
+	if (bpf_core_field_exists(struct mptcp_sock___dae, sk)) {
 		struct mptcp_sock *msk = bpf_skc_to_mptcp_sock(sk);
 
 		if (msk)
