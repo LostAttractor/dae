@@ -94,21 +94,21 @@ def main():
     removals = {
         "no-late-settings": ("control/runtime_settings.go", "members, c.kernelReady)", "members, false)", "./control", "^TestPreparedGenerationRefreshesLatestKernelMembership$", "kernel verdict=4294967295"),
         "wrong-generation": ("control/control_plane_ingress.go", "if c := r.planes[result.Generation];", "if c := r.current;", "./control", "^TestRuntimeTCPHandoffAdmission/queued", "wrong generation or route"),
-        "no-expiry": ("control/routing_input.go", "if int32(handoff.Expires-", "if false && int32(handoff.Expires-", "./control", "^TestRuntimeTCPHandoffAdmission/expired", "admitted an invalid generation"),
+        "no-expiry": ("control/routing_input.go", "return int32(handoff.Expires-uint32(now.Sec)) > 0, nil", "return true, nil", "./control", "^TestRuntimeTCPHandoffAdmission/expired", "admitted an invalid generation"),
         "no-consume": ("control/routing_input.go", "m.LookupAndDelete(&tuples, &handoff)", "m.Lookup(&tuples, &handoff)", "./control", "^TestRuntimeTCPHandoffAdmission/queued", "handoff was not consumed"),
         "no-lease-forwarding": ("component/outbound/connection_policy.go", "return p.successor.inheritedConnectionLease(network, fallback, p.networks[network.Index()].selected)", "return nil", "./component/outbound", "^TestReloadOwnsLateSetupPolicyLeases$", "late setup escaped current policy ownership"),
         "no-close-barrier": ("control/tcp_lifecycle.go", "\t\t<-done", "\t\t_ = done", "./control", "^TestShutdownInterruptsTrafficBeforeJoiningStateUsers$", "kernel state released before accepted TCP socket closed"),
     }
     for name, (path, old, new, package, test, failure) in removals.items():
-        binary = build(name, {path: replace(current(path), old, new)}, package)
+        binary = build(name, {path: replace(current(path), old, new, context=name)}, package)
         run(prefix + [str(binary), "-test.run=" + test, "-test.timeout=30s"], name + "-functional", failure)
         print(f"{name}: required (mutation detected)", flush=True)
 
     kernel_binary = build("kernel-tests", {}, "./control/kern/tests", "dae_bpf_tests")
     kernel_variants = {
-        "kernel-full": (None, None, "TestReload(PendingSYNAndConsumedHandoff|InvalidatesUnboundUDPCache)$", None),
+        "kernel-full": (None, None, "Test(ReloadPendingSYNAndConsumedHandoff|ReloadInvalidatesUnboundUDPCache|DirectTCPSynReplacesPreviousRoute)$", None),
         "no-syn-handoff": ("if (tcp_handoff_live(key, tcp->seq, route_epoch, true))", "if (false && tcp_handoff_live(key, tcp->seq, route_epoch, true))", "TestReloadPendingSYNAndConsumedHandoff$", "TCP verdict=2"),
-        "no-flow-state": ("return bpf_map_update_elem(&tcp_flow_map, key, &flow, BPF_ANY);", "return 0;", "TestReloadPendingSYNAndConsumedHandoff$", "TCP verdict=4294967295"),
+        "no-flow-state": ("return bpf_map_update_elem(&tcp_flow_map, key, flow, BPF_ANY);", "return 0;", "TestDirectTCPSynReplacesPreviousRoute$/^proxy_to_marked_direct$", "packet mark = 0, want 73"),
         "no-udp-generation": ("value->result.generation != routing_generation", "false", "TestReloadInvalidatesUnboundUDPCache$", "UDP verdict=4294967295"),
     }
     for name, (old, new, test, failure) in kernel_variants.items():
