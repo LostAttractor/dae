@@ -9,7 +9,7 @@
     "dev": "vite",
     "dev:router": "vite --mode router",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.build.json && node --import tsx build.ts",
-    "test:dev": "node --import tsx --test tests/api.ts tests/cdp.test.ts tests/dev-server.ts",
+    "test:dev": "node --import tsx --test tests/api.ts tests/cdp.test.ts tests/dev-server.ts tests/url-state.test.ts",
     "test": "node --import tsx tests/browser.ts",
     "test:certificate": "node --import tsx tests/certificate.ts",
     "test:session": "node --import tsx tests/session.ts",
