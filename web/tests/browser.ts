@@ -1502,8 +1502,9 @@ try {
     await until(`window.proxyPaint.cards > 100 && window.proxyPaint.fonts.length === 2 * window.proxyPaint.cards`);
     await until(`${world}.checkVisibility({ visibilityProperty: true })`);
     const destinationCenters = () => js<{ label: string; x: number; y: number }[]>(`(() => {
-      const canvas = ${world}.querySelector("[data-edge-canvas]"), ctx = canvas.getContext("2d");
-      const bounds = canvas.getBoundingClientRect(), matrix = ctx.getTransform(), viewport = ${canvas}.getBoundingClientRect();
+      const graph = ${canvas}, world = graph.querySelector(".hubble-world");
+      const canvas = world.querySelector("[data-edge-canvas]"), ctx = canvas.getContext("2d");
+      const bounds = canvas.getBoundingClientRect(), matrix = ctx.getTransform(), viewport = graph.getBoundingClientRect();
       window.paintedCardAt = (x, y) => {
         const p = new DOMPoint((x - bounds.x) * canvas.width / bounds.width, (y - bounds.y) * canvas.height / bounds.height).matrixTransform(matrix.inverse());
         return window.proxyPaint.titles.findLast(({box: [l, t, w, h]}) => p.x >= l && p.y >= t && p.x <= l+w && p.y <= t+h)?.label;
@@ -1511,10 +1512,14 @@ try {
       return window.proxyPaint.titles.filter(t => /^host[0-9]+/.test(t.label)).map(({ label, box: [x,y,w,h] }) => {
         const pt = new DOMPoint(x + w/2, y + h/2).matrixTransform(matrix);
         return { label, x: bounds.x + pt.x * bounds.width / canvas.width, y: bounds.y + pt.y * bounds.height / canvas.height };
-      }).filter(p => p.x > viewport.left+20 && p.x < viewport.right-20 && p.y > viewport.top+55 && p.y < viewport.bottom-50).slice(0,2);
+      }).filter(({ x, y }) => {
+        if (x <= viewport.left || x >= viewport.right || y <= viewport.top || y >= viewport.bottom) return false;
+        const hit = document.elementFromPoint(x, y);
+        return (hit === graph || world.contains(hit)) && !hit?.closest("[data-node-id], button");
+      }).slice(0, 2);
     })()`);
     try {
-      await until(`${world}.checkVisibility({ visibilityProperty: true }) && ${settled}`);
+      await until(`${world}.checkVisibility({ visibilityProperty: true }) && ${settled} && ${layoutSettled(".topology-split")}`);
       const [touch] = await destinationCenters();
       assert.ok(touch, "a destination card is visible for first contact");
       assert.ok(await js(`!document.elementFromPoint(${touch.x}, ${touch.y})?.closest("[data-node-id]")`), "first contact starts on a painted card");
@@ -1780,7 +1785,8 @@ try {
     const pulse = `document.querySelector('[data-pulse-canvas="base"]')?.dataset.pulseAnimating === "true"`;
     const refresh = `document.querySelector('[aria-label="Refresh topology"]')`;
     const label = (text: string) => `document.querySelector('[data-node-id="${source}"]')?.textContent.includes("${text}")`;
-    await until(`${label("Idle fixture")} && ${refresh} && !${refresh}.disabled && !(${pulse})`);
+    await until(`${label("Idle fixture")} && document.querySelector(".hubble-world")?.checkVisibility({ visibilityProperty: true })
+      && ${refresh} && !${refresh}.disabled && !(${pulse})`);
     const status = 'document.querySelector(".topology-canvas-wrap [role=status]")';
     assert.equal(await js(`${status}.textContent`), "No measured traffic on visible routes");
     await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
@@ -2976,7 +2982,7 @@ try {
     await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await page("#observe/topology");
     const graph = 'document.querySelector(".topology-canvas-wrap")';
-    const button = `${graph}.querySelector('[data-node-id] button[aria-pressed]')`;
+    const button = `${graph}?.querySelector('[data-node-id] button[aria-pressed]')`;
     await until(`${button}?.checkVisibility({ visibilityProperty: true })`);
     for (let i = 0; i < 12 && await js(`Number(${graph}.dataset.scale) >= 0.52`); i++)
       await js(`${graph}.querySelector('[aria-label="Zoom out"]').click()`);
@@ -5271,6 +5277,7 @@ try {
     for (const [width, theme] of [[390, "light"], [900, "light"], [940, "light"], [1280, "light"], [1280, "dark"]] as const) {
       await call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: width < 500 });
       await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+      await until(`document.documentElement.dataset.mode === "${theme}" && ${layoutSettled(".trace-result")}`);
       assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, `structured trace fits ${width}px`);
       assert.equal(await js(`(() => {
         const endpoint = document.querySelector(".trace-facts > div:last-child .font-mono");
@@ -5730,6 +5737,7 @@ try {
   });
 
   await test("administrator device management uses the specified MAC", async () => {
+    const configWrites = () => fixture.requests.filter(req => req.path !== "/api/certificate/tests");
     fixture.certificate = { name: "Test CA", fingerprint: "test-ca" };
     fixture.device.mitm = { enabled: true, override: null, default: true, ca_fingerprint: "test-ca" };
     await pickManagedDevice("02:00:00:00:00:99");
@@ -5739,27 +5747,27 @@ try {
     // A membership switch saves for the specified MAC and keeps focus on the switch.
     await js('document.querySelector("#overview-managed-set-0").focus(); document.querySelector("#overview-managed-set-0").click()');
     await until('document.querySelector("#overview-managed-set-0").getAttribute("aria-checked") === "true" && document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
-    assert.deepEqual(lastRequest(), { method: "PUT", path: "/api/clients/internal%2Fwork/members/02%3A00%3A00%3A00%3A00%3A99", body: {} });
+    assert.deepEqual(configWrites().at(-1), { method: "PUT", path: "/api/clients/internal%2Fwork/members/02%3A00%3A00%3A00%3A00%3A99", body: {} });
     assert.equal(fixture.device.sets[0].joined, false, "this device's own membership is unchanged");
     assert.equal(await js('document.activeElement.id'), "overview-managed-set-0");
     assert.equal(await js('document.querySelector(".managed-set-state").textContent'), "On");
     await js('document.querySelector("#overview-managed-set-0").click()');
     await until('document.querySelector("#overview-managed-set-0").getAttribute("aria-checked") === "false" && document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
-    assert.deepEqual(lastRequest(), { method: "DELETE", path: "/api/clients/internal%2Fwork/members/02%3A00%3A00%3A00%3A00%3A99", body: {} });
-    // The HTTPS module choice sets or clears the device override with the CA fingerprint.
-    await choose("#overview-managed-mitm-choice", "On");
-    await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
-    assert.deepEqual(lastRequest(), { method: "PUT", path: "/api/devices/02%3A00%3A00%3A00%3A00%3A99/mitm", body: { enabled: true } });
-    assert.equal(fixture.managed?.mitm_override, true);
-    assert.equal(await js('document.activeElement.id'), "overview-managed-mitm-choice");
-    await choose("#overview-managed-mitm-choice", "Router default");
-    await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
-    assert.deepEqual(lastRequest(), { method: "DELETE", path: "/api/devices/02%3A00%3A00%3A00%3A00%3A99/mitm", body: {} });
-    assert.equal(fixture.managed?.mitm_override, null);
-    const back = "#overview-device-picker [data-return-self]";
+    assert.deepEqual(configWrites().at(-1), { method: "DELETE", path: "/api/clients/internal%2Fwork/members/02%3A00%3A00%3A00%3A00%3A99", body: {} });
     await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 660, deviceScaleFactor: 1, mobile: true });
     await call("Emulation.setTouchEmulationEnabled", { enabled: true });
     try {
+      // The HTTPS module choice sets or clears the device override with the CA fingerprint.
+      await choose("#overview-managed-mitm-choice", "On");
+      await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
+      assert.deepEqual(configWrites().at(-1), { method: "PUT", path: "/api/devices/02%3A00%3A00%3A00%3A00%3A99/mitm", body: { enabled: true } });
+      assert.equal(fixture.managed?.mitm_override, true);
+      assert.equal(await js('document.activeElement.id'), "overview-managed-mitm-choice");
+      await choose("#overview-managed-mitm-choice", "Router default");
+      await until('document.querySelector(".overview-managed-result").getAttribute("aria-busy") === "false"');
+      assert.deepEqual(configWrites().at(-1), { method: "DELETE", path: "/api/devices/02%3A00%3A00%3A00%3A00%3A99/mitm", body: {} });
+      assert.equal(fixture.managed?.mitm_override, null);
+      const back = "#overview-device-picker [data-return-self]";
       const target = await js<{left: number; right: number; height: number}>(`document.querySelector("${back}").getBoundingClientRect().toJSON()`);
       assert.ok(target.left >= 0 && target.right <= 320 && target.height >= 44, `return action fits a narrow touch screen: ${JSON.stringify(target)}`);
       if (process.env.SCREENSHOT_DIR) {
@@ -5767,13 +5775,13 @@ try {
         const shot = await call("Page.captureScreenshot", { captureBeyondViewport: false });
         await writeFile(join(process.env.SCREENSHOT_DIR, "dae-web-managed-device-return-mobile.png"), Buffer.from(shot.data, "base64"));
       }
-      const mutations = fixture.requests.length;
+      const mutations = configWrites().length;
       await tap(back);
       await until('document.querySelector("#overview-self-device").checkVisibility() && !document.querySelector(".overview-managed-result")');
       assert.equal(await js(`document.querySelector("${back}")`), null);
       assert.match(await js('document.querySelector("#overview-device-picker-trigger").textContent'), /This device/);
       assert.equal(await js('document.activeElement.id'), "overview-device-picker-trigger");
-      assert.equal(fixture.requests.length, mutations, "returning changes only the displayed device");
+      assert.equal(configWrites().length, mutations, "returning changes only the displayed device");
     } finally {
       await call("Emulation.setTouchEmulationEnabled", { enabled: false });
     }
@@ -9886,15 +9894,11 @@ try {
       const hasInlineAll = await js<boolean>('document.querySelector("#flows-mode-all")?.checkVisibility() ?? false');
       if (hasInlineAll) await js('document.querySelector("#flows-mode-all").click()');
       else await choose("#flows-mode-picker", "All flows", { ignoreCount: true });
-      await until('document.querySelector(\'.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]\') !== null');
-      await until(layoutSettled(".topology-split"));
-      const srcPoint = await js<{ x: number; y: number }>(`(() => {
-        const el = document.querySelector('.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"]');
-        const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })()`);
-      await call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...srcPoint });
-      await call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...srcPoint });
+      const sourceButton = 'document.querySelector(\'.topology-canvas-wrap [data-node-id="src:dev:02:00:00:00:00:10"] > button[aria-pressed]\')';
+      await until(`${sourceButton}?.checkVisibility({ visibilityProperty: true })`);
+      await js(`${sourceButton}.focus({ preventScroll: true })`);
+      await key(" ", 32);
+      await until(`${sourceButton}.ariaPressed === "true"`);
       await until('document.querySelectorAll(\'.observe-flows-scroll tbody tr[data-flow-highlighted="true"]\').length >= 2');
       const highlightBgs = await js<string[]>(
         '[...document.querySelectorAll(\'.observe-flows-scroll tbody tr[data-flow-highlighted="true"]\')].slice(0, 4).map(r => getComputedStyle(r).backgroundColor)',
